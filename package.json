@@ -1,7 +1,7 @@
 {
-  "name": "plotforge",
+  "name": "worldnovel",
   "version": "1.2.0",
-  "description": "Local-first AI-assisted novel writing studio (React + Express + sql.js)",
+  "description": "Local-first AI writing studio with agent workflows and local story memory",
   "main": "server/index.js",
   "scripts": {
     "start": "node server/index.js",
@@ -56,7 +56,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/1while1/Plotforge.git"
+    "url": "https://github.com/1while1/WorldNovel.git"
   },
   "keywords": [
     "novel-writing",
