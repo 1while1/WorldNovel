@@ -15,6 +15,16 @@ nul
 # 前端构建产物（npm run build 生成，单一事实源在 frontend/）
 /public/app/
 /public/index.html
+
+# Personal data and publication-only exclusions
+.env
+.env.*
+*.sqlite
+*.sqlite3
+*.db-*
+/examples/
+/tools/demo/
+/tools/seed-demo.js
 /tools/distill/wordlists/
 /data/
 /docs/report/

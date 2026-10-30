@@ -1,28 +1,11 @@
-# 更新记录
+# Changelog
 
-本文记录面向用户的公开版本变化；源码与使用说明见 [Releases](https://github.com/1while1/Plotforge/releases)。
+## Unreleased
 
-## 未发布 — dev
-
-- 新增默认开始界面（`#/start`）：作品浮空群岛、卷岛、章节聚落、人物与设定地标，保留书架和作品入口。
-- 新增只读创作进度向导、受控流式调用与断连取消；无 WebGL 时提供列表回退，离开页面释放场景资源。
-- 公开测试夹具进一步替换真实书名及其 HTML 转义变体，保持测试语义。
-- 更新代理地址、查询解析、source map 与 AI SDK 网络依赖；替换旧 undici/busboy 依赖链。
-- 本地 Embedding 迁移到 Hugging Face Transformers.js 4.3.1、q8 CPU 与持久模型缓存，修复 ONNX/protobufjs/sharp 依赖告警。
-- 新增迁移 033，使旧章节和范文向量失效，避免混用不同 ONNX 运行时生成的向量；正文与范文保留。
-- 增加全依赖/生产依赖审计，以及 Linux Node 24 原生模型推理、索引检索和离线缓存 CI 验证。
-
-## 1.2.0 — 2026-10-07
-
-- 写作工作台 UI 更新，增加主题、主色、正文字体与行宽设置。
-- 专注模式保留正文与底部 AI 输入；窄屏章节栏与写作助手改为抽屉。
-- 增加 Ctrl+K 快速跳转及保存、切章、定稿等快捷操作。
-- 设置页增加 BYOK 服务商及模型管理，密钥由本机服务端保存，接口返回掩码。
-- 改善聊天贴底跟随、正文与讨论区分、插入后保存，以及连续压缩、来源版本和会话用量统计。
-- 清除旧前端文件，公开版固定路径脱敏，构建产物由源码生成。
-- 增加 CI、贡献与安全说明、反馈模板及正式版本发布入口。
-
-## 1.1.0 — 2026-10-02
-
-- 前端迁移至 React 与 Vite 构建。
-- 加固模型网关的短连接与断流处理。
+- Prepare WorldNovel (世界小说系统) as an independent repository, retaining 13 sanitized earlier commits. Private development history, old tags and old releases are not imported.
+- Retain the existing writing, agent and local-memory architecture and MIT license.
+- Exclude databases, manuscripts and demo-story datasets from this distribution.
+- Use dev for current development and retain main at the sanitized earlier stable baseline; promotion and releases require separate maintainer approval.
+- Add Agent handoff, architecture, project-history and network-behavior documentation.
+- Replace private and derived story fixtures with independent synthetic test material; make the optional corpus monitor use local configuration.
+- Refresh locked dependency resolutions within existing declared version ranges to address the October 31 dependency audit.

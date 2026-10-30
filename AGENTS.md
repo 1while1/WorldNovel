@@ -1,0 +1,44 @@
+# Agent guide for WorldNovel
+
+WorldNovel (世界小说系统) is a local-first writing environment with an AI agent and story memory. Read the implementation and its nearest tests before changing behavior. Documentation describes capabilities; code and database migrations establish the actual contracts.
+
+## Working rules
+
+- Start work from `dev` and target pull requests at `dev`.
+- Promote `main` only after explicit maintainer confirmation of stability and successful CI. Promotion uses fast-forward; passing CI does not automatically promote code.
+- Keep the current React, Express and sql.js architecture. Discuss broad redesigns before implementation.
+- Never run tests, migrations or seed scripts against a user's writing database. Set `NOVEL_DB_FILE` to a fresh temporary path; use a separate port for integration checks.
+- Never commit manuscripts, derived private story examples, databases, backups, logs, real credentials, provider configurations or private screenshots.
+- Use short, independently invented test fixtures. Replacing names in a private story does not make that story a suitable public fixture.
+- Report what was actually verified, including failures and skipped checks. Do not copy historical test counts into a new result.
+
+## Code map
+
+| Area | Starting points |
+|---|---|
+| Application setup | `server/index.js`, `server/app.js`, `server/db.js` |
+| React shell and navigation | `frontend/entry.jsx`, `frontend/AppRouter.jsx`, `frontend/pages/` |
+| Writing conversations | `server/routes/chat.js`, `server/chat/`, `frontend/lib/chat-transport.js` |
+| Agent tools and permissions | `server/agent/`, `server/tools/registry.js`, `server/tools/profiles/` |
+| Context assembly | `server/context/`, `server/contextBudget.js` |
+| Local retrieval | `server/vector/`, `server/evidence/` |
+| Conversations and compression | `server/conversations/` |
+| Story state and proposals | `server/domain/`, `server/resources/` |
+| Style tooling | `server/style/`, `tools/distill/` |
+| Schema changes | `server/migrations/`, `test/db-migrations.test.js` |
+
+## Behavioral constraints
+
+- Keep one active writing chat run per book. Respect `CHAT_BUSY` responses and cancellation; do not bypass the queue.
+- Consume writing SSE events through `frontend/lib/chat-event-hub.js`; avoid adding another event parser for a page.
+- Agent tool access is profile-controlled. New tools need the appropriate allowlist and tool-registry coverage.
+- Story-event changes use proposals and acceptance. Preserve optimistic-locking and audit behavior.
+- Keep new frontend code in `frontend/`. The retained files in `public/legacy/` support existing tests.
+- Preserve existing LF/CRLF conventions and avoid unrelated formatting changes.
+- Build frontend assets with `npm run build`; generated `public/app/` and `public/index.html` are not source files to commit.
+
+## Validation
+
+Use Node.js 24.x and the lockfile. Set a temporary `NOVEL_DB_FILE` before `npm test`. Frontend validation is `npm run test:fe -- --no-file-parallelism`, `npx biome check frontend`, and `npm run build`. Use focused tests for the changed behavior; perform a browser smoke check for UI behavior changes. Never start services on an existing user's application port.
+
+Read [the architecture](docs/architecture.md), [project history](docs/project-history.md), [contributing guide](CONTRIBUTING.md), and [security policy](SECURITY.md) for additional context.

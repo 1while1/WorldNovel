@@ -1,63 +1,46 @@
-# 参与贡献
+# Contributing to WorldNovel
 
-欢迎提交可复现的问题、写作场景建议、文档修正与聚焦的 Pull Request。讨论请保持尊重，尽量使用具体例子。
+Use `dev` as the base and target branch for contributions. Please discuss substantial behavior changes in an issue before implementation.
 
-## 联系维护者
+## Local setup
 
-- 邮箱：[ther9527@163.com](mailto:ther9527@163.com)
-- QQ 邮箱：[916994714@qq.com](mailto:916994714@qq.com)
-
-一般问题和功能建议优先使用 Issues，便于检索与跟进。
-
-## 问题与建议
-
-先搜索 [已有 Issues](https://github.com/1while1/Plotforge/issues)，再选择问题反馈或功能建议模板。复现材料请使用虚构作品，隐去凭据、个人信息与真实正文。安全问题请按 [安全说明](SECURITY.md) 私密报告。
-
-## 本地开发
-
-推荐 Node.js 24.x。Fork 仓库后从最新 `dev` 建立功能分支，Pull Request 的目标分支选 `dev`，安装锁定依赖：
-
-```bash
-npm ci
-npm run build
-```
-
-后端和 Vite 分别运行。下面是 bash / zsh 示例，后端使用独立临时库：
-
-```bash
-NOVEL_DB_FILE="$(mktemp -d)/dev.db" PORT=3110 npm start
-# 另开终端
-npm run dev
-```
-
-Windows PowerShell 可先设置环境变量：
+Use Node.js 24.x. Clone this repository, run `npm ci` and `npm run build`. Use an isolated database and an unused backend port:
 
 ```powershell
-$env:NOVEL_DB_FILE = Join-Path ([IO.Path]::GetTempPath()) ("plotforge-dev-" + [guid]::NewGuid() + ".db")
-$env:PORT = "3110"
+$env:NOVEL_DB_FILE = Join-Path ([IO.Path]::GetTempPath()) ('worldnovel-dev-' + [guid]::NewGuid() + '.db')
+$env:PORT = '3110'
 npm start
-# 另开终端运行 npm run dev
 ```
 
-Vite 默认代理后端 `http://127.0.0.1:3110`，可通过 `MOZHEN_DEV_ORIGIN` 调整。前端源码位于 `frontend/`，不要修改构建产物 `public/app/`、`public/index.html` 或测试保留的 `public/legacy/`。
+Run `npm run dev` in another terminal for the frontend. Vite defaults to a backend at `http://127.0.0.1:3110`; use `MOZHEN_DEV_ORIGIN` for a different address.
 
-## 提交前验证
+## Validation
 
-数据库测试应使用临时库，设置方式见 [README](README.md#测试)。按改动范围执行相关检查；CI 会执行：
+Set `NOVEL_DB_FILE` to a fresh temporary database before backend tests. Do not point tests at a writing database.
 
 ```bash
-npx biome check frontend
-npm run build
 npm test
 npm run test:fe -- --no-file-parallelism
+npx biome check frontend
+npm run build
 ```
 
-单测使用 mock，不需要真实模型密钥。真实模型 E2E 为单独的手动验证，不属于 CI。
+Use focused tests appropriate to the change and state exactly what passed or failed. Changes to UI behavior should also receive a browser smoke check. New database migrations must update migration tests; new agent tools must update their profile allowlists and tool-registry tests.
 
-PR 请说明问题、改动和实际验证结果。大型功能先开 Issue 对齐范围；公开发布会与上游开发同步，应用改动合入前需要核对发布来源。提交信息建议使用 `fix:`、`feat:`、`docs:`、`test:` 或 `chore:`。贡献按本仓库 [MIT 许可](LICENSE) 发布。
+## Pull requests
 
-## 分支与稳定发布
+1. Create a branch from `dev` and keep the change focused.
+2. Explain the problem, resulting behavior, and actual validation.
+3. Open the PR against `dev` and let CI complete.
 
-`dev` 接收脱敏同步、功能改动和依赖更新，供验证与试用；`main` 保存维护者确认稳定的版本，仍是仓库默认分支。CI 通过是稳定晋级的必要条件，维护者还需确认实际使用稳定；工作流不会自动将 `dev` 合入 `main`。
+Preserve file encodings and existing line endings. Do not reformat unrelated code. Keep existing copyright notices. The project uses React for current UI work; `public/legacy/` contains retained test fixtures.
 
-稳定后，维护者把 `main` 快进到选定并通过 CI 的最新 `dev` 提交，保证两个分支引用同一份已验证代码，再按需创建版本标签与 Release。请使用快进发布流程，避免对 `dev` → `main` 使用 Squash 或 Rebase 合并而改变提交身份。
+## Data and privacy
+
+Never commit personal manuscripts, databases, backups, credentials, local logs or private screenshots. This distribution deliberately includes no demo-story dataset. Tests may use only the smallest synthetic text needed to prove behavior. Do not paste private story text into issues, pull requests or CI logs.
+
+Report vulnerabilities using [SECURITY.md](SECURITY.md). Follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+
+## Stable releases
+
+The default branch is `dev`. `main` preserves the sanitized earlier stable baseline. Updates to `main` require explicit maintainer confirmation and successful CI, and use fast-forward promotion from a selected `dev` commit. CI never promotes automatically. See [project history](docs/project-history.md) for rollback and handoff context.

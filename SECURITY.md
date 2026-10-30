@@ -1,17 +1,15 @@
-# 安全说明
+# Security policy
 
-安全修复优先面向 [最新稳定版本](https://github.com/1while1/Plotforge/releases/latest)。报告问题时请注明版本或提交号；发现旧版问题可先尝试最新版。
+## Reporting a vulnerability
 
-## 私密报告
+Use [GitHub private vulnerability reporting](https://github.com/1while1/WorldNovel/security/advisories/new) when available, or email **ther9527@163.com**. Do not post vulnerabilities, API keys, database copies or private manuscripts in public issues.
 
-请使用 GitHub 的 [私密漏洞报告入口](https://github.com/1while1/Plotforge/security/advisories/new)，提供影响范围、复现步骤与脱敏后的证据。凭据泄露、越权访问等安全问题请勿通过公开 Issue 披露；不要提交真实密钥、私人作品或数据库。
+Include the affected commit, impact and minimal reproduction steps using synthetic data. Please remove personal information and credentials from attachments. Maintainers will coordinate a fix and disclosure; no fixed response time is promised.
 
-无法使用 GitHub 私密报告时，可发邮件至 [ther9527@163.com](mailto:ther9527@163.com)，邮件主题注明 Plotforge 安全报告。
+## Supported code
 
-维护者会通过报告页面沟通修复与披露安排；目前不承诺固定响应时限。
+WorldNovel initially publishes development source on `dev`; it does not yet have a stable release. Security fixes target the current development code. Record the full commit ID when reporting an issue.
 
-## 使用边界
+## Local deployment
 
-Plotforge 面向本机使用，默认接口不提供面向公网部署的用户认证。请在可信的本机环境运行；如需远程访问，应由部署者另行配置访问控制与网络保护。
-
-书籍、配置与 API Key 保存在本地数据库；上传备份、日志或截图前请先脱敏。使用云端模型时，所选上下文会发往你配置的服务商；本地存储与本地向量模型不代表云端模型调用也在本机完成。
+This is a local-first application, not a hardened public hosting service. Keep the HTTP service behind your trusted local boundary. Keys are stored in the local server database and configuration responses mask them. Remote model calls send selected prompts and story context to the configured provider. Optional search, text detection, and offline distillation have additional outbound behavior; read [docs/privacy.md](docs/privacy.md). Local persistence does not imply that every AI feature runs offline. Back up and protect your database and provider credentials.
