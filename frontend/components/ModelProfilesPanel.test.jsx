@@ -266,7 +266,9 @@ describe("ModelProfilesPanel 列表与徽章", () => {
 		await click(paid.querySelector(".mp-edit"));
 		const keyInput = paid.querySelector(".mp-edit-api-key");
 		expect(keyInput.value).toBe("");
-		expect(keyInput.placeholder).toBe("已配置 sk-test-xxxx****xxxx，留空则保持不变");
+		expect(keyInput.placeholder).toBe(
+			"已配置 sk-test-xxxx****xxxx，留空则保持不变",
+		);
 		// 内置服务商不可改名称/Base URL → 这两个输入框不渲染
 		expect(paid.querySelector(".mp-edit-name")).toBe(null);
 		expect(paid.querySelector(".mp-edit-base-url")).toBe(null);
