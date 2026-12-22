@@ -168,7 +168,7 @@ test('HTTP：写作页重复确认已结算卡返回同一结果而非 409', asy
   const { createApp } = require('../server/app');
   const { listen } = require('./helpers/http');
   const bookId = db.run("INSERT INTO books (title) VALUES ('HTTP幂等')").lastInsertRowid;
-  db.run('INSERT INTO chapters (book_id, title, content, sort_order) VALUES (?, "旧章", "旧文", 1)', [bookId]);
+  db.run("INSERT INTO chapters (book_id, title, content, sort_order) VALUES (?, '旧章', '旧文', 1)", [bookId]);
   const chapterId = db.get('SELECT id FROM chapters WHERE book_id = ?', [bookId]).id;
   // 经真实创建路径（requestConfirmation 绑定 expected_revision），与流内行为一致
   const { requestConfirmation } = require('../server/tools/executor');

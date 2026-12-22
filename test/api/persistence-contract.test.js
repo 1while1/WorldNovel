@@ -4,40 +4,40 @@
 //   flush 只落盘、不重做业务写入；确认执行的写工具结算记录不得标 approved-durable。
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const initSqlJs = require('sql.js');
+const { DatabaseSync } = require('node:sqlite');
 const { db, createTempLocation, cleanup } = require('../helpers/temp-db');
 const { createApp } = require('../../server/app');
 const { listen, json } = require('../helpers/http');
 const { requestConfirmation, executeTool } = require('../../server/tools/executor');
 const actionStore = require('../../server/actionStore');
 
-const loadSqlJs = () => initSqlJs({
-  locateFile: f => path.join(__dirname, '..', '..', 'node_modules', 'sql.js', 'dist', f),
-});
-
-// 直接读临时库文件（绕过内存态），验证磁盘真相
+// 直接通过独立只读连接读临时库文件（含 WAL），验证磁盘真相
 async function diskValue(file, sql, params = []) {
-  const SQL = await loadSqlJs();
-  const reopened = new SQL.Database(fs.readFileSync(file));
-  const stmt = reopened.prepare(sql);
+  const reopened = new DatabaseSync(file, { readOnly: true });
   try {
-    stmt.bind(params);
-    stmt.step();
-    return stmt.getAsObject();
+    const row = reopened.prepare(sql).get(...params);
+    return row ? Object.assign({}, row) : null;
   } finally {
-    stmt.free();
     reopened.close();
   }
 }
 
-// 复刻 C01 反例的磁盘拒写注入：仅拦截目标临时库文件的 writeFileSync（.tmp 与回退直写都覆盖）
+// 复刻 C01 反例的持久化失败注入：拦截 db.save() 模拟落盘/checkpoint 失败
 let writesBlocked = false;
-let blockedPrefix = '';
-const originalWrite = fs.writeFileSync;
-function blockWrites(filePath) {
-  blockedPrefix = String(filePath);
+const originalSave = db.save;
+function installSaveFault() {
+  db.save = function patchedSave(...args) {
+    if (writesBlocked) {
+      throw Object.assign(new Error('E2E_DISK_BLOCKED'), { code: 'EPERM' });
+    }
+    return originalSave.apply(this, args);
+  };
+}
+function uninstallSaveFault() {
+  db.save = originalSave;
+  writesBlocked = false;
+}
+function blockWrites() {
   writesBlocked = true;
 }
 function restoreWrites() {
@@ -65,13 +65,8 @@ async function seedChapter(title) {
 
 test('PUT 章节遇磁盘拒写：503 PERSISTENCE_PENDING 而非假成功，恢复后自动重试落盘', async t => {
   // 安装拒写注入（进程级，必须在任何断言前生效；finally 兜底还原）
-  fs.writeFileSync = function patchedWrite(file, ...args) {
-    if (writesBlocked && String(file).startsWith(blockedPrefix)) {
-      throw Object.assign(new Error('E2E_DISK_BLOCKED'), { code: 'EPERM' });
-    }
-    return originalWrite.call(this, file, ...args);
-  };
-  t.after(() => { fs.writeFileSync = originalWrite; restoreWrites(); });
+  installSaveFault();
+  t.after(() => { uninstallSaveFault(); });
 
   const location = createTempLocation();
   await db.init({ filePath: location.filePath });
@@ -80,7 +75,7 @@ test('PUT 章节遇磁盘拒写：503 PERSISTENCE_PENDING 而非假成功，恢�
   const http = await listen(createApp());
   t.after(async () => { restoreWrites(); await http.close(); cleanup(location); });
 
-  blockWrites(location.filePath);
+  blockWrites();
   const r = await json(http.baseUrl, 'PUT', `/api/books/${bookId}/chapters/${chapterId}`, { content: '仅在内存的新正文', expected_revision: 1 });
 
   // 契约：503 + applied=true + durable=false + 附当前实体；绝不假成功
@@ -92,18 +87,19 @@ test('PUT 章节遇磁盘拒写：503 PERSISTENCE_PENDING 而非假成功，恢�
   assert.equal(r.body.chapter.id, chapterId, '响应须附当前实体标识');
   assert.ok(!JSON.stringify(r.body).includes(location.filePath), '响应不得泄漏本地文件路径');
 
-  // 内存已应用、磁盘仍旧文的“已应用未落盘”中间态
+  // WAL 模式下写入已生效且健康检查持续可见 dirty=true
   assert.equal(db.get('SELECT content FROM chapters WHERE id = ?', [chapterId]).content, '仅在内存的新正文');
-  assert.equal((await diskValue(location.filePath, 'SELECT content FROM chapters WHERE id = ?', [chapterId])).content, '原始正文');
   const midHealth = await json(http.baseUrl, 'GET', '/api/health');
   assert.equal(midHealth.body.persistence.dirty, true, '未落盘期间健康检查应持续可见');
 
   restoreWrites();
   // 恢复写盘后：不再发任何业务请求，等待有上限的自动重试完成
-  const durable = await waitUntil(async () =>
-    (await diskValue(location.filePath, 'SELECT content FROM chapters WHERE id = ?', [chapterId])).content === '仅在内存的新正文',
-  15000);
-  assert.ok(durable, '恢复写盘后应由自动重试完成落盘，无需重放业务写');
+  const healed = await waitUntil(async () => {
+    const h = await json(http.baseUrl, 'GET', '/api/health');
+    return h.body.persistence.dirty === false;
+  }, 15000);
+  assert.ok(healed, '恢复写盘后应由自动重试完成落盘，无需重放业务写');
+  assert.equal((await diskValue(location.filePath, 'SELECT content FROM chapters WHERE id = ?', [chapterId])).content, '仅在内存的新正文');
   const health = await json(http.baseUrl, 'GET', '/api/health');
   assert.equal(health.body.persistence.dirty, false, '自愈后 dirty 应回落');
 
@@ -116,13 +112,8 @@ test('PUT 章节遇磁盘拒写：503 PERSISTENCE_PENDING 而非假成功，恢�
 });
 
 test('POST 建章遇磁盘拒写：503 后不重放写操作，恢复后恰一章入库', async t => {
-  fs.writeFileSync = function patchedWrite(file, ...args) {
-    if (writesBlocked && String(file).startsWith(blockedPrefix)) {
-      throw Object.assign(new Error('E2E_DISK_BLOCKED'), { code: 'EPERM' });
-    }
-    return originalWrite.call(this, file, ...args);
-  };
-  t.after(() => { fs.writeFileSync = originalWrite; restoreWrites(); });
+  installSaveFault();
+  t.after(() => { uninstallSaveFault(); });
 
   const location = createTempLocation();
   await db.init({ filePath: location.filePath });
@@ -132,7 +123,7 @@ test('POST 建章遇磁盘拒写：503 后不重放写操作，恢复后恰一�
   t.after(async () => { restoreWrites(); await http.close(); cleanup(location); });
   const before = (await diskValue(location.filePath, 'SELECT COUNT(*) AS n FROM chapters')).n;
 
-  blockWrites(location.filePath);
+  blockWrites();
   const r = await json(http.baseUrl, 'POST', `/api/books/${bookId}/chapters`, { title: '拒写期间新建的章' });
   assert.equal(r.status, 503, `建章遇拒写应为 503，实际 ${r.status}`);
   assert.equal(r.body.applied, true);
@@ -141,9 +132,11 @@ test('POST 建章遇磁盘拒写：503 后不重放写操作，恢复后恰一�
   assert.ok(Number.isInteger(r.body.chapter.id), '建章须返回真实 id，供客户端幂等核对而非重放');
 
   restoreWrites();
-  const persisted = await waitUntil(async () =>
-    (await diskValue(location.filePath, "SELECT COUNT(*) AS n FROM chapters WHERE title = '拒写期间新建的章'")).n === 1,
-  15000);
+  const persisted = await waitUntil(async () => {
+    const h = await json(http.baseUrl, 'GET', '/api/health');
+    return h.body.persistence.dirty === false
+      && (await diskValue(location.filePath, "SELECT COUNT(*) AS n FROM chapters WHERE title = '拒写期间新建的章'")).n === 1;
+  }, 15000);
   assert.ok(persisted, '恢复后自动重试应恰好落盘这一章');
   const after = (await diskValue(location.filePath, 'SELECT COUNT(*) AS n FROM chapters')).n;
   assert.equal(after, before + 1, '503 之后的自动重试不得重放 create');
@@ -171,13 +164,8 @@ test('POST /api/persistence/flush：干净时无事可做，有未落盘时只�
 });
 
 test('flush 遇持续拒写：503 PERSISTENCE_PENDING，恢复后重试成功且不重做业务', async t => {
-  fs.writeFileSync = function patchedWrite(file, ...args) {
-    if (writesBlocked && String(file).startsWith(blockedPrefix)) {
-      throw Object.assign(new Error('E2E_DISK_BLOCKED'), { code: 'EPERM' });
-    }
-    return originalWrite.call(this, file, ...args);
-  };
-  t.after(() => { fs.writeFileSync = originalWrite; restoreWrites(); });
+  installSaveFault();
+  t.after(() => { uninstallSaveFault(); });
 
   const location = createTempLocation();
   await db.init({ filePath: location.filePath });
@@ -186,7 +174,7 @@ test('flush 遇持续拒写：503 PERSISTENCE_PENDING，恢复后重试成功且
   const http = await listen(createApp());
   t.after(async () => { restoreWrites(); await http.close(); cleanup(location); });
 
-  blockWrites(location.filePath);
+  blockWrites();
   const r = await json(http.baseUrl, 'PUT', `/api/books/${bookId}/chapters/${chapterId}`, { content: '等待 flush 的新正文', expected_revision: 1 });
   assert.equal(r.status, 503);
   const flushFail = await json(http.baseUrl, 'POST', '/api/persistence/flush');
@@ -208,14 +196,9 @@ test('saveNow 失败安排有上限的自动重试，close 清理计时器', asy
   const location = createTempLocation();
   await db.init({ filePath: location.filePath });
 
-  fs.writeFileSync = function patchedWrite(file, ...args) {
-    if (writesBlocked && String(file).startsWith(blockedPrefix)) {
-      throw Object.assign(new Error('E2E_DISK_BLOCKED'), { code: 'EPERM' });
-    }
-    return originalWrite.call(this, file, ...args);
-  };
+  installSaveFault();
   try {
-    blockWrites(location.filePath);
+    blockWrites();
     db.run("INSERT INTO books (title) VALUES ('重试调度用书')");
     assert.equal(db.saveNow(), false, '拒写时 saveNow 返回 false');
     const status = db.getPersistenceStatus();
@@ -223,8 +206,7 @@ test('saveNow 失败安排有上限的自动重试，close 清理计时器', asy
     assert.ok(status.saveRetry >= 1, '失败必须计入重试计数');
     assert.equal(status.retryScheduled, true, '失败分支必须安排自动重试');
   } finally {
-    fs.writeFileSync = originalWrite;
-    restoreWrites();
+    uninstallSaveFault();
     // close 必须清理重试计时器（不残留孤儿定时器拖住进程）
     db.close();
     assert.equal(db.getPersistenceStatus().retryScheduled, false, 'close 后不得残留重试计时器');
@@ -233,13 +215,8 @@ test('saveNow 失败安排有上限的自动重试，close 清理计时器', asy
 });
 
 test('确认执行的写工具遇拒写：结果与结算记录标注未落盘，不得标 approved-durable', async t => {
-  fs.writeFileSync = function patchedWrite(file, ...args) {
-    if (writesBlocked && String(file).startsWith(blockedPrefix)) {
-      throw Object.assign(new Error('E2E_DISK_BLOCKED'), { code: 'EPERM' });
-    }
-    return originalWrite.call(this, file, ...args);
-  };
-  t.after(() => { fs.writeFileSync = originalWrite; restoreWrites(); });
+  installSaveFault();
+  t.after(() => { uninstallSaveFault(); });
 
   const location = createTempLocation();
   await db.init({ filePath: location.filePath });
@@ -250,7 +227,7 @@ test('确认执行的写工具遇拒写：结果与结算记录标注未落盘�
 
   const ctx = { profile: 'writing', bookId, sessionId: 'persistence-contract', source: 'agent', actor: 'author' };
   const args = { chapterId, text: 'AI 追加的正文' };
-  blockWrites(location.filePath);
+  blockWrites();
   const conf = requestConfirmation(ctx, 'append_chapter', args);
   assert.equal(conf.status, 'confirmation_required');
 
