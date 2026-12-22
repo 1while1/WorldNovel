@@ -139,3 +139,73 @@ test('Agent 无事件挂起：watchdog 到期取消，运行终态 failed/watchd
   const scopesAfter = runSvc.lockSnapshot();
   assert.deepEqual(scopesAfter, scopesBefore, '不应残留协调器锁');
 });
+
+test('P0-3：watchdog 超时主动写入结构化错误帧并调用 res.end()，上游不关流也不悬挂', async t => {
+  const location = createTempLocation();
+  await db.init({ filePath: location.filePath });
+  t.after(() => cleanup(location));
+  const { installFetchStub } = require('./helpers/llm-stub');
+  const stub = installFetchStub();
+  t.after(() => stub.restore());
+
+  const held = hangingAgentSse();
+  t.after(() => held.close());
+  stub.responders.push(() => held.response);
+
+  const { runAgent } = require('../server/agent/agent');
+  const chunks = [];
+  let ended = false;
+  const fakeRes = {
+    headersSent: false,
+    writableEnded: false,
+    writableFinished: false,
+    statusCode: 200,
+    setHeader() {},
+    writeHead() { this.headersSent = true; },
+    flushHeaders() { this.headersSent = true; },
+    once() {},
+    removeListener() {},
+    write(chunk) {
+      this.headersSent = true;
+      chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+      return true;
+    },
+    end() {
+      ended = true;
+      this.writableEnded = true;
+      this.writableFinished = true;
+    },
+    on() {},
+  };
+
+  // 注意：这里不调用 held.close()，验证 watchdog 触发后 runAgent 仍能主动写错并结束响应
+  const settled = await Promise.race([
+    runAgent([{ role: 'user', content: '挂起测试' }], fakeRes, {
+      sessionId: 'agent:watch-end', actor: 'author', watchdogMs: 300,
+    }),
+    new Promise(r => setTimeout(() => r({ timeout: true }), 4000)),
+  ]);
+  assert.ok(!settled?.timeout, 'watchdog 触发后 runAgent 必须及时返回，不得等待悬挂流');
+  assert.equal(settled.status, 'failed');
+  assert.equal(settled.reason, 'watchdog_timeout');
+  assert.equal(ended, true, 'watchdog 超时必须主动调用 res.end()');
+  const joined = chunks.join('');
+  assert.ok(joined.includes('"type":"error"'), '必须写入结构化 error SSE 帧');
+  assert.ok(joined.includes('WATCHDOG_TIMEOUT'), '错误帧必须包含 WATCHDOG_TIMEOUT');
+});
+
+test('P0-4：finalizeText 在普通 paused 原因保留正文并追加暂停提示，核验拦截类仍替换', () => {
+  const stepPaused = runPolicy.finalizeText('已查到三章线索。', { status: 'paused', reason: 'step_budget', steps: 10 });
+  assert.ok(stepPaused.content.startsWith('已查到三章线索。'));
+  assert.ok(stepPaused.content.includes('达到步骤上限'));
+
+  const truncPaused = runPolicy.finalizeText('半截正文', { status: 'paused', reason: 'output_truncated', steps: 1 });
+  assert.ok(truncPaused.content.startsWith('半截正文'));
+  assert.ok(truncPaused.content.includes('本轮已暂停'));
+
+  const emptyPaused = runPolicy.finalizeText('   ', { status: 'paused', reason: 'time_budget', steps: 2 });
+  assert.ok(emptyPaused.content.startsWith('本轮已暂停'));
+
+  const readUnverified = runPolicy.finalizeText('凭记忆猜的口令', { status: 'paused', reason: 'read_not_verified', readCode: 'read_not_verified' });
+  assert.ok(!readUnverified.content.includes('凭记忆猜的口令'), 'read_not_verified 仍不得交付未核验正文');
+});

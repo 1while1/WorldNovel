@@ -92,11 +92,13 @@ export function createRoundAccumulator() {
 
 	function onToolCall(tc) {
 		const call = tc || {};
+		const entry = { name: call.toolName, args: call.input, result: null };
 		blocks.set(call.toolCallId, {
 			toolName: call.toolName,
 			input: call.input,
+			entry,
 		});
-		roundTools.push({ name: call.toolName, args: call.input, result: null });
+		roundTools.push(entry);
 		openSegment = false; // :1457 工具调用后新起文本气泡
 		return {
 			kind: "tool-block",
@@ -110,12 +112,7 @@ export function createRoundAccumulator() {
 		const out = to || {};
 		const block = blocks.get(out.toolCallId);
 		if (!block) return { kind: "noop" }; // :1461-1462 无匹配 toolCallId → 忽略
-		for (let i = roundTools.length - 1; i >= 0; i--) {
-			if (roundTools[i].name === block.toolName && !roundTools[i].result) {
-				roundTools[i].result = out.output;
-				break;
-			}
-		}
+		block.entry.result = out.output;
 		const o = opts || {};
 		const conf = extractConfirmation(out.output);
 		if (conf) {
@@ -165,9 +162,31 @@ export function createRoundAccumulator() {
 		};
 	}
 
+	const PAUSED_REPLACE_REASONS = new Set([
+		"read_not_verified",
+		"unverified_write",
+	]);
+
 	function onDone(result) {
-		const text = result && typeof result.text === "string" ? result.text : null;
-		if (text === null || text === fullText) return { kind: "noop" };
+		const rawText =
+			result && typeof result.text === "string" ? result.text : null;
+		if (rawText === null) return { kind: "noop" };
+		let text = rawText;
+		const run = result?.run;
+		if (
+			run?.status === "paused" &&
+			!PAUSED_REPLACE_REASONS.has(run.reason) &&
+			fullText.trim()
+		) {
+			const trimmedRaw = rawText.trim();
+			const trimmedFull = fullText.trim();
+			if (!trimmedRaw) {
+				text = fullText;
+			} else if (!trimmedRaw.includes(trimmedFull)) {
+				text = `${trimmedFull}\n\n${trimmedRaw}`;
+			}
+		}
+		if (text === fullText) return { kind: "noop" };
 		fullText = text;
 		segments = [text];
 		openSegment = false;

@@ -66,8 +66,8 @@ describe("T3 agent-round（轮次累积 / 请求体 / 任务卡取参）", () =>
 		expect(acc.reasoningText).toBe("想一下");
 	});
 
-	// :1432-1465 —— 工具块簿记与回填（最后一个同 name 且 result 为 null）
-	it("T3-3 onToolCall 入 roundTools；onToolOutput 回填最后一个同 name 未回填项", () => {
+	// P0-4：工具输入与输出按 toolCallId 精确匹配（不再按 toolName 倒序配对）
+	it("T3-3 onToolCall 入 roundTools；onToolOutput 按 toolCallId 精确回填对应项", () => {
 		const acc = createRoundAccumulator();
 		acc.onToolCall({
 			toolCallId: "t2",
@@ -88,11 +88,11 @@ describe("T3 agent-round（轮次累积 / 请求体 / 任务卡取参）", () =>
 			output: { ok: true, n: 1 },
 		});
 		expect(op).toMatchObject({ kind: "tool-output", toolCallId: "t2" });
-		// legacy :1463-1465 回填口径＝「最后一个同 name 且 result 为 null」的项（不按 toolCallId 定位）
-		expect(acc.roundTools[1].result).toEqual({ ok: true, n: 1 });
-		expect(acc.roundTools[0].result).toBe(null);
+		// 按 toolCallId 精确命中 t2（roundTools[0]），不错配到末尾同名的 t1
+		expect(acc.roundTools[0].result).toEqual({ ok: true, n: 1 });
+		expect(acc.roundTools[1].result).toBe(null);
 		acc.onToolOutput({ toolCallId: "t1", output: "第二条" });
-		expect(acc.roundTools[0].result).toBe("第二条");
+		expect(acc.roundTools[1].result).toBe("第二条");
 	});
 
 	// :1461-1462 —— 无匹配 toolCallId → 忽略（不改任何状态）
@@ -416,5 +416,45 @@ describe("T3 agent-round（轮次累积 / 请求体 / 任务卡取参）", () =>
 		expect(truncateToolResult("x".repeat(TOOL_RESULT_MAX + 1))).toBe(
 			`${"x".repeat(TOOL_RESULT_MAX)}\n…（结果过长，已截断）`,
 		);
+	});
+
+	it("P0-4 onDone 在普通 paused 时保留已流式输出正文并在末尾追加暂停提示，核验拦截类仍替换", () => {
+		const acc = createRoundAccumulator();
+		acc.onDelta("已流式输出的正文。");
+		const op = acc.onDone({
+			text: "本轮已暂停（达到步骤上限）。",
+			run: { status: "paused", reason: "step_budget" },
+		});
+		expect(op).toEqual({
+			kind: "text-replace",
+			text: "已流式输出的正文。\n\n本轮已暂停（达到步骤上限）。",
+		});
+		expect(acc.fullText).toBe(
+			"已流式输出的正文。\n\n本轮已暂停（达到步骤上限）。",
+		);
+
+		// 若服务端已拼接好正文+提示，不重复叠加
+		const acc2 = createRoundAccumulator();
+		acc2.onDelta("半截正文");
+		const alreadyMerged = "半截正文\n\n本轮已暂停（工具参数输出被截断）。";
+		expect(
+			acc2.onDone({
+				text: alreadyMerged,
+				run: { status: "paused", reason: "output_truncated" },
+			}),
+		).toEqual({ kind: "text-replace", text: alreadyMerged });
+
+		// 核验拦截类（unverified_write / read_not_verified）仍允许系统文案替换
+		const acc3 = createRoundAccumulator();
+		acc3.onDelta("第1章正文已写入。");
+		expect(
+			acc3.onDone({
+				text: "系统核验：本轮未验证正文写入成功。",
+				run: { status: "paused", reason: "unverified_write" },
+			}),
+		).toEqual({
+			kind: "text-replace",
+			text: "系统核验：本轮未验证正文写入成功。",
+		});
 	});
 });

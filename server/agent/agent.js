@@ -94,6 +94,32 @@ async function performRequiredReads({ bookId, requiredReads, readReceipts, readA
   return evidence;
 }
 
+function endResponseOnWatchdog(res) {
+  if (!res || res.writableEnded) return;
+  const message = '运行超时，已中止本轮请求，请稍后重试。';
+  const payload = {
+    type: 'error',
+    errorText: `[WATCHDOG_TIMEOUT] ${message}`,
+    error: { code: 'WATCHDOG_TIMEOUT', message },
+  };
+  try {
+    if (!res.headersSent) {
+      res.statusCode = 200;
+      if (typeof res.setHeader === 'function') {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Connection', 'keep-alive');
+      }
+    }
+    if (typeof res.write === 'function') {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    }
+    if (typeof res.end === 'function') {
+      res.end();
+    }
+  } catch (_) { /* 响应可能已关闭 */ }
+}
+
 // messages: [{ role: 'user'|'assistant', content: string }]（服务端会话组装，S3-02 起
 // /api/agent 只发 conversation_id/content——客户端 messages 数组不再作为历史权威）
 async function runAgent(messages, res, context = {}) {
@@ -141,6 +167,7 @@ async function runAgent(messages, res, context = {}) {
   });
 
   let emittedText = '';
+  let persistedContent = null;
   // S2-05 / C11：模型选项走单一权威构造器（与写作网关同一函数）——
   // operation='agent' 的输出预算与思考开关字段都由 buildModelOptions 决定，不再裸写 8000。
   const modelOptions = require('../runtime/model-options').buildModelOptions({
@@ -152,6 +179,8 @@ async function runAgent(messages, res, context = {}) {
   const watchdogMs = context.watchdogMs || runPolicy.DEFAULT_MAX_DURATION_MS;
   let watchdogFired = false;
   let watchdogTimer = null;
+  let resolveWatchdog = null;
+  const watchdogPromise = new Promise(resolve => { resolveWatchdog = resolve; });
   // 终态裁决结果（normalizeFinish 唯一权威）：watchdog 触发即刻定格，finish/error 时刷新，
   // 供路由层落 agent_runs 行（S2-04：run 行终态与 SSE 裁决必须一致，G2 审查 P2-2）
   let runOutcome = null;
@@ -163,8 +192,12 @@ async function runAgent(messages, res, context = {}) {
     const err = new Error('watchdog_timeout');
     err.code = 'WATCHDOG_TIMEOUT';
     err.__watchdog = true;
+    gate.state = { status: 'failed', reason: 'watchdog_timeout', steps: gate.budget.steps };
     reportOutcome({ status: 'failed', reason: 'watchdog_timeout' });
     try { controller.abort(err); } catch (_) { /* 已结束 */ }
+    // 主动向客户端写入结构化错误帧并结束 HTTP 响应，防止 pipeUIMessageStreamToResponse 悬挂
+    endResponseOnWatchdog(res);
+    if (resolveWatchdog) resolveWatchdog('watchdog_timeout');
   }, watchdogMs);
   const clearWatchdog = () => { if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; } };
 
@@ -206,7 +239,7 @@ async function runAgent(messages, res, context = {}) {
 
   res.setHeader('X-Agent-Model', encodeURIComponent(modelName));
   try {
-    await result.pipeUIMessageStreamToResponse(res, {
+    const pipePromise = Promise.resolve().then(() => result.pipeUIMessageStreamToResponse(res, {
       // S4-05 / G3 已知边界 4：SDK 默认 onError 把一切错误压成「An error occurred.」，
       // 结构化码（TOOL_NOT_ALLOWED / INVALID_ARGS…）既到不了页面也看不清原因。这里交给工具
       // 适配器的同一份文案（`[CODE] 说明`），前端 chat-event-hub 再按约定拆回 code/message。
@@ -226,14 +259,16 @@ async function runAgent(messages, res, context = {}) {
               readCode: verdict.code, requiredReads: verdict.required, readReceipts: readReceipts.slice() };
           }
         }
-        const final = runPolicy.finalizeText(emittedText, gate.state || { status: 'finished', steps: gate.budget.steps }, {
+        const finalizeOpts = {
           verifiedWrite: context.verifiedWrite,
           settledAction: context.settledAction,
           approvedWrites: require('../chat/write-history').approvedWrites(context.conversationId),
-        });
+        };
+        let final = runPolicy.finalizeText(emittedText, gate.state || { status: 'finished', steps: gate.budget.steps }, finalizeOpts);
         // S2-04：终态统一裁决——控制态定格（待确认/暂停/失败）保留，只复核将判 finished 的事实
+        const effectiveFinishReason = part.finishReason || finishReason || '';
         const norm = runPolicy.normalizeFinish({
-          finishReason,
+          finishReason: effectiveFinishReason,
           emittedText: final.content,
           state: final.state,
           hasPendingAction: gate.state && gate.state.status === 'awaiting_confirmation',
@@ -244,18 +279,27 @@ async function runAgent(messages, res, context = {}) {
         reportOutcome(norm);
         if (norm.status !== 'finished' && (!final.state || final.state.status === 'finished')) {
           final.state = { ...final.state, status: norm.status, reason: norm.reason };
+          if (final.state.status === 'paused') {
+            final = runPolicy.finalizeText(emittedText, final.state, finalizeOpts);
+          }
         }
+        persistedContent = final.content;
         return { run: final.state, finalContent: final.content };
       },
-    });
+    }));
+    // 防止 watchdog 先触发退出 race 后，悬挂的 pipePromise 后续 reject 产生未捕获异常
+    pipePromise.catch(() => {});
+    await Promise.race([pipePromise, watchdogPromise]);
   } finally {
     clearWatchdog();
     res.removeListener('close', onClose);
+    if (watchdogFired) endResponseOnWatchdog(res);
     // S3-02 / C10-B：本轮回复与服务端工具事件落会话（正典存储），刷新/下一轮可回读。
-    // 断连/中止时的部分输出同样保留（对齐写作页口径）；持久化失败不阻断响应收尾。
-    if (context.conversationId && (emittedText.trim() || toolEvents.length)) {
+    // 前端展示（finalContent）与后端落库口径保持一致；断连/中止时的部分输出同样保留。
+    const contentToPersist = persistedContent != null ? persistedContent : emittedText;
+    if (context.conversationId && (contentToPersist.trim() || toolEvents.length)) {
       try {
-        persistConversationTurn(context.conversationId, context.runId, emittedText, toolEvents);
+        persistConversationTurn(context.conversationId, context.runId, contentToPersist, toolEvents);
       } catch (e) {
         console.error('[agent] 会话消息持久化失败:', e.message);
       }

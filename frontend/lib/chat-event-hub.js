@@ -168,6 +168,19 @@ export async function readSSE(response, onData) {
 	const reader = response.body.getReader();
 	const decoder = new TextDecoder("utf-8");
 	let buf = "";
+	const processLine = (rawLine) => {
+		const line = rawLine.trim();
+		if (line.indexOf("data:") !== 0) return;
+		const payload = line.slice(5).trim();
+		if (!payload || payload === "[DONE]") return;
+		let ev = null;
+		try {
+			ev = JSON.parse(payload);
+		} catch {
+			return;
+		}
+		if (ev) onData(ev);
+	};
 	for (;;) {
 		const chunk = await reader.read();
 		if (chunk.done) break;
@@ -175,17 +188,15 @@ export async function readSSE(response, onData) {
 		const lines = buf.split("\n");
 		buf = lines.pop(); // 半行留到下一片
 		for (let i = 0; i < lines.length; i++) {
-			const line = lines[i].trim();
-			if (line.indexOf("data:") !== 0) continue;
-			const payload = line.slice(5).trim();
-			if (!payload || payload === "[DONE]") continue;
-			let ev = null;
-			try {
-				ev = JSON.parse(payload);
-			} catch {
-				continue;
-			}
-			if (ev) onData(ev);
+			processLine(lines[i]);
+		}
+	}
+	// 流读取结束时 flush TextDecoder 及剩余未处理的 buf，避免丢失无尾随换行的末行数据帧
+	buf += decoder.decode();
+	if (buf) {
+		const tailLines = buf.split("\n");
+		for (let i = 0; i < tailLines.length; i++) {
+			processLine(tailLines[i]);
 		}
 	}
 }
@@ -352,6 +363,8 @@ export async function consumeAgentStream(response, handlers) {
 	let text = "";
 	let run = null;
 	let aborted = false;
+	let finished = false;
+	let streamError = null;
 	const toolErrors = [];
 	const toolNames = {}; // toolCallId -> toolName（SDK 的 tool-output-error 分片不带工具名，靠入参分片补上）
 	const toolError = (part, kind) => {
@@ -422,6 +435,7 @@ export async function consumeAgentStream(response, handlers) {
 					toolError(part, "denied");
 					break;
 				case "finish":
+					finished = true;
 					run = part.messageMetadata?.run || null;
 					if (
 						part.messageMetadata &&
@@ -430,19 +444,33 @@ export async function consumeAgentStream(response, handlers) {
 						text = part.messageMetadata.finalContent;
 					call(h.onDone, [{ text: text, run: run }], "onDone");
 					break;
-				case "error":
-					call(
-						h.onError,
-						[normalizeError(part.errorText || part.error)],
-						"onError",
-					);
+				case "error": {
+					const errInfo = normalizeError(part.errorText || part.error);
+					streamError = errInfo;
+					call(h.onError, [errInfo], "onError");
 					break;
+				}
 			}
 			call(h.onEvent, [part], "onEvent");
 		});
 	} catch (e) {
 		if (isAbortError(e)) aborted = true;
 		else throw e;
+	}
+	if (!aborted && !finished) {
+		if (streamError) {
+			throw error(
+				streamError.message || "流式响应异常中断",
+				streamError.code || "STREAM_INTERRUPTED",
+				streamError.details,
+			);
+		}
+		const err = error(
+			"流式响应异常中断（连接在完成前关闭）",
+			"STREAM_INTERRUPTED",
+		);
+		call(h.onError, [normalizeError(err)], "onError");
+		throw err;
 	}
 	return { text: text, aborted: aborted, run: run, toolErrors: toolErrors };
 }
