@@ -7,8 +7,13 @@ function narrativeScope(bookId, chapterId, positions) {
   const chapters = positions || listChapterPositions(bookId);
   const current = chapters.find(chapter => chapter.id === Number(chapterId));
   if (!current) throw new DomainError('CHAPTER_NOT_FOUND', '叙事边界章节不属于本书', 404);
-  return { chapterId: current.id, historical: current.global_ordinal < chapters.length,
-    allowedIds: chapters.filter(chapter => chapter.global_ordinal <= current.global_ordinal).map(chapter => chapter.id) };
+  const allowedIds = chapters.filter(chapter => chapter.global_ordinal <= current.global_ordinal).map(chapter => chapter.id);
+  return {
+    chapterId: current.id,
+    historical: current.global_ordinal < chapters.length,
+    allowedIds,
+    allowedIdSet: new Set(allowedIds),
+  };
 }
 
 function chapterClause(scope, column) {
@@ -19,7 +24,10 @@ function chapterClause(scope, column) {
 
 function allowsHit(scope, hit) {
   if (!scope) return true;
-  if (hit.location?.chapterId) return scope.allowedIds.includes(Number(hit.location.chapterId));
+  if (hit.location?.chapterId) {
+    const chapterId = Number(hit.location.chapterId);
+    return scope.allowedIdSet ? scope.allowedIdSet.has(chapterId) : scope.allowedIds.includes(chapterId);
+  }
   if (['chapter_final', 'chapter_draft', 'event'].includes(hit.sourceType)) return false;
   return !scope.historical || !['relation', 'thread'].includes(hit.sourceType);
 }

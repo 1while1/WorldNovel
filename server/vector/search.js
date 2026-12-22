@@ -2,14 +2,11 @@
 const { embedQuery } = require('./embed');
 const store = require('./store');
 
-function cosine(a, b) {
-  let dot = 0, na = 0, nb = 0;
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    na += a[i] * a[i];
-    nb += b[i] * b[i];
-  }
-  return dot / (Math.sqrt(na) * Math.sqrt(nb) || 1);
+function computeInvNorm(vec, len) {
+  let sum = 0;
+  for (let i = 0; i < len; i++) sum += vec[i] * vec[i];
+  const norm = Math.sqrt(sum);
+  return norm > 0 ? 1 / norm : 0;
 }
 
 // options: { topK, threshold, excludeChapterId }
@@ -17,26 +14,53 @@ async function search(bookId, queryText, options = {}, dependencies = {}) {
   const topK = options.topK || 3;
   const threshold = options.threshold !== undefined ? options.threshold : 0.45;
   const scope = options.narrativeScope || require('../domain/narrativeScope').narrativeScope(bookId, options.chapterId);
-  const rows = store.getByBook(bookId).filter(row => !scope || scope.allowedIds.includes(row.chapter_id));
-  if (!rows.length) return [];
+  const allRows = store.getByBook(bookId);
+  if (!allRows.length) return [];
+
+  const allowedSet = scope
+    ? (scope.allowedIdSet || new Set(scope.allowedIds))
+    : null;
+  if (allowedSet && !allRows.some(r => allowedSet.has(r.chapter_id))) return [];
+
   const q = await (dependencies.embedQuery || embedQuery)(queryText);
-  const scored = [];
-  for (const r of rows) {
-    if (options.excludeChapterId && r.chapter_id === options.excludeChapterId) continue;
-    const score = cosine(q, r.vector);
-    if (score >= threshold) scored.push({ ...r, vector: undefined, score });
+  const qLen = q.length;
+  const qInvNorm = computeInvNorm(q, qLen);
+  const excludeChapterId = options.excludeChapterId;
+
+  // 同章最多保留 1 块，保证出处多样性：单遍扫描记录每章最高分块
+  const bestByChapter = new Map();
+  for (let idx = 0; idx < allRows.length; idx++) {
+    const r = allRows[idx];
+    const chapterId = r.chapter_id;
+    if (allowedSet && !allowedSet.has(chapterId)) continue;
+    if (excludeChapterId && chapterId === excludeChapterId) continue;
+
+    const vec = r.vector;
+    let score = 0;
+    if (qInvNorm > 0) {
+      const rInvNorm = r.invNorm !== undefined ? r.invNorm : computeInvNorm(vec, qLen);
+      if (rInvNorm > 0) {
+        let dot = 0;
+        for (let i = 0; i < qLen; i++) dot += q[i] * vec[i];
+        score = dot * qInvNorm * rInvNorm;
+      }
+    }
+
+    if (score >= threshold) {
+      const prev = bestByChapter.get(chapterId);
+      if (!prev || score > prev.score) {
+        bestByChapter.set(chapterId, { row: r, score });
+      }
+    }
   }
-  scored.sort((a, b) => b.score - a.score);
-  // 同章最多保留 1 块，保证出处多样性
-  const seen = new Set();
-  const out = [];
-  for (const s of scored) {
-    if (seen.has(s.chapter_id)) continue;
-    seen.add(s.chapter_id);
-    out.push(s);
-    if (out.length >= topK) break;
-  }
-  return out;
+
+  if (!bestByChapter.size) return [];
+  const winners = Array.from(bestByChapter.values());
+  winners.sort((a, b) => b.score - a.score);
+  return winners.slice(0, topK).map(({ row, score }) => {
+    const { vector: _vector, invNorm: _invNorm, ...rest } = row;
+    return { ...rest, score };
+  });
 }
 
 module.exports = { search };
