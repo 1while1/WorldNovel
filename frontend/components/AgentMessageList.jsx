@@ -11,11 +11,18 @@
 import { useEffect, useRef } from "react";
 import { agentToolLabel } from "../lib/agent-tool-labels.js";
 import { makeSourceTag } from "../lib/chat-render.js";
-import { attachBottomFollow, scrollToBottom } from "../lib/scroll-follow.js";
+import {
+	attachBottomFollow,
+	followTick,
+	scrollToBottom,
+} from "../lib/scroll-follow.js";
 
 const AGENT_TAG = makeSourceTag("agent");
 const SYSTEM_SUFFIX = " · 系统事件";
 const TOOL_RESULT_MAX = 800;
+export const FOLLOW_THROTTLE_MS = 200;
+
+let lastFollowAt = 0;
 
 function call(fn, ...args) {
 	if (typeof fn === "function") fn(...args);
@@ -24,6 +31,20 @@ function call(fn, ...args) {
 export function scrollMessagesToBottom() {
 	if (typeof document === "undefined") return;
 	scrollToBottom(document.getElementById("agent-messages"));
+}
+
+export function followMessagesBottom() {
+	if (typeof document === "undefined") return;
+	const el = document.getElementById("agent-messages");
+	if (!el) return;
+	const now = Date.now();
+	if (now >= lastFollowAt && now - lastFollowAt < FOLLOW_THROTTLE_MS) return;
+	lastFollowAt = now;
+	followTick(el);
+}
+
+export function resetFollowMessagesThrottle() {
+	lastFollowAt = 0;
 }
 
 function toolBlock(t, index) {

@@ -92,7 +92,12 @@ export function createRoundAccumulator() {
 
 	function onToolCall(tc) {
 		const call = tc || {};
-		const entry = { name: call.toolName, args: call.input, result: null };
+		const entry = {
+			toolCallId: call.toolCallId,
+			name: call.toolName,
+			args: call.input,
+			result: null,
+		};
 		blocks.set(call.toolCallId, {
 			toolName: call.toolName,
 			input: call.input,
@@ -154,9 +159,17 @@ export function createRoundAccumulator() {
 	}
 
 	function onToolError(info) {
+		const i = info || {};
+		const toolCallId = i.toolCallId ?? null;
 		toolErrors.push(info);
+		const block = toolCallId != null ? blocks.get(toolCallId) : null;
+		if (block) {
+			block.entry.status = "failed";
+			block.entry.error = info;
+		}
 		return {
 			kind: "tool-error",
+			toolCallId,
 			text: agentToolErrorMessage(info),
 			info: info,
 		};

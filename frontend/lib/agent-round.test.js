@@ -18,6 +18,7 @@ import {
 	toolInputText,
 	truncateToolResult,
 } from "./agent-round.js";
+import { createRunStatus } from "./run-status.js";
 
 const GLOBAL_SCOPE = { kind: "global", bookId: null };
 const BOOK_SCOPE = { kind: "book", bookId: 7 };
@@ -80,19 +81,34 @@ describe("T3 agent-round（轮次累积 / 请求体 / 任务卡取参）", () =>
 			input: { a: 2 },
 		});
 		expect(acc.roundTools).toEqual([
-			{ name: "list_chapters", args: { a: 1 }, result: null },
-			{ name: "list_chapters", args: { a: 2 }, result: null },
+			{
+				toolCallId: "t2",
+				name: "list_chapters",
+				args: { a: 1 },
+				result: null,
+			},
+			{
+				toolCallId: "t1",
+				name: "list_chapters",
+				args: { a: 2 },
+				result: null,
+			},
 		]);
-		const op = acc.onToolOutput({
+		// 乱序返回：后发起的 t1 先回，再回先发起的 t2，各自按 toolCallId 精准挂载
+		const op1 = acc.onToolOutput({
+			toolCallId: "t1",
+			output: { ok: true, n: 2 },
+		});
+		expect(op1).toMatchObject({ kind: "tool-output", toolCallId: "t1" });
+		expect(acc.roundTools[0].result).toBe(null);
+		expect(acc.roundTools[1].result).toEqual({ ok: true, n: 2 });
+		const op2 = acc.onToolOutput({
 			toolCallId: "t2",
 			output: { ok: true, n: 1 },
 		});
-		expect(op).toMatchObject({ kind: "tool-output", toolCallId: "t2" });
-		// 按 toolCallId 精确命中 t2（roundTools[0]），不错配到末尾同名的 t1
+		expect(op2).toMatchObject({ kind: "tool-output", toolCallId: "t2" });
 		expect(acc.roundTools[0].result).toEqual({ ok: true, n: 1 });
-		expect(acc.roundTools[1].result).toBe(null);
-		acc.onToolOutput({ toolCallId: "t1", output: "第二条" });
-		expect(acc.roundTools[1].result).toBe("第二条");
+		expect(acc.roundTools[1].result).toEqual({ ok: true, n: 2 });
 	});
 
 	// :1461-1462 —— 无匹配 toolCallId → 忽略（不改任何状态）
@@ -176,9 +192,20 @@ describe("T3 agent-round（轮次累积 / 请求体 / 任务卡取参）", () =>
 		expect(acc.onDone({ text: "服务端定稿全文" })).toEqual({ kind: "noop" });
 	});
 
-	// :1499-1508 —— 工具错误文案
-	it("T3-7 onToolError：入 toolErrors；文案＝工具未执行：＋[码] ＋名＋ — 消息", () => {
+	// :1499-1508 —— 工具错误文案与 toolCallId 失败态回填
+	it("T3-7 onToolError：入 toolErrors；op 含 toolCallId；roundTools 标 failed 且 RS.toolDetails 报 failed", () => {
 		const acc = createRoundAccumulator();
+		acc.onToolCall({
+			toolCallId: "e1",
+			toolName: "delete_event",
+			input: { entity_id: 9 },
+		});
+		acc.onToolCall({
+			toolCallId: "ok1",
+			toolName: "read",
+			input: { chapterId: 1 },
+		});
+		acc.onToolOutput({ toolCallId: "ok1", output: { ok: true } });
 		const info = {
 			toolCallId: "e1",
 			toolName: "delete_event",
@@ -188,10 +215,33 @@ describe("T3 agent-round（轮次累积 / 请求体 / 任务卡取参）", () =>
 		const op = acc.onToolError(info);
 		expect(op).toEqual({
 			kind: "tool-error",
+			toolCallId: "e1",
 			text: "工具未执行：[TOOL_NOT_ALLOWED] delete_event — 只读讨论不能执行写操作",
 			info,
 		});
 		expect(acc.toolErrors).toEqual([info]);
+		expect(acc.roundTools[0]).toMatchObject({
+			toolCallId: "e1",
+			name: "delete_event",
+			result: null,
+			status: "failed",
+			error: info,
+		});
+		const rs = createRunStatus();
+		expect(rs.toolDetails(acc.roundTools)).toEqual([
+			{
+				name: "delete_event",
+				target: "entity_id=9",
+				sourceVersion: null,
+				status: "failed",
+			},
+			{
+				name: "read",
+				target: "chapterId=1",
+				sourceVersion: null,
+				status: "ok",
+			},
+		]);
 		expect(agentToolErrorMessage({ toolName: "t" })).toBe("工具未执行：t");
 		expect(agentToolErrorMessage({ code: "E", toolName: "t" })).toBe(
 			"工具未执行：[E] t",

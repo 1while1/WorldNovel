@@ -7,6 +7,9 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import AgentMessageList, {
+	FOLLOW_THROTTLE_MS,
+	followMessagesBottom,
+	resetFollowMessagesThrottle,
 	scrollMessagesToBottom,
 } from "./AgentMessageList.jsx";
 
@@ -196,5 +199,60 @@ describe("T6 AgentMessageList（服务端历史纯渲染）", () => {
 		expect(wrap).not.toBeNull();
 		expect(wrap.children.length).toBe(0);
 		expect(wrap.textContent).toBe("");
+	});
+
+	it("T6-8 followMessagesBottom：200ms 节流＋尊重用户上滑脱离跟随＋scrollMessagesToBottom 显式恢复贴底", async () => {
+		vi.useFakeTimers();
+		resetFollowMessagesThrottle();
+		try {
+			await render({ items: [{ id: 1, role: "user", content: "甲" }] });
+			const wrap = container.querySelector("#agent-messages");
+			let height = 800;
+			Object.defineProperty(wrap, "scrollHeight", {
+				configurable: true,
+				get: () => height,
+			});
+			Object.defineProperty(wrap, "clientHeight", {
+				configurable: true,
+				value: 400,
+			});
+			wrap.scrollTop = 400;
+
+			// 首次贴底跟随生效
+			followMessagesBottom();
+			expect(wrap.scrollTop).toBe(800);
+
+			// 200ms 节流窗口内内容增长不再重复拉底
+			height = 1000;
+			vi.advanceTimersByTime(FOLLOW_THROTTLE_MS - 1);
+			followMessagesBottom();
+			expect(wrap.scrollTop).toBe(800);
+
+			// 到达 200ms 后恢复跟随
+			vi.advanceTimersByTime(1);
+			followMessagesBottom();
+			expect(wrap.scrollTop).toBe(1000);
+
+			// 用户主动上滑脱离底部后，即使过了 200ms 也不强抢滚动条
+			wrap.dispatchEvent(new Event("wheel"));
+			wrap.scrollTop = 120;
+			wrap.dispatchEvent(new Event("scroll"));
+			height = 1400;
+			vi.advanceTimersByTime(FOLLOW_THROTTLE_MS);
+			followMessagesBottom();
+			expect(wrap.scrollTop).toBe(120);
+
+			// 显式调用 scrollMessagesToBottom（如发送新消息）可重新 pin 回底部
+			scrollMessagesToBottom();
+			expect(wrap.scrollTop).toBe(1400);
+
+			// 容器缺失静默不抛
+			wrap.id = "other";
+			expect(() => followMessagesBottom()).not.toThrow();
+			wrap.id = "agent-messages";
+		} finally {
+			vi.useRealTimers();
+			resetFollowMessagesThrottle();
+		}
 	});
 });

@@ -371,11 +371,16 @@ export function createRunStatus(deps) {
 			const result = t?.result;
 			const data =
 				result?.data && typeof result.data === "object" ? result.data : result;
+			const failed =
+				(result && result.ok === false) ||
+				t?.status === "failed" ||
+				t?.status === "error" ||
+				Boolean(t?.error);
 			return {
 				name: t?.name || data?.name || "",
 				target: RS.toolTarget(t?.args),
 				sourceVersion: RS.toolSourceVersion(result),
-				status: result && result.ok === false ? "failed" : "ok",
+				status: failed ? "failed" : "ok",
 			};
 		});
 

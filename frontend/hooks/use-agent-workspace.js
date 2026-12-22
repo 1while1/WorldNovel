@@ -710,7 +710,10 @@ function createAgentController(depsRef, handoffRef) {
 							: null,
 					}),
 				),
-			onDone: (result) => pushOp(round, acc.onDone(result)),
+			onDone: (result) => {
+				const op = acc.onDone(result);
+				pushOp(round, op.kind === "noop" ? { kind: "text-end" } : op);
+			},
 			onError: (info) => toast(`助手出错：${info.message || "未知错误"}`), // :1494-1496
 			onToolError: (info) => {
 				pushOp(round, acc.onToolError(info)); // :1499-1506
