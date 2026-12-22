@@ -110,9 +110,15 @@ function makeSlowStreamApp() {
 }
 
 test('A5 流式中途断连：assistant 不入库（不污染历史、不白烧后续轮）', async t => {
+  const prevAllowPrivate = process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+  process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = '1';
   const location = createTempLocation();
   const fake = await listen(makeSlowStreamApp());
-  t.after(async () => { await fake.close(); });
+  t.after(async () => {
+    await fake.close();
+    if (prevAllowPrivate === undefined) delete process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+    else process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = prevAllowPrivate;
+  });
   await db.init({ filePath: location.filePath });
   const bookId = db.run('INSERT INTO books (title) VALUES (?)', ['A5']).lastInsertRowid;
   db.run("INSERT INTO settings (key, value) VALUES ('base_url', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [fake.baseUrl]);

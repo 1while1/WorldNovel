@@ -4,6 +4,7 @@ const context = require('./context');
 const modelInfo = require('./modelInfo');
 const llmCallLog = require('./llmCallLog');
 const contextBudget = require('./contextBudget');
+const urlGuard = require('./urlGuard');
 
 // 默认渠道：Agnes（apihub，需在设置页填 API Key）。旧的 zen/go + deepseek-v4-flash 已欠费失效，
 // 不再作为默认回落，避免全新数据库默认指向死渠道。
@@ -89,7 +90,8 @@ function isNonRetryableLimitError(err) {
 function isRetryableError(err) {
   if (!err) return false;
   if (err.__userAbort) return false;                 // 用户主动取消：永不重试
-  if (isNonRetryableLimitError(err)) return false;   // 配额/账单类（含 429 quota）：永不重试
+  if (err.__urlGuardBlocked || err.code === 'URL_GUARD_BLOCKED' || err.code === 'URL_GUARD_REDIRECT') return false; // SSRF/重定向拦截：永不重试
+  if (err.__nonRetryableLimit || isNonRetryableLimitError(err)) return false;   // 配额/账单类（含 429 quota）：永不重试
   if (err.__prematureStream) return true;            // 本模块标注的「过早断流」：传输类，可重试
   if (err.__timeout) return true;                    // 本模块超时触发的 abort：可重试
   if (err.__transport) return true;                  // postChatJson 标注的「响应体下载中断」：传输类，可重试（2026-09-30 抗短连）
@@ -181,9 +183,27 @@ async function withRetry(fn, opts = {}) {
   }
 }
 
+// 构造安全的上游 HTTP 状态错误：不回显原始响应体（避免内网/上游敏感信息泄漏），
+// 但仍识别配额/账单类错误以阻止无效重试。
+function buildUpstreamStatusError(res, text) {
+  const lower = String(text || '').toLowerCase();
+  const isLimit = NON_RETRYABLE_QUOTA_PATTERNS.some(p => lower.includes(p));
+  const msg = isLimit
+    ? `LLM 请求失败 ${res.status}（上游配额或余额不足 / quota exceeded）`
+    : `LLM 请求失败 ${res.status}`;
+  const e = new Error(msg);
+  e.status = res.status;
+  if (isLimit) e.__nonRetryableLimit = true;
+  // M1：retry-after 解析升级（秒/HTTP-date/retry-after-ms 三形态，对齐 pi provider-retry.ts:51-67）
+  const ra = parseRetryAfterHeader(res.headers);
+  if (ra != null) e.retryAfter = ra;
+  return e;
+}
+
 // 带重试+超时的 chat/completions 请求：返回原始 Response（供流式读 res.body）
 // 超时只覆盖到「响应头到达」，拿到 res 即清除定时器；外部 signal（如流式 stall 检测）合并进内部 AbortController
 async function fetchChatCompletion({ baseUrl, apiKey, body, signal, timeoutMs = REQUEST_TIMEOUT_MS }) {
+  urlGuard.assertPublicBaseUrl(baseUrl, { label: 'base_url' });
   const headers = { 'Content-Type': 'application/json' };
   if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`; // 免费渠道（无 Key）不携带 Authorization 头
   return withRetry(async () => {
@@ -197,19 +217,14 @@ async function fetchChatCompletion({ baseUrl, apiKey, body, signal, timeoutMs = 
       signal.addEventListener('abort', onExternalAbort);
     }
     try {
-      const res = await fetch(`${baseUrl}/chat/completions`, {
+      const res = await urlGuard.guardedFetch(`${baseUrl}/chat/completions`, {
         method: 'POST', headers, body: JSON.stringify(applyThinkingMode(body)), signal: ac.signal,
-      });
+      }, { label: 'base_url' });
       clearTimeout(timer); // 响应头到达：清除超时（流式随后由 stall 接管）；外部 signal 桥接保留
       if (!res.ok) {
         if (signal) signal.removeEventListener('abort', onExternalAbort);
-        const text = await res.text();
-        const e = new Error(`LLM 请求失败 ${res.status}: ${text.slice(0, 300)}`);
-        e.status = res.status;
-        // M1：retry-after 解析升级（秒/HTTP-date/retry-after-ms 三形态，对齐 pi provider-retry.ts:51-67）
-        const ra = parseRetryAfterHeader(res.headers);
-        if (ra != null) e.retryAfter = ra;
-        throw e;
+        const text = await res.text().catch(() => '');
+        throw buildUpstreamStatusError(res, text);
       }
       return res;
     } catch (err) {
@@ -225,10 +240,11 @@ async function fetchChatCompletion({ baseUrl, apiKey, body, signal, timeoutMs = 
 // 非流式整体调用（2026-09-30 抗短连加固 A）：fetch 与 res.json() **整体**放进 withRetry 重试圈。
 // 旧形态的缺口：fetchChatCompletion 只包到「响应头到达」，调用方随后的 res.json() 在圈外——
 // 头 200 但响应体下载中断（TypeError: terminated / unexpected end of data 等）会直接炸穿调用方，
-// 且这次失败不享受任何重试。本函数：非 2xx 处理沿用 fetchChatCompletion 的 !res.ok 分支（读 text、
-// status、retryAfter、抛同款 Error）；res.json() 抛错（下载中断）打 e.__transport = true 再抛，
+// 且这次失败不享受任何重试。本函数：非 2xx 处理沿用 fetchChatCompletion 的 !res.ok 分支（安全状态错误、
+// status、retryAfter）；res.json() 抛错（下载中断）打 e.__transport = true 再抛，
 // 由 isRetryableError 的 __transport 分支判可重试。台账语义不变：网关内重试不加行（每次逻辑调用一行）。
 async function postChatJson({ baseUrl, apiKey, body, signal, timeoutMs = REQUEST_TIMEOUT_MS }) {
+  urlGuard.assertPublicBaseUrl(baseUrl, { label: 'base_url' });
   const headers = { 'Content-Type': 'application/json' };
   if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`; // 免费渠道（无 Key）不携带 Authorization 头
   return withRetry(async () => {
@@ -242,18 +258,14 @@ async function postChatJson({ baseUrl, apiKey, body, signal, timeoutMs = REQUEST
       signal.addEventListener('abort', onExternalAbort);
     }
     try {
-      const res = await fetch(`${baseUrl}/chat/completions`, {
+      const res = await urlGuard.guardedFetch(`${baseUrl}/chat/completions`, {
         method: 'POST', headers, body: JSON.stringify(applyThinkingMode(body)), signal: ac.signal,
-      });
+      }, { label: 'base_url' });
       clearTimeout(timer); // 响应头到达：清除超时
       if (!res.ok) {
         if (signal) signal.removeEventListener('abort', onExternalAbort);
-        const text = await res.text();
-        const e = new Error(`LLM 请求失败 ${res.status}: ${text.slice(0, 300)}`);
-        e.status = res.status;
-        const ra = parseRetryAfterHeader(res.headers);
-        if (ra != null) e.retryAfter = ra;
-        throw e;
+        const text = await res.text().catch(() => '');
+        throw buildUpstreamStatusError(res, text);
       }
       // 响应体读取也在重试圈内：下载中断（通常 TypeError）标注 __transport（传输类，可重试）
       let data;

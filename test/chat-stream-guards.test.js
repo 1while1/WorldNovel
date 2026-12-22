@@ -79,6 +79,8 @@ function sse(res, events) {
 }
 
 async function setup(t, title) {
+  const prevAllowPrivate = process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+  process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = '1';
   const location = createTempLocation();
   await db.init({ filePath: location.filePath });
   const steps = [];
@@ -95,6 +97,8 @@ async function setup(t, title) {
     await http.close();
     await fake.close();
     cleanup(location);
+    if (prevAllowPrivate === undefined) delete process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+    else process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = prevAllowPrivate;
   });
   return { bookId, steps, http, upstream };
 }

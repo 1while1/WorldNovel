@@ -124,6 +124,12 @@ test('A10 POST 章节的 updated_at 为 localtime 格式（修复前为 UTC date
 
 // ---------------- A12 ----------------
 test('A12 compactBook 归档两步写事务化：存档行写入失败全部回滚', async t => {
+  const prevAllowPrivate = process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+  process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = '1';
+  t.after(() => {
+    if (prevAllowPrivate === undefined) delete process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+    else process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = prevAllowPrivate;
+  });
   const { bookId, http } = await setup(t, 'A12 书');
   for (let i = 0; i < 5; i++) {
     await json(http.baseUrl, 'POST', `/api/books/${bookId}/chat`, { content: `第${i}轮对话内容，凑足可压缩消息量。` });
@@ -156,6 +162,12 @@ test('A12 compactBook 归档两步写事务化：存档行写入失败全部回�
 
 // ---------------- A15 ----------------
 test('A15 非流式 chat 上游失败：用户消息回删 + llm_calls 落 error 台账', async t => {
+  const prevAllowPrivate = process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+  process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = '1';
+  t.after(() => {
+    if (prevAllowPrivate === undefined) delete process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+    else process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = prevAllowPrivate;
+  });
   const { bookId, http } = await setup(t, 'A15 书');
   state.responder = () => ({ status: 500, text: 'upstream down' });
 
