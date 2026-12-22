@@ -97,7 +97,7 @@ export function planPendingRebuild(list, now) {
 			expired.push(entry);
 			continue;
 		}
-		const key = `${entry.toolName || ""}|${JSON.stringify(entry.input || {})}`;
+		const key = `${entry.conversationId || ""}|${entry.toolName || ""}|${JSON.stringify(entry.input || {})}`;
 		if (seen.has(key)) {
 			const prev = kept.indexOf(seen.get(key));
 			if (prev >= 0) kept.splice(prev, 1);
