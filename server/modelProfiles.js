@@ -312,17 +312,25 @@ function updateProfile(id, body = {}) {
   if (!profile) return null;
   // 先算活动态：改了 base_url 之后再算就对不上了
   const wasActive = activeProfileId(profiles) === profile.id;
+  let originChanged = false;
   if (!profile.builtin) {
     if (body.name !== undefined) {
       const name = cleanName(body.name);
       assertUniqueName(profiles, name, profile.id);
       profile.name = name;
     }
-    if (body.base_url !== undefined) profile.base_url = cleanBaseUrl(body.base_url);
+    if (body.base_url !== undefined) {
+      const nextBaseUrl = cleanBaseUrl(body.base_url);
+      originChanged = urlGuard.hasBaseUrlOriginChanged(profile.base_url, nextBaseUrl);
+      profile.base_url = nextBaseUrl;
+    }
   }
   if (body.models !== undefined) profile.models = cleanModels(body.models);
   if (body.context_window !== undefined) profile.context_window = cleanContextWindow(body.context_window);
-  if (body.api_key !== undefined) {
+  const hasNewApiKey = body.api_key !== undefined && String(body.api_key).trim() !== '';
+  if (originChanged && !hasNewApiKey) {
+    profile.api_key = '';
+  } else if (body.api_key !== undefined) {
     const text = String(body.api_key).trim();
     if (!(text === '' && body.clear_api_key !== true)) profile.api_key = text;
   }

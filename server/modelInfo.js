@@ -37,7 +37,8 @@ async function refreshModelInfo(baseUrl, apiKey) {
   // 绝不向回环/私网地址携带 Bearer key 发起请求。
   require('./urlGuard').assertPublicBaseUrl(baseUrl, { label: 'base_url' });
   const headers = { 'Content-Type': 'application/json' };
-  if (apiKey) headers.Authorization = 'Bearer ' + apiKey;
+  const trimmedKey = String(apiKey || '').trim();
+  if (trimmedKey) headers.Authorization = 'Bearer ' + trimmedKey;
   const res = await fetch(baseUrl + '/models', { headers });
   if (!res.ok) throw new Error('GET /models 失败 ' + res.status);
   const j = await res.json();

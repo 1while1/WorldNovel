@@ -91,4 +91,43 @@ function isAllowedOrigin(originHeader, hostHeader) {
   }
 }
 
-module.exports = { isPrivateHostname, assertPublicBaseUrl, isAllowedHost, isAllowedOrigin, hostnameOf };
+// 解析 URL 的 origin（协议 + 主机 + 端口）；空值或非法 URL 返回 null
+function parseUrlOrigin(url) {
+  const text = String(url == null ? '' : url).trim();
+  if (!text) return null;
+  try {
+    const parsed = new URL(text);
+    if (!parsed.origin || parsed.origin === 'null') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+// 判断 base_url 的 origin（scheme/host/port）是否发生变化：
+// - 新地址非空时：若旧地址为空/非法、新地址非法或两者 origin 不同，一律视为变化（保守清空旧 key）；
+//   同 origin 仅路径变化返回 false。
+// - 新地址为空时：若提供了回落地址（如 DEFAULT_BASE_URL）且旧地址有合法 origin，则与回落地址比对。
+function hasBaseUrlOriginChanged(previousUrl, nextUrl, fallbackNextUrl) {
+  const nextText = String(nextUrl == null ? '' : nextUrl).trim();
+  const prevOrigin = parseUrlOrigin(previousUrl);
+  if (!nextText) {
+    if (!prevOrigin) return false;
+    const fallbackOrigin = parseUrlOrigin(fallbackNextUrl);
+    if (!fallbackOrigin) return false;
+    return prevOrigin !== fallbackOrigin;
+  }
+  const nextOrigin = parseUrlOrigin(nextText);
+  if (!prevOrigin || !nextOrigin) return true;
+  return prevOrigin !== nextOrigin;
+}
+
+module.exports = {
+  isPrivateHostname,
+  assertPublicBaseUrl,
+  isAllowedHost,
+  isAllowedOrigin,
+  hostnameOf,
+  parseUrlOrigin,
+  hasBaseUrlOriginChanged,
+};
