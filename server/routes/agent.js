@@ -21,6 +21,17 @@ const { systemPromptTokenBudget } = require('../llm');
 
 const router = express.Router();
 
+function parsePositiveInt(value) {
+  if (typeof value === 'number') return Number.isInteger(value) && value > 0 ? value : null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
 // 会话键服务端派生：不信任浏览器任意字符串做访问凭据，只做归属比对用的稳定标识。
 // 幂等前缀：已带 agent: 的（actionStore 存量/工具创建路径）不再重复叠加。
 // S3-02 起正常路径传入 conversation_id（uuid），派生 'agent:<uuid>'——会话即运行归属。
@@ -134,8 +145,10 @@ async function runAgentCoordinated(messages, res, { conversationId, sessionKey, 
     return res.status(runSvc.ACTIVE_STATUSES.includes(existing.status) ? 202 : 200)
       .json({ runId: existing.id, status: existing.status, duplicate: true, sessionKey });
   }
+  const lockedBookId = mode === 'execute' ? parsePositiveInt(bookId) : null;
+  const effectiveBookId = lockedBookId || parsePositiveInt(readBookId);
   const scopes = [runSvc.sessionScope(sessionKey)];
-  if (mode === 'execute' && Number.isFinite(Number(bookId))) scopes.push(runSvc.bookWriteScope(Number(bookId)));
+  if (lockedBookId) scopes.push(runSvc.bookWriteScope(lockedBookId));
   const runId = runSvc.newRunId();
   if (!runSvc.acquireScopes(scopes, runId).ok) {
     return res.status(409).json({
@@ -147,7 +160,7 @@ async function runAgentCoordinated(messages, res, { conversationId, sessionKey, 
   try {
     // S2-03：startRun 对 resume_action_id 唯一索引冲突返回 duplicate（不抛）——
     // 该确认动作已有续跑运行（含已终结的 cancelled/interrupted），短路返回既有运行，防双跑。
-    const started = runSvc.startRun({ runId, requestId, sessionKey, conversationId: conversationId || null, entry: 'agent', bookId: mode === 'execute' ? Number(bookId) : null, mode, resumeActionId: resumeActionId || null });
+    const started = runSvc.startRun({ runId, requestId, sessionKey, conversationId: conversationId || null, entry: 'agent', bookId: lockedBookId, mode, resumeActionId: resumeActionId || null });
     if (started && started.duplicate) {
       runSvc.releaseScopes(scopes, runId);
       return res.status(runSvc.ACTIVE_STATUSES.includes(started.run.status) ? 202 : 200)
@@ -211,8 +224,8 @@ async function runAgentCoordinated(messages, res, { conversationId, sessionKey, 
       watchdogMs: runSvc.DEFAULT_MAX_DURATION_MS,
       // S5-02 / R01：明确重读要求的解析范围（会话书归属/执行绑定书 + 本轮时序边界章）。
       // 只在作者明确要求本轮实际重读时用得上；global 会话无书归属 → 由核验给出范围歧义状态。
-      bookId: Number.isFinite(Number(readBookId)) ? Number(readBookId) : null,
-      chapterId: Number(readChapterId) > 0 ? Number(readChapterId) : null,
+      bookId: effectiveBookId,
+      chapterId: parsePositiveInt(readChapterId),
       // 控制态裁决（watchdog 到期/截断/失败）即刻落 run 行——不依赖 pipe 返回（abort 后
       // SDK 的 pipe 可能整体悬挂，HTTP 实测）也不依赖连接关闭（G2 审查 P2-2）；
       // finished/awaiting_confirmation 留给收尾路径统一白名单落行。
@@ -258,9 +271,8 @@ router.post('/chat', async (req, res, next) => {
     // S2-01：mode=discuss（默认，只读对话，可与写作并行）/ execute（明确执行请求，
     // 必须绑定 book_id——执行书内变更前必须明确绑定一本书，契约 3.3）
     const mode = req.body.mode === 'execute' ? 'execute' : 'discuss';
-    const bookId = req.body.book_id !== undefined && req.body.book_id !== null && req.body.book_id !== ''
-      ? Number(req.body.book_id) : null;
-    if (mode === 'execute' && !Number.isFinite(bookId)) {
+    const bookId = parsePositiveInt(req.body.book_id);
+    if (mode === 'execute' && !bookId) {
       return res.status(400).json({ error: { code: 'BOOK_REQUIRED', message: 'execute 模式必须绑定 book_id' } });
     }
     // S3-05：global 会话可只读找书，但书内执行必须明确绑定「存在的」书（不能猜 ID）
@@ -270,13 +282,14 @@ router.post('/chat', async (req, res, next) => {
     // 服务端历史组装：会话文本 + 书资料快照（时序边界）+ 可信工具证据（tools_json，非客户端重发）
     const ctx = conversationSvc.getConversationContext({ conversationId: conv.id });
     const messages = await assembleAgentModelMessages(ctx, content, { chapterId: req.body.chapterId });
+    const convBookId = conv.scope === 'book' ? parsePositiveInt(conv.book_id) : null;
     await runAgentCoordinated(messages, res, {
       conversationId: conv.id,
       sessionKey: agentSessionKey(conv.id),
       mode,
       bookId,
       // S5-02 / R01：重读要求的解析范围＝会话书归属（book 会话）或本轮执行绑定书 + 时序边界章
-      readBookId: conv.scope === 'book' && conv.book_id ? Number(conv.book_id) : (Number.isFinite(bookId) ? bookId : null),
+      readBookId: convBookId || bookId,
       readChapterId: req.body.chapterId,
       requestId: req.body.request_id ? String(req.body.request_id).slice(0, 128) : runSvc.newRunId(),
       onRunStart: (runId) => {
@@ -365,7 +378,8 @@ router.post('/actions/:confirmationId/confirm', async (req, res, next) => {
     // S2-01：Agent 的确认执行参与同一写操作所有权——与写作页单飞互斥（忙时 409 可见），
     // 临界区只包住同步 executeTool（执行完即释放，不跨模型调用持锁）
     const lockOwner = `confirm:${action.id}`;
-    const writeScope = Number.isFinite(Number(action.bookId)) ? runSvc.bookWriteScope(Number(action.bookId)) : null;
+    const actionBookId = parsePositiveInt(action.bookId);
+    const writeScope = actionBookId ? runSvc.bookWriteScope(actionBookId) : null;
     if (writeScope && !runSvc.acquireScopes([writeScope], lockOwner).ok) {
       return res.status(409).json({
         error: { code: 'BOOK_BUSY', message: '该书正在写作或执行其他操作，请稍候再确认' },
@@ -476,13 +490,15 @@ router.post('/actions/:confirmationId/resume', async (req, res, next) => {
     const resumeMessages = buildActionResumeMessages([...prefixMsgs, ...historyPairs], action);
     const systemEvent = resumeMessages[resumeMessages.length - 1];
     // 续跑可再发起写工具（走确认），按执行类运行绑定该书写锁
+    const resumeActionBookId = parsePositiveInt(action.bookId);
+    const resumeConvBookId = conv.scope === 'book' ? parsePositiveInt(conv.book_id) : null;
     await runAgentCoordinated(resumeMessages, res, {
       conversationId: conv.id,
       sessionKey: agentSessionKey(conv.id),
       mode: 'execute',
-      bookId: Number.isFinite(Number(action.bookId)) ? Number(action.bookId) : null,
+      bookId: resumeActionBookId,
       // S5-02 / R01：续跑同口径提供解析范围（续跑输入是系统事件，不会生成重读要求）
-      readBookId: Number.isFinite(Number(action.bookId)) ? Number(action.bookId) : (conv.scope === 'book' ? Number(conv.book_id) : null),
+      readBookId: resumeActionBookId || resumeConvBookId,
       resumeActionId: action.id,
       requestId: req.body.request_id ? String(req.body.request_id).slice(0, 128) : runSvc.newRunId(),
       settledAction: { id: action.id, name: action.name, status: action.status },
@@ -502,3 +518,4 @@ module.exports = router;
 // S4-01b：供测试直接核对 Agent 快照预算与写作侧同源/可独立收窄（不影响路由挂载）
 module.exports.agentSnapshotTokenBudget = agentSnapshotTokenBudget;
 module.exports.SNAPSHOT_BUDGET_ENV = SNAPSHOT_BUDGET_ENV;
+module.exports.parsePositiveInt = parsePositiveInt;

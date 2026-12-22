@@ -15,8 +15,32 @@ function bookExists(bookId) {
   return db.get('SELECT id FROM books WHERE id = ?', [bookId]);
 }
 
+function parsePositiveInt(value) {
+  if (typeof value === 'number') return Number.isInteger(value) && value > 0 ? value : null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
 function normalizeContext(context, tool, args, opts = {}) {
-  const bookId = Number(context.bookId || args.book_id || args.bookId || 0);
+  const boundBookId = parsePositiveInt(context.bookId);
+  const rawArgBookId = args && args.book_id !== undefined
+    ? args.book_id
+    : (args && args.bookId !== undefined ? args.bookId : undefined);
+  const argBookId = parsePositiveInt(rawArgBookId);
+  if (tool.mutation !== 'read' && boundBookId && argBookId && argBookId !== boundBookId) {
+    throw new DomainError(
+      'BOOK_SCOPE_MISMATCH',
+      `当前执行已绑定书籍 ${boundBookId}，不能跨书写入书籍 ${argBookId}`,
+      403,
+      { boundBookId, requestedBookId: argBookId }
+    );
+  }
+  const bookId = boundBookId || argBookId || 0;
   const cleanArgs = { ...args };
   delete cleanArgs.book_id;
   delete cleanArgs.bookId;
