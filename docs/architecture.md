@@ -37,4 +37,13 @@ RAG supports retrieval and context selection; it does not guarantee that a model
 - Add context sources through the context-provider pipeline and its budget rules.
 - Add schema changes through versioned migrations and migration tests.
 
+## Planned evolution: World-Model Blueprint
+
+For the longer-term roadmap evolving WorldNovel from a single-agent writing studio into an author-directed world-model system on its existing React, Express, and SQLite stack, see the [Phased World-Model Architecture & Migration Blueprint](world-model-blueprint.md). It specifies four incremental phases while preserving optimistic locking, proposal governance, and local-first operation:
+
+1. **Phase 1 — Baseline Stabilization, Structured World Ontology & Declarative Rules**: Fix audited proposal, multi-volume query, staleness, and evidence-anchor defects; evolve `world_entries` into typed `world_entities` and `world_entity_links`.
+2. **Phase 2 — Bi-Temporal Scenes, Epistemic Isolation & Branchable Timeline Snapshots**: Separate `story_time` from `discourse_time`, add first-class `scenes`, what-if timeline branches, `event_witnesses`, `character_beliefs`, and reserved-floor context budgeting.
+3. **Phase 3 — Hybrid Graph RAG, Causal Graph & Tiered Consistency Verifier**: Add scene-level entity-tagged retrieval with BM25 + dense + in-process PPR, `event_causal_links`, Tier 1 deterministic SQLite invariants, and Tier 2 evidence-grounded claim verification.
+4. **Phase 4 — Headless Game Master Simulation, Disclosure Gate & Multiplexed World Studio UI**: Extract a headless `AgentRuntime` with scoped `scene:sim:<sceneId>` locks, run author-directed character rehearsals staged strictly as `event_proposals`, and extend `chat-event-hub.js` and `WorkbenchPage.jsx`.
+
 Keep examples and validation data synthetic. Production manuscripts, private style corpora and model credentials belong outside the public source distribution.
