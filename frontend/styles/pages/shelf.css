@@ -26,6 +26,7 @@
 	gap: 16px;
 }
 .book-card {
+	position: relative;
 	background: var(--surface);
 	border: 1px solid var(--border);
 	border-radius: var(--radius);
@@ -40,7 +41,8 @@
 	gap: 8px;
 	min-height: 140px;
 }
-.book-card:hover {
+.book-card:hover,
+.book-card:has(.book-card-link:focus-visible) {
 	border-color: var(--accent);
 	transform: translateY(-2px);
 }
@@ -49,6 +51,16 @@
 	font-size: 17px;
 	font-weight: 600;
 	line-height: 1.4;
+}
+.book-card-link {
+	color: inherit;
+	text-decoration: none;
+}
+.book-card-link::after {
+	content: "";
+	position: absolute;
+	inset: 0;
+	border-radius: inherit;
 }
 .book-card .book-intro {
 	color: var(--muted);
@@ -69,10 +81,13 @@
 	padding-top: 10px;
 }
 .book-card .book-del {
+	position: relative;
+	z-index: 1;
 	opacity: 0;
 	transition: opacity 0.15s;
 }
-.book-card:hover .book-del {
+.book-card:hover .book-del,
+.book-card:focus-within .book-del {
 	opacity: 1;
 }
 

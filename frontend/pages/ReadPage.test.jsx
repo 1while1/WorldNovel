@@ -1379,4 +1379,39 @@ describe("ReadPage 组件（路由页范式 P）", () => {
 		await selectFirst();
 		expect(title.value).toBe("新标题");
 	});
+
+	it("R17 可访问性与键盘可达性：目录条目与标题改名均为原生 button，当前章带 aria-current=true", async () => {
+		await mountAndLoad("B1", 101);
+		const toc101 = document.querySelector(
+			'#read-toc-list .read-toc-item[data-id="101"]',
+		);
+		const toc102 = document.querySelector(
+			'#read-toc-list .read-toc-item[data-id="102"]',
+		);
+		expect(toc101.tagName).toBe("BUTTON");
+		expect(toc101.type).toBe("button");
+		expect(toc101.getAttribute("aria-current")).toBe("true");
+		expect(toc102.getAttribute("aria-current")).toBeNull();
+		toc102.focus();
+		expect(document.activeElement).toBe(toc102);
+		await act(async () => {
+			toc102.click();
+			await new Promise((r) => setTimeout(r, 10));
+		});
+		expect(
+			document
+				.querySelector('#read-toc-list .read-toc-item[data-id="102"]')
+				.getAttribute("aria-current"),
+		).toBe("true");
+
+		const titleBtn = document.getElementById("read-chapter-title");
+		expect(titleBtn.tagName).toBe("BUTTON");
+		expect(titleBtn.type).toBe("button");
+		titleBtn.focus();
+		expect(document.activeElement).toBe(titleBtn);
+		await act(async () => {
+			titleBtn.click();
+		});
+		expect(document.activeElement.id).toBe("read-chapter-title-input");
+	});
 });

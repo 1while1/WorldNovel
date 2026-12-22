@@ -494,7 +494,7 @@ describe("T4 use-agent-workspace（装配）", () => {
 				new MouseEvent("click", { bubbles: true }),
 			);
 		});
-		const row = container.querySelector("#agent-res-list li.agent-res-item");
+		const row = container.querySelector("#agent-res-list .agent-res-item");
 		expect(row).not.toBeNull();
 		await act(async () => {
 			row.dispatchEvent(new MouseEvent("click", { bubbles: true }));
