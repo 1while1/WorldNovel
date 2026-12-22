@@ -22,12 +22,7 @@
 // 导出的 parseWorkbenchRoute/WORKBENCH_MODULES/WORKBENCH_LABELS＝原 workbench-shell.js
 // parse:12-24 的内部化（供本 lib 与 WorkbenchPage.jsx 外壳共用，不再经 window 取）。
 
-import { chapterEditorApi } from "../components/ChapterEditorPanel.jsx";
-import { chatApi } from "../components/ChatWorkspace.jsx";
-// P6-2（§2.5-D2/D3/D4）：旧名桥退役后的三处模块直取——App 单例、编辑器名义入口、聊天命令面，
-// 以及写作状态条渲染缝（未注册＝no-op，等值原 `typeof page.renderWritingStatus === "function"` 守卫）。
-// 依赖环：本文件 ← ChapterEditorPanel/ChatWorkspace 均已 import 本文件（`getWorkspaceState()`）；
-// 两侧导出均为函数声明（hoisted）且一律**调用期**读取，无模块求值期绑定引用（T1/T3＋构建见证）。
+// 编辑器与聊天面改在 WS.apply 命中时按需动态 import，避免入口 chunk 静态拉入写作页大模块。
 import { getApp } from "./app-runtime.js";
 import { renderWritingStatusIfBound } from "./writing-status.js";
 
@@ -585,12 +580,11 @@ export function createWorkspaceState() {
 			);
 		else
 			removeStore(localStore(), `writing_conversation_${String(snap.bookId)}`);
-		// P6-2（§2.5-D3/D4）：编辑器/聊天三读点改模块面直取——旧 `win()?.BookPage` 间接读取随桥退役。
-		// 不可达差异备案：旧 `if (!page) return true` 与三处 `typeof page.X === "function"` 真值守卫
-		// 在模块面恒有名（NULL 占位面为函数）⇒ 缺名态不可构造，守卫语义由「未挂载 getWorkspaceState
-		// 即 no-op」与渲染缝未注册 no-op 承接。
-		const editor = chapterEditorApi();
 		if (snap.chapterId) {
+			const { chapterEditorApi } = await import(
+				"../components/ChapterEditorPanel.jsx"
+			);
+			const editor = chapterEditorApi();
 			// 等写作页真正接上目标书（route → BookShell 先重置当前章，再装载），否则会被 show 的重置吃掉
 			await waitFor(() => {
 				const doc = documentEl();
@@ -612,6 +606,7 @@ export function createWorkspaceState() {
 			: null;
 		const want = snap.conversationId || "";
 		if (select && String(select.value || "") !== String(want)) {
+			const { chatApi } = await import("../components/ChatWorkspace.jsx");
 			await chatApi().loadChat();
 		}
 		renderWritingStatusIfBound();

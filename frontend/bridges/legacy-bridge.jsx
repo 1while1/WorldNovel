@@ -8,22 +8,21 @@
 // 编辑器 bootstrap S5-2／聊天 11 名委托桩 S5-7）同笔删除 ⇒ 不存在「桩在桥亡／桥在桩亡」中间态。
 // 文件名保留（P6-5 再论命名）；调用点唯一＝`frontend/entry.jsx`，且必须先于 `createRoot()`。
 //
-// 装载期副作用等价（逐条等值旧 registerLegacyBridges + registerAppBridges 尾段）：
-//   ①`getApp()` 取得运行时单例（懒建；state 三字段单例，等值 index.html App 供给段 :758-759）；
-//   ②`runStatus.observeApi()` 落盘观察猴补（等值 legacy run-status.js :126-150 装载期一次；
-//     幂等 flag `App.__runStatusObserved`；包装的是单例 `api`，消费方调用期读取故恒生效）；
-//   ③自挂载件四件（ChatJumpBottom／WorkbenchResizer／StyleHealth／ChapterEditor）——
-//     等价旧文件 DOMContentLoaded 自初始化，module 执行序天然在 DOM 就绪后；
-//   ④`mountFocusMode()` 沉浸写作自挂载（返回值不再挂 window.FocusMode；消费方
-//     ChapterEditorPanel 经 `focusModeBridge()` 读模块态，`null` ⇒ no-op 语义保留）。
+// 装载期副作用等价（两阶段启动）：
+//   Phase 1（同步，initFrontendRuntime，entry.jsx 在 createRoot 之前调用）：
+//     ①`getApp()` 取得运行时单例（懒建；state 三字段单例，等值 index.html App 供给段 :758-759）；
+//     ②`runStatus.observeApi()` 落盘观察猴补（等值 legacy run-status.js :126-150 装载期一次；
+//       幂等 flag `App.__runStatusObserved`；包装的是单例 `api`，消费方调用期读取故恒生效）；
+//   Phase 2（按需异步幂等，ensureBookRuntime，进入 #/book/:id 挂载 BookShell 前调用）：
+//     ③自挂载件四件（ChatJumpBottom／WorkbenchResizer／StyleHealth／ChapterEditor）——
+//       动态 import 后按原序挂载，内部自守卫目标缺失即 no-op；
+//     ④`mountFocusMode()` 沉浸写作自挂载（返回值不再挂 window.FocusMode；消费方
+//       ChapterEditorPanel 经 `focusModeBridge()` 读模块态，`null` ⇒ no-op 语义保留）。
 
-import { mountChapterEditor } from "../components/ChapterEditorPanel.jsx";
-import { mount as mountChatJumpBottom } from "../components/ChatJumpBottom.jsx";
-import { mountFocusMode } from "../components/FocusModeOverlay.jsx";
-import { mountStyleHealth } from "../components/StyleHealthPanel.jsx";
-import { mount as mountWorkbenchResizer } from "../components/WorkbenchResizer.jsx";
 import { getApp } from "../lib/app-runtime.js";
 import { runStatus } from "../lib/run-status.js";
+
+let bookRuntimePromise = null;
 
 export function initFrontendRuntime() {
 	if (typeof document === "undefined") return;
@@ -32,11 +31,44 @@ export function initFrontendRuntime() {
 	getApp();
 	// ②落盘观察猴补（幂等；等值原装载期一次猴补）
 	runStatus.observeApi();
-	// ③自挂载件（内部自守卫：目标缺失即 no-op）
-	mountChatJumpBottom();
-	mountWorkbenchResizer();
-	mountStyleHealth();
-	mountChapterEditor();
-	// ④沉浸写作自挂载（守卫失败返回 null ⇒ 模块态未置位 ⇒ 消费方 focusModeBridge() 得 null）
-	mountFocusMode();
+}
+
+export function ensureBookRuntime() {
+	if (typeof document === "undefined") return Promise.resolve();
+	if (bookRuntimePromise) return bookRuntimePromise;
+
+	bookRuntimePromise = Promise.all([
+		import("../components/ChatJumpBottom.jsx"),
+		import("../components/WorkbenchResizer.jsx"),
+		import("../components/StyleHealthPanel.jsx"),
+		import("../components/ChapterEditorPanel.jsx"),
+		import("../components/FocusModeOverlay.jsx"),
+	])
+		.then(
+			([
+				chatJumpBottom,
+				workbenchResizer,
+				styleHealth,
+				chapterEditor,
+				focusMode,
+			]) => {
+				// ③自挂载件（内部自守卫：目标缺失即 no-op）
+				chatJumpBottom.mount();
+				workbenchResizer.mount();
+				styleHealth.mountStyleHealth();
+				chapterEditor.mountChapterEditor();
+				// ④沉浸写作自挂载（守卫失败返回 null ⇒ 模块态未置位 ⇒ 消费方 focusModeBridge() 得 null）
+				focusMode.mountFocusMode();
+			},
+		)
+		.catch((err) => {
+			bookRuntimePromise = null;
+			throw err;
+		});
+
+	return bookRuntimePromise;
+}
+
+export function resetBookRuntimeForTests() {
+	bookRuntimePromise = null;
 }

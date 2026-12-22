@@ -26,6 +26,7 @@ import { createRoot } from "react-dom/client";
 import { useWritingPrefs } from "../hooks/use-writing-prefs.js";
 import { getApp } from "../lib/app-runtime.js";
 import { createStore } from "../lib/chapter-collapse.js";
+import { bindEditorBridge } from "../lib/editor-bridge.js";
 import { getWorkspaceState } from "../lib/workspace-state.js";
 import { getChapterTarget } from "../lib/writing-prefs.js";
 import { bindEditorDirtyProvider } from "../lib/writing-status.js";
@@ -1566,6 +1567,10 @@ export function mountChapterEditor() {
 	// P6-2（Plan §2.5-D2）：把编辑器脏标记接入 lib 供给缝——等值 run-status.js:238-239 读
 	// `chapterEditorApi().hasUnsavedChanges?.()`（该名此前由本文件的 api 承接）；去全局后由本缝供给。
 	bindEditorDirtyProvider(() => chapterEditorApi().hasUnsavedChanges());
+	bindEditorBridge({
+		getApi: chapterEditorApi,
+		getListModel: getEditorListModel,
+	});
 	installBeforeUnload(controller);
 	// 首挂 flushSync：保证 show() 内后续 bindStatusInputs()/selectChapter() 见到的已是 React 节点
 	const chrome = {

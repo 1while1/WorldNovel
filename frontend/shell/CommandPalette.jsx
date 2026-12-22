@@ -2,10 +2,6 @@
 // 写作页的动作一律复用现有入口（按钮点击、chapterEditorApi），不另写一套保存/切章/定稿逻辑。
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
-	chapterEditorApi,
-	getEditorListModel,
-} from "../components/ChapterEditorPanel.jsx";
-import {
 	CommandDialog,
 	CommandEmpty,
 	CommandGroup,
@@ -28,6 +24,10 @@ import {
 	subscribeAppearance,
 } from "../lib/appearance.js";
 import { adjacentChapterId, orderedChapters } from "../lib/chapter-order.js";
+import {
+	getEditorActions,
+	getEditorListModelIfBound,
+} from "../lib/editor-bridge.js";
 import { matchShortcut, SHORTCUTS, shortcutKeys } from "../lib/shortcuts.js";
 
 const WORKBENCHES = [
@@ -62,7 +62,7 @@ function toast(text) {
 
 // 写作页动作：键盘与面板共用
 export const bookActions = {
-	save: () => chapterEditorApi().saveChapter(),
+	save: () => getEditorActions().saveChapter(),
 	prevChapter: () => stepChapter(-1),
 	nextChapter: () => stepChapter(1),
 	lock: () => {
@@ -83,7 +83,7 @@ export const bookActions = {
 
 function stepChapter(offset) {
 	const cid = getApp()?.state.currentChapterId;
-	const id = adjacentChapterId(getEditorListModel(), cid, offset);
+	const id = adjacentChapterId(getEditorListModelIfBound(), cid, offset);
 	if (id == null) {
 		toast(
 			cid
@@ -94,7 +94,7 @@ function stepChapter(offset) {
 		);
 		return;
 	}
-	chapterEditorApi().selectChapter(id);
+	getEditorActions().selectChapter(id);
 }
 
 function currentBook() {
@@ -143,7 +143,7 @@ export function buildPaletteGroups({ book, chapters, books, theme }) {
 					label: c.title || `章节 ${c.id}`,
 					hint: c.volumeTitle,
 					keywords: [c.volumeTitle].filter(Boolean),
-					run: () => chapterEditorApi().selectChapter(c.id),
+					run: () => getEditorActions().selectChapter(c.id),
 				})),
 			});
 		}
@@ -277,7 +277,7 @@ export function CommandPalette() {
 		const book = currentBook();
 		setSnapshot({
 			book,
-			chapters: book ? orderedChapters(getEditorListModel()) : [],
+			chapters: book ? orderedChapters(getEditorListModelIfBound()) : [],
 		});
 		setOpen(true);
 		getApp()

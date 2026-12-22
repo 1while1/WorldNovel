@@ -20,7 +20,7 @@ import { createRoot } from "react-dom/client";
 import { useAgentWorkspace } from "../hooks/use-agent-workspace.js";
 import { getApp } from "../lib/app-runtime.js";
 import { runStatus } from "../lib/run-status.js";
-import { readWritingReturn } from "../pages/BookShell.jsx";
+import { readWritingReturn } from "../lib/shell-events.js";
 import AgentSpace from "./AgentSpace.jsx";
 
 let visit = 0;

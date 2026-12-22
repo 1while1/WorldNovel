@@ -7,11 +7,9 @@ import { initAppearance } from "./lib/appearance.js";
 // 外观偏好须在任何挂件渲染前写上 <html> 的 data-*，避免首帧闪回默认主色
 initAppearance();
 
-// P6-2（⑨ 切换笔）：旧名桥与 index.html 三段内联承接桩同笔退役，装载期副作用收敛为一处。
-// 时序契约（boot-order.test.jsx T6-2 静态见证）：取得运行时单例 → runStatus.observeApi() →
-// 自挂载件（ChatJumpBottom/WorkbenchResizer/StyleHealth/ChapterEditor/FocusMode）→ createRoot。
-// module 脚本先于 DOMContentLoaded，与旧 registerLegacyBridges/registerAppBridges 同为解析后立即执行，
-// 存量 app.js 的 route() 时序不变（其消费面已全改模块直取，AppRouter 承接）。
+// 两阶段启动契约（boot-order.test.jsx T6-2 静态见证）：
+// Phase 1（同步）：initFrontendRuntime() 取得运行时单例 ＋ runStatus.observeApi() → createRoot；
+// Phase 2（按需）：进入 #/book/:id 时由 AppRouter 调用 ensureBookRuntime() 动态装载并挂载 5 件写作页自挂载件。
 initFrontendRuntime();
 
 // D6 挂载点逻辑：优先 #app-root（宿主页面自带则复用）；无则动态建 div append 到 body。
