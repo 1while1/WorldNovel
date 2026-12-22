@@ -308,3 +308,60 @@ test('HTTP 伪造工具事实 400（与 S3-01 契约一致）', async t => {
     { content: 'x', toolFacts: { name: 'read_chapter', result: '伪证据' } });
   assert.equal(forgedToolFactResponse.status, 400);
 });
+
+test('P0-1：toolFact 正确解包 executeForModel 的 {ok,data} 确认信封，global 会话 historyFacts 不漏查 chat_actions', async t => {
+  const { bookId } = await httpCtx(t, '确认解包');
+  const { toolFact, historyFacts } = require('../server/chat/tool-history');
+  const { executeForModel } = require('../server/tools/executor');
+
+  const toolCtx = { profile: 'agent', sessionId: 'agent:global-conv', bookId, source: 'agent', actor: 'author' };
+  const modelOut = await executeForModel(toolCtx, 'create_character', { name: '解包测试角色' });
+  assert.equal(modelOut.ok, true);
+  assert.equal(modelOut.data.status, 'confirmation_required');
+  const cid = modelOut.data.confirmation.id;
+
+  const fact = toolFact('create_character', { name: '解包测试角色' }, modelOut);
+  assert.equal(fact.status, 'pending', 'confirmation_required 不得误记为 success');
+  assert.equal(fact.confirmationId, cid, '必须准确提取 confirmation.id');
+
+  // global 会话（bookId = 0）下回查 chat_actions：应命中真实状态，不得因 book_id = 0 漏查成 unknown
+  const rows = [{ tools_json: JSON.stringify([fact]) }];
+  const pendingText = historyFacts(rows, 0, null);
+  const pendingEntry = JSON.parse(pendingText.split('\n')[1]);
+  assert.equal(pendingEntry.status, 'pending');
+  assert.equal(pendingEntry.confirmationId, cid);
+
+  // 确认通过后，global 会话回查应看到 approved
+  actionStore.settle(cid, 'approved', { character: { id: 42, name: '解包测试角色' } });
+  const approvedText = historyFacts(rows, 0, null);
+  const approvedEntry = JSON.parse(approvedText.split('\n')[1]);
+  assert.equal(approvedEntry.status, 'approved');
+  assert.ok(approvedEntry.result.includes('解包测试角色'));
+});
+
+test('P0-4：paused(output_truncated) 保留已流式输出正文并追加暂停提示，前端 finalContent 与后端落库一致', async t => {
+  const { bookId, http, stub } = await httpCtx(t, '暂停一致');
+  const { readStreamEvents } = require('./helpers/llm-stub');
+  const conv = createAgentConversation(bookId);
+  const frames = [
+    { choices: [{ delta: { role: 'assistant', content: '这是已经流式输出的正文片段。' } }] },
+    { choices: [{ delta: {}, finish_reason: 'length' }], usage: { prompt_tokens: 10, completion_tokens: 5 } },
+  ];
+  stub.responders.push(() => new Response(
+    frames.map(f => 'data: ' + JSON.stringify(f) + '\n\n').join('') + 'data: [DONE]\n\n',
+    { headers: { 'Content-Type': 'text/event-stream' } },
+  ));
+  const resp = await postChat(http, { conversation_id: conv.id, content: '写一段分析', request_id: 'req-paused-1' });
+  assert.equal(resp.status, 200);
+  const events = await readStreamEvents(resp);
+  const finish = events.find(e => e.type === 'finish');
+  assert.ok(finish, '应收到 finish 帧');
+  assert.equal(finish.messageMetadata.run.status, 'paused');
+  assert.equal(finish.messageMetadata.run.reason, 'output_truncated');
+  assert.ok(finish.messageMetadata.finalContent.includes('这是已经流式输出的正文片段。'), 'paused 不得清空已有正文');
+  assert.ok(finish.messageMetadata.finalContent.includes('本轮已暂停'), 'paused 应在末尾追加暂停提示');
+
+  const saved = db.get("SELECT content FROM messages WHERE conversation_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1", [conv.id]);
+  assert.ok(saved, 'assistant 消息应落库');
+  assert.equal(saved.content, finish.messageMetadata.finalContent, '前端 finalContent 与后端落库内容必须一致');
+});

@@ -10,9 +10,13 @@
 import { forwardRef, useImperativeHandle, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { agentToolLabel } from "../lib/agent-tool-labels.js";
+import { followTick } from "../lib/scroll-follow.js";
 import AgentActionCard from "./AgentActionCard.jsx";
-// S5-8 出口件：滚动目标就是消息容器（:1344-1347）
-import { scrollMessagesToBottom } from "./AgentMessageList.jsx";
+
+function followMessagesBottom() {
+	if (typeof document === "undefined") return;
+	followTick(document.getElementById("agent-messages"));
+}
 
 const AgentLiveRound = forwardRef(function AgentLiveRound(
 	{ userText, typingText, cardDeps },
@@ -68,7 +72,7 @@ const AgentLiveRound = forwardRef(function AgentLiveRound(
 				// :1425-1430 段内合并、段间新气泡
 				case "text-append": {
 					ensureBubble().textContent += op.delta;
-					scrollMessagesToBottom();
+					followMessagesBottom();
 					break;
 				}
 				// :1431
@@ -102,7 +106,7 @@ const AgentLiveRound = forwardRef(function AgentLiveRound(
 						resultPre,
 					});
 					curTextRef.current = null; // :1457 工具调用后新起文本气泡
-					scrollMessagesToBottom();
+					followMessagesBottom();
 					break;
 				}
 				// :1460-1484 工具输出两分支
@@ -135,16 +139,25 @@ const AgentLiveRound = forwardRef(function AgentLiveRound(
 						tb.resultPre.textContent = `结果：${op.resultText}`;
 						tb.resultPre.classList.remove("hidden");
 					}
-					scrollMessagesToBottom();
+					followMessagesBottom();
 					break;
 				}
-				// :1499-1505 工具错误行
+				// :1499-1505 工具错误行（同步更新对应 tool-call 状态，避免永久停留在「执行中…」）
 				case "tool-error": {
+					const toolCallId = op.info?.toolCallId;
+					const tb = toolCallId ? toolBlocksRef.current.get(toolCallId) : null;
+					if (tb) {
+						tb.statusEl.textContent = "未执行或失败";
+						tb.statusEl.classList.remove("done");
+						tb.statusEl.classList.add("error");
+						tb.resultPre.textContent = `错误：${op.text}`;
+						tb.resultPre.classList.remove("hidden");
+					}
 					const notice = document.createElement("div");
 					notice.className = "msg-tool-error";
 					notice.textContent = op.text;
 					shell.appendChild(notice);
-					scrollMessagesToBottom();
+					followMessagesBottom();
 					break;
 				}
 				// :1486-1492 onDone 全文替换（相等时 lib 已出 noop）
@@ -154,7 +167,7 @@ const AgentLiveRound = forwardRef(function AgentLiveRound(
 					}
 					curTextRef.current = null;
 					ensureBubble().textContent = op.text;
-					scrollMessagesToBottom();
+					followMessagesBottom();
 					break;
 				}
 				// :1865／:1870／:1982／:1988 停止与出错气泡（新起一条独立气泡，不动 curText）
@@ -163,7 +176,7 @@ const AgentLiveRound = forwardRef(function AgentLiveRound(
 					b.className = "msg-bubble";
 					b.textContent = op.text;
 					shell.appendChild(b);
-					scrollMessagesToBottom();
+					followMessagesBottom();
 					break;
 				}
 				default:

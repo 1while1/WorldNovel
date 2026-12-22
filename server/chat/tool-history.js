@@ -22,9 +22,24 @@ function safeArgs(args, depth = 0) {
 function toolFact(name, args, result) {
   const text = typeof result === 'string' ? result : JSON.stringify(result ?? null);
   const payload = parse(text, null);
-  const pending = payload?.status === 'confirmation_required';
-  return { name, args: safeArgs(args), status: pending ? 'pending' : /^\[工具错误\]/u.test(text) || payload?.error || payload?.ok === false ? 'failed' : 'success',
-    confirmationId: payload?.confirmation_id || null, result: clip(text, TOOL_FACT_RESULT_MAX_CHARS) };
+  const envelope = payload && typeof payload === 'object' ? payload : null;
+  const data = envelope && envelope.ok === true && envelope.data && typeof envelope.data === 'object'
+    ? envelope.data
+    : envelope;
+  const pending = data?.status === 'confirmation_required';
+  const confirmationId = data?.confirmation?.id || data?.confirmation_id
+    || envelope?.confirmation?.id || envelope?.confirmation_id || null;
+  const failed = /^\[工具错误\]/u.test(text)
+    || envelope?.ok === false
+    || Boolean(envelope?.error)
+    || Boolean(data?.error);
+  return {
+    name,
+    args: safeArgs(args),
+    status: pending ? 'pending' : failed ? 'failed' : 'success',
+    confirmationId,
+    result: clip(text, TOOL_FACT_RESULT_MAX_CHARS),
+  };
 }
 
 function serializeHistory(events, hooks, target = {}, extra = {}) {
@@ -38,17 +53,27 @@ function serializeHistory(events, hooks, target = {}, extra = {}) {
 function historyFacts(rows, bookId, scope) {
   const lines = [];
   let used = 0;
+  const numericBookId = Number(bookId) || 0;
   for (const message of [...rows].reverse()) {
     const entries = parse(message.tools_json || '[]', []);
     if (!Array.isArray(entries)) continue;
     const run = entries.find(entry => entry?.kind === 'run');
-    const facts = run?.facts || entries.filter(entry => entry?.name).map(entry => ({ ...toolFact(entry.name, entry.args, entry.result), status: entry.status || 'observed' }));
+    const facts = run?.facts || entries.filter(entry => entry?.name).map(entry => {
+      const parsed = toolFact(entry.name, entry.args, entry.result);
+      return {
+        ...parsed,
+        status: entry.status || 'observed',
+        confirmationId: entry.confirmationId || parsed.confirmationId || null,
+      };
+    });
     for (const stored of [...facts].reverse()) {
       const fact = { ...stored };
       const chapterId = Number(fact.args?.chapterId || fact.args?.chapter_id || 0);
       if (scope?.historical && (!chapterId || !scope.allowedIds.includes(chapterId))) continue;
       if (fact.confirmationId) {
-        const action = db.get('SELECT status, result_json, expires_at FROM chat_actions WHERE id = ? AND book_id = ?', [fact.confirmationId, bookId]);
+        const action = numericBookId > 0
+          ? db.get('SELECT status, result_json, expires_at FROM chat_actions WHERE id = ? AND book_id = ?', [fact.confirmationId, numericBookId])
+          : db.get('SELECT status, result_json, expires_at FROM chat_actions WHERE id = ?', [fact.confirmationId]);
         fact.status = action ? action.status === 'pending' && action.expires_at <= Date.now() ? 'expired' : action.status : 'unknown';
         if (action?.result_json && fact.status === 'approved') fact.result = clip(action.result_json, TOOL_FACT_RESULT_MAX_CHARS);
         else fact.result = fact.status === 'pending' ? '等待作者确认，尚未执行' : '未确认成功：' + fact.status;

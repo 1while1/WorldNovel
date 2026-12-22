@@ -7,6 +7,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRoundAccumulator } from "../lib/agent-round.js";
+import { attachBottomFollow } from "../lib/scroll-follow.js";
 import AgentLiveRound from "./AgentLiveRound.jsx";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -277,5 +278,68 @@ describe("T6 AgentLiveRound（实时轮次）", () => {
 		await render({ typingText: "助手正在继续…" });
 		expect(container.querySelector(".msg.user")).toBeNull();
 		expect(shell().querySelector(".typing").textContent).toBe("助手正在继续…");
+	});
+
+	it("P0-4 onToolError 同步更新对应 details.tool-call 状态，不再永久停留在「执行中…」", async () => {
+		await render({});
+		const acc = createRoundAccumulator();
+		apply(acc, "onToolCall", {
+			toolCallId: "err-call-1",
+			toolName: "create_character",
+			input: { name: "甲" },
+		});
+		const block = container.querySelector("details.tool-call");
+		expect(block.querySelector(".tool-call-status").textContent).toBe(
+			"执行中…",
+		);
+
+		apply(acc, "onToolError", {
+			toolCallId: "err-call-1",
+			toolName: "create_character",
+			code: "TOOL_NOT_ALLOWED",
+			message: "只读模式禁止写入",
+		});
+		const statusEl = block.querySelector(".tool-call-status");
+		const resultPre = block.querySelector("pre.tool-call-result");
+		expect(statusEl.textContent).toBe("未执行或失败");
+		expect(statusEl.classList.contains("done")).toBe(false);
+		expect(statusEl.classList.contains("error")).toBe(true);
+		expect(resultPre.classList.contains("hidden")).toBe(false);
+		expect(resultPre.textContent).toContain("TOOL_NOT_ALLOWED");
+	});
+
+	it("P0-4 流式输出使用 followTick：用户上滑脱离底部后不再强抢滚动条", async () => {
+		const scroller = document.createElement("div");
+		scroller.id = "agent-messages";
+		Object.defineProperty(scroller, "scrollHeight", {
+			value: 1000,
+			configurable: true,
+		});
+		Object.defineProperty(scroller, "clientHeight", {
+			value: 400,
+			configurable: true,
+		});
+		scroller.scrollTop = 600;
+		document.body.appendChild(scroller);
+		const dispose = attachBottomFollow(scroller);
+		try {
+			await render({});
+			const acc = createRoundAccumulator();
+			// 贴底时：流式输出继续跟到底部
+			apply(acc, "onDelta", "第一段");
+			expect(scroller.scrollTop).toBe(1000);
+
+			// 模拟用户主动上滑离开底部
+			scroller.dispatchEvent(new Event("wheel"));
+			scroller.scrollTop = 120;
+			scroller.dispatchEvent(new Event("scroll"));
+
+			// 上滑后继续流式输出：不得强抢回底部
+			apply(acc, "onDelta", "第二段");
+			expect(scroller.scrollTop).toBe(120);
+		} finally {
+			dispose();
+			scroller.remove();
+		}
 	});
 });

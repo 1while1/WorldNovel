@@ -147,9 +147,22 @@ function settledConfirmationText(action) {
   return '系统核验：确认请求 ' + action.id + '（' + action.name + '）：' + outcome + ' 本轮没有新提交的待确认操作。';
 }
 
+// 安全/核验拦截类 paused 原因必须替换正文（不得把未核验重读/虚报写入当交付物）；
+// 其余 paused 原因（如 step_budget / result_budget / time_budget / output_truncated / action_rejected）
+// 保留已有正文并在末尾追加暂停提示，不再清空已流式输出的内容。
+const PAUSED_REPLACE_REASONS = new Set(['read_not_verified', 'unverified_write']);
+
 function finalizeText(content, state, options = {}) {
   let current = state || { status: 'finished' };
-  if (['awaiting_confirmation', 'paused', 'failed', 'cancelled'].includes(current.status)) return { content: stateText(current), state: current };
+  if (current.status === 'paused') {
+    const notice = stateText(current);
+    if (PAUSED_REPLACE_REASONS.has(current.reason)) {
+      return { content: notice, state: current };
+    }
+    const existing = String(content || '').trim();
+    return { content: existing ? `${existing}\n\n${notice}` : notice, state: current };
+  }
+  if (['awaiting_confirmation', 'failed', 'cancelled'].includes(current.status)) return { content: stateText(current), state: current };
   const action = options.settledAction;
   const text = String(content || '');
   const recallsPast = /(?:上(?:一|几|个|次)?轮|之前|此前|先前|过去|历史|刚才)[^。！？\n]{0,32}(?:确认|批准|写入|追加|保存|操作)|(?:确认|批准|写入|追加|保存)[^。！？\n]{0,32}(?:上(?:一|几|个|次)?轮|之前|此前|先前|过去|历史|刚才)/.test(text);

@@ -52,25 +52,31 @@ function agentSnapshotTokenBudget() {
   return Math.max(1000, Math.min(Math.floor(raw), writing));
 }
 
+async function buildBookSnapshotMessage(bookId, query, { chapterId } = {}) {
+  const numericBookId = Number(bookId);
+  if (!Number.isInteger(numericBookId) || numericBookId <= 0) return null;
+  const book = db.get('SELECT * FROM books WHERE id = ?', [numericBookId]);
+  if (!book) return null;
+  const context = require('../context');
+  const assembled = await context.assembleDetailed({
+    book, chapterId: Number(chapterId) > 0 ? Number(chapterId) : null, db,
+    query: query || '', systemTokenBudget: agentSnapshotTokenBudget(),
+  });
+  const boundary = Number(chapterId) > 0
+    ? `截至 chapterId=${Number(chapterId)}（含该章及更早的资料；更晚章节的事件与前文不注入）`
+    : '全书范围（无时序边界）';
+  return {
+    role: 'system',
+    content: `【本书资料快照】（book_id=${book.id}；${boundary}；资料为本次组装时刻的版本，期间的资料变更将在下一次请求生效）
+${assembled.text}`,
+  };
+}
+
 async function assembleAgentModelMessages(ctx, newContent, { chapterId } = {}) {
   const msgs = [];
   if (ctx.conversation.scope === 'book' && ctx.conversation.book_id) {
-    const book = db.get('SELECT * FROM books WHERE id = ?', [Number(ctx.conversation.book_id)]);
-    if (book) {
-      const context = require('../context');
-      const assembled = await context.assembleDetailed({
-        book, chapterId: Number(chapterId) > 0 ? Number(chapterId) : null, db,
-        query: newContent, systemTokenBudget: agentSnapshotTokenBudget(),
-      });
-      const boundary = Number(chapterId) > 0
-        ? `截至 chapterId=${Number(chapterId)}（含该章及更早的资料；更晚章节的事件与前文不注入）`
-        : '全书范围（无时序边界）';
-      msgs.push({
-        role: 'system',
-        content: `【本书资料快照】（book_id=${book.id}；${boundary}；资料为本次组装时刻的版本，期间的资料变更将在下一次请求生效）
-${assembled.text}`,
-      });
-    }
+    const snapshot = await buildBookSnapshotMessage(ctx.conversation.book_id, newContent, { chapterId });
+    if (snapshot) msgs.push(snapshot);
   }
   const factRows = ctx.messages.filter(m => m.tools_json);
   if (factRows.length) {
@@ -236,7 +242,7 @@ async function runAgentCoordinated(messages, res, { conversationId, sessionKey, 
     if (!res.headersSent) {
       return res.status(500).json({ error: { code: 'AGENT_RUN_FAILED', message: err.message || 'Agent 运行失败' } });
     }
-    res.end();
+    if (!res.writableEnded) res.end();
   }
 }
 
@@ -449,18 +455,25 @@ router.post('/actions/:confirmationId/resume', async (req, res, next) => {
       });
     }
     const conv = requireAgentConversation(conversationId);
-    // 服务端历史组装 + 系统事件（可信执行结果，非用户消息）
+    // 服务端历史组装 + 书籍资料快照 + 系统事件（可信执行结果，非用户消息）
     const ctx = conversationSvc.getConversationContext({ conversationId: conv.id });
     const historyPairs = toModelHistory(ctx.messages);
+    const prefixMsgs = [];
+    const snapshotBookId = conv.scope === 'book' && Number(conv.book_id) > 0
+      ? Number(conv.book_id)
+      : (Number(action.bookId) > 0 ? Number(action.bookId) : 0);
+    if (snapshotBookId > 0) {
+      const lastUserMsg = [...ctx.messages].reverse().find(m => m.role === 'user');
+      const snapshotQuery = (lastUserMsg && typeof lastUserMsg.content === 'string' && lastUserMsg.content) || action.name || '';
+      const snapshot = await buildBookSnapshotMessage(snapshotBookId, snapshotQuery, { chapterId: req.body.chapterId });
+      if (snapshot) prefixMsgs.push(snapshot);
+    }
     const factRows = ctx.messages.filter(m => m.tools_json);
-    let resumeMessages;
     if (factRows.length) {
       const factText = historyFacts(factRows, Number(conv.book_id) || 0, null);
-      resumeMessages = buildActionResumeMessages(
-        (factText ? [{ role: 'system', content: factText }, ...historyPairs] : historyPairs), action);
-    } else {
-      resumeMessages = buildActionResumeMessages(historyPairs, action);
+      if (factText) prefixMsgs.push({ role: 'system', content: factText });
     }
+    const resumeMessages = buildActionResumeMessages([...prefixMsgs, ...historyPairs], action);
     const systemEvent = resumeMessages[resumeMessages.length - 1];
     // 续跑可再发起写工具（走确认），按执行类运行绑定该书写锁
     await runAgentCoordinated(resumeMessages, res, {

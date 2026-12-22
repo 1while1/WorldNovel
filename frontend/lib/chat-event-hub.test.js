@@ -884,4 +884,47 @@ describe("chat-event-hub 引擎（逐字移植，镜像 Node 侧冻结口径）"
 		expect(result.text).toBe("未验证写入");
 		expect(result.run.status).toBe("paused");
 	});
+
+	it("P0-2 readSSE 流结束时 flush decoder 与无尾随换行的末行缓冲", async () => {
+		const enc = new TextEncoder();
+		const bytes = enc.encode('data: {"type":"text-delta","delta":"末行中文"}');
+		const mid = bytes.length - 5; // 切在多字节 UTF-8 字符中间且无尾随换行
+		const seen = [];
+		await hub.readSSE(
+			sseResponse([bytes.slice(0, mid), bytes.slice(mid)]),
+			(ev) => seen.push(ev),
+		);
+		expect(seen).toEqual([{ type: "text-delta", delta: "末行中文" }]);
+	});
+
+	it("P0-2 consumeAgentStream 未收到 finish 帧时按断流显式报错，不静默成功", async () => {
+		// 1) 静默断流（仅有 text-delta 无 finish）
+		const errors = [];
+		await expect(
+			hub.consumeAgentStream(
+				sseResponse([
+					`data: ${JSON.stringify({ type: "text-delta", delta: "半截回答" })}\n\n`,
+				]),
+				{ onError: (info) => errors.push(info) },
+			),
+		).rejects.toMatchObject({ code: "STREAM_INTERRUPTED" });
+		expect(errors.length).toBe(1);
+		expect(errors[0].code).toBe("STREAM_INTERRUPTED");
+
+		// 2) 服务端写入 error 帧后直接结束（如 watchdog 超时，无 finish 帧）
+		const wdErrors = [];
+		await expect(
+			hub.consumeAgentStream(
+				sseResponse([
+					`data: ${JSON.stringify({
+						type: "error",
+						errorText: "[WATCHDOG_TIMEOUT] 运行超时",
+						error: { code: "WATCHDOG_TIMEOUT", message: "运行超时" },
+					})}`,
+				]),
+				{ onError: (info) => wdErrors.push(info) },
+			),
+		).rejects.toThrow("运行超时");
+		expect(wdErrors.length).toBe(1);
+	});
 });

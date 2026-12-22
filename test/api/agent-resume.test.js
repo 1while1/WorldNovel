@@ -371,3 +371,42 @@ test('P2-2：Agent 挂起无事件 watchdog 到期 → agent_runs 行落 failed/
   assert.equal(run.status, 'failed', 'watchdog 到期必须落 failed，不是 finished（原缺陷）');
   assert.equal(run.reason, 'watchdog_timeout', 'run 行 reason 必须可解释（G2 审查 P2-2）');
 });
+
+test('P0-3：HTTP 级 watchdog 超时后服务端主动写入错误帧并结束响应，客户端无需 abort 即解除悬挂', async t => {
+  const { http, stub, cid, conv } = await setupResume(t, 'watchdog不挂死');
+  const runSvc = require('../../server/runtime/run-service');
+  const original = runSvc.DEFAULT_MAX_DURATION_MS;
+  runSvc.DEFAULT_MAX_DURATION_MS = 400;
+  t.after(() => { runSvc.DEFAULT_MAX_DURATION_MS = original; });
+  const held = hangingAgentSse();
+  t.after(() => held.close());
+  stub.responders.push(() => held.response);
+
+  const resp = await postResume(http, cid, { conversation_id: conv.id, request_id: 'rr-wd-end' });
+  assert.equal(resp.status, 200);
+  // 不调用 ac.abort()、不调用 held.close()，直接读完整体：必须在超时内自然结束
+  const bodyText = await Promise.race([
+    resp.text(),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('HTTP 响应在 watchdog 超时后仍悬挂')), 4000)),
+  ]);
+  assert.ok(bodyText.includes('"type":"error"'), '客户端应收到结构化 error 帧');
+  assert.ok(bodyText.includes('WATCHDOG_TIMEOUT'), '错误帧应携带 WATCHDOG_TIMEOUT');
+  const run = db.get('SELECT status, reason FROM agent_runs WHERE resume_action_id = ?', [cid]);
+  assert.equal(run.status, 'failed');
+  assert.equal(run.reason, 'watchdog_timeout');
+});
+
+test('P0-5：POST /api/agent/actions/:id/resume 注入【本书资料快照】与 book_id 上下文', async t => {
+  const { bookId, http, stub, cid, conv } = await setupResume(t, '快照续跑测试书_9527');
+  db.run('INSERT INTO characters (book_id, name, role) VALUES (?, ?, ?)', [bookId, '快照测试主角_9527', '主角']);
+  stub.responders.push(() => fullAgentSse('收到快照并继续完成。'));
+
+  const resp = await postResume(http, cid, { conversation_id: conv.id, request_id: 'rr-snap-1' });
+  assert.equal(resp.status, 200);
+  await drain(resp);
+
+  const lastBody = JSON.stringify(stub.calls[stub.calls.length - 1].body);
+  assert.ok(lastBody.includes('【本书资料快照】'), 'resume 续跑必须注入【本书资料快照】');
+  assert.ok(lastBody.includes(`book_id=${bookId}`), 'resume 续跑快照必须包含当前 book_id');
+  assert.ok(lastBody.includes('快照测试主角_9527'), 'resume 续跑快照必须包含书籍人物资料上下文');
+});
