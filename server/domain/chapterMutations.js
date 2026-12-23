@@ -26,8 +26,16 @@ function currentChapter(chapterId) {
 }
 
 // 同事务原语：调用方必须已持有数据库事务（事务已有持有者模式）。
-// 返回 { chapter, changed, autoUnlocked, invalidated, summaryStale, structureChanged, projection }。
-function applyChapterMutationInTransaction({ bookId, chapterId, expectedRevision, patch = {}, reason = '' }) {
+// 返回 { chapter, changed, autoUnlocked, invalidated, summaryStale, structureChanged, projection, verification }。
+function applyChapterMutationInTransaction({
+  bookId,
+  chapterId,
+  expectedRevision,
+  patch = {},
+  reason = '',
+  allowRetcon = false,
+  retconReason = '',
+}) {
   const book = catalog.requireBook(bookId);
   const id = Number(chapterId);
   if (!Number.isInteger(id) || id <= 0) {
@@ -85,10 +93,35 @@ function applyChapterMutationInTransaction({ bookId, chapterId, expectedRevision
   }
 
   if (Object.keys(changes).length === 0) {
-    return { chapter: existing, changed: false, autoUnlocked: false, invalidated: null, summaryStale: false, structureChanged: false, projection: null };
+    return { chapter: existing, changed: false, autoUnlocked: false, invalidated: null, summaryStale: false, structureChanged: false, projection: null, verification: null };
   }
 
   const contentChanged = 'content' in changes;
+  let verification = null;
+  if (contentChanged) {
+    const { checkChapterInvariants } = require('./consistencyInvariants');
+    const tier1 = checkChapterInvariants(book, { chapterId: id, content: changes.content });
+    if (tier1.blocked && allowRetcon !== true) {
+      const firstBlocking = tier1.findings.find(f => f.blocking) || tier1.findings[0];
+      throw new DomainError(
+        'CONSISTENCY_VIOLATION',
+        firstBlocking ? firstBlocking.message : '章节草稿未通过正典一致性校验',
+        409,
+        {
+          findings: tier1.findings,
+          tier1,
+          can_override: true,
+          override_hint: '传入 allow_retcon: true 可显式覆写（刻意吃书/改写设定）',
+        }
+      );
+    }
+    verification = {
+      tier1,
+      overridden: Boolean(tier1.blocked && allowRetcon === true),
+      ...(allowRetcon === true && retconReason ? { retcon_reason: String(retconReason).trim() } : {}),
+    };
+  }
+
   let invalidated = null;
   if (contentChanged) {
     versions.snapshot(id, reason || 'before-edit');
@@ -140,6 +173,7 @@ function applyChapterMutationInTransaction({ bookId, chapterId, expectedRevision
     summaryStale,
     structureChanged,
     projection,
+    verification,
   };
 }
 

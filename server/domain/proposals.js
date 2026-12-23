@@ -612,6 +612,24 @@ function acceptProposal(bookId, proposalId, options = {}) {
     if (proposal.status === 'stale' && options.allow_stale !== true) {
       throw new DomainError('PROPOSAL_STALE', '来源正文已经变化，请先核对提案', 409);
     }
+    // Tier 1 确定性不变量校验：拦截已死亡角色行动、位置冲突、唯一物品归属冲突；支持 allow_retcon 显式覆写
+    const { checkProposalInvariants } = require('./consistencyInvariants');
+    const tier1 = checkProposalInvariants(bid, proposal);
+    const allowRetcon = options.allow_retcon === true;
+    if (tier1.blocked && !allowRetcon) {
+      const firstBlocking = tier1.findings.find(f => f.blocking) || tier1.findings[0];
+      throw new DomainError(
+        'CONSISTENCY_VIOLATION',
+        firstBlocking ? firstBlocking.message : '事件提案未通过正典一致性校验',
+        409,
+        {
+          findings: tier1.findings,
+          tier1,
+          can_override: true,
+          override_hint: '传入 allow_retcon: true 可显式覆写（刻意吃书/改写设定）',
+        }
+      );
+    }
     // 采纳即写正典：修正提案（带 supersedes_event_id）走修正事务生成替代事件并重建投影；
     // 普通提案走增量提交。历史回填按章节顺序重放，LLM 填的 old_value 与当前投影不一致是常态，不阻断采纳。
     const payload = {
@@ -629,9 +647,10 @@ function acceptProposal(bookId, proposalId, options = {}) {
       source_quote: proposal.source_quote,
       changes: proposal.changes,
     };
-    const commitOptions = (proposal.source_type === 'history_backfill' || proposal.source_branch_id != null)
-      ? { checkOld: false }
-      : {};
+    const commitOptions = {
+      ...((proposal.source_type === 'history_backfill' || proposal.source_branch_id != null) ? { checkOld: false } : {}),
+      ...(allowRetcon ? { skipWorldRules: true } : {}),
+    };
     const result = proposal.supersedes_event_id
       ? ledger.correctEventInTransaction(bid, proposal.supersedes_event_id, payload, options.actor || 'author')
       : ledger.commitEventInTransaction(bid, payload, options.actor || 'author', commitOptions);
@@ -653,6 +672,11 @@ function acceptProposal(bookId, proposalId, options = {}) {
       event: result.event,
       event_id: result.event.id,
       idempotent: false,
+      verification: {
+        tier1,
+        overridden: Boolean(tier1.blocked && allowRetcon),
+        ...(allowRetcon && options.retcon_reason ? { retcon_reason: text(options.retcon_reason) } : {}),
+      },
     };
   });
 }

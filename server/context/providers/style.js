@@ -29,6 +29,23 @@ const stylePacks = require('../../style/packs');
 //   窗口 200,000 仍安全；实际占用以卡的真实大小为准（`/api/style-lab/packs-preview` 可复查）。
 // 真正超限时 compileCardsText 内部按层降级（范文 → 技法 → 硬线细则 → 只留人设与指纹），不会硬截出半个句子。
 const STYLE_BUDGET_CHARS = 48000;
+const STYLE_MAX_TOKEN_SHARE = 0.35;
+
+/**
+ * 按 systemTokenBudget 与已预留保底 token 动态计算风格层字符上限：
+ * 窗口充裕时放行完整 STYLE_BUDGET_CHARS（48000）；预算紧张时主动收缩，
+ * 触发 compileCardsText 内置按层降级（范文 → 技法 → 硬线 → 人设与指纹），
+ * 避免风格层挤占正典与前情记忆保底额度。
+ */
+function computeDynamicStyleBudgetChars(systemTokenBudget, reservedTokens = 0) {
+  const budget = Number(systemTokenBudget);
+  if (!Number.isFinite(budget) || budget <= 0) return STYLE_BUDGET_CHARS;
+  const shareTokens = Math.floor(budget * STYLE_MAX_TOKEN_SHARE);
+  const availableTokens = Math.max(0, Math.floor(budget - Math.max(0, Number(reservedTokens) || 0)));
+  const tokenCap = Math.min(shareTokens, availableTokens);
+  if (tokenCap <= 0) return 0;
+  return Math.max(0, Math.min(STYLE_BUDGET_CHARS, Math.floor(tokenCap / 0.7)));
+}
 
 module.exports = {
   name: 'style',
@@ -38,7 +55,8 @@ module.exports = {
   // 二者都应与具体设定（世界观/人物/大纲）分离，模型注意力分配也更清楚。
   priority: 5,
   budget: STYLE_BUDGET_CHARS,
-  build({ book, db }) {
+  build(ctx) {
+    const { book, db, query } = ctx;
     // 全局开关：关掉后本 provider 完全不产出（写作流回到无风格层状态）
     if (!styleLayerEnabled(db)) return '';
     const bookId = book && Number.isFinite(book.id) ? book.id : null;
@@ -46,7 +64,20 @@ module.exports = {
     // 合成一节才能表达「这是同一本书的写作约束，主卡说了算」。
     const resolved = stylePacks.resolveForBook(bookId);
     if (!resolved.chain.length) return '';
-    return stylePacks.compileCardsText(resolved.chain.map(p => p.id), { maxChars: STYLE_BUDGET_CHARS });
+    const maxChars = Number.isFinite(ctx.styleBudgetChars)
+      ? Math.max(0, Math.min(STYLE_BUDGET_CHARS, Math.floor(ctx.styleBudgetChars)))
+      : computeDynamicStyleBudgetChars(ctx.systemTokenBudget, ctx.reservedFloorTokens || 0);
+    if (maxChars <= 0) {
+      ctx.styleDegraded = true;
+      return '';
+    }
+    const packIds = resolved.chain.map(p => p.id);
+    const compiled = stylePacks.compileCardsText(packIds, { maxChars });
+    if (maxChars < STYLE_BUDGET_CHARS) {
+      const full = stylePacks.compileCardsText(packIds, { maxChars: STYLE_BUDGET_CHARS });
+      if (full.length > compiled.length) ctx.styleDegraded = true;
+    }
+    return compiled;
   },
 };
 
@@ -65,3 +96,5 @@ function styleLayerEnabled(db) {
 
 module.exports.styleLayerEnabled = styleLayerEnabled;
 module.exports.STYLE_BUDGET_CHARS = STYLE_BUDGET_CHARS;
+module.exports.STYLE_MAX_TOKEN_SHARE = STYLE_MAX_TOKEN_SHARE;
+module.exports.computeDynamicStyleBudgetChars = computeDynamicStyleBudgetChars;

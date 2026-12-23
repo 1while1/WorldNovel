@@ -189,6 +189,15 @@ router.patch('/:bookId/ledger/proposals/:proposalId', (req, res, next) => {
   }));
 });
 
+router.post('/:bookId/ledger/proposals/:proposalId/verify', (req, res, next) => {
+  handle(res, next, () => {
+    const bookId = ensureBookExists(req.params.bookId);
+    const proposal = proposals.getProposal(bookId, req.params.proposalId);
+    const { checkProposalInvariants } = require('../domain/consistencyInvariants');
+    return checkProposalInvariants(bookId, proposal);
+  });
+});
+
 router.post('/:bookId/ledger/proposals/:proposalId/accept', (req, res, next) => {
   handle(res, next, () => proposals.acceptProposal(
     req.params.bookId,
