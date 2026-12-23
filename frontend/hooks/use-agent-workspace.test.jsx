@@ -1673,8 +1673,9 @@ describe("T4 use-agent-workspace（装配）", () => {
 		expect($("agent-res-list").textContent).not.toContain("迟到章节项");
 		// 快速先后点击两行预览：第一行迟到 reject 不得覆盖第二行成功结果
 		const rows = [
-			...container.querySelectorAll("#agent-res-list li.agent-res-item"),
+			...container.querySelectorAll("#agent-res-list button.agent-res-item"),
 		];
+		expect(rows).toHaveLength(2);
 		await act(async () => {
 			rows[0].dispatchEvent(new MouseEvent("click", { bubbles: true }));
 			rows[1].dispatchEvent(new MouseEvent("click", { bubbles: true }));
