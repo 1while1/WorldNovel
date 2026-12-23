@@ -17,6 +17,7 @@
 
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { FormField } from "../components/ui/field.jsx";
 import { getApp } from "../lib/app-runtime.js";
 
 // 指纹 textarea <-> 对象：一行一条「键: 值」，空行忽略（cards.js:155-167 逐字）。
@@ -365,10 +366,13 @@ export default function CardsPage({ bookId }) {
 					<div id="cards-binding" className="cards-binding">
 						{listLoaded ? (
 							<>
-								<div className="binding-row">
-									<span className="binding-role">主卡</span>
+								<FormField
+									id="cards-main-select"
+									label="主卡"
+									labelClassName="binding-role"
+									className="binding-row"
+								>
 									<select
-										id="cards-main-select"
 										value={bindings.main_id == null ? "" : bindings.main_id}
 										onChange={(e) =>
 											saveBindings(e.target.value, bindings.aux_ids)
@@ -382,7 +386,7 @@ export default function CardsPage({ bookId }) {
 											</option>
 										))}
 									</select>
-								</div>
+								</FormField>
 								<div className="binding-row">
 									<span className="binding-role">辅卡</span>
 									<div className="binding-aux">
@@ -622,34 +626,42 @@ export default function CardsPage({ bookId }) {
 									// biome-ignore lint/suspicious/noArrayIndexKey: 行归属按数组下标（旧 data-rule-idx 语义，cards.js:202），新建行 id=null 无稳定键
 									<div key={i} className="rule-row" data-rule-idx={i}>
 										<div className="rule-row-head">
-											<input
-												className="rule-cat"
-												placeholder="分类"
-												size={6}
-												value={r.category || ""}
-												onChange={(e) =>
-													patchRule(i, "category", e.target.value)
-												}
-											/>
-											<input
-												className="rule-title"
-												placeholder="标题"
-												value={r.title || ""}
-												onChange={(e) => patchRule(i, "title", e.target.value)}
-											/>
-											<select
-												className="rule-sev"
-												value={r.severity}
-												onChange={(e) =>
-													patchRule(i, "severity", e.target.value)
-												}
-											>
-												{["must", "normal", "hint"].map((s) => (
-													<option key={s} value={s}>
-														{SEV_LABEL[s]}
-													</option>
-												))}
-											</select>
+											<FormField bare visuallyHidden label="规则分类">
+												<input
+													className="rule-cat"
+													placeholder="分类"
+													size={6}
+													value={r.category || ""}
+													onChange={(e) =>
+														patchRule(i, "category", e.target.value)
+													}
+												/>
+											</FormField>
+											<FormField bare visuallyHidden label="规则标题">
+												<input
+													className="rule-title"
+													placeholder="标题"
+													value={r.title || ""}
+													onChange={(e) =>
+														patchRule(i, "title", e.target.value)
+													}
+												/>
+											</FormField>
+											<FormField bare visuallyHidden label="规则级别">
+												<select
+													className="rule-sev"
+													value={r.severity}
+													onChange={(e) =>
+														patchRule(i, "severity", e.target.value)
+													}
+												>
+													{["must", "normal", "hint"].map((s) => (
+														<option key={s} value={s}>
+															{SEV_LABEL[s]}
+														</option>
+													))}
+												</select>
+											</FormField>
 											<button
 												className="btn btn-small btn-ghost"
 												data-del-rule="1"
@@ -659,37 +671,49 @@ export default function CardsPage({ bookId }) {
 												删除
 											</button>
 										</div>
-										<input
-											className="rule-trigger"
-											placeholder="触发词（用 | 分隔，如：悲伤|愤怒）"
-											value={r.trigger || ""}
-											onChange={(e) => patchRule(i, "trigger", e.target.value)}
-										/>
-										<textarea
-											className="rule-text"
-											rows={3}
-											placeholder="规则正文"
-											value={r.rule || ""}
-											onChange={(e) => patchRule(i, "rule", e.target.value)}
-										/>
+										<FormField bare visuallyHidden label="触发词">
+											<input
+												className="rule-trigger"
+												placeholder="触发词（用 | 分隔，如：悲伤|愤怒）"
+												value={r.trigger || ""}
+												onChange={(e) =>
+													patchRule(i, "trigger", e.target.value)
+												}
+											/>
+										</FormField>
+										<FormField bare visuallyHidden label="规则正文">
+											<textarea
+												className="rule-text"
+												rows={3}
+												placeholder="规则正文"
+												value={r.rule || ""}
+												onChange={(e) => patchRule(i, "rule", e.target.value)}
+											/>
+										</FormField>
 										<div className="rule-examples">
-											<input
-												value={r.bad || ""}
-												placeholder="✗ 反面例（可选）"
-												onChange={(e) => patchRule(i, "bad", e.target.value)}
-											/>
-											<input
-												value={r.good || ""}
-												placeholder="✓ 正面例（可选）"
-												onChange={(e) => patchRule(i, "good", e.target.value)}
-											/>
+											<FormField bare visuallyHidden label="反面例">
+												<input
+													value={r.bad || ""}
+													placeholder="✗ 反面例（可选）"
+													onChange={(e) => patchRule(i, "bad", e.target.value)}
+												/>
+											</FormField>
+											<FormField bare visuallyHidden label="正面例">
+												<input
+													value={r.good || ""}
+													placeholder="✓ 正面例（可选）"
+													onChange={(e) => patchRule(i, "good", e.target.value)}
+												/>
+											</FormField>
 										</div>
-										<input
-											className="rule-src-input"
-											placeholder="出处（便于日后追溯）"
-											value={r.source || ""}
-											onChange={(e) => patchRule(i, "source", e.target.value)}
-										/>
+										<FormField bare visuallyHidden label="出处">
+											<input
+												className="rule-src-input"
+												placeholder="出处（便于日后追溯）"
+												value={r.source || ""}
+												onChange={(e) => patchRule(i, "source", e.target.value)}
+											/>
+										</FormField>
 									</div>
 								))
 							) : editing ? (
@@ -718,14 +742,16 @@ export default function CardsPage({ bookId }) {
 									// biome-ignore lint/suspicious/noArrayIndexKey: 行归属按数组下标（旧 data-sample-idx 语义，cards.js:187-196），新建行 id=null 无稳定键
 									<div key={i} className="rule-row" data-sample-idx={i}>
 										<div className="rule-row-head">
-											<input
-												className="rule-title"
-												value={s.title || ""}
-												placeholder="段名（可空）"
-												onChange={(e) =>
-													patchSample(i, "title", e.target.value)
-												}
-											/>
+											<FormField bare visuallyHidden label="范文段名">
+												<input
+													className="rule-title"
+													value={s.title || ""}
+													placeholder="段名（可空）"
+													onChange={(e) =>
+														patchSample(i, "title", e.target.value)
+													}
+												/>
+											</FormField>
 											<span className="rule-src">
 												{`${s.charCount || 0} 字${s.indexed ? " · 已索引" : ""}`}
 											</span>
@@ -738,13 +764,15 @@ export default function CardsPage({ bookId }) {
 												删除
 											</button>
 										</div>
-										<textarea
-											className="rule-text"
-											rows={4}
-											placeholder="粘贴一段该风格的正文样本"
-											value={s.text || ""}
-											onChange={(e) => patchSample(i, "text", e.target.value)}
-										/>
+										<FormField bare visuallyHidden label="范文正文">
+											<textarea
+												className="rule-text"
+												rows={4}
+												placeholder="粘贴一段该风格的正文样本"
+												value={s.text || ""}
+												onChange={(e) => patchSample(i, "text", e.target.value)}
+											/>
+										</FormField>
 									</div>
 								))
 							) : editing ? (

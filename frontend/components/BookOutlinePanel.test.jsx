@@ -259,4 +259,13 @@ describe("BookOutlinePanel（book-outline 迁移）", () => {
 			`乙 — ${"长".repeat(40)}`,
 		);
 	});
+
+	it("T18c 表单标签关联：全书总纲 pane-title 以 Label htmlFor 绑定 #master-outline", async () => {
+		await mountPanel();
+		const label = document.querySelector('label[for="master-outline"]');
+		expect(label).toBeTruthy();
+		expect(label.textContent).toBe("全书总纲");
+		expect(label.className).toContain("pane-title");
+		expect(document.getElementById("master-outline")).toBeTruthy();
+	});
 });

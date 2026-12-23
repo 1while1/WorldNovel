@@ -68,4 +68,17 @@ describe("Select 雏形（受控原生下拉，不接线）", () => {
 		expect(sel.disabled).toBe(true);
 		expect(sel.className).toBe("extra-class");
 	});
+
+	it("T9d id 与 ariaLabelledBy 透传以配合 Label/FormField", () => {
+		const c = mountSelect({
+			id: "cards-main-select",
+			ariaLabelledBy: "cards-main-label",
+			value: "a",
+			options: OPTIONS,
+			onChange: () => {},
+		});
+		const sel = c.querySelector("select");
+		expect(sel.id).toBe("cards-main-select");
+		expect(sel.getAttribute("aria-labelledby")).toBe("cards-main-label");
+	});
 });

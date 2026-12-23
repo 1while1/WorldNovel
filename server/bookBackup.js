@@ -19,7 +19,7 @@ const RETENTION_DAYS = 30;
 // global 不入书备份）；messages 行带 conversation_id 与 tool_facts_json。旧版（v1/v2）
 // 备份的 messages 没有 conversation_id——恢复时按书归入补建的 legacy 会话，不留孤儿。
 // 备份版本 4（S4-04a）：新增 planning_notes / handoffs 两表（规划笔记与交接草案随书
-// 导出）。旧版（v1/v2/v3）备份没有这两节：恢复时无交接可回插，不算依赖缺失。
+// 导出），并包含 world_entities / entity_field_definitions / entity_state_values / world_rules。
 const BACKUP_VERSION = 4;
 
 // 依赖序（先父后子）。scope 运行时自判：表有 book_id 列直接按书过滤；
@@ -54,6 +54,10 @@ const TABLES = [
   { table: 'story_thread_characters' },
   { table: 'story_state' },
   { table: 'world_entries' },
+  { table: 'world_entities' },
+  { table: 'entity_field_definitions' },
+  { table: 'entity_state_values' },
+  { table: 'world_rules' },
   { table: 'messages' },
   { table: 'event_proposals' },
   { table: 'event_proposal_changes' },
@@ -237,6 +241,31 @@ function insertRow(table, row, cols) {
   );
 }
 
+function orderSelfReferencingRows(rows, parentCol) {
+  const remaining = [...rows];
+  const inserted = new Set();
+  const ordered = [];
+  while (remaining.length) {
+    let progressed = false;
+    for (let i = 0; i < remaining.length; i++) {
+      const row = remaining[i];
+      const parentId = row[parentCol];
+      if (parentId === null || parentId === undefined || inserted.has(Number(parentId))) {
+        ordered.push(row);
+        inserted.add(Number(row.id));
+        remaining.splice(i, 1);
+        i--;
+        progressed = true;
+      }
+    }
+    if (!progressed) {
+      ordered.push(...remaining);
+      break;
+    }
+  }
+  return ordered;
+}
+
 function restoreBookBackup(file, opts) {
   const data = loadBackupData(file);
   const bookId = Number(data.book.id);
@@ -256,7 +285,11 @@ function restoreBookBackup(file, opts) {
     insertRow('books', data.book, tableColumns('books'));
     for (const def of TABLES) {
       const cols = tableColumns(def.table);
-      for (const row of data.tables[def.table] || []) insertRow(def.table, row, cols);
+      const rawRows = data.tables[def.table] || [];
+      const rows = def.table === 'world_entities'
+        ? orderSelfReferencingRows(rawRows, 'parent_entity_id')
+        : rawRows;
+      for (const row of rows) insertRow(def.table, row, cols);
     }
     for (const b of plan.bindings) insertRow('book_style_packs', b, tableColumns('book_style_packs'));
     // 旧版备份（无 conversations 节）恢复的 messages 没有 conversation_id：

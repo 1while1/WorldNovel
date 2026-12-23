@@ -58,7 +58,7 @@ function normalizeChange(bookId, raw) {
     throw new DomainError('VALIDATION_ERROR', '提案变化必须是对象', 400, { field: 'changes' });
   }
   const kind = text(raw.change_kind);
-  if (!['character_state', 'relation'].includes(kind)) {
+  if (!['character_state', 'relation', 'world_entity_state', 'thread_transition', 'plot_event'].includes(kind)) {
     throw new DomainError('VALIDATION_ERROR', 'change_kind 无效', 400, { field: 'change_kind' });
   }
   const subjectRef = text(raw.subject_ref);
@@ -73,15 +73,34 @@ function normalizeChange(bookId, raw) {
       field_key: fieldKey,
     }, { checkOld: false });
   }
+  if (kind === 'world_entity_state') {
+    return require('./worldEntities').normalizeEntityStateChange(bookId, {
+      ...raw,
+      subject_ref: subjectRef,
+      field_key: fieldKey,
+    }, { checkOld: false });
+  }
+  if (kind === 'thread_transition') {
+    return require('./threads').normalizeThreadTransitionChange(bookId, {
+      ...raw,
+      subject_ref: subjectRef,
+      field_key: fieldKey,
+    }, { checkOld: false });
+  }
+  if (kind === 'plot_event') {
+    return {
+      change_kind: 'plot_event',
+      subject_ref: subjectRef || String(bookId),
+      field_key: fieldKey || 'plot',
+      old_value: Object.hasOwn(raw, 'old_value') ? raw.old_value : null,
+      new_value: Object.hasOwn(raw, 'new_value') ? raw.new_value : null,
+      metadata: raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {},
+    };
+  }
   if (!subjectRef || !fieldKey || fieldKey === 'relation') {
     throw new DomainError('VALIDATION_ERROR', '提案变化的对象或字段无效', 400);
   }
   // subject_ref 必须是本书人物表里的数字 id（2026-09-10 十章实测）。
-  // 此前创建侧只校验「非空字符串」，而采纳侧（ledger.validateStateChange → positiveId）
-  // 要求正整数——两条路径口径不一致：模型把 subject_ref 填成人名「角己」时，提案照样落库、
-  // 照样出现在台账工作台里，作者点了「采纳」才被告知「subject_ref 必须是正整数」。
-  // 这类提案永远无法采纳，成了死信，且作者要自己猜原因。现在提前到创建侧拦截，
-  // 并按 Pi 的「错误即粮食」给出可纠正提示（点名要怎么做，而不是只说参数非法）。
   if (!/^\d+$/.test(subjectRef) || !db.get('SELECT id FROM characters WHERE id = ? AND book_id = ?', [Number(subjectRef), bookId])) {
     const hint = /^\d+$/.test(subjectRef)
       ? `subject_ref ${subjectRef} 不是本书的人物 id`
@@ -90,17 +109,16 @@ function normalizeChange(bookId, raw) {
       `${hint}。请先用 list_characters / find_characters 查到人物 id 再提交提案。`,
       400, { field: 'subject_ref', received: subjectRef });
   }
-  // 值归一化（评审 §1 硬化A）：与账本提交共用 ledger.normalizeStateValue，old/new 同规则，
-  // list 型在提案落库前就包装为数组，避免“接受时才发现类型不符”。字段未启用/不存在时不在此拦截，
-  // 仍由采纳时的 validateStateChange 统一校验（保持提案创建宽松）。
-  const definition = db.get('SELECT value_type FROM state_field_definitions WHERE book_id = ? AND field_key = ?', [bookId, fieldKey]);
-  const normalize = value => (definition ? ledger.normalizeStateValue(definition, value) : value);
+  const definition = db.get('SELECT field_key, label, value_type, options_json FROM state_field_definitions WHERE book_id = ? AND field_key = ?', [bookId, fieldKey]);
+  const strictEnum = require('./worldRules').isRuleBlocking(bookId, 'enum_membership');
+  const normalizeOld = value => (definition ? ledger.normalizeStateValue(definition, value, { strictEnum: false }) : value);
+  const normalizeNew = value => (definition ? ledger.normalizeStateValue(definition, value, { strictEnum }) : value);
   return {
     change_kind: kind,
     subject_ref: subjectRef,
     field_key: fieldKey,
-    old_value: Object.hasOwn(raw, 'old_value') ? normalize(raw.old_value) : null,
-    new_value: Object.hasOwn(raw, 'new_value') ? normalize(raw.new_value) : null,
+    old_value: Object.hasOwn(raw, 'old_value') ? normalizeOld(raw.old_value) : null,
+    new_value: Object.hasOwn(raw, 'new_value') ? normalizeNew(raw.new_value) : null,
     metadata: raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {},
   };
 }
@@ -136,10 +154,12 @@ function normalizeProposal(bookId, input = {}) {
   if (!IMPORTANCE.has(importance)) {
     throw new DomainError('VALIDATION_ERROR', 'importance 无效', 400);
   }
-  if (!Array.isArray(input.changes) || input.changes.length === 0) {
+  const rawChanges = input.changes === undefined ? [] : input.changes;
+  const isPlotEvent = text(input.event_kind) === 'plot_event' || text(input.change_kind) === 'plot_event';
+  if (!Array.isArray(rawChanges) || (!rawChanges.length && !isPlotEvent)) {
     throw new DomainError('VALIDATION_ERROR', '事件提案至少需要一项变化', 400, { field: 'changes' });
   }
-  const changes = input.changes.map(change => normalizeChange(bid, change));
+  const changes = rawChanges.map(change => normalizeChange(bid, change));
   const chapterId = validateChapter(bid, input.chapter_id);
   const supersedesEventId = validateSupersedes(bid, input.supersedes_event_id);
   const createdBy = text(input.created_by) || 'author';

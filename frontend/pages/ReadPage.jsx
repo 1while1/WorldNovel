@@ -40,6 +40,7 @@ import {
 	mountStyleHealth,
 	renderStyleHealth,
 } from "../components/StyleHealthPanel.jsx";
+import { FormField } from "../components/ui/field.jsx";
 import { getApp } from "../lib/app-runtime.js";
 import {
 	consumeBookStream,
@@ -1083,30 +1084,36 @@ export default function ReadPage({ bookId, chapterId }) {
 						>
 							{titleText}
 						</button>
-						<input
+						<FormField
+							bare
 							id="read-chapter-title-input"
-							className={`read-chapter-title-input${s.titleEditing ? "" : " hidden"}`}
-							type="text"
-							maxLength={120}
-							placeholder="章节标题"
-							autoComplete="off"
-							ref={titleInputRef}
-							value={s.titleDraft}
-							onChange={(e) => {
-								s.titleDraft = e.target.value;
-								rerender();
-							}}
-							onKeyDown={(e) => {
-								if (e.key === "Enter") {
-									e.preventDefault();
-									commitTitle();
-								} else if (e.key === "Escape") {
-									e.preventDefault();
-									hideTitleInput();
-								}
-							}}
-							onBlur={commitTitle}
-						/>
+							label="章节标题"
+							visuallyHidden
+						>
+							<input
+								className={`read-chapter-title-input${s.titleEditing ? "" : " hidden"}`}
+								type="text"
+								maxLength={120}
+								placeholder="章节标题"
+								autoComplete="off"
+								ref={titleInputRef}
+								value={s.titleDraft}
+								onChange={(e) => {
+									s.titleDraft = e.target.value;
+									rerender();
+								}}
+								onKeyDown={(e) => {
+									if (e.key === "Enter") {
+										e.preventDefault();
+										commitTitle();
+									} else if (e.key === "Escape") {
+										e.preventDefault();
+										hideTitleInput();
+									}
+								}}
+								onBlur={commitTitle}
+							/>
+						</FormField>
 						<button
 							id="read-next"
 							className="btn btn-ghost btn-small"
@@ -1134,16 +1141,17 @@ export default function ReadPage({ bookId, chapterId }) {
 								<p className="read-empty">（本章还没有内容）</p>
 							)}
 						</article>
-						<textarea
-							id="read-editor"
-							className={`read-editor${isEdit ? "" : " hidden"}`}
-							style={{ fontSize: `${Math.max(14, s.fontSize - 2)}px` }}
-							placeholder="在这里逐句精修本章…"
-							ref={editorRef}
-							onInput={updateWordCount}
-							onMouseUp={checkSelection}
-							onKeyUp={checkSelection}
-						/>
+						<FormField bare id="read-editor" label="章节正文" visuallyHidden>
+							<textarea
+								className={`read-editor${isEdit ? "" : " hidden"}`}
+								style={{ fontSize: `${Math.max(14, s.fontSize - 2)}px` }}
+								placeholder="在这里逐句精修本章…"
+								ref={editorRef}
+								onInput={updateWordCount}
+								onMouseUp={checkSelection}
+								onKeyUp={checkSelection}
+							/>
+						</FormField>
 					</div>
 					<div className="read-foot">
 						<button

@@ -4,7 +4,7 @@ const { DomainError } = require('./errors');
 
 const IMPORTANCE = new Set(['low', 'normal', 'high', 'critical']);
 const ORIGINS = new Set(['manual', 'proposal', 'advisor', 'import']);
-const VALUE_TYPES = new Set(['text', 'enum', 'list', 'level']);
+const VALUE_TYPES = new Set(['text', 'enum', 'list', 'level', 'entity_ref']);
 
 function text(value) {
   return value === undefined || value === null ? '' : String(value).trim();
@@ -39,10 +39,9 @@ function sameJson(left, right) {
   return json(left) === json(right);
 }
 
-// 共享值归一化（评审 §1 硬化A）：提案创建/更新与事件提交共用同一套形状规则，old_value 与 new_value 同归一。
-// 只做形状归一（list 单值包装为数组 + 逐项裁剪去空），不做 enum 成员校验——种子字段 options 为空，
-// 成员校验会误伤既有正典；类型合法性由各层其余校验（字段存在性、list 结构）保证。
-function normalizeStateValue(definition, value) {
+// 共享值归一化：提案创建/更新与事件提交共用同一套形状规则，old_value 与 new_value 同归一。
+// enum/level 字段在非空 options 下启用严格成员校验；传入 { strictEnum: false } 时保持非破坏式兼容（用于 old_value / 历史值迁移）。
+function normalizeStateValue(definition, value, options = {}) {
   if (value === undefined) return null;
   const type = definition && definition.value_type;
   if (type === 'list') {
@@ -51,6 +50,25 @@ function normalizeStateValue(definition, value) {
     return arr
       .map(item => (typeof item === 'string' ? item.trim() : item))
       .filter(item => item !== '' && item !== null && item !== undefined);
+  }
+  if ((type === 'enum' || type === 'level') && value !== null && options.strictEnum !== false) {
+    const allowed = Array.isArray(definition.options)
+      ? definition.options
+      : (parseJson(definition.options_json) || []);
+    if (allowed.length > 0 && !allowed.includes(value)) {
+      throw new DomainError(
+        'VALIDATION_ERROR',
+        `字段「${definition.field_key || definition.label || type}」的值「${value}」不在允许选项内（${allowed.join('、')}）`,
+        400,
+        {
+          field: 'new_value',
+          field_key: definition.field_key || null,
+          value,
+          allowed_options: allowed,
+          rule_key: 'enum_membership',
+        }
+      );
+    }
   }
   return value;
 }
@@ -126,11 +144,13 @@ function validateStateChange(bookId, raw, options = {}) {
       { field: 'field_key' }
     );
   }
-  // 值归一化（评审 §1 硬化A）：list 型自动包装为数组，old_value 与 new_value 同时归一，
-  // 使提案层与账本层用同一套形状规则，避免“list 类型直到采纳才校验”的延迟爆炸。
-  const newValue = normalizeStateValue(definition, raw.new_value);
+  // 值归一化：list 型自动包装为数组，enum/level 在严格模式下校验候选项；old_value 允许历史自定义值以便平滑迁移。
+  const strictEnum = options.strictEnum !== undefined
+    ? options.strictEnum
+    : require('./worldRules').isRuleBlocking(bookId, 'enum_membership');
+  const newValue = normalizeStateValue(definition, raw.new_value, { strictEnum });
   const hasOld = Object.hasOwn(raw, 'old_value');
-  const oldValue = hasOld ? normalizeStateValue(definition, raw.old_value) : null;
+  const oldValue = hasOld ? normalizeStateValue(definition, raw.old_value, { strictEnum: false }) : null;
   const current = stateProjection(bookId, characterId, fieldKey);
   const currentValue = current ? current.value : null;
   if (options.checkOld !== false && hasOld && !sameJson(oldValue, currentValue)) {
@@ -151,6 +171,17 @@ function validateStateChange(bookId, raw, options = {}) {
   };
 }
 
+function normalizePlotEventChange(bookId, raw) {
+  return {
+    change_kind: 'plot_event',
+    subject_ref: text(raw.subject_ref) || String(bookId),
+    field_key: text(raw.field_key) || 'plot',
+    old_value: Object.hasOwn(raw, 'old_value') ? raw.old_value : null,
+    new_value: Object.hasOwn(raw, 'new_value') ? raw.new_value : null,
+    metadata: raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {},
+  };
+}
+
 function normalizeChange(bookId, raw, options = {}) {
   if (!raw || typeof raw !== 'object') {
     throw new DomainError('VALIDATION_ERROR', '事件变化必须是对象', 400, { field: 'changes' });
@@ -160,6 +191,15 @@ function normalizeChange(bookId, raw, options = {}) {
   if (kind === 'relation') {
     const relations = require('./relations');
     return relations.normalizeRelationChange(bookId, raw, options);
+  }
+  if (kind === 'world_entity_state') {
+    return require('./worldEntities').normalizeEntityStateChange(bookId, raw, options);
+  }
+  if (kind === 'thread_transition') {
+    return require('./threads').normalizeThreadTransitionChange(bookId, raw, options);
+  }
+  if (kind === 'plot_event') {
+    return normalizePlotEventChange(bookId, raw);
   }
   throw new DomainError('VALIDATION_ERROR', 'change_kind 无效', 400, { field: 'change_kind' });
 }
@@ -185,7 +225,14 @@ function normalizeEvent(bookId, input = {}, options = {}) {
       { field: 'chapter_id' }
     );
   }
-  if (!Array.isArray(input.changes) || input.changes.length === 0) {
+  const rawChanges = input.changes === undefined ? [] : input.changes;
+  if (!Array.isArray(rawChanges)) {
+    throw new DomainError('VALIDATION_ERROR', 'changes 必须是数组', 400, { field: 'changes' });
+  }
+  const isPlotEvent = text(input.event_kind) === 'plot_event'
+    || text(input.change_kind) === 'plot_event'
+    || rawChanges.length === 0;
+  if (!rawChanges.length && !isPlotEvent) {
     throw new DomainError('VALIDATION_ERROR', '故事事件至少需要一项变化', 400, { field: 'changes' });
   }
   return {
@@ -202,7 +249,7 @@ function normalizeEvent(bookId, input = {}, options = {}) {
     supersedes_event_id: options.supersedesEventId || null,
     source_revision_hash: text(input.source_revision_hash),
     source_quote: text(input.source_quote),
-    changes: input.changes.map(change => normalizeChange(bid, change, {
+    changes: rawChanges.map(change => normalizeChange(bid, change, {
       checkOld: options.checkOld,
     })),
   };
@@ -236,6 +283,15 @@ function applyProjection(bookId, eventId, change) {
   }
   if (change.change_kind === 'relation') {
     return require('./relations').applyRelationProjection(bookId, eventId, change);
+  }
+  if (change.change_kind === 'world_entity_state') {
+    return require('./worldEntities').applyEntityStateProjection(bookId, eventId, change);
+  }
+  if (change.change_kind === 'thread_transition') {
+    return require('./threads').applyThreadTransitionProjection(bookId, eventId, change);
+  }
+  if (change.change_kind === 'plot_event') {
+    return null;
   }
   throw new DomainError('VALIDATION_ERROR', '未知变化类型', 400);
 }
@@ -315,6 +371,12 @@ function insertEventRows(event, actor, applyProjection) {
     if (event.changes.some(change => change.change_kind === 'relation')) {
       require('./relations').updateRelationWatermark(event.book_id, eventId);
     }
+    if (event.changes.some(change => change.change_kind === 'world_entity_state')) {
+      require('./worldEntities').updateEntityStateWatermark(event.book_id, eventId);
+    }
+    if (event.changes.some(change => change.change_kind === 'thread_transition')) {
+      require('./threads').updateThreadWatermark(event.book_id, eventId);
+    }
   }
   return eventId;
 }
@@ -385,15 +447,55 @@ function latestRelationEventId(bookId, publicId) {
   return rows.length ? rows[rows.length - 1].id : null;
 }
 
+function latestEntityStateEventId(bookId, entityId, fieldKey) {
+  const rows = db.all(
+    `SELECT e.id FROM story_events e
+     LEFT JOIN chapters c ON c.id = e.chapter_id
+     LEFT JOIN volumes v ON v.id = c.volume_id
+     WHERE e.book_id = ?
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+       AND EXISTS (SELECT 1 FROM story_event_changes ec
+         WHERE ec.event_id = e.id AND ec.change_kind = 'world_entity_state'
+           AND ec.subject_ref = ? AND ec.field_key = ?)
+     ORDER BY CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
+       COALESCE(v.sort_order, 2147483647), COALESCE(c.sort_order, 2147483647),
+       e.narrative_sequence, e.id`,
+    [bookId, String(entityId), fieldKey]
+  );
+  return rows.length ? rows[rows.length - 1].id : null;
+}
+
+function latestThreadEventId(bookId, threadId) {
+  const rows = db.all(
+    `SELECT e.id FROM story_events e
+     LEFT JOIN chapters c ON c.id = e.chapter_id
+     LEFT JOIN volumes v ON v.id = c.volume_id
+     WHERE e.book_id = ?
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+       AND EXISTS (SELECT 1 FROM story_event_changes ec
+         WHERE ec.event_id = e.id AND ec.change_kind = 'thread_transition'
+           AND ec.subject_ref = ?)
+     ORDER BY CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
+       COALESCE(v.sort_order, 2147483647), COALESCE(c.sort_order, 2147483647),
+       e.narrative_sequence, e.id`,
+    [bookId, String(threadId)]
+  );
+  return rows.length ? rows[rows.length - 1].id : null;
+}
+
 function commitEventInTransaction(bookId, input, actor = 'author', options = {}) {
   const checkOld = options.checkOld !== false;
   const event = normalizeEvent(bookId, input, { checkOld });
   event.changes = event.changes.map(change => normalizeChange(event.book_id, change, { checkOld }));
+  if (options.skipWorldRules !== true) {
+    require('./worldRules').validateEventRules(event.book_id, event, event.changes);
+  }
   const eventId = insertEventRows(event, actor, true);
-  // 乱序保护：若新事件对某 (角色,字段) 或某关系不是叙事最末，增量投影已把更晚事件的值覆盖，
-  // 重建对应投影，使「当前状态」始终等于叙事序最新的有效事件（与 correctEvent/rebuildProjections 一致）。
+  // 乱序保护：若新事件对某 (角色,字段) / 关系 / 实体状态 / 线索不是叙事最末，重建对应投影。
   let stateRebuilt = false;
   let relationRebuilt = false;
+  let entityRebuilt = false;
+  let threadRebuilt = false;
   for (const change of event.changes) {
     if (change.change_kind === 'character_state') {
       if (!stateRebuilt && latestStateEventId(event.book_id, Number(change.subject_ref), change.field_key) !== eventId) {
@@ -405,6 +507,16 @@ function commitEventInTransaction(bookId, input, actor = 'author', options = {})
         require('./relations').rebuildRelationProjectionInternal(event.book_id);
         relationRebuilt = true;
       }
+    } else if (change.change_kind === 'world_entity_state') {
+      if (!entityRebuilt && latestEntityStateEventId(event.book_id, Number(change.subject_ref), change.field_key) !== eventId) {
+        require('./worldEntities').rebuildEntityStateProjectionInternal(event.book_id);
+        entityRebuilt = true;
+      }
+    } else if (change.change_kind === 'thread_transition') {
+      if (!threadRebuilt && latestThreadEventId(event.book_id, change.subject_ref) !== eventId) {
+        require('./threads').rebuildThreadProjectionInternal(event.book_id);
+        threadRebuilt = true;
+      }
     }
   }
   return {
@@ -413,6 +525,9 @@ function commitEventInTransaction(bookId, input, actor = 'author', options = {})
       character_states: event.changes
         .filter(change => change.change_kind === 'character_state')
         .map(change => stateProjection(event.book_id, Number(change.subject_ref), change.field_key)),
+      world_entity_states: event.changes
+        .filter(change => change.change_kind === 'world_entity_state')
+        .map(change => require('./worldEntities').entityStateProjection(event.book_id, Number(change.subject_ref), change.field_key)),
     },
   };
 }
@@ -495,10 +610,14 @@ function rebuildProjectionsInTransaction(bookId) {
   const bid = ensureBook(bookId);
   const characterState = rebuildStateProjectionInternal(bid);
   const relationProjection = require('./relations').rebuildRelationProjectionInternal(bid);
+  const worldEntitiesProjection = require('./worldEntities').rebuildEntityStateProjectionInternal(bid);
+  const storyThreadsProjection = require('./threads').rebuildThreadProjectionInternal(bid);
   return {
     ...characterState,
     character_state: characterState,
     relations: relationProjection,
+    world_entities: worldEntitiesProjection,
+    story_threads: storyThreadsProjection,
   };
 }
 
@@ -536,6 +655,8 @@ function correctEventInTransaction(bookId, eventId, replacement, actor = 'author
   const projection = {
     character_state: rebuildStateProjectionInternal(bid),
     relations: require('./relations').rebuildRelationProjectionInternal(bid),
+    world_entities: require('./worldEntities').rebuildEntityStateProjectionInternal(bid),
+    story_threads: require('./threads').rebuildThreadProjectionInternal(bid),
   };
   return {
     event: getEvent(bid, replacementId),
@@ -580,6 +701,8 @@ function retractEventInTransaction(bookId, eventId, options = {}, actor = 'autho
   const projection = {
     character_state: rebuildStateProjectionInternal(bid),
     relations: require('./relations').rebuildRelationProjectionInternal(bid),
+    world_entities: require('./worldEntities').rebuildEntityStateProjectionInternal(bid),
+    story_threads: require('./threads').rebuildThreadProjectionInternal(bid),
   };
   return {
     event: getEvent(bid, retractionId),
@@ -835,4 +958,5 @@ module.exports = {
   updateStateField,
   normalizeStateValue,
   computeExpectedStates,
+  effectiveEvents,
 };

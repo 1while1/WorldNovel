@@ -345,6 +345,8 @@ function seedBook(db, bookId) {
       [bookId, projection]
     );
   }
+  const { seedBookOntology } = require('./034-entity-event-ontology');
+  seedBookOntology(db, bookId);
 }
 
 function seedExistingData(db) {
