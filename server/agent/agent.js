@@ -5,6 +5,7 @@ const { buildTools } = require('./tools');
 const { toolErrorText } = require('../tools/adapters/ai-sdk');
 const runPolicy = require('../chat/run-policy');
 const { formatSystemEventEnvelope, isSystemEventEnvelope } = require('./history-messages');
+const llmCallLog = require('../llmCallLog');
 
 // 台账修复守则（评审 §8）：提示词只负责「决策顺序」，权限、版本校验与正典顺序均由代码强制
 // （投影不变量 P0、乐观锁 P2、确认闭环 P1、受限建字段 P7、审计 P6）。此处仅引导模型按正确顺序取证与修复。
@@ -120,15 +121,40 @@ function endResponseOnWatchdog(res) {
   } catch (_) { /* 响应可能已关闭 */ }
 }
 
+function extractAgentUsage(usage) {
+  const u = usage && typeof usage === 'object' ? usage : {};
+  const inDetails = u.inputTokenDetails && typeof u.inputTokenDetails === 'object' ? u.inputTokenDetails : {};
+  const outDetails = u.outputTokenDetails && typeof u.outputTokenDetails === 'object' ? u.outputTokenDetails : {};
+  const toInt = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  };
+  return {
+    promptTokens: toInt(u.inputTokens ?? u.promptTokens),
+    completionTokens: toInt(u.outputTokens ?? u.completionTokens),
+    cacheHitTokens: toInt(inDetails.cacheReadTokens ?? u.cachedInputTokens),
+    cacheMissTokens: toInt(inDetails.noCacheTokens),
+    reasoningTokens: toInt(outDetails.reasoningTokens ?? u.reasoningTokens),
+  };
+}
+
 // messages: [{ role: 'user'|'assistant', content: string }]（服务端会话组装，S3-02 起
 // /api/agent 只发 conversation_id/content——客户端 messages 数组不再作为历史权威）
 async function runAgent(messages, res, context = {}) {
+  const startedAt = Date.now();
   const { streamText } = await loadSDK();
   const controller = new AbortController();
   const onClose = () => { if (!res.writableEnded) controller.abort(); };
   res.once('close', onClose);
-  const gate = runPolicy.createToolGate(runPolicy.createBudget(), { signal: controller.signal });
-  const { model, modelName } = await getModel();
+  const { model, modelName, baseUrl } = await getModel();
+  // S2-05 / C11：模型选项走单一权威构造器（与写作网关同一函数）——
+  // operation='agent' 的输出预算、推理模型能力（temperature 省略 / 看门狗缩放）与思考开关字段
+  // 都由 buildModelOptions 决定，不再裸写 8000 / 0.7 / 180s。
+  const modelOptions = require('../runtime/model-options').buildModelOptions({
+    model: modelName, settings: {}, operation: 'agent', signal: controller.signal,
+  });
+  const watchdogMs = context.watchdogMs || modelOptions.watchdogMs || runPolicy.DEFAULT_MAX_DURATION_MS;
+  const gate = runPolicy.createToolGate(runPolicy.createBudget({ maxDurationMs: watchdogMs }), { signal: controller.signal });
   // S3-02：服务端工具事件收集（onToolResult 观察钩子）——落会话的可信证据来源
   const toolEvents = [];
   // 所有静态与本轮系统上下文合并进单一顶层 system 提示（对齐 llm.js 单一前导 system 约束，
@@ -186,15 +212,9 @@ async function runAgent(messages, res, context = {}) {
 
   let emittedText = '';
   let persistedContent = null;
-  // S2-05 / C11：模型选项走单一权威构造器（与写作网关同一函数）——
-  // operation='agent' 的输出预算与思考开关字段都由 buildModelOptions 决定，不再裸写 8000。
-  const modelOptions = require('../runtime/model-options').buildModelOptions({
-    model: modelName, settings: {}, operation: 'agent', signal: controller.signal,
-  });
   // S2-04：独立 watchdog 硬超时——SDK 的 stopWhen 只在工具边界检查，模型在第一步前
   // 挂起（无事件）时永远等不到边界。到期主动 abort 并定格 failed/interrupted，
   // 绝不回到 finished（底层传输若忽略 abort，后续工具由 gate 的 stopReason 拦下）。
-  const watchdogMs = context.watchdogMs || runPolicy.DEFAULT_MAX_DURATION_MS;
   let watchdogFired = false;
   let watchdogTimer = null;
   let resolveWatchdog = null;
@@ -220,6 +240,32 @@ async function runAgent(messages, res, context = {}) {
   const clearWatchdog = () => { if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; } };
 
   let finishReason = '';
+  let lastUsage = null;
+  let streamError = null;
+  let callLogged = false;
+  const recordAgentCall = ({ status, error, finishReason: reason, usage } = {}) => {
+    if (callLogged) return;
+    callLogged = true;
+    const u = extractAgentUsage(usage || lastUsage);
+    llmCallLog.record({
+      bookId: context.bookId ?? null,
+      conversationId: context.conversationId || null,
+      scope: 'agent',
+      model: modelName,
+      baseUrl: baseUrl || '',
+      promptTokens: u.promptTokens,
+      completionTokens: u.completionTokens,
+      cacheHitTokens: u.cacheHitTokens,
+      cacheMissTokens: u.cacheMissTokens,
+      reasoningTokens: u.reasoningTokens,
+      outputReserve: modelOptions.maxOutputTokens,
+      finishReason: reason || finishReason || '',
+      status: status || 'ok',
+      error: error ? String(error.message || error).slice(0, 500) : '',
+      durationMs: Math.max(0, Date.now() - startedAt),
+    });
+  };
+
   const result = streamText({
     model,
     system: consolidatedSystem,
@@ -233,10 +279,13 @@ async function runAgent(messages, res, context = {}) {
       return nudge ? { system: consolidatedSystem + '\n\n' + nudge } : undefined;
     },
     abortSignal: controller.signal,
+    // 禁止 AI SDK 叠加第二层重试：重试统一由 server/agent/model.js 的共享 fetch 包装器负责。
+    maxRetries: 0,
     // ai SDK v6 的输出上限参数名为 maxOutputTokens（v4 旧名 maxTokens 已移除，
     // 传旧名会被静默忽略——此前 8000 上限从未生效，长任务输出受渠道默认值摆布）
     maxOutputTokens: modelOptions.maxOutputTokens,
-    temperature: 0.7,
+    // 推理模型（o1/o3/o4-mini/gpt-5/deepseek-reasoner 等）按能力标志省略 temperature，避免 HTTP 400
+    ...(modelOptions.omitTemperature ? {} : { temperature: 0.7 }),
     // 思考开关等渠道字段走 providerOptions 命名空间——键名必须是 SDK 实际读取的
     // providerOptionsName（本仓 'novel-agent'，由 model.js 导出同源派生）：SDK 只
     // 合并 providerOptions[name] / providerOptions[toCamelCase(name)]，写成
@@ -246,11 +295,26 @@ async function runAgent(messages, res, context = {}) {
       ? { [PROVIDER_NAME]: { ...modelOptions.requestOverrides } }
       : undefined,
     onChunk: ({ chunk }) => { if (chunk.type === 'text-delta') emittedText += chunk.text; },
-    onFinish: ({ finishReason: reason }) => { finishReason = reason || ''; },
+    onFinish: ({ finishReason: reason, totalUsage, usage }) => {
+      finishReason = reason || '';
+      lastUsage = totalUsage || usage || lastUsage;
+      recordAgentCall({
+        status: watchdogFired ? 'error' : 'ok',
+        error: watchdogFired ? new Error('watchdog_timeout') : null,
+        finishReason: reason,
+        usage: totalUsage || usage,
+      });
+    },
     onError: ({ error }) => {
+      streamError = error;
       // 控制态定格 + 可解释 reason：watchdog 杀运行不冒充上游 5xx
       gate.state = { status: 'failed', reason: watchdogFired ? 'watchdog_timeout' : 'upstream_error', steps: gate.budget.steps };
       reportOutcome(runPolicy.normalizeFinish({ error: watchdogFired ? { code: 'WATCHDOG_TIMEOUT' } : error, state: gate.state }));
+      recordAgentCall({
+        status: 'error',
+        error: watchdogFired ? new Error('watchdog_timeout') : error,
+        finishReason,
+      });
       console.error('[agent] 流式错误:', error && error.message);
     },
   });
@@ -312,6 +376,19 @@ async function runAgent(messages, res, context = {}) {
     clearWatchdog();
     res.removeListener('close', onClose);
     if (watchdogFired) endResponseOnWatchdog(res);
+    if (!callLogged) {
+      if (watchdogFired) {
+        recordAgentCall({ status: 'error', error: new Error('watchdog_timeout'), finishReason });
+      } else if (streamError) {
+        recordAgentCall({ status: 'error', error: streamError, finishReason });
+      } else if (controller.signal.aborted) {
+        recordAgentCall({ status: 'aborted', error: controller.signal.reason || new Error('aborted'), finishReason });
+      } else if (runOutcome && runOutcome.status === 'failed') {
+        recordAgentCall({ status: 'error', error: new Error(runOutcome.reason || 'agent_failed'), finishReason });
+      } else {
+        recordAgentCall({ status: 'ok', finishReason });
+      }
+    }
     // S3-02 / C10-B：本轮回复与服务端工具事件落会话（正典存储），刷新/下一轮可回读。
     // 前端展示（finalContent）与后端落库口径保持一致；断连/中止时的部分输出同样保留。
     const contentToPersist = persistedContent != null ? persistedContent : emittedText;

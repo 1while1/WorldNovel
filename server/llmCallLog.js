@@ -48,7 +48,7 @@ function record(e) {
 function usageCause(scope) {
   const s = String(scope || '');
   if (s === 'compact') return 'compaction';
-  if (s.startsWith('chat')) return 'assistant';
+  if (s.startsWith('chat') || s.startsWith('agent')) return 'assistant';
   if (s === 'summarize' || s === 'story-state' || s === 'chapter-extract' || s === 'drift-check') return 'summary';
   if (s === 'polish' || s === 'consult' || s === 'advisor') return 'tool';
   return 'other';
@@ -65,7 +65,7 @@ function lastWithUsage(bookId) {
 function lastWithUsageForConversation(conversationId) {
   if (!conversationId) return null;
   return withCause(db.get(
-    "SELECT * FROM llm_calls WHERE conversation_id = ? AND scope IN ('chat', 'chat-stream', 'chat-continue', 'chat-stream-continue', 'chat-followup', 'chat-followup-retry', 'chat-readverify-retry', 'chat-stream-fallback', 'chat-regen') AND status = 'ok' AND prompt_tokens > 0 ORDER BY id DESC LIMIT 1",
+    "SELECT * FROM llm_calls WHERE conversation_id = ? AND scope IN ('chat', 'chat-stream', 'chat-continue', 'chat-stream-continue', 'chat-followup', 'chat-followup-retry', 'chat-readverify-retry', 'chat-stream-fallback', 'chat-regen', 'agent') AND status = 'ok' AND prompt_tokens > 0 ORDER BY id DESC LIMIT 1",
     [conversationId]
   ));
 }

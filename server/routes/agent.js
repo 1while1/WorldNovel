@@ -333,8 +333,11 @@ async function runAgentCoordinated(messages, res, { conversationId, sessionKey, 
       verifiedWrite: verifiedWrite || undefined,
       // S2-02：确认卡创建时快照发起运行 id
       runId,
-      // S2-04：硬超时可配（测试注入短值；默认 180s）
-      watchdogMs: runSvc.DEFAULT_MAX_DURATION_MS,
+      // S2-04：硬超时可配（测试覆写 runSvc.DEFAULT_MAX_DURATION_MS 时透传短值；
+      // 生产默认留空交由 buildModelOptions 按模型能力缩放，推理模型不被 180s 误杀）
+      watchdogMs: runSvc.DEFAULT_MAX_DURATION_MS !== require('../chat/run-policy').DEFAULT_MAX_DURATION_MS
+        ? runSvc.DEFAULT_MAX_DURATION_MS
+        : undefined,
       // S5-02 / R01：明确重读要求的解析范围（会话书归属/执行绑定书 + 本轮时序边界章）。
       // 只在作者明确要求本轮实际重读时用得上；global 会话无书归属 → 由核验给出范围歧义状态。
       bookId: effectiveBookId,
