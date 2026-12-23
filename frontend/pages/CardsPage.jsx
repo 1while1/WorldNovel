@@ -17,6 +17,15 @@
 
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import {
+	Dialog,
+	DialogClose,
+	DialogContent,
+	DialogDescription,
+	DialogFooter,
+	DialogHeader,
+	DialogTitle,
+} from "../components/ui/dialog.jsx";
 import { FormField } from "../components/ui/field.jsx";
 import { ScrollRegion } from "../components/ui/scroll-region.jsx";
 import { getApp } from "../lib/app-runtime.js";
@@ -66,6 +75,7 @@ export default function CardsPage({ bookId }) {
 	const [effectiveSource, setEffectiveSource] = useState("none");
 	const [editing, setEditing] = useState(null);
 	const [editorMsg, setEditorMsg] = useState("");
+	const [cardEditorRoot, setCardEditorRoot] = useState(null);
 	const [preview, setPreview] = useState(null);
 	const [previewError, setPreviewError] = useState("");
 	const [listLoaded, setListLoaded] = useState(false);
@@ -522,26 +532,46 @@ export default function CardsPage({ bookId }) {
 				</section>
 			</main>
 
-			{/* 卡片编辑器（模态）——镜像 index.html:518-566 静态标记 */}
-			<div id="card-editor" className={`modal-mask${editing ? "" : " hidden"}`}>
-				<div className="modal modal-wide">
-					<header className="modal-head">
-						<h3 id="card-editor-title">
+			{/* 卡片编辑器（共享 Radix Dialog 宽模态；挂入 #card-editor 保留既有测试与样式钩子） */}
+			<div
+				id="card-editor"
+				ref={setCardEditorRoot}
+				className={editing ? "" : "hidden"}
+			/>
+			<Dialog
+				open={Boolean(editing)}
+				onOpenChange={(nextOpen) => {
+					if (!nextOpen) setEditing(null);
+				}}
+			>
+				<DialogContent
+					container={cardEditorRoot || undefined}
+					showClose={false}
+					className="modal modal-wide"
+					aria-labelledby="card-editor-title"
+					aria-describedby="card-editor-desc"
+				>
+					<DialogHeader className="modal-head">
+						<DialogTitle id="card-editor-title">
 							{editing
 								? editing.pack.id
 									? `编辑：${editing.pack.name}`
 									: "新建卡片"
 								: "编辑卡片"}
-						</h3>
-						<button
-							id="card-editor-close"
-							className="btn btn-ghost"
-							type="button"
-							onClick={() => setEditing(null)}
-						>
-							关闭
-						</button>
-					</header>
+						</DialogTitle>
+						<DialogClose asChild>
+							<button
+								id="card-editor-close"
+								className="btn btn-ghost"
+								type="button"
+							>
+								关闭
+							</button>
+						</DialogClose>
+					</DialogHeader>
+					<DialogDescription id="card-editor-desc" className="sr-only">
+						编辑作家卡的名称、类型、人设、风格指纹、规则条目与范文段落
+					</DialogDescription>
 					<div className="modal-body">
 						<label className="field">
 							<span>卡名</span>
@@ -808,7 +838,7 @@ export default function CardsPage({ bookId }) {
 							}
 						</p>
 					</div>
-					<footer className="modal-foot">
+					<DialogFooter className="modal-foot">
 						<button
 							id="card-save"
 							className="btn btn-primary"
@@ -829,9 +859,9 @@ export default function CardsPage({ bookId }) {
 						<span id="card-editor-msg" className="test-result">
 							{editorMsg}
 						</span>
-					</footer>
-				</div>
-			</div>
+					</DialogFooter>
+				</DialogContent>
+			</Dialog>
 		</>
 	);
 }

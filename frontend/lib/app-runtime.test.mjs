@@ -10,7 +10,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { JSDOM } from "jsdom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createAppRuntime } from "./app-runtime.js";
+import { imperativeModalHost } from "../components/Modal.jsx";
+import { createAppRuntime, registerModalHost } from "./app-runtime.js";
 
 const REPO_ROOT = path.resolve(
 	path.dirname(fileURLToPath(import.meta.url)),
@@ -53,6 +54,7 @@ const byId = (id) => document.getElementById(id);
 
 beforeEach(() => {
 	document.body.innerHTML = modalShellHtml();
+	registerModalHost(imperativeModalHost);
 	installFetch();
 });
 
@@ -246,5 +248,52 @@ describe("app-runtime（legacy app.js:13-116 等值）", () => {
 		rt.openModal({ title: "t", bodyHTML: "" });
 		rt.closeModal();
 		expect(byId("modal-mask").classList.contains("hidden")).toBe(true);
+	});
+
+	it("R4-14 openModal 走共享 Radix Dialog：具备 role=dialog/aria-modal/aria-labelledby/aria-describedby，Escape 关闭并还原焦点", async () => {
+		const trigger = document.createElement("button");
+		trigger.id = "imperative-trigger";
+		trigger.textContent = "打开";
+		document.body.appendChild(trigger);
+		trigger.focus();
+		expect(document.activeElement).toBe(trigger);
+
+		const rt = createAppRuntime();
+		rt.openModal({
+			title: "命令式标题",
+			bodyHTML: '<input id="imp-field" type="text" />',
+		});
+		await new Promise((r) => setTimeout(r, 0));
+
+		const dialog = document.querySelector('[role="dialog"]');
+		expect(dialog).not.toBeNull();
+		expect(dialog.getAttribute("aria-modal")).toBe("true");
+		expect(dialog.getAttribute("aria-labelledby")).toBe("modal-title");
+		expect(dialog.getAttribute("aria-describedby")).toBe("modal-body");
+		expect(dialog.contains(document.activeElement)).toBe(true);
+
+		document.dispatchEvent(
+			new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+		);
+		await new Promise((r) => setTimeout(r, 0));
+		expect(document.querySelector('[role="dialog"]')).toBeNull();
+		expect(byId("modal-mask").classList.contains("hidden")).toBe(true);
+		expect(document.activeElement).toBe(trigger);
+	});
+
+	it("R4-15 toast 具备 role=status 与 aria-live=polite，播报时不抢走键盘焦点", () => {
+		const btn = document.createElement("button");
+		btn.textContent = "保存";
+		document.body.appendChild(btn);
+		btn.focus();
+
+		const rt = createAppRuntime();
+		const el = byId("toast");
+		expect(el.getAttribute("role")).toBe("status");
+		expect(el.getAttribute("aria-live")).toBe("polite");
+
+		rt.toast("章节已保存");
+		expect(el.textContent).toBe("章节已保存");
+		expect(document.activeElement).toBe(btn);
 	});
 });

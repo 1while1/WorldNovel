@@ -412,7 +412,15 @@ beforeEach(() => {
 		openModal(opts) {
 			modalCalls.push(opts);
 			lastModal = opts;
-			modalBody().innerHTML = opts.bodyHTML || "";
+			let body = modalBody();
+			if (!body) {
+				body = document.createElement("div");
+				body.id = "modal-body";
+				(document.getElementById("modal-mask") || document.body).appendChild(
+					body,
+				);
+			}
+			body.innerHTML = opts.bodyHTML || "";
 		},
 		closeModal() {
 			closeModalCalls += 1;

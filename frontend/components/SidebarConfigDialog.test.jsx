@@ -190,7 +190,7 @@ describe("SidebarConfigDialog 组件层", () => {
 			await Promise.resolve();
 		});
 		expect($("modal-mask").classList.contains("hidden")).toBe(true);
-		expect($("modal-body").childElementCount).toBe(0);
+		expect($("modal-body")?.childElementCount ?? 0).toBe(0);
 	});
 });
 
@@ -243,7 +243,7 @@ describe("SidebarConfigDialog 桥级（window.MozhenSidebarConfig）", () => {
 		expect(deadEventSpy).toHaveBeenCalledTimes(2); // load 一次 + 保存后一次
 		expect($("toast").textContent).toBe("侧栏布局已保存");
 		expect($("modal-mask").classList.contains("hidden")).toBe(true);
-		expect($("modal-body").childElementCount).toBe(0);
+		expect($("modal-body")?.childElementCount ?? 0).toBe(0);
 		expect(
 			deadEventSpy.mock.calls.every((call) => call[0].detail !== undefined),
 		).toBe(true);

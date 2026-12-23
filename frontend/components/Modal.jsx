@@ -1,98 +1,248 @@
-// Modal 基础件（S3-1 D2）：受控接管既有 #modal-mask 五件套壳，协议与
-// public/legacy/app.js:77~111 的 openModal 逐字等价。
+// Modal 基础件：基于共享 Radix Dialog 原语（components/ui/dialog.jsx）统一承接声明式
+// <Modal> 与命令式 openModal/closeModal，提供 role="dialog"、aria-modal="true"、
+// aria-labelledby / aria-describedby、Tab 焦点陷阱、Escape 关闭与关闭后焦点还原。
 //
-// ── #modal-body 契约坑（charter §5 S3-1 点名，务必先读）────────────────────
-// 通用弹窗的 body 是 **#modal-body（id，无类）**；`.modal-body` **class** 属作家卡
-// 编辑器常驻弹窗 #card-editor（index.html:546/:552，页面上的第二个 .modal-mask）。
-// 按 class 找弹窗 body 必绑错弹窗。全仓 8 处 `#modal-body` 选择器消费方
-// （chapter-conflict.js:39、style-health.js:88-92/:223、app.js:488、agent.js:901/:1099、
-// book-chapters.js:458、character-timeline.js:282）与 3 处 vm 测试桩
-// （handoff-ui.test.js:274、workspace-navigation.test.js:400、writing-workspace-state.test.js:370）
-// 都押在这个 id 契约上。本组件的 portal 渲染目标因此是**既有** #modal-body，
-// 绝不自造 .modal-body class 容器；测试钉见 Modal.test.jsx T4。
-// 与旧 App.openModal 共写同一壳，靠「页面单弹窗」既有约束互斥：本组件关闭时必须
-// 把 portal children 卸载（#modal-body 恢复空），避免遗留 DOM 被后续 innerHTML
-// 覆写后产生僵尸渲染（停止条件 9.30 的候选形态）。
-//
-// 行为逐字对照 app.js:77~111：
-// - open=true：#modal-title.textContent=title、#modal-ok.textContent=okText||'确定'、
-//   danger→okBtn 加 btn-danger（每次打开重置）、#modal-mask 去 hidden；
-// - ok 点击：无 onOk 直接关；ret=onOk()，thenable→then(r => r!==false 才关，catch 忽略)；
-//   同步返回 !==false 才关；
-// - cancel 点击与 mask 点击（仅 e.target===mask）→ onCancel（缺省仅关闭）；
-// - ok 成功路径的关闭不带 onCancel 语义（等价旧 closeModal 只藏壳）。
-// 事件绑定沿用 onclick 赋值（防叠加），不用 addEventListener。
-import { useCallback, useEffect, useState } from "react";
-import { createPortal } from "react-dom";
+// 兼容契约：
+// - 通用弹窗 body 保持唯一 id="#modal-body"（绝不加 .modal-body class，避免与作家卡
+//   编辑器 #card-editor 内的 .modal-body 撞车）；
+// - 按钮保留 #modal-title / #modal-cancel / #modal-ok（含 danger 时的 btn-danger）；
+// - 若页面存在 #modal-mask 挂点，则将 Radix Portal 挂入 #modal-mask 并清理旧静态壳，
+//   同步 hidden 类与直点 #modal-mask 关闭，保证零重复 ID 且既有测试钩子兼容；
+// - onOk 行为与既有协议逐字等价：无 onOk 直接关；同步返回 false 不关；thenable
+//   resolve(false) 或 reject 不关，其余关闭；cancel / Escape / 遮罩点击触发 onCancel。
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { createRoot } from "react-dom/client";
+import {
+	Dialog,
+	DialogContent,
+	DialogDescription,
+	DialogFooter,
+	DialogHeader,
+	DialogTitle,
+} from "./ui/dialog.jsx";
 
-export default function Modal({
-	open,
-	title,
-	okText,
-	danger,
-	onOk,
-	onCancel,
-	children,
-}) {
-	const [selfOpen, setSelfOpen] = useState(open);
+function prepareModalMask() {
+	if (typeof document === "undefined") return null;
+	const mask = document.getElementById("modal-mask");
+	if (!mask) return null;
+	// 清理测试或旧壳残留的静态 .modal 子树，确保全文档 #modal-title/#modal-body/#modal-ok 唯一
+	for (const child of Array.from(mask.children)) {
+		if (!child.hasAttribute("data-slot") && child.classList.contains("modal")) {
+			child.remove();
+		}
+	}
+	return mask;
+}
 
-	useEffect(() => {
-		setSelfOpen(open);
-	}, [open]);
+export default function Modal(props) {
+	const {
+		open,
+		title,
+		okText,
+		danger,
+		onOk,
+		onCancel,
+		bodyHTML,
+		bodyVersion,
+		syncClose = false,
+		children,
+	} = props;
+	const [selfOpen, setSelfOpen] = useState(Boolean(open));
+	const prevPropsRef = useRef(props);
+	const bodyRef = useRef(null);
+
+	if (prevPropsRef.current !== props) {
+		prevPropsRef.current = props;
+		const nextOpen = Boolean(open);
+		if (nextOpen !== selfOpen) {
+			setSelfOpen(nextOpen);
+		}
+	}
 
 	const close = useCallback(
 		(viaCancel) => {
-			setSelfOpen(false);
+			if (syncClose) {
+				flushSync(() => {
+					setSelfOpen(false);
+				});
+			} else {
+				setSelfOpen(false);
+			}
 			if (viaCancel && typeof onCancel === "function") onCancel();
 		},
-		[onCancel],
+		[onCancel, syncClose],
 	);
 
-	useEffect(() => {
-		if (!selfOpen) return undefined;
-		const mask = document.getElementById("modal-mask");
-		const titleEl = document.getElementById("modal-title");
-		const okBtn = document.getElementById("modal-ok");
-		const cancelBtn = document.getElementById("modal-cancel");
-		if (!mask || !titleEl || !okBtn || !cancelBtn) return undefined;
-		titleEl.textContent = title == null ? "" : String(title);
-		okBtn.textContent = okText || "确定";
-		// 危险操作确认：红色按钮；每次打开都重置，避免状态残留（app.js:87~92）
-		if (danger) {
-			okBtn.classList.add("btn-danger");
-		} else {
-			okBtn.classList.remove("btn-danger");
+	// 同步 #modal-mask 显隐与直点 #modal-mask 关闭（兼容既有测试及样式钩子）
+	const maskEl = selfOpen
+		? prepareModalMask()
+		: typeof document !== "undefined"
+			? document.getElementById("modal-mask")
+			: null;
+
+	useLayoutEffect(() => {
+		const mask =
+			typeof document !== "undefined"
+				? document.getElementById("modal-mask")
+				: null;
+		if (!mask) return undefined;
+		if (!selfOpen) {
+			mask.classList.add("hidden");
+			return undefined;
 		}
 		mask.classList.remove("hidden");
-		okBtn.onclick = () => {
-			// 纯展示弹窗（不传 onOk）：直接关，不调用不存在的回调（app.js:96）
-			if (typeof onOk !== "function") {
-				close(false);
-				return;
-			}
-			const ret = onOk();
-			if (ret && typeof ret.then === "function") {
-				ret
-					.then((r) => {
-						if (r !== false) close(false);
-					})
-					.catch(() => {
-						/* ignore（app.js:101） */
-					});
-			} else if (ret !== false) {
-				close(false);
-			}
-		};
-		cancelBtn.onclick = () => close(true);
-		mask.onclick = (e) => {
+		const onMaskClick = (e) => {
 			if (e.target === mask) close(true);
 		};
+		mask.addEventListener("click", onMaskClick);
 		return () => {
-			// 关闭/卸载兜底：壳恢复 hidden（关闭本体由 selfOpen=false 的下一轮 effect 完成）
+			mask.removeEventListener("click", onMaskClick);
 			mask.classList.add("hidden");
 		};
-	}, [selfOpen, title, okText, danger, onOk, close]);
+	}, [selfOpen, close]);
 
-	if (!selfOpen) return null;
-	return createPortal(children, document.getElementById("modal-body"));
+	// 命令式 openModal({ bodyHTML }) 每次打开同步写入 HTML，之后不覆写调用方的 DOM 变更
+	// biome-ignore lint/correctness/useExhaustiveDependencies: bodyVersion 显式标记新一轮 openModal 写入，避免重渲染覆写命令式 DOM 变更
+	useLayoutEffect(() => {
+		if (!selfOpen || bodyHTML === undefined) return;
+		const el = bodyRef.current || document.getElementById("modal-body");
+		if (el) el.innerHTML = bodyHTML == null ? "" : String(bodyHTML);
+	}, [selfOpen, bodyVersion]);
+
+	const handleOk = useCallback(() => {
+		if (typeof onOk !== "function") {
+			close(false);
+			return;
+		}
+		const ret = onOk();
+		if (ret && typeof ret.then === "function") {
+			ret
+				.then((r) => {
+					if (r !== false) close(false);
+				})
+				.catch(() => {
+					/* ignore */
+				});
+		} else if (ret !== false) {
+			close(false);
+		}
+	}, [onOk, close]);
+
+	const handleOpenChange = useCallback(
+		(nextOpen) => {
+			if (!nextOpen) close(true);
+		},
+		[close],
+	);
+
+	return (
+		<Dialog open={selfOpen} onOpenChange={handleOpenChange}>
+			<DialogContent
+				container={maskEl || undefined}
+				showClose={false}
+				className="modal"
+				aria-labelledby="modal-title"
+				aria-describedby="modal-body"
+			>
+				<DialogHeader>
+					<DialogTitle id="modal-title">
+						{title == null ? "" : String(title)}
+					</DialogTitle>
+				</DialogHeader>
+				<DialogDescription asChild>
+					<div id="modal-body" ref={bodyRef}>
+						{bodyHTML === undefined ? children : null}
+					</div>
+				</DialogDescription>
+				<DialogFooter className="modal-actions">
+					<button
+						id="modal-cancel"
+						type="button"
+						className="btn btn-ghost"
+						onClick={() => close(true)}
+					>
+						取消
+					</button>
+					<button
+						id="modal-ok"
+						type="button"
+						className={
+							danger ? "btn btn-primary btn-danger" : "btn btn-primary"
+						}
+						onClick={handleOk}
+					>
+						{okText || "确定"}
+					</button>
+				</DialogFooter>
+			</DialogContent>
+		</Dialog>
+	);
 }
+
+// ---------- 命令式弹窗宿主（供 app-runtime.js 的 openModal / closeModal 复用） ----------
+let imperativeHostEl = null;
+let imperativeRoot = null;
+let imperativeVersion = 0;
+
+function ensureImperativeRoot() {
+	if (!imperativeRoot || !imperativeHostEl?.isConnected) {
+		if (imperativeRoot) {
+			try {
+				imperativeRoot.unmount();
+			} catch (_e) {
+				/* ignore */
+			}
+		}
+		imperativeHostEl = document.createElement("div");
+		imperativeHostEl.dataset.modalHost = "imperative";
+		imperativeHostEl.style.display = "none";
+		document.body.appendChild(imperativeHostEl);
+		imperativeRoot = createRoot(imperativeHostEl);
+	}
+	return imperativeRoot;
+}
+
+export function openImperativeModal(opts = {}) {
+	if (typeof document === "undefined") return;
+	const root = ensureImperativeRoot();
+	imperativeVersion += 1;
+	const onOk =
+		typeof opts.onOk === "function"
+			? () => opts.onOk(document.getElementById("modal-body"))
+			: undefined;
+	flushSync(() => {
+		root.render(
+			<Modal
+				open={true}
+				title={opts.title}
+				okText={opts.okText}
+				danger={Boolean(opts.danger)}
+				onOk={onOk}
+				onCancel={opts.onCancel}
+				bodyHTML={opts.bodyHTML == null ? "" : String(opts.bodyHTML)}
+				bodyVersion={imperativeVersion}
+				syncClose={true}
+			/>,
+		);
+	});
+}
+
+export function closeImperativeModal() {
+	if (!imperativeRoot || !imperativeHostEl?.isConnected) {
+		const mask =
+			typeof document !== "undefined"
+				? document.getElementById("modal-mask")
+				: null;
+		if (mask) mask.classList.add("hidden");
+		return;
+	}
+	flushSync(() => {
+		imperativeRoot.render(<Modal open={false} />);
+	});
+}
+
+export const imperativeModalHost = {
+	open: openImperativeModal,
+	close: closeImperativeModal,
+};
