@@ -33,6 +33,7 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
       { version: 'corpus_tables_v1' },
       { version: 'embedding_runtime_q8_v1' },
       { version: 'entity_event_ontology_v1' },
+      { version: 'epistemic_beliefs_v1' },
       { version: 'ledger_repair_v1' },
       { version: 'llm_call_conversations_v1' },
       { version: 'llm_call_parts_v1' },
@@ -78,6 +79,8 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
     'timeline_branches',
     'branch_event_tombstones',
     'event_causal_edges',
+    'event_witnesses',
+    'character_beliefs',
   ]) {
     assert.equal(tables.has(name), true, `missing table ${name}`);
   }
@@ -129,7 +132,7 @@ test('migration is idempotent and seedBook initializes books created later', asy
   db.close();
   await db.init({ filePath: location.filePath });
 
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 35);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 36);
   assert.equal(
     db.get('SELECT COUNT(*) AS n FROM state_field_definitions WHERE book_id = ?', [location.bookId]).n,
     8
@@ -195,6 +198,11 @@ test('迁移注册表不变量：执行序与文件列表同序、checksum 配�
   assert.ok(
     versions.indexOf('bitemporal_scenes_branches_v1') > versions.indexOf('core_fk_indexes_v1'),
     '036-bitemporal-scenes-branches 必须在 035-core-fk-indexes 之后执行'
+  );
+  // 037-epistemic-beliefs 排在 036 之后
+  assert.ok(
+    versions.indexOf('epistemic_beliefs_v1') > versions.indexOf('bitemporal_scenes_branches_v1'),
+    '037-epistemic-beliefs 必须在 036-bitemporal-scenes-branches 之后执行'
   );
 });
 
@@ -705,5 +713,73 @@ test('bitemporal_scenes_branches_v1：场景/因果边/分支表与双时态列�
   // 幂等性：再次执行 migration.up 不报错
   const m036 = require('../server/migrations/036-bitemporal-scenes-branches');
   assert.doesNotThrow(() => m036.up(db));
+});
+
+test('epistemic_beliefs_v1：见证与角色认知表、CHECK 约束与级联外键就位且幂等（迁移 037）', async t => {
+  const location = await createLegacySeed();
+  t.after(() => cleanup(location));
+  await db.init({ filePath: location.filePath });
+
+  assert.equal(
+    db.get("SELECT COUNT(*) AS n FROM schema_versions WHERE version = 'epistemic_beliefs_v1'").n,
+    1
+  );
+
+  const witnessCols = new Set(db.all('PRAGMA table_info(event_witnesses)').map(c => c.name));
+  for (const col of ['book_id', 'event_id', 'character_id', 'witness_role', 'chapter_id', 'note', 'created_at', 'updated_at']) {
+    assert.equal(witnessCols.has(col), true, `event_witnesses 缺列 ${col}`);
+  }
+  const beliefCols = new Set(db.all('PRAGMA table_info(character_beliefs)').map(c => c.name));
+  for (const col of [
+    'book_id', 'character_id', 'subject_kind', 'subject_ref', 'fact_key',
+    'status', 'belief_claim', 'secret_keywords_json', 'source_event_id',
+    'updated_chapter_id', 'confidence', 'note', 'created_at', 'updated_at',
+  ]) {
+    assert.equal(beliefCols.has(col), true, `character_beliefs 缺列 ${col}`);
+  }
+
+  const now = new Date().toISOString();
+  const eventId = db.run(
+    `INSERT INTO story_events (book_id, title, summary, narrative_sequence, created_at)
+     VALUES (?, '密谋事件', '暗中约定', 1, ?)`,
+    [location.bookId, now]
+  ).lastInsertRowid;
+
+  // CHECK 约束：非法 witness_role / status 必须被拒绝
+  assert.throws(
+    () => db.run(
+      `INSERT INTO event_witnesses (book_id, event_id, character_id, witness_role, created_at, updated_at)
+       VALUES (?, ?, ?, 'telepathy', ?, ?)`,
+      [location.bookId, eventId, location.characterId, now, now]
+    ),
+    /CHECK|constraint/i
+  );
+  assert.throws(
+    () => db.run(
+      `INSERT INTO character_beliefs (book_id, character_id, subject_kind, subject_ref, fact_key, status, created_at, updated_at)
+       VALUES (?, ?, 'fact', 'f1', 'fact:f1', 'guessed', ?, ?)`,
+      [location.bookId, location.characterId, now, now]
+    ),
+    /CHECK|constraint/i
+  );
+
+  // 合法插入与事件删除级联
+  db.run(
+    `INSERT INTO event_witnesses (book_id, event_id, character_id, witness_role, created_at, updated_at)
+     VALUES (?, ?, ?, 'direct', ?, ?)`,
+    [location.bookId, eventId, location.characterId, now, now]
+  );
+  db.run(
+    `INSERT INTO character_beliefs (book_id, character_id, subject_kind, subject_ref, fact_key, status, belief_claim, source_event_id, created_at, updated_at)
+     VALUES (?, ?, 'event', ?, ?, 'false_belief', '以为只是普通会面', ?, ?, ?)`,
+    [location.bookId, location.characterId, String(eventId), `event:${eventId}`, eventId, now, now]
+  );
+  db.run('DELETE FROM story_events WHERE id = ?', [eventId]);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM event_witnesses').n, 0, '删除事件应级联删除见证行');
+  assert.equal(db.get('SELECT source_event_id FROM character_beliefs').source_event_id, null, '删除事件应置空 source_event_id');
+
+  // 幂等性：再次执行 migration.up 不报错
+  const m037 = require('../server/migrations/037-epistemic-beliefs');
+  assert.doesNotThrow(() => m037.up(db));
 });
 

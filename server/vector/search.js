@@ -17,7 +17,7 @@ async function search(bookId, queryText, options = {}, dependencies = {}) {
   const allRows = store.getByBook(bookId);
   if (!allRows.length) return [];
 
-  const allowedSet = scope
+  const allowedSet = scope && (scope.allowedIdSet || Array.isArray(scope.allowedIds))
     ? (scope.allowedIdSet || new Set(scope.allowedIds))
     : null;
   if (allowedSet && !allRows.some(r => allowedSet.has(r.chapter_id))) return [];

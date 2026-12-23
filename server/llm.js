@@ -618,9 +618,17 @@ function trimHistoryText(text, maxChars = HISTORY_OLD_MAX_CHARS) {
 // S3-03：历史与工具事实按会话取（conversationId 由 chat 路由解析后传入）；null 为
 // 防御兜底（按书取，等价旧行为）——生产路径的列表/stream/压缩估算全部先解析会话再进来，
 // 避免「压缩估算与实际发送用两份历史口径」（A-13 原则在会话维度延续）。
-async function buildChatMessages(book, userContent, chapterId, historyLimit = HISTORY_MESSAGE_LIMIT, conversationId = null) {
+async function buildChatMessages(book, userContent, chapterId, historyLimit = HISTORY_MESSAGE_LIMIT, conversationId = null, options = {}) {
   const history = require('./conversations/history-selection').selectHistory({ conversationId, bookId: book.id, limit: historyLimit });
-  const ctx = { book, chapterId, db, query: userContent, systemTokenBudget: systemPromptTokenBudget() };
+  const ctx = {
+    book,
+    chapterId,
+    db,
+    query: userContent,
+    systemTokenBudget: systemPromptTokenBudget(),
+    viewerCharacterId: options.viewerCharacterId !== undefined ? options.viewerCharacterId : options.viewer_character_id,
+    epistemicMode: options.epistemicMode || options.epistemic_mode,
+  };
   // 用 assembleDetailed：逐 Provider 组装层计量随请求返回，供调用台账落库（parts_json）与校准细分
   const assembled = await context.assembleDetailed(ctx);
   const factRows = conversationId
