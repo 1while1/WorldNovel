@@ -456,4 +456,270 @@ function buildActionResumeMessages(history, action) {
   return [...(Array.isArray(history) ? history : []), { role: 'user', content }];
 }
 
-module.exports = { runAgent, buildActionResumeMessages, buildActionResumeContent, AGENT_SYSTEM };
+// Transport-agnostic headless runner accepting an AgentSpec instead of an Express res object.
+// Supports per-role model routing, custom system prompts, explicit tool profiles (e.g. 'character'),
+// sandboxed autonomy with isolated scratchpad, optional viewerCharacterId, and event streaming callbacks.
+async function runAgentHeadless(messages, agentSpec = {}, context = {}) {
+  const startedAt = Date.now();
+  const spec = agentSpec && typeof agentSpec === 'object' ? agentSpec : {};
+  const { streamText } = await loadSDK();
+  const controller = new AbortController();
+  const externalSignal = spec.signal || context.signal || null;
+  const onExternalAbort = () => {
+    if (!controller.signal.aborted) {
+      controller.abort(externalSignal && externalSignal.reason ? externalSignal.reason : Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    }
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) onExternalAbort();
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  const role = typeof spec.role === 'string' && spec.role.trim() ? spec.role.trim() : null;
+  const autonomyMode = spec.autonomyMode === 'sandbox' || context.autonomyMode === 'sandbox' ? 'sandbox' : 'interactive';
+  const scratchpad = spec.scratchpad || context.scratchpad || null;
+  const viewerCharacterId = spec.viewerCharacterId ?? context.viewerCharacterId ?? null;
+  const toolProfile = spec.toolProfile || context.toolProfile || (context.mode === 'discuss' ? 'agent-discuss' : 'agent');
+
+  const { model, modelName, baseUrl } = await getModel({
+    role,
+    modelOverride: spec.modelOverride !== undefined ? spec.modelOverride : spec.model,
+  });
+
+  const modelOptions = require('../runtime/model-options').buildModelOptions({
+    model: modelName, settings: {}, operation: 'agent', signal: controller.signal,
+  });
+  const watchdogMs = spec.watchdogMs || spec.maxDurationMs || context.watchdogMs || modelOptions.watchdogMs || runPolicy.DEFAULT_MAX_DURATION_MS;
+  const budget = runPolicy.createBudget({
+    maxSteps: spec.maxSteps ?? context.maxSteps ?? runPolicy.DEFAULT_MAX_STEPS,
+    maxResultChars: spec.maxResultChars ?? context.maxResultChars ?? runPolicy.DEFAULT_MAX_RESULT_CHARS,
+    maxDurationMs: watchdogMs,
+  });
+  const gate = runPolicy.createToolGate(budget, { signal: controller.signal, autonomyMode });
+
+  const emitEvent = (evt) => {
+    const cb = spec.onEvent || context.onEvent;
+    if (typeof cb === 'function') {
+      try { cb(evt); } catch (_) { /* 观察回调异常不阻断运行 */ }
+    }
+  };
+
+  const toolEvents = [];
+  const baseSystem = typeof spec.systemPrompt === 'string' && spec.systemPrompt.trim()
+    ? spec.systemPrompt
+    : AGENT_SYSTEM;
+  const systemBlocks = [baseSystem];
+  for (const list of [spec.systemBlocks, context.systemBlocks]) {
+    if (Array.isArray(list)) {
+      for (const block of list) {
+        if (typeof block === 'string' && block.trim()) systemBlocks.push(block);
+      }
+    }
+  }
+  const modelMessages = [];
+  for (const msg of (Array.isArray(messages) ? messages : [])) {
+    if (msg && msg.role === 'system') {
+      if (typeof msg.content === 'string' && msg.content.trim()) systemBlocks.push(msg.content);
+    } else if (msg) {
+      modelMessages.push(msg);
+    }
+  }
+  const consolidatedSystem = systemBlocks.join('\n\n');
+
+  const readReceipts = [];
+  const readAttempts = [];
+  const tools = await buildTools({
+    ...context,
+    toolProfile,
+    autonomyMode,
+    scratchpad,
+    viewerCharacterId,
+    role,
+    turn: spec.turn ?? context.turn ?? null,
+    source: spec.source || context.source || (role ? `sim:${role}` : 'agent'),
+    actor: spec.actor || context.actor || (role || 'agent'),
+    model: modelName,
+    runGate: gate,
+    readReceipts,
+    readAttempts,
+    onToolResult: (name, args, out) => {
+      toolEvents.push({ name, args, out });
+      emitEvent({ type: 'tool_result', role, tool: name, args, out });
+    },
+  });
+
+  let emittedText = '';
+  let watchdogFired = false;
+  let watchdogTimer = null;
+  let resolveWatchdog = null;
+  const watchdogPromise = new Promise(resolve => { resolveWatchdog = resolve; });
+  let runOutcome = null;
+  const reportOutcome = (norm) => {
+    if (norm) {
+      runOutcome = norm;
+      if (context.onOutcome) {
+        try { context.onOutcome(norm); } catch (_) { /* 不阻断 */ }
+      }
+    }
+  };
+
+  watchdogTimer = setTimeout(() => {
+    watchdogFired = true;
+    const err = new Error('watchdog_timeout');
+    err.code = 'WATCHDOG_TIMEOUT';
+    err.__watchdog = true;
+    gate.state = { status: 'failed', reason: 'watchdog_timeout', steps: gate.budget.steps };
+    reportOutcome({ status: 'failed', reason: 'watchdog_timeout' });
+    try { controller.abort(err); } catch (_) { /* 已结束 */ }
+    if (resolveWatchdog) resolveWatchdog('watchdog_timeout');
+  }, watchdogMs);
+  const clearWatchdog = () => { if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; } };
+
+  let finishReason = '';
+  let lastUsage = null;
+  let streamError = null;
+  let callLogged = false;
+  let stepCount = 0;
+  const recordCall = ({ status, error, finishReason: reason, usage } = {}) => {
+    if (callLogged) return;
+    callLogged = true;
+    const u = extractAgentUsage(usage || lastUsage);
+    llmCallLog.record({
+      bookId: context.bookId ?? null,
+      conversationId: context.conversationId || null,
+      scope: role ? `sim:${role}` : 'agent',
+      model: modelName,
+      baseUrl: baseUrl || '',
+      promptTokens: u.promptTokens,
+      completionTokens: u.completionTokens,
+      cacheHitTokens: u.cacheHitTokens,
+      cacheMissTokens: u.cacheMissTokens,
+      reasoningTokens: u.reasoningTokens,
+      outputReserve: spec.maxOutputTokens || modelOptions.maxOutputTokens,
+      finishReason: reason || finishReason || '',
+      status: status || 'ok',
+      error: error ? String(error.message || error).slice(0, 500) : '',
+      durationMs: Math.max(0, Date.now() - startedAt),
+    });
+  };
+
+  const isReadOnlyProfile = toolProfile === 'agent-discuss' || toolProfile === 'character';
+  const result = streamText({
+    model,
+    system: consolidatedSystem,
+    messages: modelMessages,
+    tools,
+    stopWhen: options => gate.stop(options),
+    prepareStep: ({ steps }) => {
+      const nudge = toolRefusalNudge(steps, { readOnly: isReadOnlyProfile });
+      return nudge ? { system: consolidatedSystem + '\n\n' + nudge } : undefined;
+    },
+    abortSignal: controller.signal,
+    maxRetries: 0,
+    maxOutputTokens: spec.maxOutputTokens || modelOptions.maxOutputTokens,
+    ...(modelOptions.omitTemperature ? {} : { temperature: spec.temperature ?? 0.7 }),
+    providerOptions: Object.keys(modelOptions.requestOverrides).length
+      ? { [PROVIDER_NAME]: { ...modelOptions.requestOverrides } }
+      : undefined,
+    onChunk: ({ chunk }) => {
+      if (chunk.type === 'text-delta') {
+        emittedText += chunk.text;
+        emitEvent({ type: 'text_delta', role, text: chunk.text });
+      }
+    },
+    onFinish: ({ finishReason: reason, totalUsage, usage, steps }) => {
+      finishReason = reason || '';
+      lastUsage = totalUsage || usage || lastUsage;
+      if (Array.isArray(steps)) stepCount = steps.length;
+      recordCall({
+        status: watchdogFired ? 'error' : 'ok',
+        error: watchdogFired ? new Error('watchdog_timeout') : null,
+        finishReason: reason,
+        usage: totalUsage || usage,
+      });
+    },
+    onError: ({ error }) => {
+      streamError = error;
+      gate.state = { status: 'failed', reason: watchdogFired ? 'watchdog_timeout' : 'upstream_error', steps: gate.budget.steps };
+      reportOutcome(runPolicy.normalizeFinish({ error: watchdogFired ? { code: 'WATCHDOG_TIMEOUT' } : error, state: gate.state }));
+      recordCall({
+        status: 'error',
+        error: watchdogFired ? new Error('watchdog_timeout') : error,
+        finishReason,
+      });
+    },
+  });
+
+  try {
+    const consumePromise = (async () => {
+      for await (const part of result.fullStream) {
+        if (part.type === 'error' && !streamError) {
+          streamError = part.error || new Error('stream_error');
+        }
+      }
+    })();
+    consumePromise.catch(() => {});
+    await Promise.race([consumePromise, watchdogPromise]);
+  } finally {
+    clearWatchdog();
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+    if (!callLogged) {
+      if (watchdogFired) {
+        recordCall({ status: 'error', error: new Error('watchdog_timeout'), finishReason });
+      } else if (streamError) {
+        recordCall({ status: 'error', error: streamError, finishReason });
+      } else if (controller.signal.aborted) {
+        recordCall({ status: 'aborted', error: controller.signal.reason || new Error('aborted'), finishReason });
+      } else if (runOutcome && runOutcome.status === 'failed') {
+        recordCall({ status: 'error', error: new Error(runOutcome.reason || 'agent_failed'), finishReason });
+      } else {
+        recordCall({ status: 'ok', finishReason });
+      }
+    }
+  }
+
+  let finalState = gate.state || { status: 'finished', steps: gate.budget.steps };
+  let finalContent = emittedText;
+  if (autonomyMode !== 'sandbox') {
+    const finalized = runPolicy.finalizeText(emittedText, finalState, {
+      verifiedWrite: context.verifiedWrite,
+      settledAction: context.settledAction,
+    });
+    finalContent = finalized.content;
+    finalState = finalized.state;
+  } else if (['paused', 'failed', 'cancelled'].includes(finalState.status)) {
+    const finalized = runPolicy.finalizeText(emittedText, finalState, {});
+    finalContent = finalized.content;
+    finalState = finalized.state;
+  }
+
+  const effectiveError = watchdogFired
+    ? { code: 'WATCHDOG_TIMEOUT' }
+    : (streamError || (controller.signal.aborted ? (controller.signal.reason || Object.assign(new Error('aborted'), { name: 'AbortError' })) : null));
+  const norm = runPolicy.normalizeFinish({
+    finishReason,
+    emittedText: finalContent,
+    state: finalState,
+    hasPendingAction: autonomyMode !== 'sandbox' && finalState.status === 'awaiting_confirmation',
+    verifiedWrite: Boolean(context.verifiedWrite),
+    error: effectiveError,
+  });
+  reportOutcome(norm);
+  if (norm.status !== 'finished' && (!finalState || finalState.status === 'finished')) {
+    finalState = { ...finalState, status: norm.status, reason: norm.reason };
+  }
+
+  return {
+    text: emittedText,
+    finalContent,
+    outcome: runOutcome || norm,
+    state: finalState,
+    toolEvents,
+    usage: extractAgentUsage(lastUsage),
+    finishReason,
+    modelName,
+    steps: stepCount || gate.budget.steps,
+  };
+}
+
+module.exports = { runAgent, runAgentHeadless, buildActionResumeMessages, buildActionResumeContent, AGENT_SYSTEM };
