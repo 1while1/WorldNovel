@@ -1,19 +1,23 @@
 const express = require('express');
 const path = require('path');
 const db = require('./db');
-const { isAllowedHost, isAllowedOrigin } = require('./urlGuard');
+const { isAllowedHost, isAllowedOrigin, isAllowedFetchSite } = require('./urlGuard');
 
 function createApp() {
   const app = express();
   // A6（第二轮重审查）：DNS rebinding / 跨站简单请求防线。
-  // 浏览器请求必带 Host 与 Origin（跨站时），二者必须指向本机或 NOVEL_ALLOWED_HOSTS 白名单；
-  // 非浏览器客户端（curl/测试，无 Origin）不受影响。放在所有路由之前，静态资源一并保护。
+  // 浏览器请求必带 Host 与 Origin（跨站时），二者必须指向本机或 NOVEL_ALLOWED_HOSTS 白名单且 host:port 一致；
+  // 状态变更请求同时校验 Sec-Fetch-Site 拒绝 cross-site；非浏览器客户端（curl/测试，无 Origin/Sec-Fetch-Site）不受影响。
+  // 放在所有路由之前，静态资源一并保护。
   app.use((req, res, next) => {
     if (!isAllowedHost(req.headers.host)) {
       return res.status(403).json({ error: 'Host 不受信任，已拒绝（DNS rebinding 防护）' });
     }
     if (!isAllowedOrigin(req.headers.origin, req.headers.host)) {
       return res.status(403).json({ error: 'Origin 不受信任，已拒绝（跨站防护）' });
+    }
+    if (!isAllowedFetchSite(req.method, req.headers['sec-fetch-site'])) {
+      return res.status(403).json({ error: '跨站请求不受信任，已拒绝（Sec-Fetch-Site 防护）' });
     }
     next();
   });

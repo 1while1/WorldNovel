@@ -150,3 +150,32 @@ test('对照：execute 模式写工具仍走确认卡一步即停（不碰确认
   assert.equal(actionStore.listPending(bookId).length, 1, '确认卡照常创建（确认语义未被触碰）');
   assert.equal(db.all('SELECT COUNT(*) AS n FROM characters')[0].n, 0, '未确认前不得有任何写入');
 });
+
+test('prepareStep 纠正话注入保留完整合并后的顶层 system（不丢弃书资料快照与压缩摘要）', async t => {
+  const { stub, http, bookId } = await setup(t, { title: '纠正保留快照', book: true });
+  db.run('INSERT INTO characters (book_id, name, role) VALUES (?, ?, ?)', [bookId, '保留快照角色_88', '主角']);
+  const svc = require('../server/conversations/service');
+  const bookConv = svc.createConversation({ kind: 'agent', scope: 'book', bookId, title: '书范围纠正' });
+  db.run(
+    'INSERT INTO conversation_summaries (conversation_id, content, covered_message_ids) VALUES (?, ?, ?)',
+    [bookConv.id, 'NUDGE_RETAIN_SUMMARY_88', '[]']
+  );
+
+  stub.responders.push(() => sse(toolCallFrames('replace_chapter', { book_id: bookId, chapterId: 1, content: '改写' })));
+  stub.responders.push(() => sse(textFrames('明白，我只在讨论模式分析。')));
+
+  const res = await post(http, bookConv, { content: '帮我改写第 1 章' });
+  assert.equal(res.status, 200);
+  assert.equal(stub.calls.length, 2);
+
+  for (const call of stub.calls) {
+    const msgs = call.body.messages;
+    assert.equal(msgs.filter(m => m.role === 'system').length, 1, '每步出网只能有一条前导 system');
+    assert.equal(msgs[0].role, 'system');
+  }
+  const secondSystem = stub.calls[1].body.messages[0].content;
+  assert.ok(secondSystem.includes(NUDGE_MARK), '第 2 步必须包含工具被拒纠正话');
+  assert.ok(secondSystem.includes('墨砚 AI 小说工坊'), '第 2 步必须保留 AGENT_SYSTEM');
+  assert.ok(secondSystem.includes('【本书资料快照】') && secondSystem.includes('保留快照角色_88'), '第 2 步必须保留书资料快照');
+  assert.ok(secondSystem.includes('【上下文压缩存档】') && secondSystem.includes('NUDGE_RETAIN_SUMMARY_88'), '第 2 步必须保留压缩摘要');
+});

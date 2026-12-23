@@ -26,8 +26,8 @@ async function httpCtx(t, title) {
   return { bookId, http };
 }
 
-// ---------- buildActionResumeMessages：系统事件（非用户消息）----------
-test('resume 消息 approved：末尾追加 system 事件，携带可信结果，历史保留在前', () => {
+// ---------- buildActionResumeMessages：user 角色服务端系统事件信封 ----------
+test('resume 消息 approved：末尾追加 user 角色系统事件信封，携带可信结果，无 system 角色', () => {
   const history = [
     { role: 'user', content: '帮我创建角辰' },
     { role: 'assistant', content: '已提交确认' },
@@ -39,29 +39,38 @@ test('resume 消息 approved：末尾追加 system 事件，携带可信结果�
   const msgs = buildActionResumeMessages(history, action);
   assert.equal(msgs.length, 3);
   assert.equal(msgs[0].role, 'user');
+  assert.equal(msgs.filter(m => m.role === 'system').length, 0, 'messages 中不得包含 role=system');
   const last = msgs[msgs.length - 1];
-  assert.equal(last.role, 'system'); // 关键：系统事件，绝不伪装成 user
+  assert.equal(last.role, 'user', '必须以 user 轮结尾，通过显式服务端信封区分作者输入');
+  assert.ok(last.content.includes('<server_system_event origin="server" trusted="true">'));
+  assert.ok(last.content.includes('</server_system_event>'));
   assert.ok(last.content.includes('系统事件'));
   assert.ok(last.content.includes('已真实执行成功'));
   assert.ok(last.content.includes('c_1'));
   assert.ok(last.content.includes('"id":7')); // 可信执行结果注入
 });
 
-test('resume 消息 rejected：system 事件说明被拒，不谎称成功', () => {
+test('resume 消息 rejected：user 角色系统事件信封说明被拒，不谎称成功', () => {
   const action = { id: 'c_2', name: 'archive_character', status: 'rejected', args: { character_id: 3 } };
-  const last = buildActionResumeMessages([], action).pop();
-  assert.equal(last.role, 'system');
+  const msgs = buildActionResumeMessages([], action);
+  assert.equal(msgs.filter(m => m.role === 'system').length, 0);
+  const last = msgs.pop();
+  assert.equal(last.role, 'user');
+  assert.ok(last.content.includes('<server_system_event origin="server" trusted="true">'));
   assert.ok(last.content.includes('拒绝'));
   assert.ok(!last.content.includes('执行成功'));
 });
 
-test('resume 消息 failed：system 事件携带失败详情，要求未成功前不得声称完成', () => {
+test('resume 消息 failed：user 角色系统事件信封携带失败详情，要求未成功前不得声称完成', () => {
   const action = {
     id: 'c_3', name: 'move_chapter', status: 'failed',
     args: { chapter_id: 9 }, result: { error: '章节不存在', code: 'CHAPTER_NOT_FOUND' },
   };
-  const last = buildActionResumeMessages([], action).pop();
-  assert.equal(last.role, 'system');
+  const msgs = buildActionResumeMessages([], action);
+  assert.equal(msgs.filter(m => m.role === 'system').length, 0);
+  const last = msgs.pop();
+  assert.equal(last.role, 'user');
+  assert.ok(last.content.includes('<server_system_event origin="server" trusted="true">'));
   assert.ok(last.content.includes('失败'));
   assert.ok(last.content.includes('CHAPTER_NOT_FOUND'));
   assert.ok(last.content.includes('不得声称'));
@@ -405,8 +414,13 @@ test('P0-5：POST /api/agent/actions/:id/resume 注入【本书资料快照】�
   assert.equal(resp.status, 200);
   await drain(resp);
 
-  const lastBody = JSON.stringify(stub.calls[stub.calls.length - 1].body);
-  assert.ok(lastBody.includes('【本书资料快照】'), 'resume 续跑必须注入【本书资料快照】');
-  assert.ok(lastBody.includes(`book_id=${bookId}`), 'resume 续跑快照必须包含当前 book_id');
-  assert.ok(lastBody.includes('快照测试主角_9527'), 'resume 续跑快照必须包含书籍人物资料上下文');
+  const outboundMessages = stub.calls[stub.calls.length - 1].body.messages;
+  const systemMessages = outboundMessages.filter(m => m.role === 'system');
+  assert.equal(systemMessages.length, 1, '出网请求只能有一条前导 system 消息');
+  assert.equal(outboundMessages[0].role, 'system', '唯一 system 必须位于索引 0');
+  assert.equal(outboundMessages[outboundMessages.length - 1].role, 'user', 'resume 出网请求必须以 user 轮结尾');
+  assert.ok(outboundMessages[outboundMessages.length - 1].content.includes('<server_system_event origin="server" trusted="true">'));
+  assert.ok(systemMessages[0].content.includes('【本书资料快照】'), 'resume 续跑必须将【本书资料快照】并入前导 system');
+  assert.ok(systemMessages[0].content.includes(`book_id=${bookId}`), 'resume 续跑快照必须包含当前 book_id');
+  assert.ok(systemMessages[0].content.includes('快照测试主角_9527'), 'resume 续跑快照必须包含书籍人物资料上下文');
 });
