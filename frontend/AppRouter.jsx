@@ -116,7 +116,11 @@ async function loadRouteElement(route, seq) {
 			if (typeof Comp === "function") {
 				return <Comp key="agent" />;
 			}
-			mod.showAgentWorkspace?.();
+			const { showAgentWorkspace } = await import(
+				"./components/AgentWorkspace.jsx"
+			);
+			if (seq !== applySeq) return null;
+			showAgentWorkspace?.();
 			return null;
 		}
 		case "shelf": {
