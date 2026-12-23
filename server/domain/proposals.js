@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const db = require('../db');
 const ledger = require('./storyLedger');
+const relations = require('./relations');
 const { DomainError } = require('./errors');
 const { makeDedupeKey } = require('../migrations/001-character-hub');
 // 正文修订哈希与抽取端（server/domain/chapterSummaryProposals.js）**同源同函数**：
@@ -62,7 +63,17 @@ function normalizeChange(bookId, raw) {
   }
   const subjectRef = text(raw.subject_ref);
   const fieldKey = text(raw.field_key);
-  if (!subjectRef || !fieldKey || (kind === 'character_state' && fieldKey === 'relation')) {
+  if (kind === 'relation') {
+    if (!fieldKey) {
+      throw new DomainError('VALIDATION_ERROR', '提案变化的对象或字段无效', 400);
+    }
+    return relations.normalizeRelationChange(bookId, {
+      ...raw,
+      subject_ref: subjectRef,
+      field_key: fieldKey,
+    }, { checkOld: false });
+  }
+  if (!subjectRef || !fieldKey || fieldKey === 'relation') {
     throw new DomainError('VALIDATION_ERROR', '提案变化的对象或字段无效', 400);
   }
   // subject_ref 必须是本书人物表里的数字 id（2026-09-10 十章实测）。
@@ -82,9 +93,7 @@ function normalizeChange(bookId, raw) {
   // 值归一化（评审 §1 硬化A）：与账本提交共用 ledger.normalizeStateValue，old/new 同规则，
   // list 型在提案落库前就包装为数组，避免“接受时才发现类型不符”。字段未启用/不存在时不在此拦截，
   // 仍由采纳时的 validateStateChange 统一校验（保持提案创建宽松）。
-  const definition = kind === 'character_state'
-    ? db.get('SELECT value_type FROM state_field_definitions WHERE book_id = ? AND field_key = ?', [bookId, fieldKey])
-    : null;
+  const definition = db.get('SELECT value_type FROM state_field_definitions WHERE book_id = ? AND field_key = ?', [bookId, fieldKey]);
   const normalize = value => (definition ? ledger.normalizeStateValue(definition, value) : value);
   return {
     change_kind: kind,

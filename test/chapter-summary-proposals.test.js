@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const { db, createTempLocation, cleanup } = require('./helpers/temp-db');
 const { seedBook } = require('../server/migrations/001-character-hub');
 const characters = require('../server/domain/characters');
+const relations = require('../server/domain/relations');
 const { extractChapterProposals } = require('../server/domain/chapterSummaryProposals');
 
 test('chapter extraction creates review proposals without mutating canonical state', async t => {
@@ -105,4 +106,109 @@ test('list 型字段（关键持有物）的单值自动包装为数组，接受
   const byTitle = Object.fromEntries(result.proposals.map(p => [p.title, p]));
   assert.deepEqual(byTitle['持有物单值'].changes[0].new_value, ['罗盘']);
   assert.deepEqual(byTitle['持有物数组'].changes[0].new_value, ['罗盘', '海图']);
+});
+
+test('章节抽取保留有效关系变化并跳过非法关系变化', async t => {
+  const location = createTempLocation();
+  await db.init({ filePath: location.filePath });
+  t.after(() => cleanup(location));
+  const bookId = db.run('INSERT INTO books (title) VALUES (?)', ['关系抽取']).lastInsertRowid;
+  db.transaction(() => seedBook(db, bookId));
+  const otherBookId = db.run('INSERT INTO books (title) VALUES (?)', ['他书']).lastInsertRowid;
+  db.transaction(() => seedBook(db, otherBookId));
+
+  const lin = characters.createCharacter(bookId, { name: '角辰' }).character.id;
+  const su = characters.createCharacter(bookId, { name: '苏晚' }).character.id;
+  const outsider = characters.createCharacter(otherBookId, { name: '外书人' }).character.id;
+  const ally = relations.listRelationTypes(bookId).find(item => item.type_key === 'ally');
+  const rival = relations.listRelationTypes(bookId).find(item => item.type_key === 'rival');
+
+  const existing = relations.recordRelationChange(bookId, {
+    event: { title: '既有敌对' },
+    relation: { character_a_id: lin, character_b_id: su, relation_type_id: rival.id, strength: 2 },
+  });
+  const existingRelId = existing.event.changes[0].subject_ref;
+
+  const chapterId = db.run(
+    "INSERT INTO chapters (book_id, title, content, sort_order) VALUES (?, '第一章', '角辰与苏晚联手突围。', 1)",
+    [bookId]
+  ).lastInsertRowid;
+  const book = db.get('SELECT * FROM books WHERE id = ?', [bookId]);
+  const chapter = db.get('SELECT * FROM chapters WHERE id = ?', [chapterId]);
+
+  const model = async () => ({
+    content: JSON.stringify({
+      proposals: [
+        {
+          title: '建立盟友关系',
+          changes: [{
+            change_kind: 'relation',
+            subject_ref: 'rel_newally01',
+            field_key: 'snapshot',
+            old_value: null,
+            new_value: {
+              endpoint_a: lin,
+              endpoint_b: su,
+              relation_type_id: ally.id,
+              direction: 'both',
+              strength: 4,
+              polarity: 'positive',
+              lifecycle: 'active',
+              secrecy: 'public',
+            },
+          }],
+        },
+        {
+          title: '敌意升级',
+          changes: [{
+            change_kind: 'relation',
+            subject_ref: existingRelId,
+            field_key: 'strength',
+            old_value: 2,
+            new_value: 4,
+          }],
+        },
+        {
+          title: '非法关系集合',
+          changes: [
+            {
+              change_kind: 'relation',
+              subject_ref: 'not_a_rel_id',
+              field_key: 'snapshot',
+              new_value: { endpoint_a: lin, endpoint_b: su, relation_type_id: ally.id },
+            },
+            {
+              change_kind: 'relation',
+              subject_ref: 'rel_crossbook1',
+              field_key: 'snapshot',
+              new_value: { endpoint_a: lin, endpoint_b: outsider, relation_type_id: ally.id },
+            },
+            {
+              change_kind: 'relation',
+              subject_ref: 'rel_selfrel001',
+              field_key: 'snapshot',
+              new_value: { endpoint_a: lin, endpoint_b: lin, relation_type_id: ally.id },
+            },
+            {
+              change_kind: 'relation',
+              subject_ref: 'rel_missing999',
+              field_key: 'strength',
+              new_value: 5,
+            },
+          ],
+        },
+      ],
+    }),
+  });
+
+  const result = await extractChapterProposals(book, chapter, '角辰与苏晚联手。', model);
+  assert.equal(result.warning, null);
+  assert.equal(result.proposals.length, 2);
+  assert.equal(result.skippedChanges, 4);
+  const byTitle = new Map(result.proposals.map(p => [p.title, p]));
+  assert.equal(byTitle.get('建立盟友关系').changes[0].change_kind, 'relation');
+  assert.equal(byTitle.get('建立盟友关系').changes[0].subject_ref, 'rel_newally01');
+  assert.equal(byTitle.get('敌意升级').changes[0].subject_ref, existingRelId);
+  assert.equal(byTitle.get('敌意升级').changes[0].field_key, 'strength');
+  assert.equal(byTitle.get('敌意升级').changes[0].new_value, 4);
 });

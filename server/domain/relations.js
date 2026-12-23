@@ -6,6 +6,8 @@ const DIRECTIONS = new Set(['none', 'a_to_b', 'b_to_a', 'both']);
 const POLARITIES = new Set(['positive', 'neutral', 'negative', 'mixed']);
 const LIFECYCLES = new Set(['active', 'dormant', 'ended']);
 const SECRECY = new Set(['public', 'secret']);
+const PUBLIC_ID_RE = /^rel_[a-zA-Z0-9_-]+$/;
+const UNVOLUMED_SORT_ORDER = 2147483647;
 const MUTABLE_FIELDS = new Set([
   'relation_type_id',
   'direction',
@@ -162,7 +164,7 @@ function normalizeRelationChange(bookId, raw, options = {}) {
   const fieldKey = text(raw.field_key) || 'snapshot';
   let publicId = text(raw.subject_ref);
   if (!publicId && fieldKey === 'snapshot') publicId = generatePublicId();
-  if (!/^rel_[a-zA-Z0-9_-]+$/.test(publicId)) {
+  if (!PUBLIC_ID_RE.test(publicId)) {
     throw new DomainError('VALIDATION_ERROR', '关系 public_id 无效', 400, { field: 'subject_ref' });
   }
   const row = relationRow(bid, publicId);
@@ -282,14 +284,19 @@ function updateRelationWatermark(bookId, lastEventId, rebuiltAt = null) {
   );
 }
 
-function effectiveRelationEvents(bookId, maxChapterSort = null) {
+function effectiveRelationEvents(bookId, cutoff = null) {
   const params = [bookId];
-  const maxClause = maxChapterSort === null
-    ? ''
-    : 'AND e.chapter_id IS NOT NULL AND c.sort_order <= ?';
-  if (maxChapterSort !== null) params.push(maxChapterSort);
-  // 重放排序必须含卷序（D1-01）：多卷书卷间章 sort_order 重叠，只按 c.sort_order 会取错「最后」事件，
-  // 致关系投影终态错误。与 storyLedger.effectiveEvents / latestStateEventId 的排序口径对齐。
+  let maxClause = '';
+  if (cutoff !== null) {
+    maxClause = `AND e.chapter_id IS NOT NULL
+       AND (
+         COALESCE(v.sort_order, ${UNVOLUMED_SORT_ORDER}) < ?
+         OR (COALESCE(v.sort_order, ${UNVOLUMED_SORT_ORDER}) = ? AND COALESCE(c.sort_order, ${UNVOLUMED_SORT_ORDER}) <= ?)
+       )`;
+    params.push(cutoff.volumeSort, cutoff.volumeSort, cutoff.chapterSort);
+  }
+  // 重放排序与历史截断必须同时含卷序与章序（D1-01）：多卷书卷间章 sort_order 重叠，只按 c.sort_order
+  // 会取错「最后」事件或把后卷章节事件泄漏到前卷快照。与 storyLedger.effectiveEvents 的排序口径对齐。
   return db.all(
     `SELECT e.id
      FROM story_events e LEFT JOIN chapters c ON c.id = e.chapter_id
@@ -298,7 +305,7 @@ function effectiveRelationEvents(bookId, maxChapterSort = null) {
        AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
        ${maxClause}
      ORDER BY CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
-       COALESCE(v.sort_order, 2147483647), COALESCE(c.sort_order, 2147483647),
+       COALESCE(v.sort_order, ${UNVOLUMED_SORT_ORDER}), COALESCE(c.sort_order, ${UNVOLUMED_SORT_ORDER}),
        e.narrative_sequence, e.id`,
     params
   );
@@ -443,10 +450,21 @@ function currentRows(bookId) {
 }
 
 function rowsAsOf(bookId, chapterId) {
-  const chapter = db.get('SELECT id, sort_order FROM chapters WHERE id = ? AND book_id = ?', [chapterId, bookId]);
+  const chapter = db.get(
+    `SELECT c.id,
+       COALESCE(v.sort_order, ${UNVOLUMED_SORT_ORDER}) AS volume_sort_order,
+       COALESCE(c.sort_order, ${UNVOLUMED_SORT_ORDER}) AS chapter_sort_order
+     FROM chapters c
+     LEFT JOIN volumes v ON v.id = c.volume_id
+     WHERE c.id = ? AND c.book_id = ?`,
+    [chapterId, bookId]
+  );
   if (!chapter) throw new DomainError('CROSS_BOOK_REFERENCE', '快照章节不属于当前书籍', 400);
   const projected = new Map();
-  for (const event of effectiveRelationEvents(bookId, chapter.sort_order)) {
+  for (const event of effectiveRelationEvents(bookId, {
+    volumeSort: chapter.volume_sort_order,
+    chapterSort: chapter.chapter_sort_order,
+  })) {
     const changes = db.all(
       `SELECT subject_ref, field_key, new_value_json FROM story_event_changes
        WHERE event_id = ? AND change_kind = 'relation' ORDER BY sort_order, id`,
@@ -536,4 +554,6 @@ module.exports = {
   recordRelationChange,
   generatePublicId,
   snapshotFromRow,
+  MUTABLE_FIELDS,
+  PUBLIC_ID_RE,
 };

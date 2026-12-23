@@ -222,3 +222,95 @@ test('as-of chapter relation read replays narrative history without unanchored e
   assert.equal(relations.getRelations(bookId, lin, { as_of_chapter: chapterTwo })[0].strength, 5);
   assert.equal(relations.getRelations(bookId, lin)[0].strength, 5);
 });
+
+test('as-of chapter relation read isolates multi-volume cutoffs and unvolumed chapters', async t => {
+  const location = createTempLocation();
+  t.after(() => cleanup(location));
+  await db.init({ filePath: location.filePath });
+  const bookId = createBook('多卷关系历史');
+  const lin = characters.createCharacter(bookId, { name: '林舟' }).character.id;
+  const su = characters.createCharacter(bookId, { name: '苏禾' }).character.id;
+  const ally = relationType(bookId, 'ally');
+
+  const vol1 = db.run(
+    "INSERT INTO volumes (book_id, title, sort_order) VALUES (?, '第一卷', 1)",
+    [bookId]
+  ).lastInsertRowid;
+  const vol2 = db.run(
+    "INSERT INTO volumes (book_id, title, sort_order) VALUES (?, '第二卷', 2)",
+    [bookId]
+  ).lastInsertRowid;
+
+  const v1c1 = db.run(
+    "INSERT INTO chapters (book_id, volume_id, title, sort_order) VALUES (?, ?, '卷一第一章', 1)",
+    [bookId, vol1]
+  ).lastInsertRowid;
+  const v1c2 = db.run(
+    "INSERT INTO chapters (book_id, volume_id, title, sort_order) VALUES (?, ?, '卷一第二章', 2)",
+    [bookId, vol1]
+  ).lastInsertRowid;
+  const v2c1 = db.run(
+    "INSERT INTO chapters (book_id, volume_id, title, sort_order) VALUES (?, ?, '卷二第一章', 1)",
+    [bookId, vol2]
+  ).lastInsertRowid;
+  const unvolumed = db.run(
+    "INSERT INTO chapters (book_id, volume_id, title, sort_order) VALUES (?, NULL, '番外一', 1)",
+    [bookId]
+  ).lastInsertRowid;
+
+  const created = relations.recordRelationChange(bookId, {
+    event: { title: '初次结盟', chapter_id: v1c1 },
+    relation: {
+      character_a_id: lin,
+      character_b_id: su,
+      relation_type_id: ally.id,
+      strength: 2,
+      polarity: 'neutral',
+      lifecycle: 'active',
+      secrecy: 'public',
+    },
+  });
+  const publicId = created.event.changes[0].subject_ref;
+
+  ledger.commitEvent(bookId, {
+    title: '卷一升温',
+    chapter_id: v1c2,
+    changes: [{
+      change_kind: 'relation',
+      subject_ref: publicId,
+      field_key: 'strength',
+      old_value: 2,
+      new_value: 3,
+    }],
+  });
+
+  ledger.commitEvent(bookId, {
+    title: '卷二深化',
+    chapter_id: v2c1,
+    changes: [{
+      change_kind: 'relation',
+      subject_ref: publicId,
+      field_key: 'strength',
+      old_value: 3,
+      new_value: 4,
+    }],
+  });
+
+  ledger.commitEvent(bookId, {
+    title: '番外决裂',
+    chapter_id: unvolumed,
+    changes: [{
+      change_kind: 'relation',
+      subject_ref: publicId,
+      field_key: 'strength',
+      old_value: 4,
+      new_value: 1,
+    }],
+  });
+
+  assert.equal(relations.getRelations(bookId, lin, { as_of_chapter: v1c1 })[0].strength, 2);
+  assert.equal(relations.getRelations(bookId, lin, { as_of_chapter: v1c2 })[0].strength, 3);
+  assert.equal(relations.getRelations(bookId, lin, { as_of_chapter: v2c1 })[0].strength, 4);
+  assert.equal(relations.getRelations(bookId, lin, { as_of_chapter: unvolumed })[0].strength, 1);
+  assert.equal(relations.getRelations(bookId, lin)[0].strength, 1);
+});

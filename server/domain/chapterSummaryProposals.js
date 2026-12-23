@@ -1,5 +1,6 @@
 const { callLLMFull, llmConfig } = require('../llm');
 const proposals = require('./proposals');
+const relations = require('./relations');
 const { revision } = require('../evidence/draftLexical');
 
 const VALID_IMPORTANCE = new Set(['low', 'normal', 'high', 'critical']);
@@ -28,6 +29,10 @@ async function extractChapterProposals(book, chapter, summary, modelClient, opts
   const roster = database.all('SELECT id, name, role FROM characters WHERE book_id = ? ORDER BY id', [book.id])
     .map(row => ({ id: row.id, name: row.name, role: row.role || '' }));
   const rosterIds = new Set(roster.map(row => row.id));
+  const existingRelations = new Map(
+    database.all('SELECT public_id, endpoint_a, endpoint_b FROM character_relations WHERE book_id = ?', [book.id])
+      .map(row => [row.public_id, row])
+  );
   const messages = [
     { role: 'system', content: '你是小说事实抽取器。只识别本章明确发生的人物状态或人物关系变化，不推测。输出严格 JSON：{"proposals":[{"title":"","summary":"","paragraph_index":0,"importance":"normal","source_quote":"原文短句","confidence":0.8,"changes":[{"change_kind":"character_state","subject_ref":人物数字id,"field_key":"允许字段","old_value":null,"new_value":"新值","metadata":{}}]}]}。subject_ref 必须填【人物表】里对应人物的数字 id（不要填人名），且该人物必须在本章正文中以姓名或明确指代真实出现——严禁把变化安到本章未出现的人物上。正文中可能出现简称或称呼（如正文写『角戊』而人物表叫『角丁』），请先判断指代再归属；对应不上且无把握时就跳过该条不要输出。field_key 只能从【状态字段】里选。关系变化必须提供系统已有的完整关系快照；不确定就不输出。不得直接写正典。' },
     { role: 'user', content: JSON.stringify({ book: { id: book.id, title: book.title }, chapter: { id: chapter.id, title: chapter.title, content: text(chapter.content).slice(0, 12000) }, summary, 人物表: roster, 状态字段: stateFields }) },
@@ -57,12 +62,48 @@ async function extractChapterProposals(book, chapter, summary, modelClient, opts
     let changes = Array.isArray(candidate.changes) ? candidate.changes : [];
     // 值归一化统一交给 proposals.createProposal → ledger.normalizeStateValue（评审 §1 硬化A）：
     // list 型单值包装为数组在提案落库时完成，抽取端不再各自包装，避免两处归一规则漂移。
-    // 归属校验：subject_ref 必须命中人物表真实 id——LLM 偶发对无名指代填 0/不存在的 id，此类变化无法映射到角色，丢弃并计数
+    // 归属校验：character_state 的 subject_ref 必须命中人物表真实 id；relation 按 rel_ public_id 与本书人物端点校验
     // importance 白名单外一律归一化（如 medium/HIGH→normal/high）：字段小瑕疵不应让整条有效提案被丢
     changes = changes.filter(change => {
-      const ref = Number(String(change.subject_ref == null ? '' : change.subject_ref));
-      const invalidRef = !Number.isInteger(ref) || !rosterIds.has(ref);
-      if (invalidRef) { skippedChanges++; return false; }
+      if (!change || typeof change !== 'object') { skippedChanges++; return false; }
+      const kind = text(change.change_kind);
+      if (kind === 'character_state') {
+        const ref = Number(String(change.subject_ref == null ? '' : change.subject_ref));
+        const invalidRef = !Number.isInteger(ref) || !rosterIds.has(ref);
+        if (invalidRef) { skippedChanges++; return false; }
+      } else if (kind === 'relation') {
+        const fieldKey = text(change.field_key);
+        const subjectRef = text(change.subject_ref);
+        if (!fieldKey || (subjectRef && !relations.PUBLIC_ID_RE.test(subjectRef))) {
+          skippedChanges++;
+          return false;
+        }
+        if (fieldKey === 'snapshot') {
+          const val = change.new_value;
+          if (!val || typeof val !== 'object') { skippedChanges++; return false; }
+          const existing = subjectRef ? existingRelations.get(subjectRef) : null;
+          const rawA = val.endpoint_a !== undefined
+            ? val.endpoint_a
+            : (val.character_a_id !== undefined ? val.character_a_id : (existing ? existing.endpoint_a : undefined));
+          const rawB = val.endpoint_b !== undefined
+            ? val.endpoint_b
+            : (val.character_b_id !== undefined ? val.character_b_id : (existing ? existing.endpoint_b : undefined));
+          const strA = rawA == null ? '' : String(rawA).trim();
+          const strB = rawB == null ? '' : String(rawB).trim();
+          const idA = strA ? Number(strA) : NaN;
+          const idB = strB ? Number(strB) : NaN;
+          if (!Number.isInteger(idA) || !Number.isInteger(idB) || !rosterIds.has(idA) || !rosterIds.has(idB) || idA === idB) {
+            skippedChanges++;
+            return false;
+          }
+        } else if (!relations.MUTABLE_FIELDS.has(fieldKey) || !subjectRef || !existingRelations.has(subjectRef)) {
+          skippedChanges++;
+          return false;
+        }
+      } else {
+        skippedChanges++;
+        return false;
+      }
       if (skipChange && skipChange(change)) { skippedChanges++; return false; }
       return true;
     });
