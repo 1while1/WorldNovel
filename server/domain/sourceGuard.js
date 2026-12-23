@@ -25,6 +25,7 @@ const CONFIG_DIGESTS = {
   chapter: sha256('chapter_summary.v1|system=你是小说编辑。为给定章节写剧情总结(150字内)|user=章节标题+章节内容(截断8000)|fields=chapter.title,chapter.content'),
   volume: sha256('volume_summary.v1|system=你是小说编辑。把一卷小说的各章总结压缩成一段卷级概要(300字内)|user=卷名+《章标题》：章总结(保尾6000)|fields=volume.title,volume.sort_order,chapter.title,chapter.summary,chapter.sort_order'),
   book: sha256('book_summary.v1|底料=全部卷总结+全部章总结(有序)|order=volume.sort_order,chapter.sort_order|fields=volume.summary,chapter.summary'),
+  world_entry: sha256('world_entry.v1|fields=world_entries.title,world_entries.content'),
 };
 
 const SOURCE_KINDS = new Set(Object.keys(CONFIG_DIGESTS));
@@ -88,6 +89,18 @@ function sourceParts({ bookId, kind, entityId }) {
       `config:${CONFIG_DIGESTS.volume}`,
     ];
   }
+  if (kind === 'world_entry') {
+    const entry = db.get('SELECT * FROM world_entries WHERE id = ? AND book_id = ?', [Number(entityId), bid]);
+    if (!entry) throw new DomainError('WORLD_ENTRY_NOT_FOUND', '世界观条目不存在', 404);
+    return [
+      'world_entry',
+      `book:${bid}`,
+      `id:${entry.id}`,
+      `title:${sha256(entry.title)}`,
+      `content:${sha256(entry.content)}`,
+      `config:${CONFIG_DIGESTS.world_entry}`,
+    ];
+  }
   const { volumes, chapters } = bookSourceRows(bid);
   return [
     'book',
@@ -107,6 +120,9 @@ function sourceRefs({ bookId, kind, entityId }) {
   }
   if (kind === 'volume') {
     return volumeSourceRows(bookId, entityId).map(row => ({ kind: 'chapter', id: Number(row.id), revision: Number(row.revision) }));
+  }
+  if (kind === 'world_entry') {
+    return [];
   }
   return bookSourceRows(bookId).chapters.map(row => ({ kind: 'chapter', id: Number(row.id), revision: null }));
 }

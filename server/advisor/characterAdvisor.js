@@ -144,13 +144,18 @@ async function buildContext(bookId, characterId, input = {}) {
   const requestedMode = text(input.epistemicMode || input.epistemic_mode) || (hasViewer ? 'pov' : 'omniscient');
   const isPov = requestedMode === 'pov';
   const viewerCharacterId = isPov ? Number(hasViewer ? rawViewerId : characterId) : null;
-  const chapterId = input.chapterId !== undefined ? input.chapterId : (input.chapter_id ?? null);
-  const scope = isPov
+  const chapterId = input.chapterId !== undefined
+    ? input.chapterId
+    : (input.chapter_id !== undefined ? input.chapter_id : (input.narrativeScope?.chapterId ?? null));
+  const scope = input.narrativeScope || (isPov
     ? narrativeScope(bookId, chapterId, null, { viewerCharacterId, epistemicMode: 'pov' })
-    : (chapterId != null ? narrativeScope(bookId, chapterId) : null);
+    : (chapterId != null ? narrativeScope(bookId, chapterId) : null));
 
   let relationRows = relations.getRelations(bookId, characterId, { secrecy: 'all', lifecycle: 'all' });
   let events = ledger.getTimeline(bookId, { character_id: characterId, limit: isPov ? 32 : 16 });
+  if (scope?.allowedIdSet) {
+    events = events.filter(event => !event.chapter_id || scope.allowedIdSet.has(Number(event.chapter_id)));
+  }
   let beliefs = [];
   if (isPov && scope?.epistemic) {
     relationRows = relationRows.filter(row => isRelationVisibleToViewer(row, scope.epistemic)).slice(0, 24);
@@ -166,7 +171,7 @@ async function buildContext(bookId, characterId, input = {}) {
   const threadRows = isPov ? [] : threads.listThreads(bookId, { character_id: characterId }).slice(0, 16);
   const queries = [profile.character.name, text(input.question) || text(input.focus)].filter(Boolean);
   const retrievals = await Promise.all(
-    queries.map(query => searchEvidence(Number(bookId), query, { topK: 16, narrativeScope: scope }))
+    queries.map(query => searchEvidence(Number(bookId), query, { topK: 16, chapterId, narrativeScope: scope }))
   );
   const unique = new Map();
   retrievals.flatMap(result => result.hits || []).forEach(hit => { if (!unique.has(hit.anchor)) unique.set(hit.anchor, hit); });
