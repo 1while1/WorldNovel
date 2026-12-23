@@ -5,6 +5,8 @@
 //   - 写工具（WRITE_TOOLS）：不直接执行，生成「待确认动作」交给前端，作者点击同意后才执行
 const db = require('./db');
 const vectorSearch = require('./vector/search');
+const { searchEvidence } = require('./evidence/search');
+const { narrativeScope, chapterClause } = require('./domain/narrativeScope');
 const { DomainError } = require('./domain/errors');
 const { truncateChars } = require('./utils/truncate');
 
@@ -35,6 +37,7 @@ const READ_SCHEMAS = [
         properties: {
           query: { type: 'string', description: '想找的内容，自然语言描述' },
           topK: { type: 'number', description: '返回片段数，默认3' },
+          chapterId: { type: 'number', description: '可选：限定叙事边界到该章节（含）之前' },
         },
         required: ['query'],
       },
@@ -47,7 +50,10 @@ const READ_SCHEMAS = [
       description: '关键词全文检索（含未定稿章节）。查某个词/名字在全部章节中出现的位置和上下文。',
       parameters: {
         type: 'object',
-        properties: { keyword: { type: 'string', description: '精确关键词' } },
+        properties: {
+          keyword: { type: 'string', description: '精确关键词' },
+          chapterId: { type: 'number', description: '可选：限定叙事边界到该章节（含）之前' },
+        },
         required: ['keyword'],
       },
     },
@@ -348,22 +354,58 @@ function searchEnabled() {
 const SEARCH_DISABLED_MSG = '联网搜索已在设置中停用，请到设置页开启';
 
 // ---------------- 只读工具：立即执行 ----------------
-async function executeRead(bookId, name, args) {
+async function executeRead(bookId, name, args, options = {}) {
+  const safeArgs = args && typeof args === 'object' ? args : {};
+  const chapterId = safeArgs.chapterId !== undefined
+    ? safeArgs.chapterId
+    : (safeArgs.chapter_id !== undefined ? safeArgs.chapter_id : (options.chapterId ?? null));
+  const resolveScope = () => options.narrativeScope || (chapterId != null ? narrativeScope(bookId, chapterId) : null);
+
   switch (name) {
     case 'search_story': {
       try {
-        const hits = await vectorSearch.search(bookId, args.query, { topK: args.topK || 3 });
-        if (!hits.length) return { message: '未检索到相关片段（可能相关章节尚未定稿，可改用 grep_chapters 关键词查）' };
-        return hits.map(h => ({ chapter: h.chapter_title, score: Number(h.score.toFixed(3)), text: h.text }));
+        const scope = resolveScope();
+        const topK = safeArgs.topK || 3;
+        const result = await searchEvidence(bookId, safeArgs.query, {
+          topK,
+          chapterId,
+          narrativeScope: scope,
+        });
+        const hits = result && Array.isArray(result.hits) ? result.hits : [];
+        if (!hits.length) {
+          const vecHits = await vectorSearch.search(bookId, safeArgs.query, {
+            topK,
+            chapterId,
+            narrativeScope: scope,
+          });
+          if (!vecHits.length) return { message: '未检索到相关片段（可能相关章节尚未定稿，可改用 grep_chapters 关键词查）' };
+          return vecHits.map(h => ({ chapter: h.chapter_title, score: Number(h.score.toFixed(3)), text: h.text }));
+        }
+        return hits.map(h => ({
+          chapter: h.title,
+          anchor: h.anchor,
+          sourceType: h.sourceType,
+          score: Number((h.relevance || 0).toFixed(3)),
+          text: h.quote,
+        }));
       } catch (e) {
+        if (e instanceof DomainError) throw e;
         throw fail('SEARCH_STORY_FAILED', '检索失败：' + e.message, 500);
       }
     }
     case 'grep_chapters': {
       // 空关键词会让 split('') 把每个字符算一次命中，返回整本书的伪结果
-      const keyword = String(args.keyword || '');
+      const keyword = String(safeArgs.keyword || '');
       if (!keyword.trim()) throw fail('INVALID_ARGS', 'keyword 不能为空', 400);
-      const chapters = db.all('SELECT c.id, c.title, c.content FROM chapters c LEFT JOIN volumes v ON v.id = c.volume_id WHERE c.book_id = ? ORDER BY COALESCE(v.sort_order, 2147483647), c.sort_order, c.id', [bookId]);
+      const scope = resolveScope();
+      const chapters = db.all(
+        `SELECT c.id, c.title, c.content
+         FROM chapters c
+         LEFT JOIN volumes v ON v.id = c.volume_id
+         WHERE c.book_id = ? ${chapterClause(scope, 'c.id')}
+         ORDER BY COALESCE(v.sort_order, 2147483647), c.sort_order, c.id`,
+        [bookId]
+      );
       const out = [];
       for (const ch of chapters) {
         const content = ch.content || '';

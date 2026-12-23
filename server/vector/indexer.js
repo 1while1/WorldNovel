@@ -49,7 +49,8 @@ function splitOversized(paras, size) {
   return out;
 }
 
-function chunkText(content) {
+function chunkText(content, options = {}) {
+  const minLength = options.minChunkLength !== undefined ? Number(options.minChunkLength) : 31;
   const source = String(content || '');
   const paras = splitOversized(paragraphs(source), CHUNK_SIZE);
   const chunks = [];
@@ -69,7 +70,7 @@ function chunkText(content) {
     }
     // 不变量：块长必须落在嵌入安全边界内（splitOversized 之后这里不该再触发）
     if (combined.length > CHUNK_SIZE) combined = combined.slice(0, CHUNK_SIZE);
-    if (combined.length > 30) {
+    if (combined.length >= minLength) {
       chunks.push({
         text: combined,
         paragraphStart: paras[start].index,
@@ -92,22 +93,20 @@ function chunkText(content) {
   return chunks;
 }
 
-// 用当前定稿正文重建某章向量。
-// S5-04（C06 同族）：embedding 是外部 await——索引期间作者完全可能改稿（解除定稿）、移卷或删章。
-// 旧实现读完章节就无条件 saveChunks，被改掉的「旧正文 A」的向量会在 await 回来之后落库，并以
-// 「定稿 · 章名」进入语义检索；两次索引乱序返回时后到的旧任务还会先 DELETE 再 INSERT，把新
-// 任务的向量整批清掉。现在：来源快照在 embed 之前捕获（契约 §7），写回前在**同一个同步事务**里
-// 复核「章仍存在 / 仍定稿 / 正文·结构·版本与读取时一致」（复用 S5-01 的 sourceGuard），不一致
-// 整批丢弃并返回明确的过期状态；核验与整批替换同事务，失败整体回滚，不允许 A/B 混合或留半批。
-async function indexChapter(chapterId) {
+// 用当前正文重建某章向量（默认仅定稿章；options.includeDraft=true 时支持活跃草稿）。
+// S5-04（C06 同族）：来源快照在 embed 之前捕获（契约 §7），写回前在同一个同步事务里
+// 复核 sourceGuard，不一致则整批丢弃并返回明确的过期状态。
+async function indexChapter(chapterId, options = {}) {
+  const includeDraft = Boolean(options && options.includeDraft);
   const chapter = db.get('SELECT * FROM chapters WHERE id = ?', [chapterId]);
   if (!chapter) return { indexed: 0, error: '章节不存在' };
-  if (!chapter.locked || !chapter.content) {
+  if ((!chapter.locked && !includeDraft) || !chapter.content) {
     store.deleteChapter(chapterId);
     return { indexed: 0 };
   }
+  const sourceType = chapter.locked ? 'chapter_final' : 'chapter_draft';
   const snapshot = captureSource({ bookId: chapter.book_id, kind: 'chapter', entityId: chapter.id });
-  const descriptors = chunkText(chapter.content);
+  const descriptors = chunkText(chapter.content, { minChunkLength: includeDraft ? 1 : 31 });
   const chunks = [];
   for (let index = 0; index < descriptors.length; index += 1) {
     chunks.push({ ...descriptors[index], idx: index, vector: await embed(descriptors[index].text) });
@@ -115,7 +114,16 @@ async function indexChapter(chapterId) {
   try {
     db.transaction(() => {
       assertSourceCurrent(snapshot);
-      store.saveChunks(chapter.book_id, chapterId, chunks);
+      if (!includeDraft) {
+        const current = db.get('SELECT locked FROM chapters WHERE id = ?', [chapterId]);
+        if (!current || !current.locked) {
+          const err = new Error('章节在索引期间已解除定稿');
+          err.code = 'SOURCE_CHANGED';
+          err.details = { reason: 'unlocked' };
+          throw err;
+        }
+      }
+      store.saveChunks(chapter.book_id, chapterId, chunks, { sourceType });
     });
   } catch (err) {
     if (!err || (err.code !== 'SOURCE_CHANGED' && err.code !== 'CHAPTER_NOT_FOUND')) throw err;
@@ -128,17 +136,109 @@ async function indexChapter(chapterId) {
       error: '索引结果已过期：索引期间章节被删除/解除定稿/正文或结构已变，本批向量整批丢弃',
     };
   }
-  console.log(`[vector] 章节 ${chapterId}《${chapter.title}》已索引 ${chunks.length} 块`);
-  return { indexed: chunks.length };
+  console.log(`[vector] 章节 ${chapterId}《${chapter.title}》(${sourceType})已索引 ${chunks.length} 块`);
+  return { indexed: chunks.length, sourceType };
+}
+
+async function indexDraftChapter(chapterId) {
+  return indexChapter(chapterId, { includeDraft: true });
+}
+
+// 索引世界观条目（world_entries），同样遵循 sourceGuard 事务契约防止异步回写旧内容。
+async function indexWorldEntry(entryId) {
+  const entry = db.get('SELECT * FROM world_entries WHERE id = ?', [entryId]);
+  if (!entry) {
+    store.deleteWorldEntry(entryId);
+    return { indexed: 0, error: '世界观条目不存在' };
+  }
+  const combined = [entry.title, entry.content].filter(Boolean).join('\n').trim();
+  if (!combined) {
+    store.deleteWorldEntry(entryId);
+    return { indexed: 0 };
+  }
+  const snapshot = captureSource({ bookId: entry.book_id, kind: 'world_entry', entityId: entry.id });
+  const descriptors = chunkText(combined, { minChunkLength: 1 });
+  const chunks = [];
+  for (let index = 0; index < descriptors.length; index += 1) {
+    chunks.push({ ...descriptors[index], idx: index, vector: await embed(descriptors[index].text) });
+  }
+  try {
+    db.transaction(() => {
+      assertSourceCurrent(snapshot);
+      store.saveWorldEntryChunks(entry.book_id, entry.id, chunks);
+    });
+  } catch (err) {
+    if (!err || (err.code !== 'SOURCE_CHANGED' && err.code !== 'WORLD_ENTRY_NOT_FOUND')) throw err;
+    return {
+      indexed: 0,
+      stale: true,
+      code: err.code,
+      error: '世界观条目索引已过期：索引期间条目被修改或删除，本批向量整批丢弃',
+    };
+  }
+  return { indexed: chunks.length, sourceType: 'world_entry' };
+}
+
+async function indexBookWorldEntries(bookId) {
+  const rows = db.all(
+    "SELECT w.id FROM world_entries w WHERE w.book_id = ? AND (trim(w.title) != '' OR trim(w.content) != '')",
+    [bookId]
+  );
+  let total = 0;
+  const failures = [];
+  for (const row of rows) {
+    try {
+      const result = await indexWorldEntry(row.id);
+      total += result.indexed;
+      if (result.stale || result.error) {
+        failures.push({ worldEntryId: row.id, code: result.code || 'INDEX_FAILED', error: result.error });
+      }
+    } catch (err) {
+      failures.push({
+        worldEntryId: row.id,
+        code: (err && err.code) || 'INDEX_FAILED',
+        error: err && err.message ? err.message : String(err),
+      });
+    }
+  }
+  return { entries: rows.length, chunks: total, stale: failures.length, failed: failures.length, errors: failures };
+}
+
+async function indexBookDrafts(bookId) {
+  const rows = db.all(
+    "SELECT c.id FROM chapters c WHERE c.book_id = ? AND c.locked = 0 AND c.content != ''",
+    [bookId]
+  );
+  let total = 0;
+  const failures = [];
+  for (const row of rows) {
+    try {
+      const result = await indexDraftChapter(row.id);
+      total += result.indexed;
+      if (result.stale || result.error) {
+        failures.push({ chapterId: row.id, code: result.code || 'INDEX_FAILED', error: result.error });
+      }
+    } catch (err) {
+      failures.push({
+        chapterId: row.id,
+        code: (err && err.code) || 'INDEX_FAILED',
+        error: err && err.message ? err.message : String(err),
+      });
+    }
+  }
+  return { drafts: rows.length, chunks: total, stale: failures.length, failed: failures.length, errors: failures };
 }
 
 // 补建全书缺失索引。S5-04：单章失败/过期不打断整批（旧实现一次抛错就让后续章全部不索引），
 // 并把失败逐章记进返回值——缺口既反映在覆盖率标记上，也能在日志与返回值里追溯。
-async function indexBookMissing(bookId) {
+async function indexBookMissing(bookId, options = {}) {
   const rows = db.all(`
     SELECT c.id FROM chapters c
     WHERE c.book_id = ? AND c.locked = 1 AND c.content != ''
-      AND NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.chapter_id = c.id)`, [bookId]);
+      AND NOT EXISTS (
+        SELECT 1 FROM embeddings e
+        WHERE e.chapter_id = c.id AND e.source_type = 'chapter_final'
+      )`, [bookId]);
   let total = 0;
   const failures = [];
   for (const row of rows) {
@@ -156,7 +256,38 @@ async function indexBookMissing(bookId) {
       });
     }
   }
-  return { chapters: rows.length, chunks: total, stale: failures.length, failed: failures.length, errors: failures };
+  const result = { chapters: rows.length, chunks: total, stale: failures.length, failed: failures.length, errors: failures };
+  if (options.includeDrafts) {
+    const draftRes = await indexBookDrafts(bookId);
+    result.drafts = draftRes.drafts;
+    result.chunks += draftRes.chunks;
+    result.stale += draftRes.stale;
+    result.failed += draftRes.failed;
+    result.errors.push(...draftRes.errors);
+  }
+  if (options.includeWorldEntries) {
+    const worldRes = await indexBookWorldEntries(bookId);
+    result.worldEntries = worldRes.entries;
+    result.chunks += worldRes.chunks;
+    result.stale += worldRes.stale;
+    result.failed += worldRes.failed;
+    result.errors.push(...worldRes.errors);
+  }
+  return result;
 }
 
-module.exports = { indexChapter, indexBookMissing, chunkText, hash };
+async function indexBookAll(bookId) {
+  return indexBookMissing(bookId, { includeDrafts: true, includeWorldEntries: true });
+}
+
+module.exports = {
+  indexChapter,
+  indexDraftChapter,
+  indexWorldEntry,
+  indexBookMissing,
+  indexBookDrafts,
+  indexBookWorldEntries,
+  indexBookAll,
+  chunkText,
+  hash,
+};

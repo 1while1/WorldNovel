@@ -34,6 +34,7 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
       { version: 'embedding_runtime_q8_v1' },
       { version: 'entity_event_ontology_v1' },
       { version: 'epistemic_beliefs_v1' },
+      { version: 'hybrid_rag_fts5_v1' },
       { version: 'ledger_repair_v1' },
       { version: 'llm_call_conversations_v1' },
       { version: 'llm_call_parts_v1' },
@@ -132,7 +133,7 @@ test('migration is idempotent and seedBook initializes books created later', asy
   db.close();
   await db.init({ filePath: location.filePath });
 
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 36);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 37);
   assert.equal(
     db.get('SELECT COUNT(*) AS n FROM state_field_definitions WHERE book_id = ?', [location.bookId]).n,
     8
@@ -782,4 +783,24 @@ test('epistemic_beliefs_v1：见证与角色认知表、CHECK 约束与级联外
   const m037 = require('../server/migrations/037-epistemic-beliefs');
   assert.doesNotThrow(() => m037.up(db));
 });
+
+test('hybrid_rag_fts5_v1：embeddings 扩展列与 evidence_fts 虚表就位且幂等（迁移 038）', async t => {
+  const location = await createLegacySeed();
+  t.after(() => cleanup(location));
+  await db.init({ filePath: location.filePath });
+
+  const embedCols = new Set(db.all('PRAGMA table_info(embeddings)').map(col => col.name));
+  assert.equal(embedCols.has('source_type'), true, 'embeddings 缺列 source_type');
+  assert.equal(embedCols.has('source_id'), true, 'embeddings 缺列 source_id');
+
+  const idx = db.get("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_embeddings_book_source'");
+  assert.ok(idx, 'idx_embeddings_book_source 索引应已创建');
+
+  const fts = db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'evidence_fts'");
+  assert.ok(fts, 'node:sqlite 环境下 evidence_fts 虚表应已创建');
+
+  const m038 = require('../server/migrations/038-hybrid-rag-fts5');
+  assert.doesNotThrow(() => m038.up(db));
+});
+
 

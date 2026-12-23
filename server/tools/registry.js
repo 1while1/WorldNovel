@@ -8,6 +8,7 @@ const threads = require('../domain/threads');
 const backfill = require('../domain/backfill');
 const stateAudit = require('../domain/stateAudit');
 const { searchEvidence } = require('../evidence/search');
+const { narrativeScope } = require('../domain/narrativeScope');
 const llm = require('../llm');
 const versions = require('../versions');
 const vectorStore = require('../vector/store');
@@ -105,8 +106,12 @@ for (const schema of bookTools.SCHEMAS) {
     inputSchema: fn.parameters || objectSchema(),
     profiles: ['writing', 'agent'],
     execute: async context => {
+      const readOptions = {
+        chapterId: context.chapterId ?? context.args?.chapterId ?? context.args?.chapter_id ?? null,
+        narrativeScope: context.narrativeScope || null,
+      };
       const result = mutation === 'read'
-        ? bookTools.executeRead(context.bookId, fn.name, context.args)
+        ? bookTools.executeRead(context.bookId, fn.name, context.args, readOptions)
         : bookTools.executeWrite(context.bookId, fn.name, context.args);
       const settled = await result;
       // 安全网：旧工具若仍以 {error:...} 普通返回值表达业务失败（未来回归），
@@ -130,17 +135,31 @@ function native(definition) {
 native({
   name: 'search_evidence',
   title: '检索故事证据',
-  description: '统一检索人物、关系、正式事件、线索、定稿正文和草稿正文，保留可信等级。',
+  description: '统一检索人物、关系、正式事件、线索、世界观、定稿正文和草稿正文，保留可信等级并遵守叙事边界。',
   capability: 'evidence.read',
   inputSchema: objectSchema({
     query: string,
     top_k: { type: 'integer', minimum: 1, maximum: 30 },
     exclude_chapter_id: integer,
+    chapter_id: integer,
   }, ['query']),
-  execute: context => searchEvidence(context.bookId, context.args.query, {
-    topK: context.args.top_k,
-    excludeChapterId: context.args.exclude_chapter_id,
-  }),
+  execute: context => {
+    const chapterId = context.args.chapter_id !== undefined
+      ? context.args.chapter_id
+      : (context.chapterId ?? null);
+    const scope = context.narrativeScope || (chapterId != null
+      ? narrativeScope(context.bookId, chapterId, null, {
+        viewerCharacterId: context.viewerCharacterId,
+        epistemicMode: context.epistemicMode,
+      })
+      : null);
+    return searchEvidence(context.bookId, context.args.query, {
+      topK: context.args.top_k,
+      excludeChapterId: context.args.exclude_chapter_id,
+      chapterId,
+      narrativeScope: scope,
+    });
+  },
 });
 
 native({
