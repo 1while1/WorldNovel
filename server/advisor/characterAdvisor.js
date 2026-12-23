@@ -8,6 +8,9 @@ const threads = require('../domain/threads');
 const proposals = require('../domain/proposals');
 const { searchEvidence } = require('../evidence/search');
 const { DomainError } = require('../domain/errors');
+const { narrativeScope } = require('../domain/narrativeScope');
+const { isEventVisibleToViewer, isRelationVisibleToViewer } = require('../domain/epistemic');
+const { verifyDisclosure } = require('../domain/disclosureGate');
 
 const TYPES = new Set(['A', 'B', 'C', 'D']);
 // 采纳目标（方向报告 1.7）：每个 target 必须有真实去向——character_profile 改档案、
@@ -112,24 +115,94 @@ function cardHits(character) {
   ];
 }
 
+function beliefHit(belief) {
+  const statusLabel = belief.status === 'false_belief'
+    ? '当前确信'
+    : (belief.status === 'suspected' ? '怀疑' : '已知');
+  const claim = text(belief.belief_claim) || belief.fact_key;
+  const quote = `${statusLabel}：${claim}`;
+  return {
+    anchor: `belief:${belief.id}`,
+    sourceType: 'belief',
+    sourceId: String(belief.id),
+    title: `视角认知 · ${statusLabel}`,
+    quote,
+    context: belief.note || belief.status,
+    trustClass: 'epistemic_belief',
+    canonicalStatus: 'subjective',
+    relevance: 1,
+    matchReason: '视角人物主观认知',
+    location: belief.updated_chapter_id ? { chapterId: belief.updated_chapter_id } : {},
+    stale: false,
+  };
+}
+
 async function buildContext(bookId, characterId, input = {}) {
   const profile = characters.getCharacterContext(bookId, characterId);
-  const relationRows = relations.getRelations(bookId, characterId, { secrecy: 'all', lifecycle: 'all' }).slice(0, 24);
-  const events = ledger.getTimeline(bookId, { character_id: characterId, limit: 16 });
-  const threadRows = threads.listThreads(bookId, { character_id: characterId }).slice(0, 16);
+  const rawViewerId = input.viewerCharacterId !== undefined ? input.viewerCharacterId : input.viewer_character_id;
+  const hasViewer = rawViewerId !== undefined && rawViewerId !== null && rawViewerId !== '';
+  const requestedMode = text(input.epistemicMode || input.epistemic_mode) || (hasViewer ? 'pov' : 'omniscient');
+  const isPov = requestedMode === 'pov';
+  const viewerCharacterId = isPov ? Number(hasViewer ? rawViewerId : characterId) : null;
+  const chapterId = input.chapterId !== undefined ? input.chapterId : (input.chapter_id ?? null);
+  const scope = isPov
+    ? narrativeScope(bookId, chapterId, null, { viewerCharacterId, epistemicMode: 'pov' })
+    : (chapterId != null ? narrativeScope(bookId, chapterId) : null);
+
+  let relationRows = relations.getRelations(bookId, characterId, { secrecy: 'all', lifecycle: 'all' });
+  let events = ledger.getTimeline(bookId, { character_id: characterId, limit: isPov ? 32 : 16 });
+  let beliefs = [];
+  if (isPov && scope?.epistemic) {
+    relationRows = relationRows.filter(row => isRelationVisibleToViewer(row, scope.epistemic)).slice(0, 24);
+    events = events.filter(event => isEventVisibleToViewer(event.id, scope.epistemic)).slice(0, 16);
+    beliefs = [
+      ...scope.epistemic.falseBeliefs,
+      ...scope.epistemic.suspectedBeliefs,
+      ...scope.epistemic.knownBeliefs,
+    ];
+  } else {
+    relationRows = relationRows.slice(0, 24);
+  }
+  const threadRows = isPov ? [] : threads.listThreads(bookId, { character_id: characterId }).slice(0, 16);
   const queries = [profile.character.name, text(input.question) || text(input.focus)].filter(Boolean);
-  const retrievals = await Promise.all(queries.map(query => searchEvidence(Number(bookId), query, { topK: 16 })));
+  const retrievals = await Promise.all(
+    queries.map(query => searchEvidence(Number(bookId), query, { topK: 16, narrativeScope: scope }))
+  );
   const unique = new Map();
   retrievals.flatMap(result => result.hits || []).forEach(hit => { if (!unique.has(hit.anchor)) unique.set(hit.anchor, hit); });
   const evidence = [
     ...compactEvidence([...unique.values()]),
     ...relationRows.map(relationHit),
     ...events.map(eventHit),
+    ...beliefs.map(beliefHit),
     ...cardHits(profile.character),
   ];
-  const revision = hash({ profile, relationRows, events, threadRows, evidence: evidence.map(hit => [hit.anchor, hit.location && hit.location.revisionHash]) });
+  const revision = hash({
+    epistemicMode: isPov ? 'pov' : 'omniscient',
+    viewerCharacterId,
+    profile,
+    relationRows,
+    events,
+    beliefs,
+    threadRows,
+    evidence: evidence.map(hit => [hit.anchor, hit.location && hit.location.revisionHash]),
+  });
   const evidenceRevision = hash(evidence.map(hit => [hit.anchor, hit.location && hit.location.revisionHash, hit.stale]));
-  return { profile, relations: relationRows, events, threads: threadRows, evidence, anchorList: evidence.map(hit => hit.anchor), degraded: [...new Set(retrievals.flatMap(result => result.degraded || []))], revision, evidenceRevision };
+  return {
+    epistemicMode: isPov ? 'pov' : 'omniscient',
+    viewerCharacterId,
+    scope,
+    profile,
+    relations: relationRows,
+    events,
+    beliefs,
+    threads: threadRows,
+    evidence,
+    anchorList: evidence.map(hit => hit.anchor),
+    degraded: [...new Set(retrievals.flatMap(result => result.degraded || []))],
+    revision,
+    evidenceRevision,
+  };
 }
 
 function promptFor(context, input, correction = '') {
@@ -150,9 +223,23 @@ function promptFor(context, input, correction = '') {
   }));
   const card = context.profile.character || {};
   const character = Object.fromEntries(['name', 'role', 'appearance', 'personality', 'background', 'note'].map(field => [field, text(card[field])]));
+  const isPov = context.epistemicMode === 'pov';
+  const beliefs = isPov
+    ? (context.beliefs || []).map(b => ({
+      anchor: `belief:${b.id}`,
+      stance: b.status === 'false_belief' ? '当前确信（角色视其为真）' : (b.status === 'suspected' ? '怀疑' : '已知'),
+      claim: text(b.belief_claim) || b.fact_key,
+    }))
+    : undefined;
+  const povInstruction = isPov
+    ? `\n当前为视角隔离（POV）推演模式：仅基于视角人物「${character.name}」亲历事件、可见关系与 beliefs 中其当前确信/怀疑的认知进行判断，不得引入视角人物未知的秘密信息。`
+    : '';
+  const payload = isPov
+    ? { focus: text(input.focus), question: text(input.question), epistemicMode: 'pov', character, beliefs, relations, events, evidence, anchors: context.anchorList }
+    : { focus: text(input.focus), question: text(input.question), character, relations, events, threads: context.threads, evidence, anchors: context.anchorList };
   return [
-    { role: 'system', content: `你是长篇小说的专用人物顾问。你没有自由工具，只能使用本消息提供的固定上下文。\n输出严格 JSON：{"suggestions":[{"type":"A|B|C|D","title":"","conclusion":"明确建议","inference":"由事实推导出的判断","assumptions":["尚未证实的前提"],"impacts":["可能影响"],"anchors":["证据锚点"]}]}。\nanchors 数组列出了全部合法锚点（char:人物卡、rel_关系、event:事件、ch:正文段落），引用必须逐字取自该数组，不得编造或改写。\n必须区分事实、推断与假设；每条建议必须引用至少一个给定锚点。类型仅可为 ${allowedTypes.join(',')}。返回 3–5 条建议。${correction}` },
-    { role: 'user', content: JSON.stringify({ focus: text(input.focus), question: text(input.question), character, relations, events, threads: context.threads, evidence, anchors: context.anchorList }) },
+    { role: 'system', content: `你是长篇小说的专用人物顾问。你没有自由工具，只能使用本消息提供的固定上下文。${povInstruction}\n输出严格 JSON：{"suggestions":[{"type":"A|B|C|D","title":"","conclusion":"明确建议","inference":"由事实推导出的判断","assumptions":["尚未证实的前提"],"impacts":["可能影响"],"anchors":["证据锚点"]}]}。\nanchors 数组列出了全部合法锚点（char:人物卡、rel_关系、event:事件、belief:认知、ch:正文段落），引用必须逐字取自该数组，不得编造或改写。\n必须区分事实、推断与假设；每条建议必须引用至少一个给定锚点。类型仅可为 ${allowedTypes.join(',')}。返回 3–5 条建议。${correction}` },
+    { role: 'user', content: JSON.stringify(payload) },
   ];
 }
 
@@ -190,12 +277,57 @@ function parseOutput(content, context) {
   });
 }
 
+function renderSuggestionsForGate(suggestions) {
+  return suggestions
+    .map(item => [
+      item.title,
+      item.conclusion,
+      item.inference,
+      ...(item.assumptions || []),
+      ...(item.impacts || []),
+    ].filter(Boolean).join(' '))
+    .join('\n');
+}
+
 async function generate(bookId, context, input, modelClient) {
   let firstError;
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    try { return parseOutput(await invokeModel(bookId, promptFor(context, input, attempt ? `\n上次输出不合法：${firstError.message}。只能引用给定锚点，请完整重写 JSON。` : ''), modelClient), context); }
+    try {
+      const correction = attempt
+        ? (firstError.code === 'DISCLOSURE_GATE_BLOCKED'
+          ? `\n上次输出触发了视角保密门禁（违规事实 ID：${(firstError.details?.leakedFactIds || []).join(', ')}）。请仅依据当前视角人物已知与确信的内容重写 JSON，不要提及未见证的事件或保密关系。`
+          : `\n上次输出不合法：${firstError.message}。只能引用给定锚点，请完整重写 JSON。`)
+        : '';
+      const parsed = parseOutput(await invokeModel(bookId, promptFor(context, input, correction), modelClient), context);
+      if (context.epistemicMode === 'pov' && context.viewerCharacterId) {
+        const verification = await verifyDisclosure(
+          bookId,
+          context.viewerCharacterId,
+          renderSuggestionsForGate(parsed),
+          {
+            viewerState: context.scope?.epistemic,
+            allowedIdSet: context.scope?.allowedIdSet,
+            enableLlmCheck: Boolean(input.enableLlmDisclosureCheck),
+            llmVerifier: input.disclosureLlmVerifier,
+          }
+        );
+        if (verification.blocked) {
+          throw new DomainError(
+            'DISCLOSURE_GATE_BLOCKED',
+            `人物顾问输出触发视角保密门禁，涉及未公开事实：${verification.leakedFactIds.join(', ')}`,
+            422,
+            {
+              leakedFactIds: verification.leakedFactIds,
+              violations: verification.violations,
+              stage: verification.stage,
+            }
+          );
+        }
+      }
+      return parsed;
+    }
     catch (err) {
-      if (!(err instanceof DomainError) || !['ADVISOR_INVALID_CITATION', 'ADVISOR_INVALID_OUTPUT'].includes(err.code)) throw err;
+      if (!(err instanceof DomainError) || !['ADVISOR_INVALID_CITATION', 'ADVISOR_INVALID_OUTPUT', 'DISCLOSURE_GATE_BLOCKED'].includes(err.code)) throw err;
       firstError = err;
     }
   }

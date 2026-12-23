@@ -52,21 +52,50 @@ function searchStructured(bookId, queryText, options = {}) {
       });
     }
   }
-  for (const row of db.all(`
-    SELECT r.*, a.name AS a_name, b.name AS b_name, t.forward_label
-    FROM character_relations r
-    JOIN characters a ON a.id = r.endpoint_a
-    JOIN characters b ON b.id = r.endpoint_b
-    JOIN relation_type_definitions t ON t.id = r.relation_type_id
-    WHERE r.book_id = ? AND ? = 0
-      AND instr(lower(a.name) || ' ' || lower(b.name) || ' ' || lower(t.forward_label) || ' ' || lower(r.note), ?) > 0
-  `, [bookId, options.narrativeScope?.historical ? 1 : 0, query])) {
+  const isPov = options.narrativeScope?.epistemicMode === 'pov' && Boolean(options.narrativeScope?.viewerCharacterId);
+  const viewerId = isPov ? Number(options.narrativeScope.viewerCharacterId) : null;
+  const relRows = isPov
+    ? db.all(`
+      SELECT r.*, a.name AS a_name, b.name AS b_name, t.forward_label
+      FROM character_relations r
+      JOIN characters a ON a.id = r.endpoint_a
+      JOIN characters b ON b.id = r.endpoint_b
+      JOIN relation_type_definitions t ON t.id = r.relation_type_id
+      WHERE r.book_id = ? AND ? = 0
+        AND (
+          r.secrecy != 'secret'
+          OR EXISTS (
+            SELECT 1 FROM character_beliefs cb
+            WHERE cb.book_id = r.book_id AND cb.character_id = ?
+              AND cb.subject_kind = 'relation' AND cb.subject_ref = r.public_id
+              AND cb.status IN ('known', 'suspected')
+          )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM character_beliefs cb
+          WHERE cb.book_id = r.book_id AND cb.character_id = ?
+            AND cb.subject_kind = 'relation' AND cb.subject_ref = r.public_id
+            AND cb.status IN ('unknown', 'false_belief')
+        )
+        AND instr(lower(a.name) || ' ' || lower(b.name) || ' ' || lower(t.forward_label) || ' ' || lower(r.note), ?) > 0
+    `, [bookId, options.narrativeScope?.historical ? 1 : 0, viewerId, viewerId, query])
+    : db.all(`
+      SELECT r.*, a.name AS a_name, b.name AS b_name, t.forward_label
+      FROM character_relations r
+      JOIN characters a ON a.id = r.endpoint_a
+      JOIN characters b ON b.id = r.endpoint_b
+      JOIN relation_type_definitions t ON t.id = r.relation_type_id
+      WHERE r.book_id = ? AND ? = 0
+        AND instr(lower(a.name) || ' ' || lower(b.name) || ' ' || lower(t.forward_label) || ' ' || lower(r.note), ?) > 0
+    `, [bookId, options.narrativeScope?.historical ? 1 : 0, query]);
+  for (const row of relRows) {
     const haystack = `${row.a_name} ${row.b_name} ${row.forward_label} ${row.note}`;
     if (!includes(haystack, query)) continue;
     hits.push({
       anchor: anchors.relation(row.public_id),
       sourceType: 'relation',
       sourceId: row.public_id,
+      secrecy: row.secrecy,
       title: `${row.a_name} ↔ ${row.b_name} · ${row.forward_label}`,
       quote: row.note || `${row.forward_label}，强度 ${row.strength}`,
       context: `${row.polarity} / ${row.lifecycle} / ${row.secrecy}`,
@@ -78,12 +107,39 @@ function searchStructured(bookId, queryText, options = {}) {
       stale: false,
     });
   }
-  for (const event of db.all(
-    `SELECT * FROM story_events WHERE book_id = ? ${chapterClause(options.narrativeScope, 'chapter_id')}
-       AND instr(lower(title) || ' ' || lower(summary) || ' ' || lower(source_quote), ?) > 0
-       ORDER BY id DESC LIMIT ${EVENTS_PREFILTER_LIMIT}`,
-    [bookId, query]
-  )) {
+  const eventRows = isPov
+    ? db.all(
+      `SELECT e.* FROM story_events e
+       WHERE e.book_id = ? ${chapterClause(options.narrativeScope, 'e.chapter_id')}
+         AND (
+           EXISTS (
+             SELECT 1 FROM event_witnesses ew
+             WHERE ew.book_id = e.book_id AND ew.event_id = e.id AND ew.character_id = ?
+           )
+           OR EXISTS (
+             SELECT 1 FROM character_beliefs cb
+             WHERE cb.book_id = e.book_id AND cb.character_id = ?
+               AND cb.subject_kind = 'event' AND cb.subject_ref = CAST(e.id AS TEXT)
+               AND cb.status IN ('known', 'suspected')
+           )
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM character_beliefs cb
+           WHERE cb.book_id = e.book_id AND cb.character_id = ?
+             AND cb.subject_kind = 'event' AND cb.subject_ref = CAST(e.id AS TEXT)
+             AND cb.status IN ('unknown', 'false_belief')
+         )
+         AND instr(lower(e.title) || ' ' || lower(e.summary) || ' ' || lower(e.source_quote), ?) > 0
+       ORDER BY e.id DESC LIMIT ${EVENTS_PREFILTER_LIMIT}`,
+      [bookId, viewerId, viewerId, viewerId, query]
+    )
+    : db.all(
+      `SELECT * FROM story_events WHERE book_id = ? ${chapterClause(options.narrativeScope, 'chapter_id')}
+         AND instr(lower(title) || ' ' || lower(summary) || ' ' || lower(source_quote), ?) > 0
+         ORDER BY id DESC LIMIT ${EVENTS_PREFILTER_LIMIT}`,
+      [bookId, query]
+    );
+  for (const event of eventRows) {
     if (!includes(`${event.title} ${event.summary} ${event.source_quote}`, query)) continue;
     hits.push({
       anchor: anchors.event(event.id),
@@ -103,6 +159,35 @@ function searchStructured(bookId, queryText, options = {}) {
       } : null,
       stale: Boolean(event.source_stale),
     });
+  }
+  if (isPov) {
+    for (const belief of db.all(
+      `SELECT cb.*, c.name AS character_name
+       FROM character_beliefs cb
+       JOIN characters c ON c.id = cb.character_id
+       WHERE cb.book_id = ? AND cb.character_id = ?
+         AND cb.status IN ('known', 'suspected', 'false_belief')
+         AND instr(lower(cb.belief_claim) || ' ' || lower(cb.fact_key) || ' ' || lower(cb.note), ?) > 0
+       ORDER BY cb.id DESC LIMIT 20`,
+      [bookId, viewerId, query]
+    )) {
+      if (!includes(`${belief.belief_claim} ${belief.fact_key} ${belief.note}`, query)) continue;
+      const statusLabel = belief.status === 'false_belief' ? '当前确信' : (belief.status === 'suspected' ? '怀疑' : '已知');
+      hits.push({
+        anchor: `belief:${belief.id}`,
+        sourceType: 'belief',
+        sourceId: String(belief.id),
+        title: `视角认知 · ${belief.character_name}（${statusLabel}）`,
+        quote: belief.belief_claim || belief.fact_key,
+        context: belief.note || belief.status,
+        trustClass: 'epistemic_belief',
+        canonicalStatus: 'subjective',
+        relevance: 0.86,
+        matchReason: '视角人物认知匹配',
+        location: belief.updated_chapter_id ? { chapterId: belief.updated_chapter_id } : null,
+        stale: false,
+      });
+    }
   }
   for (const thread of db.all(
     `SELECT * FROM story_threads WHERE book_id = ? AND ? = 0

@@ -2,29 +2,80 @@ const db = require('../db');
 const { listChapterPositions } = require('./chapterNavigation');
 const { DomainError } = require('./errors');
 const { queryInChunks } = require('./batchQuery');
+const {
+  getViewerEpistemicState,
+  isEventVisibleToViewer,
+  isRelationVisibleToViewer,
+} = require('./epistemic');
 
-function narrativeScope(bookId, chapterId, positions) {
-  if (chapterId == null) return null;
-  const chapters = positions || listChapterPositions(bookId);
-  const current = chapters.find(chapter => chapter.id === Number(chapterId));
-  if (!current) throw new DomainError('CHAPTER_NOT_FOUND', '叙事边界章节不属于本书', 404);
-  const allowedIds = chapters.filter(chapter => chapter.global_ordinal <= current.global_ordinal).map(chapter => chapter.id);
+const EPISTEMIC_MODES = new Set(['omniscient', 'pov']);
+
+function narrativeScope(bookId, chapterId, positions, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const rawViewerId = opts.viewerCharacterId !== undefined ? opts.viewerCharacterId : opts.viewer_character_id;
+  const hasViewer = rawViewerId !== undefined && rawViewerId !== null && rawViewerId !== '';
+  const requestedMode = opts.epistemicMode || opts.epistemic_mode || (hasViewer ? 'pov' : 'omniscient');
+  if (!EPISTEMIC_MODES.has(requestedMode)) {
+    throw new DomainError('VALIDATION_ERROR', `epistemicMode 必须是 omniscient 或 pov`, 400, { field: 'epistemicMode' });
+  }
+  const epistemicMode = requestedMode === 'pov' && hasViewer ? 'pov' : 'omniscient';
+  if (chapterId == null && epistemicMode !== 'pov') return null;
+
+  let chapterScope = {
+    chapterId: null,
+    historical: false,
+    allowedIds: null,
+    allowedIdSet: null,
+  };
+  if (chapterId != null) {
+    const chapters = positions || listChapterPositions(bookId);
+    const current = chapters.find(chapter => chapter.id === Number(chapterId));
+    if (!current) throw new DomainError('CHAPTER_NOT_FOUND', '叙事边界章节不属于本书', 404);
+    const allowedIds = chapters.filter(chapter => chapter.global_ordinal <= current.global_ordinal).map(chapter => chapter.id);
+    chapterScope = {
+      chapterId: current.id,
+      historical: current.global_ordinal < chapters.length,
+      allowedIds,
+      allowedIdSet: new Set(allowedIds),
+    };
+  }
+
+  let epistemic = null;
+  let viewerCharacterId = null;
+  if (epistemicMode === 'pov') {
+    epistemic = getViewerEpistemicState(bookId, rawViewerId, {
+      allowedIdSet: chapterScope.allowedIdSet,
+    });
+    viewerCharacterId = epistemic.viewerCharacterId;
+  }
+
   return {
-    chapterId: current.id,
-    historical: current.global_ordinal < chapters.length,
-    allowedIds,
-    allowedIdSet: new Set(allowedIds),
+    ...chapterScope,
+    epistemicMode,
+    viewerCharacterId,
+    epistemic,
   };
 }
 
 function chapterClause(scope, column) {
-  if (!scope) return '';
+  if (!scope || !Array.isArray(scope.allowedIds)) return '';
   if (!['c.id', 'chapter_id', 'e.chapter_id', 's.chapter_id'].includes(column)) throw new Error('Invalid internal chapter column');
   return ' AND ' + column + ' IN (' + (scope.allowedIds.map(Number).join(',') || 'NULL') + ')';
 }
 
 function allowsHit(scope, hit) {
   if (!scope) return true;
+  if (scope.epistemicMode === 'pov' && scope.epistemic) {
+    if (hit.sourceType === 'event' || hit.sourceType === 'story_event') {
+      if (!isEventVisibleToViewer(hit.sourceId, scope.epistemic)) return false;
+    } else if (hit.sourceType === 'relation') {
+      const isSecret = hit.secrecy === 'secret' || String(hit.context || '').includes('secret');
+      if (!isRelationVisibleToViewer({ public_id: hit.sourceId, secrecy: isSecret ? 'secret' : 'public' }, scope.epistemic)) {
+        return false;
+      }
+    }
+  }
+  if (!Array.isArray(scope.allowedIds)) return true;
   if (hit.location?.chapterId) {
     const chapterId = Number(hit.location.chapterId);
     return scope.allowedIdSet ? scope.allowedIdSet.has(chapterId) : scope.allowedIds.includes(chapterId);
@@ -37,14 +88,18 @@ function allowsHit(scope, hit) {
 }
 
 function historicalStateText(bookId, scope) {
-  const events = db.all(
+  const isPov = scope?.epistemicMode === 'pov' && Boolean(scope.epistemic);
+  let events = db.all(
     'SELECT e.*, sc.scene_order, COALESCE(e.story_time_order, sc.story_time_order) AS effective_story_time_order'
     + ' FROM story_events e LEFT JOIN scenes sc ON sc.id = e.scene_id'
     + ' WHERE e.book_id = ? AND e.branch_id IS NULL' + chapterClause(scope, 'e.chapter_id')
     + ' AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL' + chapterClause(scope, 's.chapter_id') + ')',
     [bookId]
   );
-  const ranks = new Map(scope.allowedIds.map((id, index) => [id, index]));
+  if (isPov) {
+    events = events.filter(event => isEventVisibleToViewer(event.id, scope.epistemic));
+  }
+  const ranks = new Map((scope.allowedIds || []).map((id, index) => [id, index]));
   events.sort((left, right) => {
     const lt = left.effective_story_time_order;
     const rt = right.effective_story_time_order;
@@ -52,7 +107,7 @@ function historicalStateText(bookId, scope) {
     const rNull = rt === null || rt === undefined ? 1 : 0;
     if (lNull !== rNull) return lNull - rNull;
     if (lNull === 0 && Number(lt) !== Number(rt)) return Number(lt) - Number(rt);
-    return ranks.get(left.chapter_id) - ranks.get(right.chapter_id)
+    return (ranks.get(left.chapter_id) || 0) - (ranks.get(right.chapter_id) || 0)
       || (Number(left.scene_order) || 0) - (Number(right.scene_order) || 0)
       || left.narrative_sequence - right.narrative_sequence
       || left.id - right.id;
@@ -91,9 +146,16 @@ function historicalStateText(bookId, scope) {
       const text = label + '=' + JSON.stringify(value) + ' ' + meta;
       if (change.change_kind === 'character_state') {
         const key = change.subject_ref + ':' + change.field_key;
+        if (isPov && scope.epistemic.hiddenStateKeys.has(key)) continue;
         if (value === null) states.delete(key);
         else states.set(key, text);
       } else if (change.change_kind === 'relation') {
+        if (isPov) {
+          const secrecy = value && typeof value === 'object' ? value.secrecy : 'public';
+          if (!isRelationVisibleToViewer({ public_id: change.subject_ref, secrecy }, scope.epistemic)) {
+            continue;
+          }
+        }
         relations.set(change.subject_ref, text);
       } else if (change.change_kind === 'thread_transition') {
         threadChanges.set(change.subject_ref, text);
@@ -101,6 +163,20 @@ function historicalStateText(bookId, scope) {
     }
   }
   const lines = [...states.values(), ...relations.values(), ...threadChanges.values()];
+  if (isPov) {
+    for (const belief of scope.epistemic.falseBeliefs) {
+      if (belief.belief_claim) {
+        lines.push(`【${scope.epistemic.viewerName}当前坚信】${belief.belief_claim}`);
+      }
+    }
+    for (const belief of scope.epistemic.suspectedBeliefs) {
+      if (belief.belief_claim) {
+        lines.push(`【${scope.epistemic.viewerName}怀疑】${belief.belief_claim}`);
+      }
+    }
+    return `【视角历史认知】截至chapterId=${scope.chapterId}、仅限视角人物「${scope.epistemic.viewerName}」亲历与已知的记录；未见证事件与保密关系已隔离。\n`
+      + (lines.length ? lines.join('\n') : '暂无该视角人物可追溯的历史见证记录。');
+  }
   return '【历史正典】截至chapterId=' + scope.chapterId + '的事件状态、关系与线索记录；未注入全书最新投影。\n'
     + (lines.length ? lines.join('\n') : '暂无可追溯的历史状态；不得用全书最新状态补猜。');
 }
