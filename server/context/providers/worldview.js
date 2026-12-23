@@ -7,7 +7,8 @@ module.exports = {
   priority: 10,
   budget: 2000,
   build({ book, db, query, chapterId }) {
-    const world = db.all('SELECT title, content FROM world_entries WHERE book_id = ? ORDER BY id', [book.id]);
+    const { listMergedWorldview } = require('../../domain/worldEntities');
+    const world = listMergedWorldview(book.id);
     if (!world.length) return null;
     const q = String(query || '');
     const current = chapterId

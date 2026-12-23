@@ -18,6 +18,11 @@ const SEVERITY_OF = {
   projection_mismatch: 'high',
   invalid_ref: 'high',
   stale_last_event: 'high',
+  entity_projection_mismatch: 'high',
+  broken_entity_ref: 'high',
+  unique_item_duplication: 'high',
+  world_rule_violation: 'high',
+  invalid_enum_value: 'medium',
   conflicting_proposals: 'medium',
   extraction_gap: 'medium',
   stale_evidence: 'low',
@@ -305,6 +310,7 @@ function auditCharacterStates(bookId, filters = {}) {
     collectConflictingProposals(bid, issues);
     collectStaleEvidence(bid, issues);
     collectFreshnessCandidates(bid, issues);
+    require('./worldRules').collectWorldRuleAuditIssues(bid, issues, mk);
     entry = { fingerprint, issues, computedAt: Date.now() };
     auditCache.set(bid, entry);
   }
@@ -328,6 +334,10 @@ function auditFingerprint(bid) {
     db.get("SELECT COUNT(*) AS n, COALESCE(SUM(last_event_id),0) AS s, COALESCE(SUM(LENGTH(value_json)),0) AS l FROM character_state_values WHERE book_id = ?", [bid]),
     db.get('SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m FROM embeddings WHERE book_id = ?', [bid]),
     db.get('SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m FROM chapter_extraction_runs WHERE book_id = ?', [bid]),
+    db.get("SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m, COALESCE(MAX(updated_at),'') AS u FROM world_entities WHERE book_id = ?", [bid]),
+    db.get("SELECT COUNT(*) AS n, COALESCE(SUM(last_event_id),0) AS s, COALESCE(SUM(LENGTH(value_json)),0) AS l FROM entity_state_values WHERE book_id = ?", [bid]),
+    db.get("SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m, COALESCE(MAX(updated_at),'') AS u FROM world_rules WHERE book_id = ?", [bid]),
+    db.get("SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m, COALESCE(MAX(updated_at),'') AS u FROM story_threads WHERE book_id = ?", [bid]),
   ].map(r => JSON.stringify(r)).join('|');
 }
 
