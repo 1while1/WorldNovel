@@ -76,7 +76,7 @@ test('snippet 是纯元数据：注册表结构、profile 白名单与 JSON sche
   // 全部注册工具仍可从 profile 到达（tool-registry 不变量的补充面：字段新增不产生死工具）
   const union = new Set();
   for (const profile of ['writing', 'agent', 'character']) {
-    listTools(profile).forEach(t => union.add(t.name));
+    for (const t of listTools(profile)) union.add(t.name);
   }
   const dead = listAllTools().map(t => t.name).filter(name => !union.has(name));
   assert.deepEqual(dead, []);

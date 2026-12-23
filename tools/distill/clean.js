@@ -25,6 +25,7 @@
 'use strict';
 
 // PUA 私用区 + 替换符 + 常见控制字符（改成空串：会污染标点/字符类特征）
+// biome-ignore lint/suspicious/noControlCharactersInRegex: 有意剥离原始文本中的 C0 控制字符，避免污染标点/字符类特征
 const RE_JUNK_CHAR = /[\uE000-\uF8FF\uFFFD\u0000-\u0008\u000B\u000C\u000E-\u001F]/g;
 // HTML 残留（标签 + 实体）
 const RE_HTML_TAG = /<\/?(?:br|center|font|div|p|span|a|b|i|u|hr|table|tr|td|img|script|style)\b[^>]*>/gi;

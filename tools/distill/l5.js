@@ -329,7 +329,9 @@ function buildPersonaPrompt({ author, contrastAuthor, target, contrast, rules })
   ];
   const quant = rules.filter((r) => r.liftTier === 'lift').slice(0, 12);
   if (!quant.length) lines.push('（无）');
-  quant.forEach((r, i) => lines.push(`${i + 1}. [${r.category}] ${r.trait}${r.rate ? `（本作者 ${r.rate.targetRate.toFixed(2)}/万字 vs 对照 ${r.rate.contrastRate.toFixed(2)}/万字）` : ''}`));
+  quant.forEach((r, i) => {
+    lines.push(`${i + 1}. [${r.category}] ${r.trait}${r.rate ? `（本作者 ${r.rate.targetRate.toFixed(2)}/万字 vs 对照 ${r.rate.contrastRate.toFixed(2)}/万字）` : ''}`);
+  });
   lines.push('');
   lines.push('现在只输出那一个 JSON 对象。');
   return lines.join('\n');
