@@ -1,17 +1,50 @@
 // 本地 SQLite FTS5 词法索引（含 CJK 2-gram + 词元分词与无 FTS5 环境的内存加权 BM25 降级）。
-// 覆盖定稿章节、活跃草稿、人物、人物关系、故事事件、故事线索与世界观条目（world_entries）。
-const crypto = require('crypto');
+// 覆盖定稿章节、活跃草稿、人物、人物关系、故事事件（支持 branchId 隔离）、故事线索、世界观条目（world_entries）、世界实体（world_entities）与世界规则（world_rules）。
 const db = require('../db');
 const anchors = require('./anchors');
 const { paragraphs, revision } = require('./draftLexical');
 const { narrativeScope, allowsHit, chapterClause } = require('../domain/narrativeScope');
+const { listChapterPositions } = require('../domain/chapterNavigation');
 const { isEventVisibleToViewer, isRelationVisibleToViewer } = require('../domain/epistemic');
 
 const CJK_RUN_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g;
 const WORD_RE = /[a-z0-9_]+/g;
 
 let cachedFtsCapability = null; // { dbPath, available }
-const bookSyncFingerprints = new Map(); // `${dbPath}:${bookId}` -> fingerprint
+const bookSyncCache = new Map(); // `${dbPath}:${bookId}:${branchKey}` -> { writeEpoch, signature }
+const dirtyScopes = new Set(); // cacheKey set explicitly invalidated
+const syncStats = {
+  rebuilds: 0,
+  fastPathHits: 0,
+  signatureChecks: 0,
+};
+
+function hasTable(name) {
+  try {
+    return Boolean(db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [name]));
+  } catch (_) {
+    return false;
+  }
+}
+
+function resolveBranchId(options = {}) {
+  const raw = options.branchId !== undefined
+    ? options.branchId
+    : (options.branch_id !== undefined ? options.branch_id : options.narrativeScope?.branchId);
+  if (raw === undefined || raw === null || raw === '') return null;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function getDbWriteEpoch() {
+  try {
+    const tc = db.get('SELECT total_changes() AS tc')?.tc ?? 0;
+    const dv = db.get('PRAGMA data_version')?.data_version ?? 0;
+    return `${tc}:${dv}`;
+  } catch (_) {
+    return '';
+  }
+}
 
 function tokenizeText(raw) {
   const text = String(raw || '').trim().toLocaleLowerCase('zh-CN');
@@ -106,23 +139,226 @@ function isFts5Available(options = {}) {
 
 function resetFtsCache() {
   cachedFtsCapability = null;
-  bookSyncFingerprints.clear();
+  bookSyncCache.clear();
+  dirtyScopes.clear();
+  syncStats.rebuilds = 0;
+  syncStats.fastPathHits = 0;
+  syncStats.signatureChecks = 0;
 }
 
-function computeBookFingerprint(bookId) {
-  const stats = [
-    db.get('SELECT COUNT(*) AS n, MAX(id) AS mx, SUM(length(content) + length(title)) AS sm, MAX(updated_at) AS u, SUM(revision) AS rv FROM chapters WHERE book_id = ?', [bookId]),
-    db.get('SELECT COUNT(*) AS n, MAX(id) AS mx, SUM(length(name) + length(intro) + length(background) + length(note)) AS sm, MAX(updated_at) AS u FROM characters WHERE book_id = ?', [bookId]),
-    db.get('SELECT COUNT(*) AS n, MAX(ca.id) AS mx FROM character_aliases ca JOIN characters c ON c.id = ca.character_id WHERE c.book_id = ?', [bookId]),
-    db.get('SELECT COUNT(*) AS n, MAX(last_event_id) AS mx, MAX(updated_at) AS u FROM character_relations WHERE book_id = ?', [bookId]),
-    db.get('SELECT COUNT(*) AS n, MAX(id) AS mx, SUM(length(title) + length(summary)) AS sm FROM story_events WHERE book_id = ?', [bookId]),
-    db.get('SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u FROM story_threads WHERE book_id = ?', [bookId]),
-    db.get('SELECT COUNT(*) AS n, MAX(id) AS mx, SUM(length(title) + length(content)) AS sm FROM world_entries WHERE book_id = ?', [bookId]),
-  ];
-  return crypto.createHash('sha1').update(JSON.stringify(stats)).digest('hex');
+function invalidateBookFts(bookId) {
+  const bid = String(bookId);
+  for (const key of bookSyncCache.keys()) {
+    const parts = key.split(':');
+    if (parts[parts.length - 2] === bid) {
+      dirtyScopes.add(key);
+    }
+  }
 }
 
-function collectBookDocuments(bookId) {
+function getFtsSyncStats() {
+  return { ...syncStats };
+}
+
+function computeBookSignature(bookId, branchId = null) {
+  const parts = [];
+  const pushRow = row => {
+    if (!row) {
+      parts.push('0');
+      return;
+    }
+    parts.push(Object.values(row).map(v => (v == null ? '' : String(v))).join(','));
+  };
+  pushRow(db.get(
+    'SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(revision) AS rv, SUM(length(CAST(content AS BLOB)) + length(CAST(title AS BLOB))) AS bl FROM chapters WHERE book_id = ?',
+    [bookId]
+  ));
+  pushRow(db.get(
+    'SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(length(CAST(name AS BLOB)) + length(CAST(intro AS BLOB)) + length(CAST(background AS BLOB)) + length(CAST(note AS BLOB))) AS bl FROM characters WHERE book_id = ?',
+    [bookId]
+  ));
+  pushRow(db.get(
+    'SELECT COUNT(*) AS n, MAX(ca.id) AS mx FROM character_aliases ca JOIN characters c ON c.id = ca.character_id WHERE c.book_id = ?',
+    [bookId]
+  ));
+  pushRow(db.get(
+    'SELECT COUNT(*) AS n, MAX(last_event_id) AS mx, MAX(updated_at) AS u FROM character_relations WHERE book_id = ?',
+    [bookId]
+  ));
+  if (branchId != null) {
+    pushRow(db.get(
+      'SELECT COUNT(*) AS n, MAX(id) AS mx, SUM(length(CAST(title AS BLOB)) + length(CAST(summary AS BLOB))) AS bl FROM story_events WHERE book_id = ? AND (branch_id IS NULL OR branch_id = ?)',
+      [bookId, branchId]
+    ));
+  } else {
+    pushRow(db.get(
+      'SELECT COUNT(*) AS n, MAX(id) AS mx, SUM(length(CAST(title AS BLOB)) + length(CAST(summary AS BLOB))) AS bl FROM story_events WHERE book_id = ? AND branch_id IS NULL',
+      [bookId]
+    ));
+  }
+  pushRow(db.get(
+    'SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u FROM story_threads WHERE book_id = ?',
+    [bookId]
+  ));
+  pushRow(db.get(
+    'SELECT COUNT(*) AS n, MAX(id) AS mx, SUM(length(CAST(title AS BLOB)) + length(CAST(content AS BLOB))) AS bl FROM world_entries WHERE book_id = ?',
+    [bookId]
+  ));
+  if (hasTable('world_entities')) {
+    pushRow(db.get(
+      'SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END) AS act FROM world_entities WHERE book_id = ?',
+      [bookId]
+    ));
+  }
+  if (hasTable('entity_state_values')) {
+    pushRow(db.get(
+      'SELECT COUNT(*) AS n, MAX(last_event_id) AS mx, MAX(updated_at) AS u FROM entity_state_values WHERE book_id = ?',
+      [bookId]
+    ));
+  }
+  if (hasTable('world_rules')) {
+    pushRow(db.get(
+      'SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(enabled) AS en FROM world_rules WHERE book_id = ?',
+      [bookId]
+    ));
+  }
+  if (branchId != null && hasTable('branch_event_tombstones')) {
+    pushRow(db.get(
+      'SELECT COUNT(*) AS n, MAX(id) AS mx FROM branch_event_tombstones WHERE book_id = ? AND branch_id = ?',
+      [bookId, branchId]
+    ));
+  }
+  return parts.join('|');
+}
+
+function resolveBranchOverlay(bookId, branchId) {
+  if (branchId == null || !hasTable('timeline_branches')) return null;
+  const branch = db.get('SELECT * FROM timeline_branches WHERE id = ? AND book_id = ?', [branchId, bookId]);
+  if (!branch) return { missing: true, tombstones: new Set() };
+  const tombstones = hasTable('branch_event_tombstones')
+    ? new Set(
+      db.all('SELECT canonical_event_id FROM branch_event_tombstones WHERE branch_id = ?', [branchId])
+        .map(r => Number(r.canonical_event_id))
+    )
+    : new Set();
+  const positions = listChapterPositions(bookId);
+  const rankById = new Map(positions.map(p => [Number(p.id), p.global_ordinal]));
+  let forkScene = null;
+  if (branch.fork_scene_id != null && hasTable('scenes')) {
+    forkScene = db.get('SELECT id, chapter_id, scene_order, story_time_order FROM scenes WHERE id = ? AND book_id = ?', [branch.fork_scene_id, bookId]);
+  }
+  const forkStoryTime = branch.fork_story_time_order !== null && branch.fork_story_time_order !== undefined
+    ? Number(branch.fork_story_time_order)
+    : (forkScene && forkScene.story_time_order !== null && forkScene.story_time_order !== undefined
+      ? Number(forkScene.story_time_order)
+      : null);
+  const forkChapterId = branch.fork_chapter_id != null
+    ? Number(branch.fork_chapter_id)
+    : (forkScene ? Number(forkScene.chapter_id) : null);
+  const forkChapterRank = forkChapterId != null ? (rankById.get(forkChapterId) ?? null) : null;
+  const forkSceneOrder = forkScene ? Number(forkScene.scene_order) : null;
+  const forkEventId = branch.fork_event_id != null ? Number(branch.fork_event_id) : null;
+  return {
+    missing: false,
+    branch,
+    tombstones,
+    rankById,
+    forkStoryTime,
+    forkChapterRank,
+    forkSceneOrder,
+    forkEventId,
+  };
+}
+
+function canonicalEventIncludedInBranch(ev, overlay) {
+  if (!overlay || overlay.missing) return false;
+  if (overlay.tombstones.has(Number(ev.id))) return false;
+  const effectiveStoryTime = ev.story_time_order != null ? Number(ev.story_time_order) : (ev.scene_story_time_order != null ? Number(ev.scene_story_time_order) : null);
+  if (overlay.forkStoryTime !== null) {
+    if (effectiveStoryTime !== null) return effectiveStoryTime <= overlay.forkStoryTime;
+    if (overlay.forkChapterRank !== null) {
+      if (ev.chapter_id == null) return false;
+      const evRank = overlay.rankById.get(Number(ev.chapter_id));
+      if (evRank === undefined || evRank > overlay.forkChapterRank) return false;
+      if (evRank === overlay.forkChapterRank && overlay.forkSceneOrder !== null && ev.scene_order != null) {
+        return Number(ev.scene_order) <= overlay.forkSceneOrder;
+      }
+      return true;
+    }
+    return false;
+  }
+  if (overlay.forkChapterRank !== null) {
+    if (ev.chapter_id == null) return false;
+    const evRank = overlay.rankById.get(Number(ev.chapter_id));
+    if (evRank === undefined || evRank > overlay.forkChapterRank) return false;
+    if (evRank === overlay.forkChapterRank && overlay.forkSceneOrder !== null && ev.scene_order != null) {
+      return Number(ev.scene_order) <= overlay.forkSceneOrder;
+    }
+    return true;
+  }
+  if (overlay.forkEventId !== null) {
+    return Number(ev.id) <= overlay.forkEventId;
+  }
+  return true;
+}
+
+function collectScopedEvents(bookId, branchId = null) {
+  if (branchId == null) {
+    return db.all(
+      `SELECT e.* FROM story_events e
+       WHERE e.book_id = ? AND e.branch_id IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM story_events s
+           WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL
+         )`,
+      [bookId]
+    );
+  }
+  const overlay = resolveBranchOverlay(bookId, branchId);
+  if (overlay && overlay.missing) return [];
+  const hasScenes = hasTable('scenes');
+  const rawEvents = hasScenes
+    ? db.all(
+      `SELECT e.*, sc.scene_order, sc.story_time_order AS scene_story_time_order
+       FROM story_events e
+       LEFT JOIN scenes sc ON sc.id = e.scene_id
+       WHERE e.book_id = ?
+         AND (e.branch_id IS NULL OR e.branch_id = ?)
+         AND NOT EXISTS (
+           SELECT 1 FROM story_events s
+           WHERE s.supersedes_event_id = e.id
+             AND (s.branch_id IS NULL OR s.branch_id = ?)
+         )`,
+      [bookId, branchId, branchId]
+    )
+    : db.all(
+      `SELECT e.* FROM story_events e
+       WHERE e.book_id = ?
+         AND (e.branch_id IS NULL OR e.branch_id = ?)
+         AND NOT EXISTS (
+           SELECT 1 FROM story_events s
+           WHERE s.supersedes_event_id = e.id
+             AND (s.branch_id IS NULL OR s.branch_id = ?)
+         )`,
+      [bookId, branchId, branchId]
+    );
+  const replacedByBranch = new Set();
+  for (const ev of rawEvents) {
+    if (Number(ev.branch_id) === branchId && ev.replaces_canonical_event_id != null) {
+      replacedByBranch.add(Number(ev.replaces_canonical_event_id));
+    }
+  }
+  return rawEvents.filter(ev => {
+    if (ev.branch_id == null) {
+      if (replacedByBranch.has(Number(ev.id))) return false;
+      if (overlay && !canonicalEventIncludedInBranch(ev, overlay)) return false;
+    }
+    return true;
+  });
+}
+
+function collectBookDocuments(bookId, options = {}) {
+  const branchId = resolveBranchId(options);
   const docs = [];
 
   // 1. Chapters (locked -> chapter_final, unlocked -> chapter_draft) indexed per paragraph
@@ -207,16 +443,8 @@ function collectBookDocuments(bookId) {
     });
   }
 
-  // 4. Canonical non-superseded story_events (branch_id IS NULL)
-  const events = db.all(
-    `SELECT e.* FROM story_events e
-     WHERE e.book_id = ? AND e.branch_id IS NULL
-       AND NOT EXISTS (
-         SELECT 1 FROM story_events s
-         WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL
-       )`,
-    [bookId]
-  );
+  // 4. Non-superseded story_events scoped to branchId (default: main canon branch_id IS NULL)
+  const events = collectScopedEvents(bookId, branchId);
   for (const ev of events) {
     docs.push({
       book_id: bookId,
@@ -233,6 +461,7 @@ function collectBookDocuments(bookId) {
         revisionHash: ev.source_revision_hash || '',
         storyTimeOrder: ev.story_time_order,
         stale: Boolean(ev.source_stale),
+        branchId: ev.branch_id != null ? Number(ev.branch_id) : null,
       },
     });
   }
@@ -256,7 +485,7 @@ function collectBookDocuments(bookId) {
     });
   }
 
-  // 6. World entries
+  // 6. Legacy world entries
   const worlds = db.all('SELECT * FROM world_entries WHERE book_id = ?', [bookId]);
   for (const w of worlds) {
     docs.push({
@@ -271,31 +500,112 @@ function collectBookDocuments(bookId) {
     });
   }
 
+  // 7. Ontology world_entities (+ current entity_state_values when available)
+  if (hasTable('world_entities')) {
+    const entities = db.all(
+      'SELECT * FROM world_entities WHERE book_id = ? AND archived_at IS NULL ORDER BY id',
+      [bookId]
+    );
+    const statesByEntity = new Map();
+    if (entities.length && hasTable('entity_state_values')) {
+      for (const st of db.all(
+        'SELECT entity_id, field_key, value_json FROM entity_state_values WHERE book_id = ?',
+        [bookId]
+      )) {
+        let val = st.value_json;
+        try { val = JSON.parse(st.value_json); } catch (_) { /* keep raw */ }
+        const rendered = Array.isArray(val) ? val.join(' ') : String(val == null ? '' : val);
+        if (!rendered) continue;
+        const eid = Number(st.entity_id);
+        if (!statesByEntity.has(eid)) statesByEntity.set(eid, []);
+        statesByEntity.get(eid).push(`${st.field_key}:${rendered}`);
+      }
+    }
+    for (const we of entities) {
+      const stateParts = statesByEntity.get(Number(we.id)) || [];
+      const body = [we.name, we.entity_type, we.summary, ...stateParts].filter(Boolean).join(' ');
+      docs.push({
+        book_id: bookId,
+        source_type: 'world_entity',
+        source_id: String(we.id),
+        chapter_id: 0,
+        anchor: `world_entity:${we.id}`,
+        title: `世界实体 · ${we.name}`,
+        body,
+        meta: {
+          quote: we.summary || we.name,
+          context: stateParts.length ? `${we.entity_type} / ${stateParts.join('；')}` : we.entity_type,
+        },
+      });
+    }
+  }
+
+  // 8. Ontology world_rules (enabled rules)
+  if (hasTable('world_rules')) {
+    const rules = db.all(
+      'SELECT * FROM world_rules WHERE book_id = ? AND enabled = 1 ORDER BY id',
+      [bookId]
+    );
+    for (const wr of rules) {
+      const body = [wr.name, wr.rule_key, wr.rule_type, wr.description].filter(Boolean).join(' ');
+      docs.push({
+        book_id: bookId,
+        source_type: 'world_rule',
+        source_id: String(wr.id),
+        chapter_id: 0,
+        anchor: `world_rule:${wr.id}`,
+        title: `世界规则 · ${wr.name}`,
+        body,
+        meta: {
+          quote: wr.description || wr.name,
+          context: `${wr.rule_type} / ${wr.enforcement} / ${wr.severity}`,
+        },
+      });
+    }
+  }
+
   return docs;
 }
 
 function syncBookFts(bookId, options = {}) {
   if (!isFts5Available(options)) return { synced: false, fallback: true };
+  const branchId = resolveBranchId(options);
+  const ftsScopeKey = branchId != null ? `${bookId}:branch:${branchId}` : bookId;
   const dbPath = db.getFilePath ? db.getFilePath() : 'default';
-  const cacheKey = `${dbPath}:${bookId}`;
-  const fp = computeBookFingerprint(bookId);
-  if (!options.force && bookSyncFingerprints.get(cacheKey) === fp) {
-    return { synced: true, cached: true };
+  const cacheKey = `${dbPath}:${bookId}:${branchId != null ? `b${branchId}` : 'main'}`;
+  const cached = bookSyncCache.get(cacheKey);
+  const currentEpoch = getDbWriteEpoch();
+
+  // O(1) fast path: no SQLite writes occurred since last sync and scope was not invalidated
+  if (!options.force && !dirtyScopes.has(cacheKey) && cached && currentEpoch && cached.writeEpoch === currentEpoch) {
+    syncStats.fastPathHits += 1;
+    return { synced: true, cached: true, rebuilt: false };
   }
-  const docs = collectBookDocuments(bookId);
+
+  syncStats.signatureChecks += 1;
+  const signature = computeBookSignature(bookId, branchId);
+  if (!options.force && !dirtyScopes.has(cacheKey) && cached && cached.signature === signature) {
+    cached.writeEpoch = currentEpoch;
+    return { synced: true, cached: true, rebuilt: false };
+  }
+
+  const docs = collectBookDocuments(bookId, { branchId });
   db.transaction(() => {
-    db.run('DELETE FROM evidence_fts WHERE book_id = ?', [bookId]);
+    db.run('DELETE FROM evidence_fts WHERE book_id = ?', [ftsScopeKey]);
     for (const doc of docs) {
       const tokenStr = tokenizeForStorage(`${doc.title} ${doc.body}`);
       db.run(
         `INSERT INTO evidence_fts (book_id, source_type, source_id, chapter_id, anchor, title, body, tokens)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [doc.book_id, doc.source_type, doc.source_id, doc.chapter_id, doc.anchor, doc.title, doc.body, tokenStr]
+        [ftsScopeKey, doc.source_type, doc.source_id, doc.chapter_id, doc.anchor, doc.title, doc.body, tokenStr]
       );
     }
   });
-  bookSyncFingerprints.set(cacheKey, fp);
-  return { synced: true, count: docs.length };
+  const postSyncEpoch = getDbWriteEpoch();
+  bookSyncCache.set(cacheKey, { writeEpoch: postSyncEpoch, signature });
+  dirtyScopes.delete(cacheKey);
+  syncStats.rebuilds += 1;
+  return { synced: true, cached: false, rebuilt: true, count: docs.length };
 }
 
 function hydrateFtsRow(bookId, row, score, docLookup) {
@@ -340,7 +650,7 @@ function hydrateFtsRow(bookId, row, score, docLookup) {
   return hit;
 }
 
-function isHitPermittedInScope(bookId, hit, scope, excludeChapterId) {
+function isHitPermittedInScope(bookId, hit, scope, excludeChapterId, branchId = null) {
   if (excludeChapterId && hit.location && Number(hit.location.chapterId) === Number(excludeChapterId)) {
     return false;
   }
@@ -359,12 +669,19 @@ function isHitPermittedInScope(bookId, hit, scope, excludeChapterId) {
   }
   // Bi-temporal check for events: ensure event is not superseded within scope
   if (hit.sourceType === 'event') {
-    const superseded = db.get(
-      `SELECT 1 AS s FROM story_events s
-       WHERE s.book_id = ? AND s.supersedes_event_id = ? AND s.branch_id IS NULL ${chapterClause(scope, 's.chapter_id')}
-       LIMIT 1`,
-      [bookId, Number(hit.sourceId)]
-    );
+    const superseded = branchId != null
+      ? db.get(
+        `SELECT 1 AS s FROM story_events s
+         WHERE s.book_id = ? AND s.supersedes_event_id = ? AND (s.branch_id IS NULL OR s.branch_id = ?) ${chapterClause(scope, 's.chapter_id')}
+         LIMIT 1`,
+        [bookId, Number(hit.sourceId), branchId]
+      )
+      : db.get(
+        `SELECT 1 AS s FROM story_events s
+         WHERE s.book_id = ? AND s.supersedes_event_id = ? AND s.branch_id IS NULL ${chapterClause(scope, 's.chapter_id')}
+         LIMIT 1`,
+        [bookId, Number(hit.sourceId)]
+      );
     if (superseded) return false;
   }
   return allowsHit(scope, hit);
@@ -373,11 +690,12 @@ function isHitPermittedInScope(bookId, hit, scope, excludeChapterId) {
 // Graceful in-process BM25-like fallback when FTS5 is unavailable
 function fallbackLexicalSearch(bookId, queryText, options = {}) {
   const scope = options.narrativeScope || narrativeScope(bookId, options.chapterId);
+  const branchId = resolveBranchId(options);
   const limit = options.limit || 20;
   const queryTokens = tokenizeText(queryText);
   if (!queryTokens.length) return [];
   const lowerQuery = String(queryText || '').trim().toLocaleLowerCase('zh-CN');
-  const docs = collectBookDocuments(bookId);
+  const docs = collectBookDocuments(bookId, { branchId });
   if (!docs.length) return [];
 
   const df = new Map();
@@ -412,7 +730,7 @@ function fallbackLexicalSearch(bookId, queryText, options = {}) {
     if (lowerQuery && hay.includes(lowerQuery)) bm25 *= 1.35;
     const normScore = 1 - Math.exp(-bm25 / 3);
     const hit = hydrateFtsRow(bookId, item.doc, normScore, docLookup);
-    if (!isHitPermittedInScope(bookId, hit, scope, options.excludeChapterId)) continue;
+    if (!isHitPermittedInScope(bookId, hit, scope, options.excludeChapterId, branchId)) continue;
     scored.push({ hit, bm25 });
   }
 
@@ -424,13 +742,15 @@ function searchFts(bookId, queryText, options = {}) {
   const query = String(queryText || '').trim();
   if (!query) return [];
   const scope = options.narrativeScope || narrativeScope(bookId, options.chapterId);
+  const branchId = resolveBranchId(options);
+  const ftsScopeKey = branchId != null ? `${bookId}:branch:${branchId}` : bookId;
   const limit = options.limit || 20;
 
   if (!isFts5Available(options)) {
-    return fallbackLexicalSearch(bookId, query, { ...options, narrativeScope: scope, limit });
+    return fallbackLexicalSearch(bookId, query, { ...options, narrativeScope: scope, branchId, limit });
   }
 
-  syncBookFts(bookId, options);
+  syncBookFts(bookId, { ...options, branchId });
   const matchExpr = buildFtsMatchQuery(query);
   if (!matchExpr) return [];
 
@@ -443,10 +763,10 @@ function searchFts(bookId, queryText, options = {}) {
        WHERE book_id = ? AND evidence_fts MATCH ?
        ORDER BY rank ASC
        LIMIT ?`,
-      [bookId, matchExpr, Math.max(limit * 4, 60)]
+      [ftsScopeKey, matchExpr, Math.max(limit * 4, 60)]
     );
   } catch (_) {
-    return fallbackLexicalSearch(bookId, query, { ...options, narrativeScope: scope, limit });
+    return fallbackLexicalSearch(bookId, query, { ...options, narrativeScope: scope, branchId, limit });
   }
 
   if (!rows.length) return [];
@@ -461,7 +781,7 @@ function searchFts(bookId, queryText, options = {}) {
       score = Math.min(0.99, score + 0.12);
     }
     const hit = hydrateFtsRow(bookId, row, score, null);
-    if (!isHitPermittedInScope(bookId, hit, scope, options.excludeChapterId)) continue;
+    if (!isHitPermittedInScope(bookId, hit, scope, options.excludeChapterId, branchId)) continue;
     results.push(hit);
     if (results.length >= limit) break;
   }
@@ -477,4 +797,6 @@ module.exports = {
   searchFts,
   fallbackLexicalSearch,
   resetFtsCache,
+  invalidateBookFts,
+  getFtsSyncStats,
 };

@@ -8,6 +8,7 @@
 const db = require('../db');
 const { checkChapterInvariants } = require('./consistencyInvariants');
 const { searchEvidence } = require('../evidence/search');
+const anchors = require('../evidence/anchors');
 
 const CHUNK_CHAR_LIMIT = 24000;
 const CHUNK_OVERLAP_CHARS = 500;
@@ -67,7 +68,7 @@ function collectCanonicalLedgerEntries(bookId) {
     const rendered = Array.isArray(val) ? val.join('、') : String(val == null ? '' : val);
     if (!rendered) continue;
     entries.push({
-      anchor: `character_state:${row.character_id}:${row.field_key}`,
+      anchor: anchors.character(row.character_id, row.field_key),
       title: `正典状态·${row.name}·${row.label || row.field_key}`,
       quote: `${row.name}的${row.label || row.field_key}为「${rendered}」（事件#${row.last_event_id || 0}）`,
       trustClass: 'canonical_ledger',
@@ -86,7 +87,7 @@ function collectCanonicalLedgerEntries(bookId) {
   );
   for (const r of rels) {
     entries.push({
-      anchor: `relation:${r.public_id}`,
+      anchor: anchors.relation(r.public_id),
       title: `正典关系·${r.an}与${r.bn}`,
       quote: `${r.an}与${r.bn}：${r.forward_label || '关联'}（强度${r.strength}，${r.polarity}${r.note ? `，${r.note}` : ''}）`,
       trustClass: 'canonical_ledger',
@@ -103,16 +104,31 @@ function collectCanonicalLedgerEntries(bookId) {
        ORDER BY ev.updated_at DESC LIMIT 40`,
       [bookId]
     );
+    const byEntityId = new Map();
     for (const es of entityStates) {
       let val = es.value_json;
       try { val = JSON.parse(es.value_json); } catch (_) { /* keep raw */ }
       const rendered = Array.isArray(val) ? val.join('、') : String(val == null ? '' : val);
       if (!rendered) continue;
+      const eid = Number(es.entity_id);
+      const snippet = `${es.name}的${es.field_key}为「${rendered}」（事件#${es.last_event_id || 0}）`;
+      if (!byEntityId.has(eid)) {
+        byEntityId.set(eid, {
+          anchor: anchors.world(eid),
+          title: `正典实体·${es.name}(${es.entity_type})`,
+          quotes: [snippet],
+          trustClass: 'canonical_ledger',
+        });
+      } else {
+        byEntityId.get(eid).quotes.push(snippet);
+      }
+    }
+    for (const item of byEntityId.values()) {
       entries.push({
-        anchor: `world_entity:${es.entity_id}:${es.field_key}`,
-        title: `正典实体·${es.name}(${es.entity_type})`,
-        quote: `${es.name}的${es.field_key}为「${rendered}」（事件#${es.last_event_id || 0}）`,
-        trustClass: 'canonical_ledger',
+        anchor: item.anchor,
+        title: item.title,
+        quote: item.quotes.join('；'),
+        trustClass: item.trustClass,
       });
     }
   }
@@ -126,7 +142,7 @@ function collectCanonicalLedgerEntries(bookId) {
   );
   for (const t of threads) {
     entries.push({
-      anchor: `thread:${t.id}`,
+      anchor: anchors.thread(t.id),
       title: `故事线索·${t.title}`,
       quote: `[${t.type}/${t.status}] ${t.title}${t.summary ? `：${t.summary}` : ''}`,
       trustClass: 'canonical_ledger',
