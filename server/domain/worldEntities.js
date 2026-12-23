@@ -1,0 +1,550 @@
+const crypto = require('crypto');
+const db = require('../db');
+const { DomainError } = require('./errors');
+
+const ENTITY_TYPES = new Set(['location', 'faction', 'item', 'rule', 'lore']);
+const VALUE_TYPES = new Set(['text', 'enum', 'list', 'level', 'entity_ref']);
+const REF_TARGET_TYPES = new Set(['', 'any', 'character', 'location', 'faction', 'item', 'rule', 'lore']);
+
+function text(value) {
+  return value === undefined || value === null ? '' : String(value).trim();
+}
+
+function positiveId(value, field, optional = false) {
+  if (optional && (value === undefined || value === null || value === '')) return null;
+  const id = Number(value);
+  if (!Number.isInteger(id) || id <= 0) {
+    throw new DomainError('VALIDATION_ERROR', `${field} 必须是正整数`, 400, { field });
+  }
+  return id;
+}
+
+function ensureBook(bookId) {
+  const id = positiveId(bookId, 'book_id');
+  if (!db.get('SELECT id FROM books WHERE id = ?', [id])) {
+    throw new DomainError('BOOK_NOT_FOUND', '书籍不存在', 404);
+  }
+  return id;
+}
+
+function json(value) {
+  return JSON.stringify(value === undefined ? null : value);
+}
+
+function parseJson(value) {
+  try { return JSON.parse(value); } catch (_) { return null; }
+}
+
+function sameJson(left, right) {
+  return json(left) === json(right);
+}
+
+function validateParent(bookId, parentEntityId, selfId = null) {
+  const pid = positiveId(parentEntityId, 'parent_entity_id', true);
+  if (pid === null) return null;
+  if (selfId !== null && pid === selfId) {
+    throw new DomainError('VALIDATION_ERROR', '实体不能将自身设为父级', 400, { field: 'parent_entity_id' });
+  }
+  const parent = db.get(
+    'SELECT id, parent_entity_id FROM world_entities WHERE id = ? AND book_id = ?',
+    [pid, bookId]
+  );
+  if (!parent) {
+    throw new DomainError('CROSS_BOOK_REFERENCE', '父级实体不存在或不属于当前书籍', 400, {
+      field: 'parent_entity_id',
+    });
+  }
+  // Cycle detection when updating parent_entity_id
+  if (selfId !== null) {
+    let cursor = parent.parent_entity_id;
+    const seen = new Set([pid]);
+    while (cursor !== null && cursor !== undefined) {
+      if (Number(cursor) === selfId) {
+        throw new DomainError('VALIDATION_ERROR', '父级实体链存在循环引用', 400, {
+          field: 'parent_entity_id',
+        });
+      }
+      if (seen.has(Number(cursor))) break;
+      seen.add(Number(cursor));
+      const next = db.get('SELECT parent_entity_id FROM world_entities WHERE id = ? AND book_id = ?', [cursor, bookId]);
+      cursor = next ? next.parent_entity_id : null;
+    }
+  }
+  return pid;
+}
+
+function getEntity(bookId, entityId) {
+  const bid = ensureBook(bookId);
+  const eid = positiveId(entityId, 'entity_id');
+  const row = db.get('SELECT * FROM world_entities WHERE id = ? AND book_id = ?', [eid, bid]);
+  if (!row) throw new DomainError('WORLD_ENTITY_NOT_FOUND', '世界实体不存在', 404);
+  return row;
+}
+
+function listEntities(bookId, filters = {}) {
+  const bid = ensureBook(bookId);
+  const clauses = ['book_id = ?'];
+  const params = [bid];
+  if (filters.entity_type) {
+    const et = text(filters.entity_type);
+    if (!ENTITY_TYPES.has(et)) {
+      throw new DomainError('VALIDATION_ERROR', 'entity_type 无效', 400, { field: 'entity_type' });
+    }
+    clauses.push('entity_type = ?');
+    params.push(et);
+  }
+  if (filters.include_archived !== true && filters.include_archived !== 'true') {
+    clauses.push('archived_at IS NULL');
+  }
+  if (filters.parent_entity_id !== undefined && filters.parent_entity_id !== '') {
+    clauses.push('parent_entity_id = ?');
+    params.push(positiveId(filters.parent_entity_id, 'parent_entity_id'));
+  }
+  return db.all(
+    `SELECT * FROM world_entities WHERE ${clauses.join(' AND ')} ORDER BY id`,
+    params
+  );
+}
+
+function createEntity(bookId, input = {}) {
+  const bid = ensureBook(bookId);
+  const entityType = text(input.entity_type);
+  if (!ENTITY_TYPES.has(entityType)) {
+    throw new DomainError('VALIDATION_ERROR', 'entity_type 无效', 400, { field: 'entity_type' });
+  }
+  const name = text(input.name);
+  if (!name) {
+    throw new DomainError('VALIDATION_ERROR', '实体名称不能为空', 400, { field: 'name' });
+  }
+  const summary = text(input.summary);
+  const parentEntityId = validateParent(bid, input.parent_entity_id);
+  const isUnique = input.is_unique ? 1 : 0;
+  const legacyWorldEntryId = positiveId(input.legacy_world_entry_id, 'legacy_world_entry_id', true);
+  const time = new Date().toISOString();
+  const res = db.run(
+    `INSERT INTO world_entities
+     (book_id, entity_type, name, summary, parent_entity_id, is_unique, legacy_world_entry_id, archived_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+    [bid, entityType, name, summary, parentEntityId, isUnique, legacyWorldEntryId, time, time]
+  );
+  return getEntity(bid, res.lastInsertRowid);
+}
+
+function updateEntity(bookId, entityId, patch = {}) {
+  const existing = getEntity(bookId, entityId);
+  const fields = [];
+  const params = [];
+  if (patch.entity_type !== undefined) {
+    const et = text(patch.entity_type);
+    if (!ENTITY_TYPES.has(et)) {
+      throw new DomainError('VALIDATION_ERROR', 'entity_type 无效', 400, { field: 'entity_type' });
+    }
+    fields.push('entity_type = ?');
+    params.push(et);
+  }
+  if (patch.name !== undefined) {
+    const name = text(patch.name);
+    if (!name) throw new DomainError('VALIDATION_ERROR', '实体名称不能为空', 400, { field: 'name' });
+    fields.push('name = ?');
+    params.push(name);
+  }
+  if (patch.summary !== undefined) {
+    fields.push('summary = ?');
+    params.push(text(patch.summary));
+  }
+  if (patch.parent_entity_id !== undefined) {
+    const pid = validateParent(existing.book_id, patch.parent_entity_id, existing.id);
+    fields.push('parent_entity_id = ?');
+    params.push(pid);
+  }
+  if (patch.is_unique !== undefined) {
+    fields.push('is_unique = ?');
+    params.push(patch.is_unique ? 1 : 0);
+  }
+  if (patch.archived_at !== undefined) {
+    fields.push('archived_at = ?');
+    params.push(patch.archived_at ? text(patch.archived_at) : null);
+  }
+  if (!fields.length) return existing;
+  fields.push('updated_at = ?');
+  params.push(new Date().toISOString(), existing.id, existing.book_id);
+  db.run(
+    `UPDATE world_entities SET ${fields.join(', ')} WHERE id = ? AND book_id = ?`,
+    params
+  );
+  return getEntity(existing.book_id, existing.id);
+}
+
+function archiveEntity(bookId, entityId) {
+  return updateEntity(bookId, entityId, { archived_at: new Date().toISOString() });
+}
+
+// ---- Compatibility bridge for legacy world_entries ----
+
+function syncFromWorldEntry(bookId, entry) {
+  const bid = ensureBook(bookId);
+  const existing = db.get(
+    'SELECT * FROM world_entities WHERE book_id = ? AND legacy_world_entry_id = ?',
+    [bid, entry.id]
+  );
+  const time = new Date().toISOString();
+  const title = text(entry.title) || `条目 #${entry.id}`;
+  const content = entry.content === undefined || entry.content === null ? '' : String(entry.content);
+  if (existing) {
+    db.run(
+      `UPDATE world_entities SET name = ?, summary = ?, archived_at = NULL, updated_at = ?
+       WHERE id = ? AND book_id = ?`,
+      [title, content, time, existing.id, bid]
+    );
+    return getEntity(bid, existing.id);
+  }
+  const res = db.run(
+    `INSERT INTO world_entities
+     (book_id, entity_type, name, summary, parent_entity_id, is_unique, legacy_world_entry_id, archived_at, created_at, updated_at)
+     VALUES (?, 'lore', ?, ?, NULL, 0, ?, NULL, ?, ?)`,
+    [bid, title, content, entry.id, time, time]
+  );
+  return getEntity(bid, res.lastInsertRowid);
+}
+
+function archiveByWorldEntry(bookId, entryId) {
+  const bid = ensureBook(bookId);
+  const existing = db.get(
+    'SELECT id FROM world_entities WHERE book_id = ? AND legacy_world_entry_id = ?',
+    [bid, entryId]
+  );
+  if (!existing) return null;
+  const time = new Date().toISOString();
+  db.run(
+    'UPDATE world_entities SET archived_at = ?, legacy_world_entry_id = NULL, updated_at = ? WHERE id = ? AND book_id = ?',
+    [time, time, existing.id, bid]
+  );
+  return getEntity(bid, existing.id);
+}
+
+function listMergedWorldview(bookId) {
+  const legacyEntries = db.all(
+    'SELECT id, title, content FROM world_entries WHERE book_id = ? ORDER BY id',
+    [bookId]
+  );
+  const mirroredLegacyIds = new Set();
+  const entities = db.all(
+    'SELECT * FROM world_entities WHERE book_id = ? AND archived_at IS NULL ORDER BY id',
+    [bookId]
+  );
+  const items = [];
+  for (const entity of entities) {
+    if (entity.legacy_world_entry_id != null) {
+      mirroredLegacyIds.add(Number(entity.legacy_world_entry_id));
+    }
+    items.push({
+      id: entity.legacy_world_entry_id || entity.id,
+      entity_id: entity.id,
+      entity_type: entity.entity_type,
+      title: entity.name,
+      content: entity.summary,
+    });
+  }
+  for (const entry of legacyEntries) {
+    if (mirroredLegacyIds.has(Number(entry.id))) continue;
+    items.push({
+      id: entry.id,
+      entity_id: null,
+      entity_type: 'lore',
+      title: entry.title,
+      content: entry.content,
+    });
+  }
+  return items;
+}
+
+// ---- Entity field definitions ----
+
+function listEntityFields(bookId, entityType = null) {
+  const bid = ensureBook(bookId);
+  if (entityType) {
+    const et = text(entityType);
+    if (!ENTITY_TYPES.has(et)) {
+      throw new DomainError('VALIDATION_ERROR', 'entity_type 无效', 400, { field: 'entity_type' });
+    }
+    return db.all(
+      'SELECT * FROM entity_field_definitions WHERE book_id = ? AND entity_type = ? ORDER BY sort_order, id',
+      [bid, et]
+    ).map(row => ({ ...row, options: parseJson(row.options_json) || [] }));
+  }
+  return db.all(
+    'SELECT * FROM entity_field_definitions WHERE book_id = ? ORDER BY entity_type, sort_order, id',
+    [bid]
+  ).map(row => ({ ...row, options: parseJson(row.options_json) || [] }));
+}
+
+function createEntityField(bookId, input = {}) {
+  const bid = ensureBook(bookId);
+  const entityType = text(input.entity_type);
+  const fieldKey = text(input.field_key);
+  const label = text(input.label);
+  const valueType = text(input.value_type) || 'text';
+  const refTargetType = text(input.ref_target_type);
+  if (!ENTITY_TYPES.has(entityType)) {
+    throw new DomainError('VALIDATION_ERROR', 'entity_type 无效', 400, { field: 'entity_type' });
+  }
+  if (!/^[a-z][a-z0-9_]*$/.test(fieldKey)) {
+    throw new DomainError('INVALID_STATE_FIELD', 'field_key 无效', 400, { field: 'field_key' });
+  }
+  if (!label || !VALUE_TYPES.has(valueType)) {
+    throw new DomainError('VALIDATION_ERROR', '字段名称或类型无效', 400);
+  }
+  if (!REF_TARGET_TYPES.has(refTargetType)) {
+    throw new DomainError('VALIDATION_ERROR', 'ref_target_type 无效', 400, { field: 'ref_target_type' });
+  }
+  const rawOptions = input.options === undefined || input.options === null ? [] : input.options;
+  if (!Array.isArray(rawOptions)) {
+    throw new DomainError('VALIDATION_ERROR', 'options 必须是数组', 400, { field: 'options' });
+  }
+  const options = rawOptions.map(o => text(o)).filter(Boolean);
+  if ((valueType === 'enum' || valueType === 'level') && !options.length) {
+    throw new DomainError('VALIDATION_ERROR', `${valueType} 类型字段必须提供非空 options 候选项`, 400, {
+      field: 'options',
+      value_type: valueType,
+    });
+  }
+  const time = new Date().toISOString();
+  try {
+    const res = db.run(
+      `INSERT INTO entity_field_definitions
+       (book_id, entity_type, field_key, label, value_type, options_json, ref_target_type, enabled, sort_order, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        bid,
+        entityType,
+        fieldKey,
+        label,
+        valueType,
+        json(options),
+        refTargetType,
+        input.enabled === false ? 0 : 1,
+        Number(input.sort_order) || 0,
+        time,
+        time,
+      ]
+    );
+    const created = db.get('SELECT * FROM entity_field_definitions WHERE id = ?', [res.lastInsertRowid]);
+    return { ...created, options };
+  } catch (err) {
+    if (/UNIQUE/.test(err.message)) {
+      throw new DomainError('STATE_FIELD_EXISTS', '实体状态字段已经存在', 409);
+    }
+    throw err;
+  }
+}
+
+// ---- Entity state projection & ledger hooks ----
+
+function entityStateProjection(bookId, entityId, fieldKey) {
+  const row = db.get(
+    `SELECT value_json, source_event_id, last_event_id
+     FROM entity_state_values
+     WHERE book_id = ? AND entity_id = ? AND field_key = ?`,
+    [bookId, entityId, fieldKey]
+  );
+  return row ? { ...row, value: parseJson(row.value_json) } : null;
+}
+
+function getEntityCurrentStates(bookId, entityId) {
+  const entity = getEntity(bookId, entityId);
+  return db.all(
+    `SELECT d.field_key, d.label, d.value_type, d.options_json, d.ref_target_type, d.sort_order,
+       v.value_json, v.source_event_id, v.last_event_id
+     FROM entity_field_definitions d
+     LEFT JOIN entity_state_values v
+       ON v.book_id = d.book_id AND v.entity_id = ? AND v.field_key = d.field_key
+     WHERE d.book_id = ? AND d.entity_type = ? AND d.enabled = 1
+     ORDER BY d.sort_order, d.id`,
+    [entity.id, entity.book_id, entity.entity_type]
+  ).map(row => ({
+    field_key: row.field_key,
+    label: row.label,
+    value_type: row.value_type,
+    options: parseJson(row.options_json) || [],
+    ref_target_type: row.ref_target_type || '',
+    value: row.value_json === null ? null : parseJson(row.value_json),
+    source_event_id: row.source_event_id || null,
+    last_event_id: row.last_event_id || null,
+  }));
+}
+
+function normalizeEntityStateChange(bookId, raw, options = {}) {
+  const bid = ensureBook(bookId);
+  const entityId = positiveId(raw.subject_ref, 'subject_ref');
+  const entity = db.get(
+    'SELECT * FROM world_entities WHERE id = ? AND book_id = ?',
+    [entityId, bid]
+  );
+  if (!entity) {
+    throw new DomainError('CROSS_BOOK_REFERENCE', '世界实体不属于当前书籍或不存在', 400, {
+      field: 'subject_ref',
+    });
+  }
+  const fieldKey = text(raw.field_key);
+  if (!fieldKey) {
+    throw new DomainError('INVALID_STATE_FIELD', '实体状态字段不能为空', 400, { field: 'field_key' });
+  }
+  const definition = db.get(
+    `SELECT * FROM entity_field_definitions
+     WHERE book_id = ? AND entity_type = ? AND field_key = ? AND enabled = 1`,
+    [bid, entity.entity_type, fieldKey]
+  );
+  if (!definition) {
+    throw new DomainError(
+      'STATE_FIELD_NOT_FOUND',
+      `实体类型「${entity.entity_type}」的状态字段「${fieldKey}」不存在或未启用`,
+      400,
+      { field: 'field_key', entity_type: entity.entity_type }
+    );
+  }
+  const ledger = require('./storyLedger');
+  const worldRules = require('./worldRules');
+  const strictEnum = options.strictEnum !== undefined
+    ? options.strictEnum
+    : worldRules.isRuleBlocking(bid, 'enum_membership');
+  const newValue = ledger.normalizeStateValue(definition, raw.new_value, { strictEnum });
+  const hasOld = Object.hasOwn(raw, 'old_value');
+  const oldValue = hasOld ? ledger.normalizeStateValue(definition, raw.old_value, { strictEnum: false }) : null;
+  const current = entityStateProjection(bid, entityId, fieldKey);
+  const currentValue = current ? current.value : null;
+  if (options.checkOld !== false && hasOld && !sameJson(oldValue, currentValue)) {
+    throw new DomainError('STALE_OLD_VALUE', `“${definition.label}”的当前值已经变化`, 409, {
+      entity_id: entityId,
+      field_key: fieldKey,
+      expected: oldValue,
+      actual: currentValue,
+      actual_event_id: current ? current.last_event_id : null,
+    });
+  }
+  return {
+    change_kind: 'world_entity_state',
+    subject_ref: String(entityId),
+    field_key: fieldKey,
+    old_value: hasOld ? oldValue : currentValue,
+    new_value: newValue,
+    metadata: raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {},
+  };
+}
+
+function applyEntityStateProjection(bookId, eventId, change) {
+  const entityId = Number(change.subject_ref);
+  if (change.new_value === null) {
+    db.run(
+      'DELETE FROM entity_state_values WHERE book_id = ? AND entity_id = ? AND field_key = ?',
+      [bookId, entityId, change.field_key]
+    );
+    return;
+  }
+  db.run(
+    `INSERT INTO entity_state_values
+     (book_id, entity_id, field_key, value_json, source_event_id, last_event_id, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(book_id, entity_id, field_key) DO UPDATE SET
+       value_json = excluded.value_json,
+       last_event_id = excluded.last_event_id,
+       updated_at = excluded.updated_at`,
+    [bookId, entityId, change.field_key, json(change.new_value), eventId, eventId, new Date().toISOString()]
+  );
+}
+
+function entityStateChecksum(bookId) {
+  const rows = db.all(
+    `SELECT entity_id, field_key, value_json, source_event_id, last_event_id
+     FROM entity_state_values WHERE book_id = ?
+     ORDER BY entity_id, field_key`,
+    [bookId]
+  );
+  return crypto.createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+}
+
+function updateEntityStateWatermark(bookId, lastEventId, rebuiltAt = null) {
+  db.run(
+    `INSERT INTO projection_watermarks
+     (book_id, projection_name, last_event_id, rebuilt_at, checksum)
+     VALUES (?, 'world_entities', ?, ?, ?)
+     ON CONFLICT(book_id, projection_name) DO UPDATE SET
+       last_event_id = excluded.last_event_id,
+       rebuilt_at = excluded.rebuilt_at,
+       checksum = excluded.checksum`,
+    [bookId, lastEventId || 0, rebuiltAt, entityStateChecksum(bookId)]
+  );
+}
+
+function rebuildEntityStateProjectionInternal(bookId) {
+  const ledger = require('./storyLedger');
+  db.run('DELETE FROM entity_state_values WHERE book_id = ?', [bookId]);
+  let lastEventId = 0;
+  for (const item of ledger.effectiveEvents(bookId)) {
+    const changes = db.all(
+      `SELECT * FROM story_event_changes
+       WHERE event_id = ? AND change_kind = 'world_entity_state'
+       ORDER BY sort_order, id`,
+      [item.id]
+    );
+    for (const row of changes) {
+      applyEntityStateProjection(bookId, item.id, {
+        subject_ref: row.subject_ref,
+        field_key: row.field_key,
+        new_value: parseJson(row.new_value_json),
+      });
+    }
+    if (changes.length) lastEventId = Math.max(lastEventId, item.id);
+  }
+  const rebuiltAt = new Date().toISOString();
+  updateEntityStateWatermark(bookId, lastEventId, rebuiltAt);
+  return {
+    projection: 'world_entities',
+    last_event_id: lastEventId,
+    checksum: entityStateChecksum(bookId),
+    rebuilt_at: rebuiltAt,
+  };
+}
+
+function computeExpectedEntityStates(bookId) {
+  const bid = ensureBook(bookId);
+  const ledger = require('./storyLedger');
+  const expected = new Map();
+  for (const item of ledger.effectiveEvents(bid)) {
+    const changes = db.all(
+      `SELECT subject_ref, field_key, new_value_json FROM story_event_changes
+       WHERE event_id = ? AND change_kind = 'world_entity_state'
+       ORDER BY sort_order, id`,
+      [item.id]
+    );
+    for (const row of changes) {
+      const value = parseJson(row.new_value_json);
+      const key = `${Number(row.subject_ref)}:${row.field_key}`;
+      if (value === null) expected.delete(key);
+      else expected.set(key, { entity_id: Number(row.subject_ref), field_key: row.field_key, value, last_event_id: item.id });
+    }
+  }
+  return expected;
+}
+
+module.exports = {
+  ENTITY_TYPES,
+  VALUE_TYPES,
+  getEntity,
+  listEntities,
+  createEntity,
+  updateEntity,
+  archiveEntity,
+  syncFromWorldEntry,
+  archiveByWorldEntry,
+  listMergedWorldview,
+  listEntityFields,
+  createEntityField,
+  entityStateProjection,
+  getEntityCurrentStates,
+  normalizeEntityStateChange,
+  applyEntityStateProjection,
+  entityStateChecksum,
+  updateEntityStateWatermark,
+  rebuildEntityStateProjectionInternal,
+  computeExpectedEntityStates,
+};
