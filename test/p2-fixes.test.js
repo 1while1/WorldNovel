@@ -45,7 +45,7 @@ test('A6 urlGuard：Host/Origin 校验放行本机与无 Origin 客户端，拒�
 
   assert.equal(isAllowedOrigin(undefined, '127.0.0.1:3100'), true, '非浏览器无 Origin 放行');
   assert.equal(isAllowedOrigin('http://127.0.0.1:3100', '127.0.0.1:3100'), true);
-  assert.equal(isAllowedOrigin('http://localhost:5173', '127.0.0.1:3100'), true);
+  assert.equal(isAllowedOrigin('http://localhost:5173', '127.0.0.1:3100'), false, '跨端口/跨主机回环 Origin 必须拒绝');
   assert.equal(isAllowedOrigin('http://evil.example', '127.0.0.1:3100'), false);
   assert.equal(isAllowedOrigin('null', '127.0.0.1:3100'), false, 'sandboxed origin=null 拒绝');
 });
