@@ -21,6 +21,7 @@ import { useEffect, useReducer, useRef, useState } from "react";
 import { getApp } from "../lib/app-runtime.js";
 import { getWorkspaceState } from "../lib/workspace-state.js";
 import ListPager, { slice } from "./ListPager.jsx";
+import WorldOntologyPanel from "./WorldOntologyPanel.jsx";
 
 // 等值 legacy state.query（:4）：搜索词跨 show 保留（外壳重挂不清搜索框内容）
 let worldQuery = "";
@@ -84,6 +85,11 @@ export default function WorldWorkbenchPanel({ route }) {
 	const [missingEntityId, setMissingEntityId] = useState(null);
 	const [query, setQuery] = useState(worldQuery);
 	const [categoryFilter, setCategoryFilter] = useState("all");
+	const [viewMode, setViewMode] = useState(() =>
+		route?.tab === "ontology" || route?.tab === "rules"
+			? "ontology"
+			: "entries",
+	);
 	const [linkedEvents, setLinkedEvents] = useState([]);
 	const [error, setError] = useState(null);
 	const [formSeq, setFormSeq] = useState(0);
@@ -296,178 +302,210 @@ export default function WorldWorkbenchPanel({ route }) {
 	}
 
 	return (
-		<div className="world-workspace">
-			<aside className="world-index">
-				<div className="character-roster-head">
-					<div>
-						<span className="workbench-kicker">WORLD BIBLE</span>
-						<h2>设定目录</h2>
-					</div>
-					<button
-						id="new-world-entry"
-						type="button"
-						className="btn btn-primary btn-small"
-						onClick={openNew}
-					>
-						+ 新建
-					</button>
-				</div>
-				<label className="roster-search">
-					<span>⌕</span>
-					<input
-						id="world-search"
-						value={query}
-						placeholder="搜索设定"
-						onChange={onSearch}
-					/>
-				</label>
-				<div
-					className="world-category-pills"
-					role="tablist"
-					aria-label="设定分类筛选"
+		<div className="world-studio-shell">
+			<nav className="ledger-tabs world-mode-tabs" aria-label="世界观视图切换">
+				<button
+					type="button"
+					data-world-mode="entries"
+					className={viewMode === "entries" ? "active" : ""}
+					onClick={() => setViewMode("entries")}
 				>
-					{WORLD_CATEGORIES.map((cat) => (
-						<button
-							key={cat.key}
-							type="button"
-							role="tab"
-							data-world-category={cat.key}
-							aria-selected={categoryFilter === cat.key}
-							className={`world-cat-pill${categoryFilter === cat.key ? " active" : ""}`}
-							onClick={() => {
-								setCategoryFilter(cat.key);
-								pagerRef.current.page = 1;
-							}}
-						>
-							{cat.label}
-						</button>
-					))}
-				</div>
-				<div id="world-entry-list">
-					{pageItems.map((entry) => {
-						const cat = inferWorldCategory(entry);
-						return (
+					设定条目
+				</button>
+				<button
+					type="button"
+					data-world-mode="ontology"
+					className={viewMode === "ontology" ? "active" : ""}
+					onClick={() => setViewMode("ontology")}
+				>
+					结构化本体与规则
+				</button>
+			</nav>
+			{viewMode === "ontology" ? (
+				<WorldOntologyPanel bookId={route.bookId} />
+			) : (
+				<div className="world-workspace">
+					<aside className="world-index">
+						<div className="character-roster-head">
+							<div>
+								<span className="workbench-kicker">WORLD BIBLE</span>
+								<h2>设定目录</h2>
+							</div>
 							<button
-								key={entry.id}
+								id="new-world-entry"
 								type="button"
-								data-world-id={entry.id}
-								data-entry-category={cat}
-								className={`world-entry-row${selected && entry.id === selected.id ? " active" : ""}`}
-								onClick={() => onPick(entry)}
+								className="btn btn-primary btn-small"
+								onClick={openNew}
 							>
-								<strong>{entry.title}</strong>
-								<span>{(entry.content || "").slice(0, 60) || "暂无内容"}</span>
-								<em className="world-entry-cat-badge">
-									{CATEGORY_LABEL_MAP[cat] || "其他"}
-								</em>
+								+ 新建
 							</button>
-						);
-					})}
-				</div>
-				<div id="world-entry-pager">
-					<ListPager st={pagerRef.current} onChange={forceRender} />
-				</div>
-			</aside>
-			<section className="world-editor">
-				{missingEntityId ? (
-					missingHTML()
-				) : selected ? (
-					<form
-						key={`world-form-${selected.id}-${formSeq}`}
-						id="world-entry-form"
-						onSubmit={(event) => {
-							event.preventDefault();
-							saveEntry().catch(() => {});
-						}}
-					>
-						<div className="profile-sheet-head">
-							<div>
-								<span className="workbench-kicker">SETTING ENTRY</span>
-								<h2>{selected.title}</h2>
-							</div>
-							<div>
-								<button
-									id="delete-world-entry"
-									type="button"
-									className="btn btn-ghost"
-									onClick={openModalDelete()}
-								>
-									删除
-								</button>
-								<button type="submit" className="btn btn-primary">
-									保存设定
-								</button>
-							</div>
 						</div>
-						<label>
-							名称
+						<label className="roster-search">
+							<span>⌕</span>
 							<input
-								id="world-entry-title"
-								defaultValue={selected.title}
-								onInput={markDirty}
+								id="world-search"
+								value={query}
+								placeholder="搜索设定"
+								onChange={onSearch}
 							/>
 						</label>
-						<label className="world-category-select-field">
-							实体分类
-							<select
-								id="world-entry-category"
-								defaultValue={selectedCategory}
-								onChange={(ev) => onChangeCategory(ev.target.value)}
-							>
-								{WORLD_CATEGORIES.filter((c) => c.key !== "all").map((c) => (
-									<option key={c.key} value={c.key}>
-										{c.label}
-									</option>
-								))}
-							</select>
-						</label>
-						<label>
-							详细设定
-							<textarea
-								id="world-entry-content"
-								rows={24}
-								defaultValue={selected.content || ""}
-								onInput={markDirty}
-							/>
-						</label>
-						<section className="world-linked-events" aria-label="关联剧情事件">
-							<div className="world-linked-events-head">
-								<h3>关联剧情事件</h3>
-								<a
-									className="btn btn-ghost btn-small"
-									href={`#/book/${encodeURIComponent(route.bookId)}/workbench/ledger?tab=timeline`}
+						<div
+							className="world-category-pills"
+							role="tablist"
+							aria-label="设定分类筛选"
+						>
+							{WORLD_CATEGORIES.map((cat) => (
+								<button
+									key={cat.key}
+									type="button"
+									role="tab"
+									data-world-category={cat.key}
+									aria-selected={categoryFilter === cat.key}
+									className={`world-cat-pill${categoryFilter === cat.key ? " active" : ""}`}
+									onClick={() => {
+										setCategoryFilter(cat.key);
+										pagerRef.current.page = 1;
+									}}
 								>
-									前往因果时间线 →
-								</a>
-							</div>
-							{matchingEvents.length > 0 ? (
-								<ul className="world-event-links">
-									{matchingEvents.map((ev) => (
-										<li key={ev.id} data-linked-event-id={ev.id}>
-											<a
-												href={`#/book/${encodeURIComponent(route.bookId)}/workbench/ledger?tab=timeline`}
-											>
-												<strong>{ev.title}</strong>
-												<span>{ev.chapter_title || "未绑定章节"}</span>
-											</a>
-										</li>
-									))}
-								</ul>
-							) : (
-								<p className="field-hint">
-									暂未在故事事件中检索到与「{stripCategoryTag(selected.title)}
-									」直接关联的记录。
-								</p>
-							)}
-						</section>
-					</form>
-				) : (
-					<section className="workbench-empty">
-						<h2>选择一条设定</h2>
-						<p>在这里维护规则、地点、势力、物件与历史。</p>
+									{cat.label}
+								</button>
+							))}
+						</div>
+						<div id="world-entry-list">
+							{pageItems.map((entry) => {
+								const cat = inferWorldCategory(entry);
+								return (
+									<button
+										key={entry.id}
+										type="button"
+										data-world-id={entry.id}
+										data-entry-category={cat}
+										className={`world-entry-row${selected && entry.id === selected.id ? " active" : ""}`}
+										onClick={() => onPick(entry)}
+									>
+										<strong>{entry.title}</strong>
+										<span>
+											{(entry.content || "").slice(0, 60) || "暂无内容"}
+										</span>
+										<em className="world-entry-cat-badge">
+											{CATEGORY_LABEL_MAP[cat] || "其他"}
+										</em>
+									</button>
+								);
+							})}
+						</div>
+						<div id="world-entry-pager">
+							<ListPager st={pagerRef.current} onChange={forceRender} />
+						</div>
+					</aside>
+					<section className="world-editor">
+						{missingEntityId ? (
+							missingHTML()
+						) : selected ? (
+							<form
+								key={`world-form-${selected.id}-${formSeq}`}
+								id="world-entry-form"
+								onSubmit={(event) => {
+									event.preventDefault();
+									saveEntry().catch(() => {});
+								}}
+							>
+								<div className="profile-sheet-head">
+									<div>
+										<span className="workbench-kicker">SETTING ENTRY</span>
+										<h2>{selected.title}</h2>
+									</div>
+									<div>
+										<button
+											id="delete-world-entry"
+											type="button"
+											className="btn btn-ghost"
+											onClick={openModalDelete()}
+										>
+											删除
+										</button>
+										<button type="submit" className="btn btn-primary">
+											保存设定
+										</button>
+									</div>
+								</div>
+								<label>
+									名称
+									<input
+										id="world-entry-title"
+										defaultValue={selected.title}
+										onInput={markDirty}
+									/>
+								</label>
+								<label className="world-category-select-field">
+									实体分类
+									<select
+										id="world-entry-category"
+										defaultValue={selectedCategory}
+										onChange={(ev) => onChangeCategory(ev.target.value)}
+									>
+										{WORLD_CATEGORIES.filter((c) => c.key !== "all").map(
+											(c) => (
+												<option key={c.key} value={c.key}>
+													{c.label}
+												</option>
+											),
+										)}
+									</select>
+								</label>
+								<label>
+									详细设定
+									<textarea
+										id="world-entry-content"
+										rows={24}
+										defaultValue={selected.content || ""}
+										onInput={markDirty}
+									/>
+								</label>
+								<section
+									className="world-linked-events"
+									aria-label="关联剧情事件"
+								>
+									<div className="world-linked-events-head">
+										<h3>关联剧情事件</h3>
+										<a
+											className="btn btn-ghost btn-small"
+											href={`#/book/${encodeURIComponent(route.bookId)}/workbench/ledger?tab=timeline`}
+										>
+											前往因果时间线 →
+										</a>
+									</div>
+									{matchingEvents.length > 0 ? (
+										<ul className="world-event-links">
+											{matchingEvents.map((ev) => (
+												<li key={ev.id} data-linked-event-id={ev.id}>
+													<a
+														href={`#/book/${encodeURIComponent(route.bookId)}/workbench/ledger?tab=timeline`}
+													>
+														<strong>{ev.title}</strong>
+														<span>{ev.chapter_title || "未绑定章节"}</span>
+													</a>
+												</li>
+											))}
+										</ul>
+									) : (
+										<p className="field-hint">
+											暂未在故事事件中检索到与「
+											{stripCategoryTag(selected.title)}
+											」直接关联的记录。
+										</p>
+									)}
+								</section>
+							</form>
+						) : (
+							<section className="workbench-empty">
+								<h2>选择一条设定</h2>
+								<p>在这里维护规则、地点、势力、物件与历史。</p>
+							</section>
+						)}
 					</section>
-				)}
-			</section>
+				</div>
+			)}
 		</div>
 	);
 }

@@ -36,8 +36,11 @@ import { useEffect, useReducer, useRef } from "react";
 import { getApp } from "../lib/app-runtime.js";
 import { getWorkspaceState } from "../lib/workspace-state.js";
 import CausalTimelinePanel from "./CausalTimelinePanel.jsx";
+import ConsistencyVerifierPanel from "./ConsistencyVerifierPanel.jsx";
 import DirectorSimulationPanel from "./DirectorSimulationPanel.jsx";
+import EpistemicInspectorPanel from "./EpistemicInspectorPanel.jsx";
 import ListPager, { slice } from "./ListPager.jsx";
+import ScenesBranchesPanel from "./ScenesBranchesPanel.jsx";
 
 // 后端 threads 契约（domain/threads.js TYPES）：type 必须是这五个枚举值，说明字段叫 summary（:19 逐字）
 const THREAD_TYPE_LABELS = {
@@ -53,8 +56,11 @@ const TAB_KEYS = [
 	"proposals",
 	"events",
 	"timeline",
+	"scenes",
+	"epistemic",
 	"threads",
 	"issues",
+	"consistency",
 	"simulation",
 ];
 const TAB_LABELS = {
@@ -62,8 +68,11 @@ const TAB_LABELS = {
 	proposals: "待审提案",
 	events: "事实事件",
 	timeline: "因果时间线",
+	scenes: "场景与分支",
+	epistemic: "视角认知",
 	threads: "故事线",
 	issues: "一致性问题",
+	consistency: "一致性核验",
 	simulation: "导演沙盘",
 };
 
@@ -241,8 +250,20 @@ export function LedgerWorkbenchPanel({ route }) {
 							state.error = null;
 							bump();
 						},
+						scenes: async () => {
+							state.error = null;
+							bump();
+						},
+						epistemic: async () => {
+							state.error = null;
+							bump();
+						},
 						threads: loadThreads,
 						issues: loadIssues,
+						consistency: async () => {
+							state.error = null;
+							bump();
+						},
 						simulation: async () => {
 							state.error = null;
 							bump();
@@ -1151,10 +1172,16 @@ export function LedgerWorkbenchPanel({ route }) {
 		panelContent = eventsContent;
 	} else if (s.tab === "timeline") {
 		panelContent = <CausalTimelinePanel bookId={route.bookId} />;
+	} else if (s.tab === "scenes") {
+		panelContent = <ScenesBranchesPanel bookId={route.bookId} />;
+	} else if (s.tab === "epistemic") {
+		panelContent = <EpistemicInspectorPanel bookId={route.bookId} />;
 	} else if (s.tab === "threads") {
 		panelContent = threadsContent;
 	} else if (s.tab === "issues") {
 		panelContent = issuesContent;
+	} else if (s.tab === "consistency") {
+		panelContent = <ConsistencyVerifierPanel bookId={route.bookId} />;
 	} else if (s.tab === "simulation") {
 		panelContent = <DirectorSimulationPanel bookId={route.bookId} />;
 	} else {
