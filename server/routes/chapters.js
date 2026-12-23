@@ -113,6 +113,8 @@ router.put('/:bookId/chapters/:id', (req, res, next) => {
       expectedRevision: body.expected_revision,
       patch,
       reason: 'before-manual-edit',
+      allowRetcon: body.allow_retcon === true,
+      retconReason: body.retcon_reason || '',
     });
 
     // S5-01：手改章总结与 save_chapter_summary 工具同口径——章总结是全书摘要的直接底料，
@@ -128,7 +130,65 @@ router.put('/:bookId/chapters/:id', (req, res, next) => {
       projection: applied.projection,
       summary_stale: applied.summaryStale,
       book_summary_stale: bookSummaryStale,
+      ...(applied.verification ? { verification: applied.verification } : {}),
     });
+  } catch (err) {
+    if (err.code && err.status) {
+      return res.status(err.status).json({
+        error: err.message,
+        code: err.code,
+        ...(err.details !== undefined ? { details: err.details } : {}),
+      });
+    }
+    next(err);
+  }
+});
+
+// POST /:bookId/verify-consistency —— 写入前/草稿双层一致性核验（Tier 1 零成本不变量 + 可选 Tier 2 证据锚定 LLM 核验）
+router.post('/:bookId/verify-consistency', async (req, res, next) => {
+  try {
+    const bookId = requireBook(Number(req.params.bookId));
+    const body = req.body || {};
+    const { verifyChapterConsistency } = require('../domain/consistencyVerifier');
+    const report = await verifyChapterConsistency(bookId, {
+      chapterId: body.chapter_id != null ? Number(body.chapter_id) : null,
+      title: body.title || '',
+      content: body.content !== undefined ? String(body.content) : '',
+      runTier1: body.run_tier1 !== false,
+      runTier2: body.run_tier2 !== false,
+      maxClaims: body.max_claims,
+    });
+    res.json(report);
+  } catch (err) {
+    if (err.code && err.status) {
+      return res.status(err.status).json({
+        error: err.message,
+        code: err.code,
+        ...(err.details !== undefined ? { details: err.details } : {}),
+      });
+    }
+    next(err);
+  }
+});
+
+// POST /:bookId/chapters/:id/verify-consistency —— 指定章节双层一致性核验
+router.post('/:bookId/chapters/:id/verify-consistency', async (req, res, next) => {
+  try {
+    const bookId = requireBook(Number(req.params.bookId));
+    const id = Number(req.params.id);
+    const chapter = db.get('SELECT * FROM chapters WHERE id = ? AND book_id = ?', [id, bookId]);
+    if (!chapter) return res.status(404).json({ error: '章节不存在' });
+    const body = req.body || {};
+    const { verifyChapterConsistency } = require('../domain/consistencyVerifier');
+    const report = await verifyChapterConsistency(bookId, {
+      chapterId: id,
+      title: body.title !== undefined ? String(body.title) : chapter.title,
+      content: body.content !== undefined ? String(body.content) : chapter.content,
+      runTier1: body.run_tier1 !== false,
+      runTier2: body.run_tier2 !== false,
+      maxClaims: body.max_claims,
+    });
+    res.json(report);
   } catch (err) {
     if (err.code && err.status) {
       return res.status(err.status).json({
@@ -144,7 +204,35 @@ router.put('/:bookId/chapters/:id', (req, res, next) => {
 // POST /:bookId/chapters/:id/lock —— 定稿：锁定章节并异步建立向量索引
 router.post('/:bookId/chapters/:id/lock', (req, res, next) => {
   try {
-    res.json(lifecycle.relockChapter(req.params.bookId, req.params.id));
+    const bookId = Number(req.params.bookId);
+    const id = Number(req.params.id);
+    const body = req.body || {};
+    const chapter = db.get('SELECT * FROM chapters WHERE id = ? AND book_id = ?', [id, bookId]);
+    let verification = null;
+    if (chapter && chapter.content) {
+      const { checkChapterInvariants } = require('../domain/consistencyInvariants');
+      const tier1 = checkChapterInvariants(bookId, { chapterId: id, content: chapter.content });
+      if (tier1.blocked && body.allow_retcon !== true) {
+        const firstBlocking = tier1.findings.find(f => f.blocking) || tier1.findings[0];
+        return res.status(409).json({
+          error: firstBlocking ? firstBlocking.message : '定稿前正典一致性校验未通过',
+          code: 'CONSISTENCY_VIOLATION',
+          details: {
+            findings: tier1.findings,
+            tier1,
+            can_override: true,
+            override_hint: '传入 allow_retcon: true 可显式覆写（刻意吃书/改写设定）',
+          },
+        });
+      }
+      verification = {
+        tier1,
+        overridden: Boolean(tier1.blocked && body.allow_retcon === true),
+        ...(body.allow_retcon === true && body.retcon_reason ? { retcon_reason: String(body.retcon_reason).trim() } : {}),
+      };
+    }
+    const locked = lifecycle.relockChapter(req.params.bookId, req.params.id);
+    res.json({ ...locked, ...(verification ? { verification } : {}) });
   } catch (err) {
     next(err);
   }

@@ -50,6 +50,8 @@ function lockSnapshot() {
 
 const bookWriteScope = (bookId) => `book:write:${Number(bookId)}`;
 const sessionScope = (sessionKey) => `session:${String(sessionKey)}`;
+const simSessionScope = (simId) => `sim:session:${String(simId)}`;
+const branchWriteScope = (bookId, branchId) => `branch:write:${Number(bookId)}:${String(branchId)}`;
 
 // ---- 运行记录 ----
 
@@ -305,7 +307,7 @@ function settleRunAfterConfirmation(runId, reason) {
 module.exports = {
   TERMINAL_STATUSES, ACTIVE_STATUSES, FINALIZABLE_STATUSES, EVENT_TYPES,
   acquireScopes, releaseScopes, releaseByOwner, lockSnapshot,
-  bookWriteScope, sessionScope,
+  bookWriteScope, sessionScope, simSessionScope, branchWriteScope,
   newRunId, startRun, findRunByRequest, getRun, finishRun,
   appendRunEvent, listRunEvents, recoverInterruptedRuns,
   hasUnresolvedConfirmation, findActiveRun, settleRunAfterConfirmation,

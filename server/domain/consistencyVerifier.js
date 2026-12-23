@@ -1,0 +1,370 @@
+// Tier 2 证据锚定原子声明 LLM 一致性校验器（灵感源自 SCORE arXiv:2503.23512 与 ConStory-Checker arXiv:2603.05890）
+// 流程：
+//   1) 运行 Tier 1 零成本 SQLite 确定性不变量检查
+//   2) 对完整章节草稿（不截断在 2000 字符）进行原子事实/时序声明拆解（超长时分段覆盖而非硬截断）
+//   3) 为原子声明收集正典台账快照（character_state_values / character_relations / world_entities / story_threads）
+//      并调用 searchEvidence 检索前文定稿/草稿证据
+//   4) 由 LLM 严格对照正典与检索证据逐条核验，仅输出带 exact source_anchor 与 conflicting_quote 的结构化冲突
+const db = require('../db');
+const { checkChapterInvariants } = require('./consistencyInvariants');
+const { searchEvidence } = require('../evidence/search');
+
+const CHUNK_CHAR_LIMIT = 24000;
+const CHUNK_OVERLAP_CHARS = 500;
+const DEFAULT_MAX_CLAIMS = 12;
+
+function parseJsonLoose(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : s;
+  try {
+    return JSON.parse(candidate);
+  } catch (_) {
+    const startObj = candidate.indexOf('{');
+    const startArr = candidate.indexOf('[');
+    const start = startObj === -1 ? startArr : (startArr === -1 ? startObj : Math.min(startObj, startArr));
+    if (start === -1) return null;
+    const end = Math.max(candidate.lastIndexOf('}'), candidate.lastIndexOf(']'));
+    if (end <= start) return null;
+    try {
+      return JSON.parse(candidate.slice(start, end + 1));
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+function chunkFullText(text) {
+  const full = String(text || '').trim();
+  if (!full) return [];
+  if (full.length <= CHUNK_CHAR_LIMIT) return [full];
+  const chunks = [];
+  let offset = 0;
+  while (offset < full.length) {
+    const end = Math.min(full.length, offset + CHUNK_CHAR_LIMIT);
+    chunks.push(full.slice(offset, end));
+    if (end >= full.length) break;
+    offset = end - CHUNK_OVERLAP_CHARS;
+  }
+  return chunks;
+}
+
+function collectCanonicalLedgerEntries(bookId) {
+  const entries = [];
+  const states = db.all(
+    `SELECT c.id AS character_id, c.name, v.field_key, v.value_json, v.last_event_id, d.label
+     FROM character_state_values v
+     JOIN characters c ON c.id = v.character_id AND c.book_id = v.book_id
+     LEFT JOIN state_field_definitions d ON d.book_id = v.book_id AND d.field_key = v.field_key
+     WHERE v.book_id = ?
+     ORDER BY v.updated_at DESC, c.id LIMIT 80`,
+    [bookId]
+  );
+  for (const row of states) {
+    let val = row.value_json;
+    try { val = JSON.parse(row.value_json); } catch (_) { /* keep raw */ }
+    const rendered = Array.isArray(val) ? val.join('、') : String(val == null ? '' : val);
+    if (!rendered) continue;
+    entries.push({
+      anchor: `character_state:${row.character_id}:${row.field_key}`,
+      title: `正典状态·${row.name}·${row.label || row.field_key}`,
+      quote: `${row.name}的${row.label || row.field_key}为「${rendered}」（事件#${row.last_event_id || 0}）`,
+      trustClass: 'canonical_ledger',
+    });
+  }
+
+  const rels = db.all(
+    `SELECT r.public_id, a.name AS an, b.name AS bn, t.forward_label, r.strength, r.polarity, r.secrecy, r.note
+     FROM character_relations r
+     JOIN characters a ON a.id = r.endpoint_a
+     JOIN characters b ON b.id = r.endpoint_b
+     JOIN relation_type_definitions t ON t.id = r.relation_type_id
+     WHERE r.book_id = ? AND r.lifecycle = 'active'
+     ORDER BY r.strength DESC LIMIT 30`,
+    [bookId]
+  );
+  for (const r of rels) {
+    entries.push({
+      anchor: `relation:${r.public_id}`,
+      title: `正典关系·${r.an}与${r.bn}`,
+      quote: `${r.an}与${r.bn}：${r.forward_label || '关联'}（强度${r.strength}，${r.polarity}${r.note ? `，${r.note}` : ''}）`,
+      trustClass: 'canonical_ledger',
+    });
+  }
+
+  const hasWorldEntities = db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'world_entities'");
+  if (hasWorldEntities) {
+    const entityStates = db.all(
+      `SELECT we.id AS entity_id, we.name, we.entity_type, ev.field_key, ev.value_json, ev.last_event_id
+       FROM entity_state_values ev
+       JOIN world_entities we ON we.id = ev.entity_id AND we.book_id = ev.book_id
+       WHERE ev.book_id = ? AND we.archived_at IS NULL
+       ORDER BY ev.updated_at DESC LIMIT 40`,
+      [bookId]
+    );
+    for (const es of entityStates) {
+      let val = es.value_json;
+      try { val = JSON.parse(es.value_json); } catch (_) { /* keep raw */ }
+      const rendered = Array.isArray(val) ? val.join('、') : String(val == null ? '' : val);
+      if (!rendered) continue;
+      entries.push({
+        anchor: `world_entity:${es.entity_id}:${es.field_key}`,
+        title: `正典实体·${es.name}(${es.entity_type})`,
+        quote: `${es.name}的${es.field_key}为「${rendered}」（事件#${es.last_event_id || 0}）`,
+        trustClass: 'canonical_ledger',
+      });
+    }
+  }
+
+  const threads = db.all(
+    `SELECT id, type, title, summary, status, importance
+     FROM story_threads
+     WHERE book_id = ? AND status IN ('open', 'progressing', 'resolved')
+     ORDER BY updated_at DESC LIMIT 25`,
+    [bookId]
+  );
+  for (const t of threads) {
+    entries.push({
+      anchor: `thread:${t.id}`,
+      title: `故事线索·${t.title}`,
+      quote: `[${t.type}/${t.status}] ${t.title}${t.summary ? `：${t.summary}` : ''}`,
+      trustClass: 'canonical_ledger',
+    });
+  }
+
+  return entries;
+}
+
+async function decomposeAtomicClaims(bookId, { title = '', content = '', maxClaims = DEFAULT_MAX_CLAIMS, signal = null, llmCall }) {
+  const chunks = chunkFullText(content);
+  const claims = [];
+  const perChunkLimit = Math.max(4, Math.ceil(maxClaims / Math.max(1, chunks.length)));
+
+  for (let i = 0; i < chunks.length; i++) {
+    const partHeader = chunks.length > 1 ? `（第 ${i + 1}/${chunks.length} 段，全文覆盖无截断）` : '';
+    const messages = [
+      {
+        role: 'system',
+        content: `你是小说一致性分析器（步骤1：原子声明拆解）。
+请从完整章节正文中提取最多 ${perChunkLimit} 条最关键的原子事实或时序声明（重点覆盖：人物生死/伤势/位置/持有物、人物关系、唯一物品归属、时间先后、世界观硬规则）。
+只输出严格 JSON：{"claims":[{"id":"c1","category":"character_state|relation|item|location|temporal|world_rule|plot","subject":"主体名称","claim":"简洁原子事实","quote":"正文中的精确原句摘录"}]}。不要输出多余解释。`,
+      },
+      {
+        role: 'user',
+        content: `【章节标题】${title || '未命名章节'}${partHeader}\n\n【完整正文】\n${chunks[i]}`,
+      },
+    ];
+    const reply = await llmCall(messages, {
+      maxTokens: 1600,
+      temperature: 0.1,
+      signal,
+      meta: { bookId, scope: 'consistency-decompose' },
+    });
+    const parsed = parseJsonLoose(reply);
+    const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.claims) ? parsed.claims : []);
+    for (const item of list) {
+      if (!item || !item.claim) continue;
+      claims.push({
+        id: `c${claims.length + 1}`,
+        category: String(item.category || 'plot'),
+        subject: String(item.subject || '').trim(),
+        claim: String(item.claim || '').trim(),
+        quote: String(item.quote || '').trim(),
+      });
+      if (claims.length >= maxClaims) break;
+    }
+    if (claims.length >= maxClaims) break;
+  }
+
+  return claims;
+}
+
+async function runTier2Verification(bookId, opts = {}) {
+  const bid = Number(bookId);
+  const content = String(opts.content || '').trim();
+  if (!content) {
+    return { tier: 2, ran: false, skipped_reason: 'empty_content', claims_checked: 0, findings: [] };
+  }
+  const llmCall = opts.llmCall || require('../llm').callLLM;
+  const evidenceSearchFn = opts.evidenceSearch || searchEvidence;
+  const chapterId = opts.chapterId != null ? Number(opts.chapterId) : null;
+  const maxClaims = Math.max(1, Math.min(24, Number(opts.maxClaims) || DEFAULT_MAX_CLAIMS));
+
+  // Step 1: 完整章节原子声明拆解（无 2000 字符截断）
+  const claims = await decomposeAtomicClaims(bid, {
+    title: opts.title || '',
+    content,
+    maxClaims,
+    signal: opts.signal || null,
+    llmCall,
+  });
+  if (!claims.length) {
+    return { tier: 2, ran: true, claims_checked: 0, findings: [] };
+  }
+
+  // Step 2: 收集正典台账 + 按声明检索前文证据（去重）
+  const ledgerEntries = collectCanonicalLedgerEntries(bid);
+  const evidenceByAnchor = new Map();
+  for (const entry of ledgerEntries) {
+    evidenceByAnchor.set(entry.anchor, entry);
+  }
+
+  const retrievedList = [];
+  const seenQueries = new Set();
+  for (const claim of claims) {
+    const q = `${claim.subject} ${claim.claim}`.trim().slice(0, 200);
+    if (!q || seenQueries.has(q)) continue;
+    seenQueries.add(q);
+    try {
+      const res = await evidenceSearchFn(bid, q, {
+        topK: 4,
+        excludeChapterId: chapterId,
+        chapterId,
+        narrativeScope: opts.narrativeScope,
+      });
+      for (const hit of (res?.hits || [])) {
+        if (!hit || !hit.anchor || evidenceByAnchor.has(hit.anchor)) continue;
+        const entry = {
+          anchor: hit.anchor,
+          title: hit.title || hit.sourceType || '证据',
+          quote: String(hit.quote || '').slice(0, 320),
+          trustClass: hit.trustClass || 'evidence',
+        };
+        evidenceByAnchor.set(hit.anchor, entry);
+        retrievedList.push(entry);
+      }
+    } catch (_) {
+      // 检索降级不阻断核验
+    }
+  }
+
+  const allEvidence = [...ledgerEntries, ...retrievedList];
+  if (!allEvidence.length) {
+    return { tier: 2, ran: true, claims_checked: claims.length, findings: [] };
+  }
+
+  // Step 3: 证据锚定 LLM 冲突判定
+  const claimsText = claims.map(c =>
+    `- [${c.id}] (${c.category}) 主体:${c.subject || '未知'} | 声明:${c.claim} | 草稿原句:${c.quote}`
+  ).join('\n');
+  const evidenceText = allEvidence.slice(0, 80).map(e =>
+    `- [${e.anchor}] ${e.title}：${e.quote}`
+  ).join('\n');
+
+  const verifyMessages = [
+    {
+      role: 'system',
+      content: `你是小说证据锚定一致性校验员（步骤2：冲突判定）。
+请逐条比对「草稿原子声明」与「正典台账及前文检索证据」，只报告**有明确证据支撑**的事实或时序冲突；没有冲突或证据不足的不要编造。
+每条冲突必须引用上方列表中的精确 source_anchor。
+只输出严格 JSON：{"findings":[{"claim_id":"c1","severity":"high|medium|low","category":"factual|temporal|character_state|relation|item|location|world_rule","message":"冲突说明","conflicting_quote":"草稿冲突原句","evidence_quote":"正典或前文证据原文","source_anchor":"精确锚点","suggestion":"修正建议"}]}。若无冲突返回 {"findings":[]}。`,
+    },
+    {
+      role: 'user',
+      content: `【草稿原子声明】\n${claimsText}\n\n【正典台账与前文检索证据】\n${evidenceText}`,
+    },
+  ];
+
+  const verifyReply = await llmCall(verifyMessages, {
+    maxTokens: 2000,
+    temperature: 0.1,
+    signal: opts.signal || null,
+    meta: { bookId: bid, scope: 'consistency-verify' },
+  });
+  const parsed = parseJsonLoose(verifyReply);
+  const rawFindings = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.findings) ? parsed.findings : []);
+  const claimMap = new Map(claims.map(c => [c.id, c]));
+
+  const findings = [];
+  for (const item of rawFindings) {
+    if (!item || !item.message) continue;
+    const severity = ['high', 'medium', 'low'].includes(item.severity) ? item.severity : 'medium';
+    const anchor = String(item.source_anchor || '').trim();
+    const matchedClaim = claimMap.get(String(item.claim_id || ''));
+    const citation = evidenceByAnchor.get(anchor) || null;
+    findings.push({
+      tier: 2,
+      rule: 'evidence_contradiction',
+      claim_id: matchedClaim ? matchedClaim.id : (item.claim_id || null),
+      severity,
+      blocking: severity === 'high',
+      category: String(item.category || matchedClaim?.category || 'factual'),
+      message: String(item.message).trim(),
+      conflicting_quote: String(item.conflicting_quote || matchedClaim?.quote || '').trim(),
+      evidence_quote: String(item.evidence_quote || citation?.quote || '').trim(),
+      source_anchor: anchor || (citation ? citation.anchor : 'unanchored'),
+      citation,
+      suggestion: String(item.suggestion || '').trim(),
+    });
+  }
+
+  return {
+    tier: 2,
+    ran: true,
+    claims_checked: claims.length,
+    evidence_considered: allEvidence.length,
+    findings,
+  };
+}
+
+/**
+ * 统一双层一致性核验入口（Tier 1 零成本确定性不变量 + 可选 Tier 2 证据锚定 LLM 核验）。
+ */
+async function verifyChapterConsistency(bookId, opts = {}) {
+  const bid = Number(bookId);
+  let content = opts.content;
+  let title = opts.title || '';
+  const chapterId = opts.chapterId != null ? Number(opts.chapterId) : null;
+  if ((content === undefined || content === null) && chapterId) {
+    const ch = db.get('SELECT title, content FROM chapters WHERE id = ? AND book_id = ?', [chapterId, bid]);
+    if (ch) {
+      content = ch.content || '';
+      if (!title) title = ch.title || '';
+    }
+  }
+  const resolvedContent = String(content || '');
+  const tier1 = opts.runTier1 === false
+    ? { tier: 1, ok: true, blocked: false, findings: [], summary: { total: 0, blocking: 0, high: 0, medium: 0, low: 0 } }
+    : checkChapterInvariants(bid, { chapterId, content: resolvedContent, strictProjection: opts.strictProjection });
+
+  let tier2 = { tier: 2, ran: false, skipped_reason: 'disabled', claims_checked: 0, findings: [] };
+  if (opts.runTier2 !== false) {
+    tier2 = await runTier2Verification(bid, {
+      ...opts,
+      chapterId,
+      title,
+      content: resolvedContent,
+    });
+  }
+
+  const findings = [...tier1.findings, ...tier2.findings];
+  let blocking = 0;
+  let high = 0;
+  let medium = 0;
+  let low = 0;
+  for (const f of findings) {
+    if (f.blocking) blocking++;
+    if (f.severity === 'high') high++;
+    else if (f.severity === 'medium') medium++;
+    else low++;
+  }
+
+  return {
+    ok: blocking === 0,
+    blocked: blocking > 0,
+    tier1,
+    tier2,
+    findings,
+    summary: { total: findings.length, blocking, high, medium, low },
+  };
+}
+
+module.exports = {
+  verifyChapterConsistency,
+  runTier2Verification,
+  decomposeAtomicClaims,
+  collectCanonicalLedgerEntries,
+  parseJsonLoose,
+  chunkFullText,
+};

@@ -187,7 +187,8 @@ function finalizeText(content, state, options = {}) {
 
 function createToolGate(budget, options = {}) {
   let queue = Promise.resolve();
-  const gate = { state: null, resultChars: 0, budget,
+  const autonomyMode = options.autonomyMode || 'interactive';
+  const gate = { state: null, resultChars: 0, budget, autonomyMode,
     execute(name, task, signal) {
       const operation = queue.then(async () => {
         const reason = stopReason(budget, { aborted: signal?.aborted || options.signal?.aborted, resultChars: gate.resultChars, checkSteps: false });
@@ -196,7 +197,9 @@ function createToolGate(budget, options = {}) {
         const result = await task();
         gate.resultChars += JSON.stringify(result).length;
         if (result?.error?.code === 'ACTION_REJECTED') gate.state = pausedState('action_rejected', budget);
-        if (result?.data?.status === 'confirmation_required') gate.state = waitingState(name, result.data.confirmation.id, budget);
+        if (autonomyMode !== 'sandbox' && result?.data?.status === 'confirmation_required') {
+          gate.state = waitingState(name, result.data.confirmation.id, budget);
+        }
         return result;
       });
       queue = operation.catch(() => {});

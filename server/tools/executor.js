@@ -71,6 +71,12 @@ function normalizeContext(context, tool, args, opts = {}) {
     // S5-02 / R01：调用方传入的读取凭据/失败记录容器（写作页与独立 Agent 各持一份运行内记录）
     readReceipts: Array.isArray(context.readReceipts) ? context.readReceipts : null,
     readAttempts: Array.isArray(context.readAttempts) ? context.readAttempts : null,
+    // Headless simulation runtime: sandboxed scratchpad & optional POV viewer
+    autonomyMode: context.autonomyMode === 'sandbox' ? 'sandbox' : 'interactive',
+    scratchpad: context.scratchpad || null,
+    viewerCharacterId: parsePositiveInt(context.viewerCharacterId),
+    role: typeof context.role === 'string' && context.role ? context.role : null,
+    turn: context.turn ?? null,
   };
 }
 
@@ -389,6 +395,37 @@ async function executeTool(context, name, args = {}, confirmationId = '', opts =
   validateArgs(tool, normalized.args);
   // 业务级参数校验（如条件必填）：在请求确认前抛错，避免浪费作者的一次确认
   if (typeof tool.validate === 'function') tool.validate(normalized);
+  // Sandboxed simulation mode: write/archive mutations never touch canonical tables and never halt for HTTP confirmation.
+  if (normalized.autonomyMode === 'sandbox' && tool.mutation !== 'read') {
+    if (!normalized.scratchpad || typeof normalized.scratchpad.recordMutation !== 'function') {
+      throw new DomainError(
+        'SANDBOX_WRITE_BLOCKED',
+        `沙盒模式下禁止直接写入正典（工具 ${name} 缺少隔离暂存区）`,
+        403,
+        { tool: name }
+      );
+    }
+    const entry = normalized.scratchpad.recordMutation({
+      tool: name,
+      title: tool.title,
+      capability: tool.capability,
+      mutation: tool.mutation,
+      args: normalized.args,
+      bookId: normalized.bookId,
+      actor: normalized.actor,
+      source: normalized.source,
+      sessionId: normalized.sessionId,
+      role: normalized.role,
+      turn: normalized.turn,
+      model: normalized.model,
+    });
+    return {
+      status: 'scratchpad_recorded',
+      sandbox: true,
+      tool: name,
+      entry,
+    };
+  }
   let requestedBy = normalized.source;
   if (tool.confirmation === 'required') {
     if (!confirmationId) return requestConfirmation(normalized, name, normalized.args);

@@ -1,5 +1,6 @@
 // Agent 模型工厂：复用项目现有多渠道配置（settings 表 / apikey 文件兜底）
 // 免费渠道 apiKey 为空时不传，createOpenAICompatible 不会加 Authorization 头。
+const db = require('../db');
 const llm = require('../llm');
 const urlGuard = require('../urlGuard');
 const { loadSDK } = require('./sdk');
@@ -248,8 +249,87 @@ function createAgentFetch({
   };
 }
 
+function normalizeRoleKey(role) {
+  if (typeof role !== 'string') return '';
+  return role.trim().toLowerCase().replace(/[\s-]+/g, '_');
+}
+
+function readRoleSetting(roleKey) {
+  if (!roleKey) return null;
+  try {
+    const mapRow = db.get('SELECT value FROM settings WHERE key = ?', ['role_models']);
+    if (mapRow && typeof mapRow.value === 'string' && mapRow.value.trim()) {
+      try {
+        const parsed = JSON.parse(mapRow.value);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const entry = parsed[roleKey];
+          if (typeof entry === 'string' && entry.trim()) return { model: entry.trim() };
+          if (entry && typeof entry === 'object') return entry;
+        }
+      } catch { /* 非法 JSON 忽略，回退单项键或默认配置 */ }
+    }
+    const singleRow = db.get('SELECT value FROM settings WHERE key = ?', [`role_model_${roleKey}`]);
+    if (singleRow && typeof singleRow.value === 'string' && singleRow.value.trim()) {
+      return { model: singleRow.value.trim() };
+    }
+  } catch { /* db 未初始化或只读测试场景：回退默认配置 */ }
+  return null;
+}
+
+function normalizeOverride(override) {
+  if (!override) return null;
+  if (typeof override === 'string') {
+    const trimmed = override.trim();
+    return trimmed ? { model: trimmed } : null;
+  }
+  if (typeof override === 'object') {
+    const model = typeof override.model === 'string' ? override.model.trim() : '';
+    const baseUrl = typeof (override.baseUrl ?? override.base_url) === 'string'
+      ? String(override.baseUrl ?? override.base_url).trim().replace(/\/+$/, '')
+      : '';
+    const hasApiKey = Object.hasOwn(override, 'apiKey') || Object.hasOwn(override, 'api_key');
+    const apiKey = hasApiKey ? String(override.apiKey ?? override.api_key ?? '') : undefined;
+    return {
+      ...(model ? { model } : {}),
+      ...(baseUrl ? { baseUrl } : {}),
+      ...(hasApiKey ? { apiKey } : {}),
+    };
+  }
+  return null;
+}
+
+function resolveModelConfig(options = {}) {
+  const base = llm.llmConfig();
+  const roleKey = normalizeRoleKey(options.role);
+  const roleCfg = normalizeOverride(readRoleSetting(roleKey));
+  const explicitCfg = normalizeOverride(
+    options.modelOverride !== undefined
+      ? options.modelOverride
+      : (typeof options.model === 'string' || (options.model && typeof options.model === 'object') ? options.model : null)
+  );
+  const merged = {
+    baseUrl: base.baseUrl,
+    apiKey: base.apiKey,
+    model: base.model,
+    role: roleKey || null,
+  };
+  for (const layer of [roleCfg, explicitCfg]) {
+    if (!layer) continue;
+    if (layer.baseUrl) merged.baseUrl = layer.baseUrl;
+    if (layer.apiKey !== undefined) merged.apiKey = layer.apiKey;
+    if (layer.model) merged.model = layer.model;
+  }
+  if (typeof options.baseUrlOverride === 'string' && options.baseUrlOverride.trim()) {
+    merged.baseUrl = options.baseUrlOverride.trim().replace(/\/+$/, '');
+  }
+  if (options.apiKeyOverride !== undefined) {
+    merged.apiKey = String(options.apiKeyOverride || '');
+  }
+  return merged;
+}
+
 async function getModel(options = {}) {
-  const { baseUrl, apiKey, model } = llm.llmConfig();
+  const { baseUrl, apiKey, model, role } = resolveModelConfig(options);
   urlGuard.assertPublicBaseUrl(baseUrl, { label: 'base_url' });
   const { createOpenAICompatible } = await loadSDK();
   const provider = createOpenAICompatible({
@@ -257,9 +337,9 @@ async function getModel(options = {}) {
     baseURL: baseUrl,
     apiKey: apiKey || undefined,
     includeUsage: true,
-    fetch: createAgentFetch({ model, ...options }),
+    fetch: createAgentFetch({ ...options, model }),
   });
-  return { model: provider(model), modelName: model, baseUrl };
+  return { model: provider(model), modelName: model, baseUrl, role };
 }
 
-module.exports = { getModel, createAgentFetch, PROVIDER_NAME };
+module.exports = { getModel, resolveModelConfig, createAgentFetch, PROVIDER_NAME };
