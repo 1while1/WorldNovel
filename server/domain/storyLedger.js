@@ -303,6 +303,7 @@ function normalizeEvent(bookId, input = {}, options = {}) {
     branch_id: branchId,
     replaces_canonical_event_id: replacesCanonicalId,
     causal_edges: causalEdges,
+    witnesses: Array.isArray(input.witnesses) ? input.witnesses : [],
     paragraph_index: input.paragraph_index === undefined || input.paragraph_index === null
       ? null
       : Math.max(0, Number(input.paragraph_index) || 0),
@@ -447,6 +448,9 @@ function insertEventRows(event, actor, applyProjection) {
         branch_id: event.branch_id === undefined ? null : event.branch_id,
       });
     }
+  }
+  if (Array.isArray(event.witnesses) && event.witnesses.length > 0) {
+    require('./epistemic').recordWitnessesInTransaction(event.book_id, eventId, event.chapter_id, event.witnesses);
   }
   if (shouldProject) {
     if (event.changes.some(change => change.change_kind === 'character_state')) {

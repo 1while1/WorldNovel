@@ -7,27 +7,76 @@ module.exports = {
   budget: 800,
   build({ book, db, narrativeScope }) {
     if (narrativeScope?.historical) return require('../../domain/narrativeScope').historicalStateText(book.id, narrativeScope);
-    const states = db.all(
-      `SELECT c.name, v.field_key, v.value_json, d.label
-       FROM character_state_values v
-       JOIN characters c ON c.id = v.character_id AND c.book_id = v.book_id
-       LEFT JOIN state_field_definitions d ON d.book_id = v.book_id AND d.field_key = v.field_key
-       WHERE v.book_id = ?
-       ORDER BY v.updated_at DESC, v.character_id`,
-      [book.id]
-    );
-    const rels = db.all(
-      `SELECT a.name AS an, b.name AS bn, t.forward_label,
-              r.strength, r.polarity, r.secrecy, r.note
-       FROM character_relations r
-       JOIN characters a ON a.id = r.endpoint_a
-       JOIN characters b ON b.id = r.endpoint_b
-       JOIN relation_type_definitions t ON t.id = r.relation_type_id
-       WHERE r.book_id = ? AND r.lifecycle = 'active'
-       ORDER BY r.strength DESC LIMIT 10`,
-      [book.id]
-    );
-    if (!states.length && !rels.length) return null;
+    const isPov = narrativeScope?.epistemicMode === 'pov' && Boolean(narrativeScope?.viewerCharacterId);
+    const viewerId = isPov ? Number(narrativeScope.viewerCharacterId) : null;
+    const states = isPov
+      ? db.all(
+        `SELECT c.name, v.field_key, v.value_json, d.label
+         FROM character_state_values v
+         JOIN characters c ON c.id = v.character_id AND c.book_id = v.book_id
+         LEFT JOIN state_field_definitions d ON d.book_id = v.book_id AND d.field_key = v.field_key
+         WHERE v.book_id = ?
+           AND NOT EXISTS (
+             SELECT 1 FROM character_beliefs cb
+             WHERE cb.book_id = v.book_id AND cb.character_id = ?
+               AND cb.subject_kind = 'character_state'
+               AND cb.subject_ref = (CAST(v.character_id AS TEXT) || ':' || v.field_key)
+               AND cb.status IN ('unknown', 'false_belief')
+           )
+         ORDER BY v.updated_at DESC, v.character_id`,
+        [book.id, viewerId]
+      )
+      : db.all(
+        `SELECT c.name, v.field_key, v.value_json, d.label
+         FROM character_state_values v
+         JOIN characters c ON c.id = v.character_id AND c.book_id = v.book_id
+         LEFT JOIN state_field_definitions d ON d.book_id = v.book_id AND d.field_key = v.field_key
+         WHERE v.book_id = ?
+         ORDER BY v.updated_at DESC, v.character_id`,
+        [book.id]
+      );
+    const rels = isPov
+      ? db.all(
+        `SELECT a.name AS an, b.name AS bn, t.forward_label,
+                r.strength, r.polarity, r.secrecy, r.note
+         FROM character_relations r
+         JOIN characters a ON a.id = r.endpoint_a
+         JOIN characters b ON b.id = r.endpoint_b
+         JOIN relation_type_definitions t ON t.id = r.relation_type_id
+         WHERE r.book_id = ? AND r.lifecycle = 'active'
+           AND (
+             r.secrecy != 'secret'
+             OR EXISTS (
+               SELECT 1 FROM character_beliefs cb
+               WHERE cb.book_id = r.book_id AND cb.character_id = ?
+                 AND cb.subject_kind = 'relation' AND cb.subject_ref = r.public_id
+                 AND cb.status IN ('known', 'suspected')
+             )
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM character_beliefs cb
+             WHERE cb.book_id = r.book_id AND cb.character_id = ?
+               AND cb.subject_kind = 'relation' AND cb.subject_ref = r.public_id
+               AND cb.status IN ('unknown', 'false_belief')
+           )
+         ORDER BY r.strength DESC LIMIT 10`,
+        [book.id, viewerId, viewerId]
+      )
+      : db.all(
+        `SELECT a.name AS an, b.name AS bn, t.forward_label,
+                r.strength, r.polarity, r.secrecy, r.note
+         FROM character_relations r
+         JOIN characters a ON a.id = r.endpoint_a
+         JOIN characters b ON b.id = r.endpoint_b
+         JOIN relation_type_definitions t ON t.id = r.relation_type_id
+         WHERE r.book_id = ? AND r.lifecycle = 'active'
+         ORDER BY r.strength DESC LIMIT 10`,
+        [book.id]
+      );
+    const falseBeliefs = isPov ? (narrativeScope.epistemic?.falseBeliefs || []) : [];
+    const suspectedBeliefs = isPov ? (narrativeScope.epistemic?.suspectedBeliefs || []) : [];
+    const knownBeliefs = isPov ? (narrativeScope.epistemic?.knownBeliefs || []) : [];
+    if (!states.length && !rels.length && !falseBeliefs.length && !suspectedBeliefs.length && !knownBeliefs.length) return null;
     const byChar = new Map();
     for (const row of states) {
       if (!byChar.has(row.name) && byChar.size >= 8) break;
@@ -45,6 +94,19 @@ module.exports = {
       const secret = r.secrecy === 'secret' ? '，保密' : '';
       const note = r.note ? `，${r.note}` : '';
       lines.push(`${r.an} 与 ${r.bn}：${label}（强度${r.strength}，${POLARITY[r.polarity] || r.polarity}${secret}${note}）`);
+    }
+    if (isPov) {
+      const viewerName = narrativeScope.epistemic?.viewerName || `角色#${viewerId}`;
+      for (const b of falseBeliefs) {
+        if (b.belief_claim) lines.push(`${viewerName}当前确信：${b.belief_claim}`);
+      }
+      for (const b of suspectedBeliefs) {
+        if (b.belief_claim) lines.push(`${viewerName}怀疑：${b.belief_claim}`);
+      }
+      for (const b of knownBeliefs) {
+        if (b.belief_claim && b.subject_kind === 'fact') lines.push(`${viewerName}已知：${b.belief_claim}`);
+      }
+      return `【视角认知（${viewerName}）】以下仅包含视角人物「${viewerName}」可见的状态、关系与主观认知，未见证事件与保密关系已由数据库隔离。\n` + lines.join('\n');
     }
     return '【正典】以下由正式故事事件投影生成，是人物当前状态与关系的唯一权威来源。\n' + lines.join('\n');
   },

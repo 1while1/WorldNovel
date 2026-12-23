@@ -53,7 +53,15 @@ async function assembleDetailed(ctx) {
   ctx.selectedChapterId = ctx.writingTarget.selectedChapterId;
   ctx.chapterId = ctx.writingTarget.targetChapterId || ctx.writingTarget.anchorChapterId || null;
   ctx.chapterPositions = ctx.writingTarget.chapters;
-  ctx.narrativeScope = require('../domain/narrativeScope').narrativeScope(ctx.book.id, ctx.chapterId, ctx.chapterPositions);
+  ctx.narrativeScope = require('../domain/narrativeScope').narrativeScope(
+    ctx.book.id,
+    ctx.chapterId,
+    ctx.chapterPositions,
+    {
+      viewerCharacterId: ctx.viewerCharacterId !== undefined ? ctx.viewerCharacterId : ctx.viewer_character_id,
+      epistemicMode: ctx.epistemicMode || ctx.epistemic_mode,
+    }
+  );
   const budget = Number(ctx.systemTokenBudget) > 0
     ? Number(ctx.systemTokenBudget)
     : DEFAULT_SYSTEM_TOKEN_BUDGET;

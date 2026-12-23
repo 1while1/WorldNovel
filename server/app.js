@@ -36,6 +36,7 @@ function createApp() {
   app.use('/api/books', require('./routes/scenes'));
   app.use('/api/books', require('./routes/branches'));
   app.use('/api/books', require('./routes/relations'));
+  app.use('/api/books', require('./routes/epistemic'));
   app.use('/api/books', require('./routes/evidence'));
   app.use('/api/books', require('./routes/sidebar'));
   app.use('/api/books', require('./routes/world'));
