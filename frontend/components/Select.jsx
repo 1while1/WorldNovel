@@ -2,22 +2,28 @@
 // value/onChange 天然等价原生行为；纸墨风＝全局 select 元素样式直接继承（styles/pages/workbench.css
 // 对原生 select 的元素级样式），零新 CSS、零自定义浮层。
 export default function Select({
+	id,
 	value,
 	onChange,
 	options,
 	title,
 	ariaLabel,
+	ariaLabelledBy,
+	"aria-describedby": ariaDescribedBy,
 	disabled,
 	className,
 }) {
 	return (
 		<select
+			id={id}
 			value={value}
 			onChange={(e) => {
 				if (typeof onChange === "function") onChange(e.target.value);
 			}}
 			title={title}
 			aria-label={ariaLabel}
+			aria-labelledby={ariaLabelledBy}
+			aria-describedby={ariaDescribedBy}
 			disabled={disabled}
 			className={className}
 		>

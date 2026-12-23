@@ -550,4 +550,13 @@ describe("SettingsPage（legacy app.js:286-671）", () => {
 		).toBeTruthy();
 		expect(byId("set-disable-thinking").value).toBe("deepseek-v4-flash");
 	});
+
+	it("R7-12 表单标签关联：#set-system-prompt 由原生 Label 绑定「全局系统提示词」", async () => {
+		await mountPage();
+		const textarea = byId("set-system-prompt");
+		const label = document.querySelector('label[for="set-system-prompt"]');
+		expect(textarea).toBeTruthy();
+		expect(label).toBeTruthy();
+		expect(label.textContent).toBe("全局系统提示词");
+	});
 });

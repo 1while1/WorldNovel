@@ -1678,4 +1678,18 @@ describe("ChapterEditorPanel 组件（范式 A·判定 C 旧名桥＋死锚点�
 			),
 		).toBe(true);
 	});
+
+	it("C20 表单标签关联：#chapter-title-input 与 #chapter-content 绑定视觉隐藏 Label", async () => {
+		await loadEditor();
+		const titleLabel = document.querySelector(
+			'label[for="chapter-title-input"]',
+		);
+		const contentLabel = document.querySelector('label[for="chapter-content"]');
+		expect(titleLabel).toBeTruthy();
+		expect(titleLabel.className).toContain("sr-only");
+		expect(titleLabel.textContent).toBe("章节标题");
+		expect(contentLabel).toBeTruthy();
+		expect(contentLabel.className).toContain("sr-only");
+		expect(contentLabel.textContent).toBe("章节正文");
+	});
 });
