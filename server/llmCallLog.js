@@ -3,6 +3,13 @@
 // 写入失败绝不影响主流程。
 const db = require('./db');
 
+const FINISH_REASON_MAX_LEN = 64;
+
+function sanitizeFinishReason(value) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, FINISH_REASON_MAX_LEN);
+}
+
 function record(e) {
   try {
     db.run(
@@ -24,7 +31,7 @@ function record(e) {
         e.toolTokens | 0,
         e.schemaTokens | 0,
         e.outputReserve | 0,
-        e.finishReason || '',
+        sanitizeFinishReason(e.finishReason),
         e.status || 'ok',
         e.error || '',
         e.durationMs | 0,
@@ -81,4 +88,14 @@ function list(bookId, limit) {
   return db.all('SELECT * FROM llm_calls WHERE book_id = ? ORDER BY id DESC LIMIT ?', [Number(bookId), Number(limit) > 0 ? Number(limit) : 10]).map(withCause);
 }
 
-module.exports = { record, lastWithUsage, lastWithUsageForConversation, lastComposition, lastCompositionForConversation, list, usageCause };
+module.exports = {
+  record,
+  lastWithUsage,
+  lastWithUsageForConversation,
+  lastComposition,
+  lastCompositionForConversation,
+  list,
+  usageCause,
+  sanitizeFinishReason,
+  FINISH_REASON_MAX_LEN,
+};
