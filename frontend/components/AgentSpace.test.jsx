@@ -764,4 +764,30 @@ describe("T5 AgentSpace（页壳静态装配）", () => {
 		expect(resBtns.length).toBe(1);
 		expect(resBtns[0].type).toBe("button");
 	});
+
+	it("T5-11 可滚动侧栏面板支持键盘聚焦：#agent-pane-conversations 与 #agent-pane-resources 带 tabIndex=0 与 aria-label", async () => {
+		await render();
+		const paneConv = container.querySelector("#agent-pane-conversations");
+		const paneRes = container.querySelector("#agent-pane-resources");
+
+		expect(paneConv.dataset.slot).toBe("scroll-region");
+		expect(paneConv.getAttribute("tabindex")).toBe("0");
+		expect(paneConv.getAttribute("role")).toBe("tabpanel");
+		expect(paneConv.getAttribute("aria-label")).toBe("会话列表");
+		expect(paneConv.getAttribute("aria-labelledby")).toBe(
+			"btn-agent-tab-conversations",
+		);
+		expect(paneConv.className).toContain("tab-pane");
+		paneConv.focus();
+		expect(document.activeElement).toBe(paneConv);
+
+		expect(paneRes.dataset.slot).toBe("scroll-region");
+		expect(paneRes.getAttribute("tabindex")).toBe("0");
+		expect(paneRes.getAttribute("role")).toBe("tabpanel");
+		expect(paneRes.getAttribute("aria-label")).toBe("资源列表");
+		expect(paneRes.getAttribute("aria-labelledby")).toBe(
+			"btn-agent-tab-resources",
+		);
+		expect(paneRes.className).toContain("tab-pane");
+	});
 });

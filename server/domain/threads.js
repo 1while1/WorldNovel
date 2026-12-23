@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const db = require('../db');
 const { DomainError } = require('./errors');
+const { queryInChunks } = require('./batchQuery');
 
 const TYPES = new Set(['foreshadow', 'mystery', 'promise', 'debt', 'plan']);
 const STATUSES = new Set(['open', 'progressing', 'resolved', 'abandoned']);
@@ -166,6 +167,7 @@ function threadChecksum(bookId) {
 }
 
 function updateThreadWatermark(bookId, lastEventId, rebuiltAt = null) {
+  const checksum = threadChecksum(bookId);
   db.run(
     `INSERT INTO projection_watermarks
      (book_id, projection_name, last_event_id, rebuilt_at, checksum)
@@ -174,8 +176,9 @@ function updateThreadWatermark(bookId, lastEventId, rebuiltAt = null) {
        last_event_id = excluded.last_event_id,
        rebuilt_at = excluded.rebuilt_at,
        checksum = excluded.checksum`,
-    [bookId, lastEventId || 0, rebuiltAt, threadChecksum(bookId)]
+    [bookId, lastEventId || 0, rebuiltAt, checksum]
   );
+  return checksum;
 }
 
 function normalizeThreadTransitionChange(bookId, raw, options = {}) {
@@ -252,9 +255,11 @@ function normalizeThreadTransitionChange(bookId, raw, options = {}) {
   };
 }
 
-function applyThreadTransitionProjection(bookId, eventId, change) {
+function applyThreadTransitionProjection(bookId, eventId, change, existingMap = null) {
   const threadId = Number(change.subject_ref);
-  const existing = db.get('SELECT * FROM story_threads WHERE id = ? AND book_id = ?', [threadId, bookId]);
+  const existing = existingMap
+    ? existingMap.get(threadId)
+    : db.get('SELECT * FROM story_threads WHERE id = ? AND book_id = ?', [threadId, bookId]);
   if (!existing) return;
   const time = new Date().toISOString();
   if (change.field_key === 'snapshot' && change.new_value && typeof change.new_value === 'object') {
@@ -262,25 +267,45 @@ function applyThreadTransitionProjection(bookId, eventId, change) {
     const resolvedEventId = val.resolved_event_id !== undefined && val.resolved_event_id !== null
       ? Number(val.resolved_event_id)
       : (val.status === 'resolved' ? eventId : null);
+    const nextType = val.type || existing.type;
+    const nextTitle = val.title || existing.title;
+    const nextSummary = val.summary !== undefined ? String(val.summary) : existing.summary;
+    const nextStatus = val.status || existing.status;
+    const nextImportance = val.importance || existing.importance;
+    const nextOpened = val.opened_chapter_id !== undefined ? val.opened_chapter_id : existing.opened_chapter_id;
+    const nextTarget = val.target_chapter_id !== undefined ? val.target_chapter_id : existing.target_chapter_id;
     db.run(
       `UPDATE story_threads SET
        type = ?, title = ?, summary = ?, status = ?, importance = ?,
        opened_chapter_id = ?, target_chapter_id = ?, resolved_event_id = ?, updated_at = ?
        WHERE id = ? AND book_id = ?`,
       [
-        val.type || existing.type,
-        val.title || existing.title,
-        val.summary !== undefined ? String(val.summary) : existing.summary,
-        val.status || existing.status,
-        val.importance || existing.importance,
-        val.opened_chapter_id !== undefined ? val.opened_chapter_id : existing.opened_chapter_id,
-        val.target_chapter_id !== undefined ? val.target_chapter_id : existing.target_chapter_id,
+        nextType,
+        nextTitle,
+        nextSummary,
+        nextStatus,
+        nextImportance,
+        nextOpened,
+        nextTarget,
         resolvedEventId,
         time,
         threadId,
         bookId,
       ]
     );
+    if (existingMap) {
+      Object.assign(existing, {
+        type: nextType,
+        title: nextTitle,
+        summary: nextSummary,
+        status: nextStatus,
+        importance: nextImportance,
+        opened_chapter_id: nextOpened,
+        target_chapter_id: nextTarget,
+        resolved_event_id: resolvedEventId,
+        updated_at: time,
+      });
+    }
     if (Array.isArray(val.character_ids)) {
       replaceCharacters(threadId, val.character_ids);
     }
@@ -289,6 +314,7 @@ function applyThreadTransitionProjection(bookId, eventId, change) {
   if (change.field_key === 'character_ids') {
     replaceCharacters(threadId, Array.isArray(change.new_value) ? change.new_value : []);
     db.run('UPDATE story_threads SET updated_at = ? WHERE id = ? AND book_id = ?', [time, threadId, bookId]);
+    if (existingMap) existing.updated_at = time;
     return;
   }
   if (change.field_key === 'status') {
@@ -300,6 +326,11 @@ function applyThreadTransitionProjection(bookId, eventId, change) {
       'UPDATE story_threads SET status = ?, resolved_event_id = ?, updated_at = ? WHERE id = ? AND book_id = ?',
       [nextStatus, nextResolved, time, threadId, bookId]
     );
+    if (existingMap) {
+      existing.status = nextStatus;
+      existing.resolved_event_id = nextResolved;
+      existing.updated_at = time;
+    }
     return;
   }
   if (MUTABLE_FIELDS.has(change.field_key)) {
@@ -307,34 +338,53 @@ function applyThreadTransitionProjection(bookId, eventId, change) {
       `UPDATE story_threads SET ${change.field_key} = ?, updated_at = ? WHERE id = ? AND book_id = ?`,
       [change.new_value, time, threadId, bookId]
     );
+    if (existingMap) {
+      existing[change.field_key] = change.new_value;
+      existing.updated_at = time;
+    }
   }
 }
 
 function rebuildThreadProjectionInternal(bookId) {
-  const ledger = require('./storyLedger');
+  const rows = db.all(
+    `SELECT e.id AS event_id, ec.subject_ref, ec.field_key, ec.new_value_json
+     FROM story_events e
+     LEFT JOIN chapters c ON c.id = e.chapter_id
+     LEFT JOIN volumes v ON v.id = c.volume_id
+     JOIN story_event_changes ec
+       ON ec.event_id = e.id AND ec.change_kind = 'thread_transition'
+     WHERE e.book_id = ?
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+     ORDER BY
+       CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
+       COALESCE(v.sort_order, 2147483647),
+       COALESCE(c.sort_order, 2147483647),
+       e.narrative_sequence,
+       e.id,
+       ec.sort_order,
+       ec.id`,
+    [bookId]
+  );
   let lastEventId = 0;
-  for (const item of ledger.effectiveEvents(bookId)) {
-    const changes = db.all(
-      `SELECT * FROM story_event_changes
-       WHERE event_id = ? AND change_kind = 'thread_transition'
-       ORDER BY sort_order, id`,
-      [item.id]
+  if (rows.length > 0) {
+    const existingMap = new Map(
+      db.all('SELECT * FROM story_threads WHERE book_id = ?', [bookId]).map(row => [Number(row.id), row])
     );
-    for (const row of changes) {
-      applyThreadTransitionProjection(bookId, item.id, {
+    for (const row of rows) {
+      applyThreadTransitionProjection(bookId, row.event_id, {
         subject_ref: row.subject_ref,
         field_key: row.field_key,
         new_value: parseJson(row.new_value_json),
-      });
+      }, existingMap);
+      lastEventId = Math.max(lastEventId, row.event_id);
     }
-    if (changes.length) lastEventId = Math.max(lastEventId, item.id);
   }
   const rebuiltAt = new Date().toISOString();
-  updateThreadWatermark(bookId, lastEventId, rebuiltAt);
+  const checksum = updateThreadWatermark(bookId, lastEventId, rebuiltAt);
   return {
     projection: 'story_threads',
     last_event_id: lastEventId,
-    checksum: threadChecksum(bookId),
+    checksum,
     rebuilt_at: rebuiltAt,
   };
 }
@@ -430,14 +480,35 @@ function listThreads(bookId, filters = {}) {
     params.push(positiveId(filters.character_id, 'character_id'));
   }
   const rows = db.all(
-    `SELECT t.id FROM story_threads t
+    `SELECT t.* FROM story_threads t
      WHERE ${clauses.join(' AND ')}
      ORDER BY CASE t.status WHEN 'open' THEN 0 WHEN 'progressing' THEN 1 ELSE 2 END,
        CASE t.importance WHEN 'critical' THEN 0 WHEN 'high' THEN 1 ELSE 2 END,
        t.id DESC`,
     params
   );
-  return rows.map(row => getThread(bid, row.id));
+  if (!rows.length) return [];
+  const threadIds = rows.map(row => row.id);
+  const linkRows = queryInChunks(threadIds, (chunk, placeholders) => db.all(
+    `SELECT tc.thread_id, c.id, c.name, c.role, c.intro
+     FROM story_thread_characters tc JOIN characters c ON c.id = tc.character_id
+     WHERE tc.thread_id IN (${placeholders})
+     ORDER BY tc.thread_id, c.name, c.id`,
+    chunk
+  ));
+  const charactersByThreadId = new Map();
+  for (const row of linkRows) {
+    let list = charactersByThreadId.get(row.thread_id);
+    if (!list) {
+      list = [];
+      charactersByThreadId.set(row.thread_id, list);
+    }
+    list.push({ id: row.id, name: row.name, role: row.role, intro: row.intro });
+  }
+  return rows.map(row => {
+    const characters = charactersByThreadId.get(row.id) || [];
+    return { ...row, characters, character_ids: characters.map(item => item.id) };
+  });
 }
 
 module.exports = {
