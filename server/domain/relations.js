@@ -91,7 +91,7 @@ function relationRow(bookId, publicId) {
   );
 }
 
-function validateSnapshot(bookId, value, publicId, current = null) {
+function validateSnapshot(bookId, value, publicId, current = null, context = null) {
   if (!value || typeof value !== 'object') {
     throw new DomainError('VALIDATION_ERROR', '关系快照必须是对象', 400);
   }
@@ -99,20 +99,40 @@ function validateSnapshot(bookId, value, publicId, current = null) {
   let rawB = value.endpoint_b !== undefined ? value.endpoint_b : value.character_b_id;
   if (rawA === undefined && current) rawA = current.endpoint_a;
   if (rawB === undefined && current) rawB = current.endpoint_b;
-  const characterA = getCharacter(bookId, rawA, 'character_a_id');
-  const characterB = getCharacter(bookId, rawB, 'character_b_id');
+  let characterA;
+  let characterB;
+  if (context) {
+    const idA = positiveId(rawA, 'character_a_id');
+    characterA = context.charactersById.get(idA);
+    if (!characterA) throw new DomainError('CROSS_BOOK_REFERENCE', '关系人物不属于当前书籍', 400, { field: 'character_a_id' });
+    const idB = positiveId(rawB, 'character_b_id');
+    characterB = context.charactersById.get(idB);
+    if (!characterB) throw new DomainError('CROSS_BOOK_REFERENCE', '关系人物不属于当前书籍', 400, { field: 'character_b_id' });
+  } else {
+    characterA = getCharacter(bookId, rawA, 'character_a_id');
+    characterB = getCharacter(bookId, rawB, 'character_b_id');
+  }
   if (characterA.id === characterB.id) {
     throw new DomainError('VALIDATION_ERROR', '人物不能与自己建立关系', 400);
   }
   const swapped = characterA.id > characterB.id;
   const endpointA = Math.min(characterA.id, characterB.id);
   const endpointB = Math.max(characterA.id, characterB.id);
-  const type = getRelationType(
-    bookId,
-    value.relation_type_id === undefined && current
-      ? current.relation_type_id
-      : value.relation_type_id
-  );
+  const rawTypeId = value.relation_type_id === undefined && current
+    ? current.relation_type_id
+    : value.relation_type_id;
+  let type;
+  if (context) {
+    const tid = positiveId(rawTypeId, 'relation_type_id');
+    type = context.typesById.get(tid);
+    if (!type) {
+      throw new DomainError('CROSS_BOOK_REFERENCE', '关系类型不属于当前书籍', 400, {
+        field: 'relation_type_id',
+      });
+    }
+  } else {
+    type = getRelationType(bookId, rawTypeId);
+  }
   let direction = text(value.direction) || (current && current.direction) || type.default_direction;
   if (!DIRECTIONS.has(direction)) throw new DomainError('VALIDATION_ERROR', '关系方向无效', 400);
   if (swapped && (value.endpoint_a === undefined || value.endpoint_b === undefined)) {
@@ -131,16 +151,26 @@ function validateSnapshot(bookId, value, publicId, current = null) {
   if (!LIFECYCLES.has(lifecycle)) throw new DomainError('VALIDATION_ERROR', '关系生命周期无效', 400);
   if (!SECRECY.has(secrecy)) throw new DomainError('VALIDATION_ERROR', '关系保密性无效', 400);
 
-  const duplicate = db.get(
-    `SELECT public_id FROM character_relations
-     WHERE book_id = ? AND endpoint_a = ? AND endpoint_b = ? AND relation_type_id = ?
-       AND public_id != ?`,
-    [bookId, endpointA, endpointB, type.id, publicId]
-  );
-  if (duplicate) {
-    throw new DomainError('RELATION_EXISTS', '这对人物已经存在相同类型的关系', 409, {
-      public_id: duplicate.public_id,
-    });
+  if (context) {
+    const dupKey = `${endpointA}:${endpointB}:${type.id}`;
+    const existingPublicId = context.projectedByKey.get(dupKey);
+    if (existingPublicId && existingPublicId !== publicId) {
+      throw new DomainError('RELATION_EXISTS', '这对人物已经存在相同类型的关系', 409, {
+        public_id: existingPublicId,
+      });
+    }
+  } else {
+    const duplicate = db.get(
+      `SELECT public_id FROM character_relations
+       WHERE book_id = ? AND endpoint_a = ? AND endpoint_b = ? AND relation_type_id = ?
+         AND public_id != ?`,
+      [bookId, endpointA, endpointB, type.id, publicId]
+    );
+    if (duplicate) {
+      throw new DomainError('RELATION_EXISTS', '这对人物已经存在相同类型的关系', 409, {
+        public_id: duplicate.public_id,
+      });
+    }
   }
   return {
     endpoint_a: endpointA,
@@ -272,6 +302,7 @@ function relationChecksum(bookId) {
 }
 
 function updateRelationWatermark(bookId, lastEventId, rebuiltAt = null) {
+  const checksum = relationChecksum(bookId);
   db.run(
     `INSERT INTO projection_watermarks
      (book_id, projection_name, last_event_id, rebuilt_at, checksum)
@@ -280,8 +311,9 @@ function updateRelationWatermark(bookId, lastEventId, rebuiltAt = null) {
        last_event_id = excluded.last_event_id,
        rebuilt_at = excluded.rebuilt_at,
        checksum = excluded.checksum`,
-    [bookId, lastEventId || 0, rebuiltAt, relationChecksum(bookId)]
+    [bookId, lastEventId || 0, rebuiltAt, checksum]
   );
+  return checksum;
 }
 
 function effectiveRelationEvents(bookId, cutoff = null) {
@@ -313,29 +345,99 @@ function effectiveRelationEvents(bookId, cutoff = null) {
 
 function rebuildRelationProjectionInternal(bookId) {
   db.run('DELETE FROM character_relations WHERE book_id = ?', [bookId]);
+  const rows = db.all(
+    `SELECT e.id AS event_id, ec.id AS change_id, ec.subject_ref, ec.field_key, ec.new_value_json
+     FROM story_events e
+     LEFT JOIN chapters c ON c.id = e.chapter_id
+     LEFT JOIN volumes v ON v.id = c.volume_id
+     LEFT JOIN story_event_changes ec
+       ON ec.event_id = e.id AND ec.change_kind = 'relation'
+     WHERE e.book_id = ?
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+     ORDER BY CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
+       COALESCE(v.sort_order, ${UNVOLUMED_SORT_ORDER}), COALESCE(c.sort_order, ${UNVOLUMED_SORT_ORDER}),
+       e.narrative_sequence, e.id, ec.sort_order, ec.id`,
+    [bookId]
+  );
   let lastEventId = 0;
-  for (const event of effectiveRelationEvents(bookId)) {
-    const changes = db.all(
-      `SELECT * FROM story_event_changes
-       WHERE event_id = ? AND change_kind = 'relation'
-       ORDER BY sort_order, id`,
-      [event.id]
+  const changes = [];
+  for (const row of rows) {
+    lastEventId = Math.max(lastEventId, row.event_id);
+    if (row.change_id !== null) changes.push(row);
+  }
+  if (changes.length > 0) {
+    const charactersById = new Map(
+      db.all('SELECT id, name FROM characters WHERE book_id = ?', [bookId]).map(row => [Number(row.id), row])
     );
+    const typesById = new Map(
+      db.all('SELECT * FROM relation_type_definitions WHERE book_id = ?', [bookId]).map(row => [Number(row.id), row])
+    );
+    const projectedByPublicId = new Map();
+    const projectedByKey = new Map();
+    const context = { charactersById, typesById, projectedByKey };
     for (const row of changes) {
-      applyRelationProjection(bookId, event.id, {
-        subject_ref: row.subject_ref,
-        field_key: row.field_key,
-        new_value: JSON.parse(row.new_value_json),
+      const publicId = row.subject_ref;
+      const currentRow = projectedByPublicId.get(publicId) || null;
+      const current = snapshotFromRow(currentRow);
+      const newValue = JSON.parse(row.new_value_json);
+      let next;
+      if (row.field_key === 'snapshot') {
+        next = validateSnapshot(bookId, newValue, publicId, current, context);
+      } else {
+        if (!current) throw new DomainError('RELATION_NOT_FOUND', '关系不存在', 404);
+        next = validateSnapshot(
+          bookId,
+          { ...current, [row.field_key]: newValue },
+          publicId,
+          current,
+          context
+        );
+      }
+      if (currentRow) {
+        const oldKey = `${currentRow.endpoint_a}:${currentRow.endpoint_b}:${currentRow.relation_type_id}`;
+        if (projectedByKey.get(oldKey) === publicId) projectedByKey.delete(oldKey);
+      }
+      const nextKey = `${next.endpoint_a}:${next.endpoint_b}:${next.relation_type_id}`;
+      projectedByKey.set(nextKey, publicId);
+      projectedByPublicId.set(publicId, {
+        ...next,
+        public_id: publicId,
+        source_event_id: currentRow ? currentRow.source_event_id : row.event_id,
+        last_event_id: row.event_id,
       });
     }
-    lastEventId = Math.max(lastEventId, event.id);
+    const updatedAt = new Date().toISOString();
+    for (const rel of projectedByPublicId.values()) {
+      db.run(
+        `INSERT INTO character_relations
+         (public_id, book_id, endpoint_a, endpoint_b, relation_type_id, direction,
+          strength, polarity, lifecycle, secrecy, note, source_event_id, last_event_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          rel.public_id,
+          bookId,
+          rel.endpoint_a,
+          rel.endpoint_b,
+          rel.relation_type_id,
+          rel.direction,
+          rel.strength,
+          rel.polarity,
+          rel.lifecycle,
+          rel.secrecy,
+          rel.note,
+          rel.source_event_id,
+          rel.last_event_id,
+          updatedAt,
+        ]
+      );
+    }
   }
   const rebuiltAt = new Date().toISOString();
-  updateRelationWatermark(bookId, lastEventId, rebuiltAt);
+  const checksum = updateRelationWatermark(bookId, lastEventId, rebuiltAt);
   return {
     projection: 'relations',
     last_event_id: lastEventId,
-    checksum: relationChecksum(bookId),
+    checksum,
     rebuilt_at: rebuiltAt,
   };
 }
@@ -461,25 +563,34 @@ function rowsAsOf(bookId, chapterId) {
   );
   if (!chapter) throw new DomainError('CROSS_BOOK_REFERENCE', '快照章节不属于当前书籍', 400);
   const projected = new Map();
-  for (const event of effectiveRelationEvents(bookId, {
-    volumeSort: chapter.volume_sort_order,
-    chapterSort: chapter.chapter_sort_order,
-  })) {
-    const changes = db.all(
-      `SELECT subject_ref, field_key, new_value_json FROM story_event_changes
-       WHERE event_id = ? AND change_kind = 'relation' ORDER BY sort_order, id`,
-      [event.id]
-    );
-    for (const change of changes) {
-      const value = JSON.parse(change.new_value_json);
-      if (change.field_key === 'snapshot') projected.set(change.subject_ref, { ...value, public_id: change.subject_ref, last_event_id: event.id });
-      else if (projected.has(change.subject_ref)) {
-        projected.set(change.subject_ref, {
-          ...projected.get(change.subject_ref),
-          [change.field_key]: value,
-          last_event_id: event.id,
-        });
-      }
+  const changes = db.all(
+    `SELECT e.id AS event_id, ec.subject_ref, ec.field_key, ec.new_value_json
+     FROM story_events e
+     LEFT JOIN chapters c ON c.id = e.chapter_id
+     LEFT JOIN volumes v ON v.id = c.volume_id
+     JOIN story_event_changes ec
+       ON ec.event_id = e.id AND ec.change_kind = 'relation'
+     WHERE e.book_id = ?
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+       AND e.chapter_id IS NOT NULL
+       AND (
+         COALESCE(v.sort_order, ${UNVOLUMED_SORT_ORDER}) < ?
+         OR (COALESCE(v.sort_order, ${UNVOLUMED_SORT_ORDER}) = ? AND COALESCE(c.sort_order, ${UNVOLUMED_SORT_ORDER}) <= ?)
+       )
+     ORDER BY CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
+       COALESCE(v.sort_order, ${UNVOLUMED_SORT_ORDER}), COALESCE(c.sort_order, ${UNVOLUMED_SORT_ORDER}),
+       e.narrative_sequence, e.id, ec.sort_order, ec.id`,
+    [bookId, chapter.volume_sort_order, chapter.volume_sort_order, chapter.chapter_sort_order]
+  );
+  for (const change of changes) {
+    const value = JSON.parse(change.new_value_json);
+    if (change.field_key === 'snapshot') projected.set(change.subject_ref, { ...value, public_id: change.subject_ref, last_event_id: change.event_id });
+    else if (projected.has(change.subject_ref)) {
+      projected.set(change.subject_ref, {
+        ...projected.get(change.subject_ref),
+        [change.field_key]: value,
+        last_event_id: change.event_id,
+      });
     }
   }
   const characters = new Map(db.all('SELECT id, name FROM characters WHERE book_id = ?', [bookId]).map(row => [row.id, row.name]));

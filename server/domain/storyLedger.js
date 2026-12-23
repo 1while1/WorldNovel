@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const db = require('../db');
 const { DomainError } = require('./errors');
+const { queryInChunks } = require('./batchQuery');
 
 const IMPORTANCE = new Set(['low', 'normal', 'high', 'critical']);
 const ORIGINS = new Set(['manual', 'proposal', 'advisor', 'import']);
@@ -307,6 +308,7 @@ function stateChecksum(bookId) {
 }
 
 function updateStateWatermark(bookId, lastEventId, rebuiltAt = null) {
+  const checksum = stateChecksum(bookId);
   db.run(
     `INSERT INTO projection_watermarks
      (book_id, projection_name, last_event_id, rebuilt_at, checksum)
@@ -315,8 +317,9 @@ function updateStateWatermark(bookId, lastEventId, rebuiltAt = null) {
        last_event_id = excluded.last_event_id,
        rebuilt_at = excluded.rebuilt_at,
        checksum = excluded.checksum`,
-    [bookId, lastEventId || 0, rebuiltAt, stateChecksum(bookId)]
+    [bookId, lastEventId || 0, rebuiltAt, checksum]
   );
+  return checksum;
 }
 
 function insertEventRows(event, actor, applyProjection) {
@@ -556,29 +559,42 @@ function effectiveEvents(bookId) {
 
 function rebuildStateProjectionInternal(bookId) {
   db.run('DELETE FROM character_state_values WHERE book_id = ?', [bookId]);
+  const rows = db.all(
+    `SELECT e.id AS event_id, ec.id AS change_id, ec.subject_ref, ec.field_key, ec.new_value_json
+     FROM story_events e
+     LEFT JOIN chapters c ON c.id = e.chapter_id
+     LEFT JOIN volumes v ON v.id = c.volume_id
+     LEFT JOIN story_event_changes ec
+       ON ec.event_id = e.id AND ec.change_kind = 'character_state'
+     WHERE e.book_id = ?
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+     ORDER BY
+       CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
+       COALESCE(v.sort_order, 2147483647),
+       COALESCE(c.sort_order, 2147483647),
+       e.narrative_sequence,
+       e.id,
+       ec.sort_order,
+       ec.id`,
+    [bookId]
+  );
   let lastEventId = 0;
-  for (const item of effectiveEvents(bookId)) {
-    const changes = db.all(
-      `SELECT * FROM story_event_changes
-       WHERE event_id = ? AND change_kind = 'character_state'
-       ORDER BY sort_order, id`,
-      [item.id]
-    );
-    for (const row of changes) {
-      applyStateProjection(bookId, item.id, {
+  for (const row of rows) {
+    lastEventId = Math.max(lastEventId, row.event_id);
+    if (row.change_id !== null) {
+      applyStateProjection(bookId, row.event_id, {
         subject_ref: row.subject_ref,
         field_key: row.field_key,
         new_value: parseJson(row.new_value_json),
       });
     }
-    lastEventId = Math.max(lastEventId, item.id);
   }
   const rebuiltAt = new Date().toISOString();
-  updateStateWatermark(bookId, lastEventId, rebuiltAt);
+  const checksum = updateStateWatermark(bookId, lastEventId, rebuiltAt);
   return {
     projection: 'character_state',
     last_event_id: lastEventId,
-    checksum: stateChecksum(bookId),
+    checksum,
     rebuilt_at: rebuiltAt,
   };
 }
@@ -590,18 +606,30 @@ const applyProjectionChange = applyProjection;
 function computeExpectedStates(bookId) {
   const bid = ensureBook(bookId);
   const expected = new Map();
-  for (const item of effectiveEvents(bid)) {
-    const changes = db.all(
-      `SELECT subject_ref, field_key, new_value_json FROM story_event_changes
-       WHERE event_id = ? AND change_kind = 'character_state' ORDER BY sort_order, id`,
-      [item.id]
-    );
-    for (const row of changes) {
-      const value = parseJson(row.new_value_json);
-      const key = `${Number(row.subject_ref)}:${row.field_key}`;
-      if (value === null) expected.delete(key);
-      else expected.set(key, { character_id: Number(row.subject_ref), field_key: row.field_key, value, last_event_id: item.id });
-    }
+  const rows = db.all(
+    `SELECT e.id AS event_id, ec.subject_ref, ec.field_key, ec.new_value_json
+     FROM story_events e
+     LEFT JOIN chapters c ON c.id = e.chapter_id
+     LEFT JOIN volumes v ON v.id = c.volume_id
+     JOIN story_event_changes ec
+       ON ec.event_id = e.id AND ec.change_kind = 'character_state'
+     WHERE e.book_id = ?
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+     ORDER BY
+       CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
+       COALESCE(v.sort_order, 2147483647),
+       COALESCE(c.sort_order, 2147483647),
+       e.narrative_sequence,
+       e.id,
+       ec.sort_order,
+       ec.id`,
+    [bid]
+  );
+  for (const row of rows) {
+    const value = parseJson(row.new_value_json);
+    const key = `${Number(row.subject_ref)}:${row.field_key}`;
+    if (value === null) expected.delete(key);
+    else expected.set(key, { character_id: Number(row.subject_ref), field_key: row.field_key, value, last_event_id: row.event_id });
   }
   return expected;
 }
@@ -765,19 +793,52 @@ function pageWindow(filters) {
   return { limit, offset };
 }
 
-function getTimeline(bookId, filters = {}) {
-  const bid = ensureBook(bookId);
-  const { clauses, params } = timelineClauses(bid, filters);
-  const { limit, offset } = pageWindow(filters);
+function attachChangesToEvents(rows) {
+  if (!rows.length) return [];
+  const eventIds = rows.map(row => row.id);
+  const changeRows = queryInChunks(eventIds, (chunk, placeholders) => db.all(
+    `SELECT * FROM story_event_changes
+     WHERE event_id IN (${placeholders})
+     ORDER BY event_id, sort_order, id`,
+    chunk
+  ));
+  const changesByEventId = new Map();
+  for (const change of changeRows) {
+    let list = changesByEventId.get(change.event_id);
+    if (!list) {
+      list = [];
+      changesByEventId.set(change.event_id, list);
+    }
+    list.push({
+      ...change,
+      old_value: parseJson(change.old_value_json),
+      new_value: parseJson(change.new_value_json),
+      metadata: parseJson(change.metadata_json) || {},
+    });
+  }
+  return rows.map(row => ({ ...row, changes: changesByEventId.get(row.id) || [] }));
+}
+
+function queryTimelineRows(clauses, params, limit, offset) {
   const rows = db.all(
-    `SELECT e.*, c.title AS chapter_title, c.sort_order AS chapter_sort_order
+    `SELECT e.*, c.title AS chapter_title, c.sort_order AS chapter_sort_order,
+       c.volume_id AS volume_id, v.title AS volume_title, v.sort_order AS volume_sort_order,
+       (SELECT id FROM story_events s WHERE s.supersedes_event_id = e.id ORDER BY s.id DESC LIMIT 1)
+         AS superseded_by_event_id
      ${TIMELINE_FROM}
      WHERE ${clauses.join(' AND ')}
      ${TIMELINE_ORDER}
      LIMIT ? OFFSET ?`,
     [...params, limit, offset]
   );
-  return rows.map(row => getEvent(bid, row.id));
+  return attachChangesToEvents(rows);
+}
+
+function getTimeline(bookId, filters = {}) {
+  const bid = ensureBook(bookId);
+  const { clauses, params } = timelineClauses(bid, filters);
+  const { limit, offset } = pageWindow(filters);
+  return queryTimelineRows(clauses, params, limit, offset);
 }
 
 // 分页时间线（方向报告 2.2）：集合工具统一 { items, total, next_cursor, truncated }，
@@ -790,7 +851,7 @@ function getTimelinePage(bookId, filters = {}) {
     `SELECT COUNT(*) AS n ${TIMELINE_FROM} WHERE ${clauses.join(' AND ')}`,
     params
   ).n;
-  const items = getTimeline(bookId, { ...filters, limit, offset });
+  const items = queryTimelineRows(clauses, params, limit, offset);
   const consumed = offset + items.length;
   return {
     items,
