@@ -164,26 +164,22 @@ test('指定卷恢复、同名章提示、重复恢复 404、错误书 404', asy
 });
 
 test('恢复落盘失败遵守持久化契约：503 + applied=true，记录不被消费', async t => {
-  const { location, http, bookId, chapterId } = await setup(t);
+  const { http, bookId, chapterId } = await setup(t);
   const del = await json(http.baseUrl, 'DELETE', `/api/books/${bookId}/chapters/${chapterId}`);
   assert.equal(del.status, 200);
   const bin = await json(http.baseUrl, 'GET', `/api/books/${bookId}/chapter-recycle`);
   const recId = bin.body.items[0].id;
   db.saveNow();
 
-  const originalWrite = fs.writeFileSync;
-  const blockedPrefix = location.filePath;
-  fs.writeFileSync = function (file, ...args) {
-    if (String(file).startsWith(blockedPrefix)) {
-      throw Object.assign(new Error('E2E_DISK_BLOCKED'), { code: 'EPERM' });
-    }
-    return originalWrite.call(this, file, ...args);
+  const originalSave = db.save;
+  db.save = () => {
+    throw Object.assign(new Error('E2E_DISK_BLOCKED'), { code: 'EPERM' });
   };
   let result;
   try {
     result = await json(http.baseUrl, 'POST', `/api/books/${bookId}/chapter-recycle/${recId}/restore`, {});
   } finally {
-    fs.writeFileSync = originalWrite;
+    db.save = originalSave;
   }
   assert.equal(result.status, 503, '未落盘返回 503');
   assert.equal(result.body.code, 'PERSISTENCE_PENDING');

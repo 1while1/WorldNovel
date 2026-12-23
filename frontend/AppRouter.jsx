@@ -19,27 +19,11 @@
 //    React 子树只做判定与委托（行为零变化，P4 红线 5）。
 import { useEffect, useMemo, useRef, useState } from "react";
 import { HashRouter, Route, Routes } from "react-router";
-// P6-2（Plan §2.5-D5）：10 条委托与守卫全部改**模块直取**（去 window.* 桥）——参数与调用序逐字；
-// 「目标缺失 no-op」改由「模块恒在」承接（legacy `if (window.X)` 守卫的不可达差异，见台账备案）。
-import { showAgentWorkspace } from "./components/AgentWorkspace.jsx";
-import { mountTimelineFullPage } from "./components/CharacterTimelinePanel.jsx";
+// 11 条路由改为按路由动态 import() 懒加载；仅静态保留壳事件绑定与写作页运行时按需引导。
+import { ensureBookRuntime } from "./bridges/legacy-bridge.jsx";
 import { resolveRoute } from "./lib/resolve-route.js";
+import { bindShellEvents } from "./lib/shell-events.js";
 import { getWorkspaceState } from "./lib/workspace-state.js";
-import {
-	bindShellEvents,
-	mount as mountBookShell,
-} from "./pages/BookShell.jsx";
-import { mount as mountCards } from "./pages/CardsPage.jsx";
-import { mount as mountProfile } from "./pages/ProfilePage.jsx";
-import { mount as mountReadPage } from "./pages/ReadPage.jsx";
-import { mount as mountSettings } from "./pages/SettingsPage.jsx";
-import { mount as mountShelf } from "./pages/ShelfPage.jsx";
-import {
-	mount as mountStart,
-	unmount as unmountStart,
-} from "./pages/StartPage.jsx";
-import { mount as mountStyleLab } from "./pages/StyleLabPage.jsx";
-import { mountWorkbenchPage } from "./pages/WorkbenchPage.jsx";
 
 const PAGE_IDS = [
 	"shelf",
@@ -71,58 +55,105 @@ function showPage(id) {
 	if (el) el.classList.remove("hidden");
 }
 
-// 委托面（Plan §2.1.D，逐字参数；P6-2 起为模块直取——挂载件自身对目标容器缺失仍 no-op）
-function runDelegate(route) {
+// 单调递增路由应用令牌：异步 chunk 迟到返回时若用户已切走（或路由卸载），丢弃旧挂载。
+let applySeq = 0;
+let loadedStartUnmount = null;
+
+// 委托面（Plan §2.1.D，逐字参数；按路由动态 import()，挂载件自身对目标容器缺失仍 no-op）
+async function runDelegate(route, seq) {
 	switch (route.kind) {
-		case "workbench":
+		case "workbench": {
+			const { mountWorkbenchPage } = await import("./pages/WorkbenchPage.jsx");
+			if (seq !== applySeq) return;
 			mountWorkbenchPage(route.rawHash);
 			break;
-		case "timeline":
+		}
+		case "timeline": {
+			const { mountTimelineFullPage } = await import(
+				"./components/CharacterTimelinePanel.jsx"
+			);
+			if (seq !== applySeq) return;
 			mountTimelineFullPage(route.bookId, route.characterId);
 			break;
-		case "cards":
-			mountCards(route.bookId);
+		}
+		case "cards": {
+			const { mount } = await import("./pages/CardsPage.jsx");
+			if (seq !== applySeq) return;
+			mount(route.bookId);
 			break;
-		case "stylelab":
-			mountStyleLab(route.bookId);
+		}
+		case "stylelab": {
+			const { mount } = await import("./pages/StyleLabPage.jsx");
+			if (seq !== applySeq) return;
+			mount(route.bookId);
 			break;
-		case "read":
-			mountReadPage(route.bookId, route.chapterId);
+		}
+		case "read": {
+			const { mount } = await import("./pages/ReadPage.jsx");
+			if (seq !== applySeq) return;
+			mount(route.bookId, route.chapterId);
 			break;
-		case "book":
-			// S5-3 起 #/book/:id 由 React 写作页壳承接（legacy :195 BookPage.show 的等价替换）
-			mountBookShell(route.bookId);
+		}
+		case "book": {
+			// S5-3 起 #/book/:id 由 React 写作页壳承接；挂载壳前确保 5 件写作页自挂载件就绪（幂等）
+			const [, { mount }] = await Promise.all([
+				ensureBookRuntime(),
+				import("./pages/BookShell.jsx"),
+			]);
+			if (seq !== applySeq) return;
+			mount(route.bookId);
 			break;
-		case "profile":
-			mountProfile();
+		}
+		case "profile": {
+			const { mount } = await import("./pages/ProfilePage.jsx");
+			if (seq !== applySeq) return;
+			mount();
 			break;
-		case "settings":
-			mountSettings();
+		}
+		case "settings": {
+			const { mount } = await import("./pages/SettingsPage.jsx");
+			if (seq !== applySeq) return;
+			mount();
 			break;
-		case "agent":
+		}
+		case "agent": {
+			const { showAgentWorkspace } = await import(
+				"./components/AgentWorkspace.jsx"
+			);
+			if (seq !== applySeq) return;
 			showAgentWorkspace();
 			break;
-		case "shelf":
-			mountShelf();
+		}
+		case "shelf": {
+			const { mount } = await import("./pages/ShelfPage.jsx");
+			if (seq !== applySeq) return;
+			mount();
 			break;
-		case "start":
-			mountStart();
+		}
+		case "start": {
+			const mod = await import("./pages/StartPage.jsx");
+			loadedStartUnmount = mod.unmount;
+			if (seq !== applySeq) return;
+			mod.mount();
 			break;
+		}
 		default:
 			break;
 	}
 }
 
 function applyRoute(route) {
+	const seq = ++applySeq;
 	hideAllPages();
 	// 开始界面的三维沙盘离开即拆，不让隐藏的画布继续占用 GPU
-	if (route.kind !== "start") unmountStart();
+	if (route.kind !== "start") loadedStartUnmount?.();
 	if (route.redirect) {
 		window.location.hash = route.redirect; // push 语义（等值 :218）
-		return;
+		return seq;
 	}
 	if (route.pageId) showPage(route.pageId);
-	runDelegate(route);
+	void runDelegate(route, seq);
+	return seq;
 }
 
 // committed hash → 受控 location 对象（HashRouter parsePath 语义：无前导斜杠补 '/'，
@@ -154,7 +185,10 @@ function guardNavigation(to, from) {
 
 function RouteEffect({ rawHash: h }) {
 	useEffect(() => {
-		applyRoute(resolveRoute(h));
+		const seq = applyRoute(resolveRoute(h));
+		return () => {
+			if (applySeq === seq) applySeq += 1;
+		};
 	}, [h]);
 	return null;
 }

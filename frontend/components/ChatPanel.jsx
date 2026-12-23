@@ -99,10 +99,12 @@ export function ChatPanel(props) {
 					{AI_TABS.map((t) => (
 						<button
 							key={t.id}
+							id={`ai-tab-${t.id}`}
 							type="button"
 							role="tab"
 							className={tab === t.id ? "ai-tab on" : "ai-tab"}
 							aria-selected={tab === t.id}
+							aria-controls={`ai-pane-${t.id}`}
 							title={t.title}
 							onClick={() => selectTab(t.id)}
 						>
@@ -145,8 +147,10 @@ export function ChatPanel(props) {
 				</span>
 			</div>
 			<div
+				id="ai-pane-chat"
 				className="ai-pane ai-pane-chat"
 				role="tabpanel"
+				aria-labelledby="ai-tab-chat"
 				hidden={tab !== "chat"}
 			>
 				<div className="ai-sess">
@@ -226,15 +230,19 @@ export function ChatPanel(props) {
 				</div>
 			</div>
 			<div
+				id="ai-pane-consult"
 				className="ai-pane ai-pane-consult"
 				role="tabpanel"
+				aria-labelledby="ai-tab-consult"
 				hidden={tab !== "consult"}
 			>
 				{consultPane ?? null}
 			</div>
 			<div
+				id="ai-pane-context"
 				className="ai-pane ai-pane-context"
 				role="tabpanel"
+				aria-labelledby="ai-tab-context"
 				hidden={tab !== "context"}
 			>
 				{contextPane ?? null}

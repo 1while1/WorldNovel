@@ -1,191 +1,430 @@
-// S5-9（Plan §4 T6／charter §3 S5-9）：实时轮次渲染——public/legacy/agent.js :1395-1518
-// consumeStream 的 DOM 半（消息源＝lib/agent-round.js 的 createRoundAccumulator ops，组件只做 applyOp）。
-// 形态（与 S5-6 ChatLiveBubble 同族）：正文气泡／思考块／工具块／工具错误行由 applyOp 命令式直写 DOM
-// （≙ legacy 的 curText/curReason/toolBlocks 闭包变量；正文热节点不参与 React 重渲），
-// 确认卡走 React（AgentActionCard 自带结算态），用 portal 挂到「工具块之后」的就地容器上
-// （≙ :1470 renderConfirmCard(shell, …) 的内联位置；容器 display:contents 不入布局）。
-// 逐条 legacy 锚点：思考 :1408-1424／文本 :1402-1405,:1425-1431／工具块 :1432-1458／
-// 工具输出 :1460-1484／onDone 全文替换 :1486-1492／工具错误 :1499-1508／停止与出错气泡 :1865,:1982。
-// 零 fetch、零 window.* 写入、零 localStorage（pending 快照经 cardDeps.rememberPending 交回 hook）。
-import { forwardRef, useImperativeHandle, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+// S5-9（Plan §4 T6／charter §3 S5-9）：实时轮次渲染——声明式有序时间线组件
+// （消息源＝lib/agent-round.js 的 createRoundAccumulator ops，组件只做 applyOp）。
+// 形态：单条有序 timeline 数组驱动渲染（reasoning / text / tool / card / tool-error / bubble），
+// AgentActionCard 直接作为时间线项内联渲染（无 createPortal、无命令式 DOM 拼装）；
+// 高频 text-append / reasoning-append 增量按 120ms 定时器合并提交（同 ChatLiveBubble 性能契约），
+// 结构性 op 与卸载前立即 flush；流式滚动走 AgentMessageList.followMessagesBottom（200ms 节流 followTick）。
+// 零 fetch、零 window.* 写入、零 localStorage、零 innerHTML（pending 快照经 cardDeps.rememberPending 交回 hook）。
+import {
+	forwardRef,
+	useEffect,
+	useImperativeHandle,
+	useRef,
+	useState,
+} from "react";
 import { agentToolLabel } from "../lib/agent-tool-labels.js";
-import { followTick } from "../lib/scroll-follow.js";
 import AgentActionCard from "./AgentActionCard.jsx";
+import { followMessagesBottom } from "./AgentMessageList.jsx";
 
-function followMessagesBottom() {
-	if (typeof document === "undefined") return;
-	followTick(document.getElementById("agent-messages"));
+export const FLUSH_INTERVAL_MS = 120;
+
+const BARRIER_KINDS = new Set(["tool", "card", "tool-error"]);
+
+function reconcileTextReplace(items, nextText, nextId) {
+	let lastBarrierIdx = -1;
+	for (let i = items.length - 1; i >= 0; i--) {
+		if (BARRIER_KINDS.has(items[i].kind)) {
+			lastBarrierIdx = i;
+			break;
+		}
+	}
+
+	if (lastBarrierIdx === -1) {
+		const firstTextIdx = items.findIndex((it) => it.kind === "text");
+		if (firstTextIdx === -1) {
+			return [...items, { id: nextId("text"), kind: "text", text: nextText }];
+		}
+		const out = [];
+		for (let i = 0; i < items.length; i++) {
+			if (i === firstTextIdx) {
+				out.push({ ...items[i], text: nextText });
+			} else if (items[i].kind !== "text") {
+				out.push(items[i]);
+			}
+		}
+		return out;
+	}
+
+	const earlierTextIndices = [];
+	const trailingTextIndices = [];
+	for (let i = 0; i < items.length; i++) {
+		if (items[i].kind !== "text") continue;
+		if (i < lastBarrierIdx) earlierTextIndices.push(i);
+		else trailingTextIndices.push(i);
+	}
+
+	const prefixText = earlierTextIndices.map((idx) => items[idx].text).join("");
+
+	if (trailingTextIndices.length > 0) {
+		const hasPrefixMatch =
+			prefixText.length > 0 && nextText.startsWith(prefixText);
+		const trailingValue = hasPrefixMatch
+			? nextText.slice(prefixText.length)
+			: nextText;
+		const firstTrailingIdx = trailingTextIndices[0];
+		const trailingSet = new Set(trailingTextIndices);
+		const out = [];
+		for (let i = 0; i < items.length; i++) {
+			if (!trailingSet.has(i)) {
+				out.push(items[i]);
+			} else if (i === firstTrailingIdx) {
+				if (!(hasPrefixMatch && trailingValue === "")) {
+					out.push({ ...items[i], text: trailingValue });
+				}
+			}
+		}
+		return out;
+	}
+
+	if (earlierTextIndices.length > 0) {
+		const targetIdx = earlierTextIndices[earlierTextIndices.length - 1];
+		const earlierPrefixExceptLast = earlierTextIndices
+			.slice(0, -1)
+			.map((idx) => items[idx].text)
+			.join("");
+		const updatedText =
+			earlierPrefixExceptLast.length > 0 &&
+			nextText.startsWith(earlierPrefixExceptLast)
+				? nextText.slice(earlierPrefixExceptLast.length)
+				: nextText;
+		return items.map((item, i) =>
+			i === targetIdx ? { ...item, text: updatedText } : item,
+		);
+	}
+
+	return [...items, { id: nextId("text"), kind: "text", text: nextText }];
+}
+
+function renderTimelineItem(item, cardDeps) {
+	switch (item.kind) {
+		case "reasoning":
+			return (
+				<details className="msg-reasoning" key={item.id}>
+					<summary>思考过程</summary>
+					<div className="reasoning-body">{item.text}</div>
+				</details>
+			);
+		case "text":
+		case "bubble":
+			return (
+				<div className="msg-bubble" key={item.id}>
+					{item.text}
+				</div>
+			);
+		case "tool": {
+			const statusClass = `tool-call-status${item.done ? " done" : ""}${
+				item.error ? " error" : ""
+			}`;
+			const resultClass = `tool-call-io tool-call-result${
+				item.resultText == null ? " hidden" : ""
+			}`;
+			return (
+				<details className="tool-call" key={item.id}>
+					<summary>
+						<span className="tool-call-name">
+							{`调用工具 · ${agentToolLabel(item.toolName)}`}
+						</span>
+						<span className={statusClass}>{item.statusText}</span>
+					</summary>
+					<pre className="tool-call-io">{item.inputText}</pre>
+					<pre className={resultClass}>{item.resultText ?? ""}</pre>
+				</details>
+			);
+		}
+		case "card":
+			return (
+				<AgentActionCard
+					key={item.id}
+					conf={item.conf}
+					toolName={item.toolName}
+					args={item.args}
+					deps={cardDeps}
+				/>
+			);
+		case "tool-error":
+			return (
+				<div className="msg-tool-error" key={item.id}>
+					{item.text}
+				</div>
+			);
+		default:
+			return null;
+	}
 }
 
 const AgentLiveRound = forwardRef(function AgentLiveRound(
 	{ userText, typingText, cardDeps },
 	ref,
 ) {
-	const shellRef = useRef(null);
-	const curTextRef = useRef(null);
-	const curReasonRef = useRef(null);
-	const toolBlocksRef = useRef(new Map());
-	const cardSeqRef = useRef(0);
-	const [cards, setCards] = useState([]);
+	const [timeline, setTimeline] = useState([]);
+	const cardDepsRef = useRef(cardDeps);
+	cardDepsRef.current = cardDeps;
+	const mountedRef = useRef(true);
+	const flushTimerRef = useRef(null);
+	const modelRef = useRef({
+		items: [],
+		activeTextId: null,
+		activeReasoningId: null,
+		pendingText: "",
+		pendingReasoning: "",
+		seq: 0,
+	});
 
-	// 句柄只建一次（≙ legacy 闭包局部变量）：applyOp 只读 ref 与稳定 setter，跨重渲稳定
+	// 句柄只建一次：applyOp 读写稳定 ref 与 setter，跨重渲身份不变
 	const handleRef = useRef(null);
 	if (!handleRef.current) {
-		const ensureBubble = () => {
-			if (!curTextRef.current) {
-				const b = document.createElement("div");
-				b.className = "msg-bubble";
-				shellRef.current.appendChild(b);
-				curTextRef.current = b; // :1403 curText = addBubble(shell)
-			}
-			return curTextRef.current;
+		const nextId = (prefix) => {
+			modelRef.current.seq += 1;
+			return `live-${prefix}-${modelRef.current.seq}`;
 		};
-		const applyOp = (op) => {
-			const shell = shellRef.current;
-			if (!shell || !op) return;
-			switch (op.kind) {
-				// :1408-1417 思考块插在 .msg-role 之后
-				case "reasoning-open": {
-					const det = document.createElement("details");
-					det.className = "msg-reasoning";
-					const sum = document.createElement("summary");
-					sum.textContent = "思考过程";
-					const body = document.createElement("div");
-					body.className = "reasoning-body";
-					det.appendChild(sum);
-					det.appendChild(body);
-					shell.insertBefore(det, shell.firstChild.nextSibling);
-					curReasonRef.current = body;
-					break;
+
+		const clearFlushTimer = () => {
+			if (flushTimerRef.current !== null) {
+				clearTimeout(flushTimerRef.current);
+				flushTimerRef.current = null;
+			}
+		};
+
+		const commit = (shouldFollow) => {
+			if (!mountedRef.current) return;
+			setTimeline(modelRef.current.items.slice());
+			if (shouldFollow) followMessagesBottom();
+		};
+
+		const flushPending = (opts) => {
+			clearFlushTimer();
+			const m = modelRef.current;
+			let changed = false;
+			let hadTextOrReasoning = false;
+
+			if (m.pendingReasoning) {
+				const delta = m.pendingReasoning;
+				m.pendingReasoning = "";
+				if (m.activeReasoningId) {
+					const idx = m.items.findIndex((it) => it.id === m.activeReasoningId);
+					if (idx !== -1) {
+						const next = m.items.slice();
+						next[idx] = { ...next[idx], text: next[idx].text + delta };
+						m.items = next;
+						changed = true;
+						hadTextOrReasoning = true;
+					}
 				}
-				// :1419-1422
-				case "reasoning-append": {
-					const body = curReasonRef.current;
-					if (body) body.textContent += op.delta;
-					break;
-				}
-				// :1424
-				case "reasoning-end":
-					curReasonRef.current = null;
-					break;
-				// :1425-1430 段内合并、段间新气泡
-				case "text-append": {
-					ensureBubble().textContent += op.delta;
-					followMessagesBottom();
-					break;
-				}
-				// :1431
-				case "text-end":
-					curTextRef.current = null;
-					break;
-				// :1432-1458 工具块结构（入参文案由 lib 的 toolInputText 供给）
-				case "tool-block": {
-					const block = document.createElement("details");
-					block.className = "tool-call";
-					const s = document.createElement("summary");
-					const label = document.createElement("span");
-					label.className = "tool-call-name";
-					label.textContent = `调用工具 · ${agentToolLabel(op.toolName)}`;
-					const status = document.createElement("span");
-					status.className = "tool-call-status";
-					status.textContent = "执行中…";
-					s.appendChild(label);
-					s.appendChild(status);
-					const inputPre = document.createElement("pre");
-					inputPre.className = "tool-call-io";
-					inputPre.textContent = op.inputText;
-					const resultPre = document.createElement("pre");
-					resultPre.className = "tool-call-io tool-call-result hidden";
-					block.appendChild(s);
-					block.appendChild(inputPre);
-					block.appendChild(resultPre);
-					shell.appendChild(block);
-					toolBlocksRef.current.set(op.toolCallId, {
-						statusEl: status,
-						resultPre,
-					});
-					curTextRef.current = null; // :1457 工具调用后新起文本气泡
-					followMessagesBottom();
-					break;
-				}
-				// :1460-1484 工具输出两分支
-				case "tool-output": {
-					const tb = toolBlocksRef.current.get(op.toolCallId);
-					if (!tb) break;
-					tb.statusEl.textContent = op.statusText;
-					if (op.pendingEntry) {
-						// :1468-1472 确认信封：状态行「待作者确认」＋就地挂确认卡＋待确认快照交回 hook
-						const node = document.createElement("div");
-						// 该容器只为 portal 就位：display:contents 让它不参与 .msg 的 flex 布局，
-						// 卡片的间距与 legacy 直接 append 时一致（等价差异记于 selfcheck）
-						node.style.display = "contents";
-						shell.appendChild(node);
-						cardSeqRef.current += 1;
-						setCards((prev) => [
-							...prev,
-							{
-								key: `live-card-${cardSeqRef.current}`,
-								node: node,
-								conf: op.pendingEntry.conf,
-								toolName: op.pendingEntry.toolName,
-								args: op.pendingEntry.input,
-							},
-						]);
-						if (typeof cardDeps?.rememberPending === "function")
-							cardDeps.rememberPending(op.pendingEntry);
+			}
+
+			if (m.pendingText) {
+				const delta = m.pendingText;
+				m.pendingText = "";
+				if (m.activeTextId) {
+					const idx = m.items.findIndex((it) => it.id === m.activeTextId);
+					if (idx !== -1) {
+						const next = m.items.slice();
+						next[idx] = { ...next[idx], text: next[idx].text + delta };
+						m.items = next;
+						changed = true;
+						hadTextOrReasoning = true;
 					} else {
-						if (op.done) tb.statusEl.classList.add("done");
-						tb.resultPre.textContent = `结果：${op.resultText}`;
-						tb.resultPre.classList.remove("hidden");
+						const id = nextId("text");
+						m.items = [...m.items, { id, kind: "text", text: delta }];
+						m.activeTextId = id;
+						changed = true;
+						hadTextOrReasoning = true;
 					}
-					followMessagesBottom();
+				} else {
+					const id = nextId("text");
+					m.items = [...m.items, { id, kind: "text", text: delta }];
+					m.activeTextId = id;
+					changed = true;
+					hadTextOrReasoning = true;
+				}
+			}
+
+			const shouldCommit = opts?.commit !== false;
+			if (changed && shouldCommit) {
+				commit(hadTextOrReasoning);
+			}
+			return changed;
+		};
+
+		const scheduleFlush = () => {
+			if (flushTimerRef.current !== null) return;
+			flushTimerRef.current = setTimeout(() => {
+				flushTimerRef.current = null;
+				if (!mountedRef.current) return;
+				flushPending({ commit: true });
+			}, FLUSH_INTERVAL_MS);
+		};
+
+		const applyOp = (op) => {
+			if (!op) return;
+			const m = modelRef.current;
+			switch (op.kind) {
+				case "reasoning-open": {
+					flushPending({ commit: false });
+					const id = nextId("reasoning");
+					m.activeTextId = null;
+					m.activeReasoningId = id;
+					m.items = [...m.items, { id, kind: "reasoning", text: "" }];
+					commit(true);
 					break;
 				}
-				// :1499-1505 工具错误行（同步更新对应 tool-call 状态，避免永久停留在「执行中…」）
+				case "reasoning-append": {
+					if (!m.activeReasoningId || !op.delta) break;
+					m.pendingReasoning += op.delta;
+					scheduleFlush();
+					break;
+				}
+				case "reasoning-end": {
+					flushPending({ commit: true });
+					m.activeReasoningId = null;
+					break;
+				}
+				case "text-append": {
+					if (!op.delta) break;
+					m.pendingText += op.delta;
+					scheduleFlush();
+					break;
+				}
+				case "text-end": {
+					flushPending({ commit: true });
+					m.activeTextId = null;
+					break;
+				}
+				case "tool-block": {
+					flushPending({ commit: false });
+					const id = nextId("tool");
+					m.activeTextId = null;
+					m.items = [
+						...m.items,
+						{
+							id,
+							kind: "tool",
+							toolCallId: op.toolCallId,
+							toolName: op.toolName,
+							inputText: op.inputText,
+							statusText: "执行中…",
+							done: false,
+							error: false,
+							resultText: null,
+						},
+					];
+					commit(true);
+					break;
+				}
+				case "tool-output": {
+					const flushed = flushPending({ commit: false });
+					const idx = m.items.findIndex(
+						(it) => it.kind === "tool" && it.toolCallId === op.toolCallId,
+					);
+					if (idx === -1) {
+						if (flushed) commit(true);
+						break;
+					}
+					const next = m.items.slice();
+					if (op.pendingEntry) {
+						next[idx] = {
+							...next[idx],
+							statusText: op.statusText,
+							done: false,
+							error: false,
+						};
+						next.push({
+							id: nextId("card"),
+							kind: "card",
+							conf: op.pendingEntry.conf,
+							toolName: op.pendingEntry.toolName,
+							args: op.pendingEntry.input,
+						});
+						m.activeTextId = null;
+						m.items = next;
+						commit(true);
+						if (typeof cardDepsRef.current?.rememberPending === "function") {
+							cardDepsRef.current.rememberPending(op.pendingEntry);
+						}
+					} else {
+						next[idx] = {
+							...next[idx],
+							statusText: op.statusText,
+							done: Boolean(op.done),
+							error: false,
+							resultText: `结果：${op.resultText}`,
+						};
+						m.items = next;
+						commit(true);
+					}
+					break;
+				}
 				case "tool-error": {
-					const toolCallId = op.info?.toolCallId;
-					const tb = toolCallId ? toolBlocksRef.current.get(toolCallId) : null;
-					if (tb) {
-						tb.statusEl.textContent = "未执行或失败";
-						tb.statusEl.classList.remove("done");
-						tb.statusEl.classList.add("error");
-						tb.resultPre.textContent = `错误：${op.text}`;
-						tb.resultPre.classList.remove("hidden");
+					flushPending({ commit: false });
+					const toolCallId = op.toolCallId ?? op.info?.toolCallId ?? null;
+					const next = m.items.slice();
+					if (toolCallId != null) {
+						const idx = next.findIndex(
+							(it) => it.kind === "tool" && it.toolCallId === toolCallId,
+						);
+						if (idx !== -1) {
+							next[idx] = {
+								...next[idx],
+								statusText: "未执行或失败",
+								done: false,
+								error: true,
+								resultText: `错误：${op.text}`,
+							};
+						}
 					}
-					const notice = document.createElement("div");
-					notice.className = "msg-tool-error";
-					notice.textContent = op.text;
-					shell.appendChild(notice);
-					followMessagesBottom();
+					next.push({
+						id: nextId("tool-error"),
+						kind: "tool-error",
+						text: op.text,
+					});
+					m.activeTextId = null;
+					m.items = next;
+					commit(true);
 					break;
 				}
-				// :1486-1492 onDone 全文替换（相等时 lib 已出 noop）
 				case "text-replace": {
-					for (const bubble of shell.querySelectorAll(".msg-bubble")) {
-						bubble.remove();
-					}
-					curTextRef.current = null;
-					ensureBubble().textContent = op.text;
-					followMessagesBottom();
+					flushPending({ commit: false });
+					m.activeTextId = null;
+					m.items = reconcileTextReplace(m.items, op.text, nextId);
+					commit(true);
 					break;
 				}
-				// :1865／:1870／:1982／:1988 停止与出错气泡（新起一条独立气泡，不动 curText）
 				case "bubble": {
-					const b = document.createElement("div");
-					b.className = "msg-bubble";
-					b.textContent = op.text;
-					shell.appendChild(b);
-					followMessagesBottom();
+					flushPending({ commit: false });
+					m.items = [
+						...m.items,
+						{ id: nextId("bubble"), kind: "bubble", text: op.text },
+					];
+					commit(true);
+					break;
+				}
+				case "noop": {
+					flushPending({ commit: true });
 					break;
 				}
 				default:
 					break;
 			}
 		};
-		handleRef.current = { applyOp };
+
+		handleRef.current = { applyOp, flushPending };
 	}
-	useImperativeHandle(ref, () => handleRef.current, []);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+			handleRef.current.flushPending({ commit: false });
+		};
+	}, []);
+
+	useImperativeHandle(
+		ref,
+		() => ({
+			applyOp: handleRef.current.applyOp,
+		}),
+		[],
+	);
 
 	return (
 		<>
@@ -198,7 +437,7 @@ const AgentLiveRound = forwardRef(function AgentLiveRound(
 					<div className="msg-bubble">{userText}</div>
 				</div>
 			) : null}
-			<div className="msg assistant" ref={shellRef}>
+			<div className="msg assistant">
 				{/* :1355-1362 角色行与来源标注 */}
 				<div className="msg-role">
 					助手
@@ -206,18 +445,7 @@ const AgentLiveRound = forwardRef(function AgentLiveRound(
 				</div>
 				{/* :1858／:1975 typing 节点（流开始前由调用方置空） */}
 				{typingText ? <div className="typing">{typingText}</div> : null}
-				{cards.map((c) =>
-					createPortal(
-						<AgentActionCard
-							conf={c.conf}
-							toolName={c.toolName}
-							args={c.args}
-							deps={cardDeps}
-						/>,
-						c.node,
-						c.key,
-					),
-				)}
+				{timeline.map((item) => renderTimelineItem(item, cardDeps))}
 			</div>
 		</>
 	);

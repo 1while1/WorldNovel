@@ -122,7 +122,10 @@ function timestamp() {
   return new Date().toISOString().replace(/[:.]/g, '-');
 }
 
-function createBackup(filePath) {
+function createBackup(db, filePath) {
+  if (db && typeof db.exec === 'function') {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  }
   const backupDir = path.join(path.dirname(filePath), 'backups');
   fs.mkdirSync(backupDir, { recursive: true });
   const target = path.join(backupDir, `novel-before-character-hub-v1-${timestamp()}.db`);
@@ -156,7 +159,7 @@ function applyPending(db, context) {
       continue;
     }
 
-    if (context.fileExisted && !backupPath) backupPath = createBackup(context.filePath);
+    if (context.fileExisted && !backupPath) backupPath = createBackup(db, context.filePath);
     db.transaction(() => {
       db.exec(`
         CREATE TABLE IF NOT EXISTS schema_versions (

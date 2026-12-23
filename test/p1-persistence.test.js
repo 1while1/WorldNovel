@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
+const { DatabaseSync } = require('node:sqlite');
 const express = require('express');
 const initSqlJs = require('sql.js');
 const { db, createTempLocation, cleanup } = require('./helpers/temp-db');
@@ -17,26 +18,82 @@ const { listen, json } = require('./helpers/http');
 const loadSqlJs = () => initSqlJs({
   locateFile: f => path.join(__dirname, '..', 'node_modules', 'sql.js', 'dist', f),
 });
-const countBooksInFile = async (SQL, file) => {
-  const reopened = new SQL.Database(fs.readFileSync(file));
-  const n = reopened.exec('SELECT COUNT(*) FROM books')[0].values[0][0];
-  reopened.close();
-  return n;
+const countBooksWithReader = (file) => {
+  const reader = new DatabaseSync(file, { readOnly: true });
+  try {
+    return Number(reader.prepare('SELECT COUNT(*) AS n FROM books').get().n);
+  } finally {
+    reader.close();
+  }
 };
 
-// ---------------- A2：saveNow 同步关闭落盘窗口 ----------------
-test('A2 saveNow 立即落盘：debounce 未触发时文件无新行，saveNow 后有', async t => {
+// ---------------- A2：WAL 即时落盘 + saveNow 轻量确认 ----------------
+test('A2 WAL 即时落盘：db.run 后独立连接立即可见，saveNow 返回 true 且不触发 .tmp 全量重写', async t => {
   const location = createTempLocation();
   t.after(() => cleanup(location));
   await db.init({ filePath: location.filePath });
-  const SQL = await loadSqlJs();
+
+  const originalWrite = fs.writeFileSync;
+  const originalRename = fs.renameSync;
+  const tmpOps = [];
+  fs.writeFileSync = function patchedWrite(file, ...args) {
+    if (String(file).startsWith(location.filePath)) tmpOps.push(`write:${file}`);
+    return originalWrite.call(this, file, ...args);
+  };
+  fs.renameSync = function patchedRename(src, dst, ...args) {
+    if (String(src).startsWith(location.filePath) || String(dst).startsWith(location.filePath)) {
+      tmpOps.push(`rename:${src}->${dst}`);
+    }
+    return originalRename.call(this, src, dst, ...args);
+  };
+  t.after(() => {
+    fs.writeFileSync = originalWrite;
+    fs.renameSync = originalRename;
+  });
 
   db.run('INSERT INTO books (title) VALUES (?)', ['A2']);
-  // 1s debounce 尚未触发：此刻磁盘上不应有这一行（丢失窗存在）
-  assert.equal(await countBooksInFile(SQL, location.filePath), 0, 'debounce 窗口内磁盘应无新行');
-  // 关键写路径同步落盘后立即可见
+  // WAL 模式下写入已直接增量落盘：独立只读连接立即可见，无 1s 丢失窗
+  assert.equal(countBooksWithReader(location.filePath), 1, 'WAL 模式下写入应立即对独立连接可见');
   assert.equal(db.saveNow(), true);
-  assert.equal(await countBooksInFile(SQL, location.filePath), 1, 'saveNow 后磁盘应立即有新行');
+  assert.equal(countBooksWithReader(location.filePath), 1, 'saveNow 后数据持续可见');
+  assert.deepEqual(tmpOps, [], 'WAL 模式不得触发 .tmp 全量导出重写');
+  assert.equal(fs.existsSync(`${location.filePath}.tmp`), false, '不得残留 .tmp 临时文件');
+
+  // checkpoint (close 时执行 TRUNCATE) 后，主库文件本身包含全部提交页
+  db.close();
+  const SQL = await loadSqlJs();
+  const reopened = new SQL.Database(fs.readFileSync(location.filePath));
+  try {
+    const n = reopened.exec('SELECT COUNT(*) FROM books')[0].values[0][0];
+    assert.equal(n, 1, 'close() WAL TRUNCATE checkpoint 后主库文件应包含全部提交页');
+  } finally {
+    reopened.close();
+  }
+});
+
+test('兼容旧库：node:sqlite 可直接打开 sql.js 创建的 novel.db 并通过全部迁移与完整性检查', async t => {
+  const location = createTempLocation();
+  t.after(() => cleanup(location));
+  const SQL = await loadSqlJs();
+  const legacy = new SQL.Database();
+  legacy.exec(`
+    CREATE TABLE books (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, intro TEXT DEFAULT '', system_prompt TEXT DEFAULT '', created_at TEXT, updated_at TEXT);
+    CREATE TABLE chapters (id INTEGER PRIMARY KEY AUTOINCREMENT, book_id INTEGER NOT NULL, title TEXT NOT NULL, content TEXT DEFAULT '', summary TEXT DEFAULT '', sort_order INTEGER DEFAULT 0, updated_at TEXT);
+    INSERT INTO books (title, intro) VALUES ('旧版sqljs书', '来自旧存储引擎');
+    INSERT INTO chapters (book_id, title, content, sort_order) VALUES (1, '第一章', '旧正文内容', 1);
+  `);
+  fs.writeFileSync(location.filePath, Buffer.from(legacy.export()));
+  legacy.close();
+
+  await db.init({ filePath: location.filePath });
+  assert.equal(db.get('PRAGMA journal_mode').journal_mode.toLowerCase(), 'wal');
+  assert.equal(db.get('PRAGMA foreign_keys').foreign_keys, 1);
+  assert.equal(db.get('PRAGMA integrity_check').integrity_check, 'ok');
+  const book = db.get('SELECT title, intro FROM books WHERE id = 1');
+  assert.deepEqual(book, { title: '旧版sqljs书', intro: '来自旧存储引擎' });
+  const chapter = db.get('SELECT title, content FROM chapters WHERE book_id = 1');
+  assert.deepEqual(chapter, { title: '第一章', content: '旧正文内容' });
+  assert.ok(db.get('SELECT COUNT(*) AS n FROM schema_versions').n >= 30, '全部版本化迁移应已应用');
 });
 
 // ---------------- A3：/api/health 暴露持久化健康度 ----------------
@@ -110,9 +167,15 @@ function makeSlowStreamApp() {
 }
 
 test('A5 流式中途断连：assistant 不入库（不污染历史、不白烧后续轮）', async t => {
+  const prevAllowPrivate = process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+  process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = '1';
   const location = createTempLocation();
   const fake = await listen(makeSlowStreamApp());
-  t.after(async () => { await fake.close(); });
+  t.after(async () => {
+    await fake.close();
+    if (prevAllowPrivate === undefined) delete process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+    else process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = prevAllowPrivate;
+  });
   await db.init({ filePath: location.filePath });
   const bookId = db.run('INSERT INTO books (title) VALUES (?)', ['A5']).lastInsertRowid;
   db.run("INSERT INTO settings (key, value) VALUES ('base_url', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [fake.baseUrl]);

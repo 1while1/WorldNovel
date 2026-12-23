@@ -45,6 +45,13 @@ function deleteChapter(chapterId) {
 const BY_BOOK_TTL_MS = 60_000;
 const byBookCache = new Map(); // bookId -> { at, rows }
 
+function computeInvNorm(vec) {
+  let sum = 0;
+  for (let i = 0; i < vec.length; i++) sum += vec[i] * vec[i];
+  const norm = Math.sqrt(sum);
+  return norm > 0 ? 1 / norm : 0;
+}
+
 // 取某书全部向量（百万字规模约 2000 行，内存暴力余弦本身 <10ms）
 function getByBook(bookId) {
   const hit = byBookCache.get(bookId);
@@ -55,7 +62,10 @@ function getByBook(bookId) {
            c.title AS chapter_title
     FROM embeddings e JOIN chapters c ON c.id = e.chapter_id
     WHERE e.book_id = ?`, [bookId])
-    .map(r => ({ ...r, vector: fromBlob(r.vector) }));
+    .map(r => {
+      const vector = fromBlob(r.vector);
+      return { ...r, vector, invNorm: computeInvNorm(vector) };
+    });
   byBookCache.set(bookId, { at: Date.now(), rows });
   return rows;
 }

@@ -351,8 +351,13 @@ describe("T5 AgentSpace（页壳静态装配）", () => {
 		const props = await render();
 		const tabConv = container.querySelector("#btn-agent-tab-conversations");
 		const tabRes = container.querySelector("#btn-agent-tab-resources");
-		expect(tabConv.className).toBe("tab active");
-		expect(tabRes.className).toBe("tab");
+		expect(tabConv.classList.contains("tab")).toBe(true);
+		expect(tabConv.classList.contains("active")).toBe(true);
+		expect(tabRes.classList.contains("tab")).toBe(true);
+		expect(tabRes.classList.contains("active")).toBe(false);
+		expect(tabConv.getAttribute("role")).toBe("tab");
+		expect(tabConv.getAttribute("aria-selected")).toBe("true");
+		expect(tabRes.getAttribute("aria-selected")).toBe("false");
 		expect(tabConv.dataset.agentTab).toBe("conversations");
 		expect(
 			container
@@ -709,5 +714,54 @@ describe("T5 AgentSpace（页壳静态装配）", () => {
 		expect(shown.classList.contains("hidden")).toBe(false);
 		expect(shown.getAttribute("href")).toBe("#/book/9");
 		expect(shown.textContent).toBe("← 返回写作页");
+	});
+
+	it("T5-10 侧栏可访问性：Radix tablist/tab/tabpanel 语义、方向键切 tab、会话与资源行为原生 button", async () => {
+		const props = await render();
+		const tablist = container.querySelector('.agent-side-tabs[role="tablist"]');
+		const tabConv = container.querySelector(
+			'#btn-agent-tab-conversations[role="tab"]',
+		);
+		const tabRes = container.querySelector(
+			'#btn-agent-tab-resources[role="tab"]',
+		);
+		const paneConv = container.querySelector(
+			'#agent-pane-conversations[role="tabpanel"]',
+		);
+		const paneRes = container.querySelector(
+			'#agent-pane-resources[role="tabpanel"]',
+		);
+		expect(tablist).not.toBeNull();
+		expect(tabConv).not.toBeNull();
+		expect(tabRes).not.toBeNull();
+		expect(paneConv).not.toBeNull();
+		expect(paneRes).not.toBeNull();
+		expect(tabConv.getAttribute("aria-controls")).toBe(
+			"agent-pane-conversations",
+		);
+		expect(tabRes.getAttribute("aria-controls")).toBe("agent-pane-resources");
+
+		// 键盘方向键切换 tab（Radix Tabs 原生行为）
+		tabConv.focus();
+		await act(async () => {
+			tabConv.dispatchEvent(
+				new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+			);
+		});
+		expect(props.sidePanel.onTabChange).toHaveBeenCalledWith("resources");
+
+		// 会话行与资源行均为原生 button 且活动会话带 aria-current=true
+		const convBtns = container.querySelectorAll(
+			"#agent-conversation-list button.agent-conversation-item",
+		);
+		expect(convBtns.length).toBe(2);
+		expect(convBtns[0].getAttribute("aria-current")).toBe("true");
+		expect(convBtns[1].getAttribute("aria-current")).toBeNull();
+
+		const resBtns = container.querySelectorAll(
+			"#agent-res-list button.agent-res-item",
+		);
+		expect(resBtns.length).toBe(1);
+		expect(resBtns[0].type).toBe("button");
 	});
 });

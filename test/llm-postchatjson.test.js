@@ -23,6 +23,8 @@ const OK_JSON = {
 // fetch 剧本 mock（llm-stub 同习惯用法：calls 计数 + responders 按序消费）
 function installFetchScript(script) {
   const orig = global.fetch;
+  const prevAllowPrivate = process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+  process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = '1';
   const calls = [];
   global.fetch = async (url, init) => {
     calls.push({ url: String(url), body: init && init.body });
@@ -30,7 +32,14 @@ function installFetchScript(script) {
     if (!respond) throw new Error('fetch script exhausted: 意料之外的额外 LLM 调用');
     return respond();
   };
-  return { calls, restore: () => { global.fetch = orig; } };
+  return {
+    calls,
+    restore: () => {
+      global.fetch = orig;
+      if (prevAllowPrivate === undefined) delete process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+      else process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = prevAllowPrivate;
+    },
+  };
 }
 
 // 头 200 但响应体读取抛错（下载中断的典型形态：TypeError）

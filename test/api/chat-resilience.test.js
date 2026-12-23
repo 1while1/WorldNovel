@@ -69,10 +69,19 @@ async function readStream(baseUrl, bookId, body) {
 }
 
 let fake;       // 假 LLM 服务器（全程复用一个）
+let prevAllowPrivate;
 const state = { requests: [], responder: () => ({ json: completion('', 'stop') }) };
 
-before(async () => { fake = await listen(makeFakeApp(state)); });
-after(async () => { await fake.close(); });
+before(async () => {
+  prevAllowPrivate = process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+  process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = '1';
+  fake = await listen(makeFakeApp(state));
+});
+after(async () => {
+  await fake.close();
+  if (prevAllowPrivate === undefined) delete process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+  else process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = prevAllowPrivate;
+});
 
 // 每个用例：新建隔离库 + 建书 + 把 base_url 指向假服务器 + 起被测应用
 async function setup(t, title) {

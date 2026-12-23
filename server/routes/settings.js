@@ -1,7 +1,12 @@
 const express = require('express');
 const router = express.Router();
 const db = require('../db');
+const urlGuard = require('../urlGuard');
 const { callLLM, llmConfig, DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_SYSTEM_PROMPT, resolveContextWindow, contextWindowInfo } = require('../llm');
+
+function isBaseUrlOriginChanged(previousUrl, nextUrl) {
+  return urlGuard.hasBaseUrlOriginChanged(previousUrl, nextUrl, DEFAULT_BASE_URL);
+}
 
 function maskApiKey(apiKey) {
   if (!apiKey || typeof apiKey !== 'string') return '';
@@ -94,11 +99,16 @@ router.put('/', (req, res) => {
   // 指向回环/私网即构成 SSRF + 密钥外带。拒绝入库，而不是等请求发出时才失败。
   if (body.base_url !== undefined && String(body.base_url).trim() !== '') {
     try {
-      require('../urlGuard').assertPublicBaseUrl(String(body.base_url).trim(), { label: 'base_url' });
+      urlGuard.assertPublicBaseUrl(String(body.base_url).trim(), { label: 'base_url' });
     } catch (err) {
       return res.status(400).json({ ok: false, error: err.message });
     }
   }
+
+  const prevBaseUrlRow = db.get("SELECT value FROM settings WHERE key = 'base_url'");
+  const prevBaseUrl = prevBaseUrlRow ? prevBaseUrlRow.value : '';
+  const originChanged = body.base_url !== undefined && isBaseUrlOriginChanged(prevBaseUrl, body.base_url);
+  const hasNewApiKey = body.api_key !== undefined && String(body.api_key).trim() !== '';
 
   for (const key of keys) {
     // 字段缺席 = 不变更；密钥字段传空串 = 显式清空（免费渠道无需 key），但必须同时带
@@ -111,6 +121,14 @@ router.put('/', (req, res) => {
         [key, String(body[key])]
       );
     }
+  }
+
+  // 变更 base_url 到不同 origin 且未同时提供新 api_key 时，清空旧密钥，
+  // 防止后续 scheduleRefresh / 请求把原服务商的 Bearer key 发往新主机。
+  if (originChanged && !hasNewApiKey) {
+    db.run(
+      "INSERT INTO settings (key, value) VALUES ('api_key', '') ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    );
   }
 
   if (body.context_window !== undefined) require('../modelProfiles').syncContextWindowToActive(body.context_window);
@@ -209,5 +227,7 @@ router.post('/refresh-models', async (req, res) => {
     res.status(502).json({ ok: false, error: err.message || String(err) });
   }
 });
+
+router.isBaseUrlOriginChanged = isBaseUrlOriginChanged;
 
 module.exports = router;

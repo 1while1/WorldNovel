@@ -131,7 +131,7 @@ test('P6-2 ⑨ 转写（原 S5-9 桥供给见证）：React 供给件在位＋�
   }
   const bridge = fs.readFileSync(path.join(root, 'frontend/bridges/legacy-bridge.jsx'), 'utf8');
   // P6-2 ⑨（Plan §2.4 T-E3）：桥的守卫式旧名注册面随切换笔退役 ⇒ 断言反转为**零命中**；
-  // 「show 由挂载件供给」的等价物＝AgentWorkspace 模块导出＋AppRouter 静态 import 直取。
+  // 「show 由挂载件供给」的等价物＝AgentWorkspace 模块导出＋AppRouter 模块 import 直取（路由代码拆分后为动态 import()）。
   const bridgeCode = bridge.replace(/\/\/[^\n]*/g, '');
   assert.equal(
     (bridgeCode.match(/window\.AgentPage\b/g) || []).length,
@@ -146,8 +146,8 @@ test('P6-2 ⑨ 转写（原 S5-9 桥供给见证）：React 供给件在位＋�
   );
   const router = fs.readFileSync(path.join(root, 'frontend/AppRouter.jsx'), 'utf8');
   assert.ok(
-    /import \{ showAgentWorkspace \} from "\.\/components\/AgentWorkspace\.jsx";/.test(router),
-    'AppRouter 必须静态 import showAgentWorkspace（原 window.AgentPage.show 消费方）',
+    /const\s*\{\s*showAgentWorkspace\s*\}\s*=\s*await\s+import\(\s*["']\.\/components\/AgentWorkspace\.jsx["']\s*,?\s*\)/.test(router),
+    'AppRouter 必须通过模块动态 import 消费 showAgentWorkspace（原 window.AgentPage.show 消费方）',
   );
   // 不写旧件名：React 供给面的**代码行**零命中（注释内的行号文献锚点是工程惯例，S5-7 同款）
   const codeHits = [];

@@ -33,12 +33,14 @@ function pickContextLength(m) {
 
 // 拉取渠道 /models 并 upsert 到 model_info（context_length 可能为 NULL = 渠道未报告）
 async function refreshModelInfo(baseUrl, apiKey) {
-  // A6 深度防御：即使 base_url 绕过设置页（历史遗留/直接写库），出网前仍再校验一次，
-  // 绝不向回环/私网地址携带 Bearer key 发起请求。
-  require('./urlGuard').assertPublicBaseUrl(baseUrl, { label: 'base_url' });
+  // A6 深度防御：即使 base_url 绕过设置页（历史遗留/直接写库），出网前仍经统一安全 fetch
+  // 校验公网 IP + DNS 固定 + 禁止重定向，绝不向回环/私网地址携带 Bearer key 发起请求。
+  const urlGuard = require('./urlGuard');
+  urlGuard.assertPublicBaseUrl(baseUrl, { label: 'base_url' });
   const headers = { 'Content-Type': 'application/json' };
-  if (apiKey) headers.Authorization = 'Bearer ' + apiKey;
-  const res = await fetch(baseUrl + '/models', { headers });
+  const trimmedKey = String(apiKey || '').trim();
+  if (trimmedKey) headers.Authorization = 'Bearer ' + trimmedKey;
+  const res = await urlGuard.guardedFetch(baseUrl + '/models', { headers }, { label: 'base_url' });
   if (!res.ok) throw new Error('GET /models 失败 ' + res.status);
   const j = await res.json();
   const list = Array.isArray(j.data) ? j.data : [];

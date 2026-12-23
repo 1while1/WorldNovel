@@ -85,6 +85,8 @@ const llm = require('../server/llm');
 
 async function captureGatewayBody(body) {
   const orig = global.fetch;
+  const prevAllowPrivate = process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+  process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = '1';
   let seen = null;
   global.fetch = async (url, init) => {
     seen = JSON.parse(init.body);
@@ -92,7 +94,11 @@ async function captureGatewayBody(body) {
   };
   try {
     await llm.fetchChatCompletion({ baseUrl: 'https://llm-test.local/v1', apiKey: 'sk-test-xxx', body });
-  } finally { global.fetch = orig; }
+  } finally {
+    global.fetch = orig;
+    if (prevAllowPrivate === undefined) delete process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+    else process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = prevAllowPrivate;
+  }
   return seen;
 }
 

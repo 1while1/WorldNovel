@@ -20,7 +20,7 @@ import { createRoot } from "react-dom/client";
 import { useAgentWorkspace } from "../hooks/use-agent-workspace.js";
 import { getApp } from "../lib/app-runtime.js";
 import { runStatus } from "../lib/run-status.js";
-import { readWritingReturn } from "../pages/BookShell.jsx";
+import { readWritingReturn } from "../lib/shell-events.js";
 import AgentSpace from "./AgentSpace.jsx";
 
 let visit = 0;
@@ -68,6 +68,7 @@ function AgentWorkspace({ deps, onReady }) {
 	}, []);
 	// 命令式写值兜底（元素级原生监听，挂载期注册、卸载/重挂即摘）
 	useEffect(() => {
+		let mounted = true;
 		const ta = document.getElementById("agent-text");
 		const onInput = () => {
 			const c = spRef.current?.composer;
@@ -83,6 +84,7 @@ function AgentWorkspace({ deps, onReady }) {
 			const id = Number(raw);
 			const on = !!t.checked;
 			queueMicrotask(() => {
+				if (!mounted) return;
 				const sp = spRef.current || {};
 				const msg = sp.messages || {};
 				if ((msg.picks || []).includes(id) === on) return; // React 已处理
@@ -96,6 +98,7 @@ function AgentWorkspace({ deps, onReady }) {
 		};
 		if (list) list.addEventListener("change", onNativeChange);
 		return () => {
+			mounted = false;
 			if (ta) ta.removeEventListener("input", onInput);
 			if (list) list.removeEventListener("change", onNativeChange);
 		};

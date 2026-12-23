@@ -494,7 +494,7 @@ describe("T4 use-agent-workspace（装配）", () => {
 				new MouseEvent("click", { bubbles: true }),
 			);
 		});
-		const row = container.querySelector("#agent-res-list li.agent-res-item");
+		const row = container.querySelector("#agent-res-list .agent-res-item");
 		expect(row).not.toBeNull();
 		await act(async () => {
 			row.dispatchEvent(new MouseEvent("click", { bubbles: true }));
@@ -554,7 +554,7 @@ describe("T4 use-agent-workspace（装配）", () => {
 	});
 
 	// :621-656 —— 历史渲染守卫
-	it("T4-6 历史守卫：还原按钮显隐、runFromMessages→任务卡、目标变更丢弃、sending 零清空零请求", async () => {
+	it("T4-6 历史守卫：还原按钮显隐、runFromMessages→任务卡、目标变更丢弃、切会话中止在途流并载入新历史", async () => {
 		deps = makeDeps({ seed: { agent_scope_v1: "global" } });
 		await act(async () => {
 			root.render(<Probe />);
@@ -638,11 +638,15 @@ describe("T4 use-agent-workspace（装配）", () => {
 		expect(flat(bubbles())).not.toContain(
 			"来源=/api/conversations/c-book-7/messages",
 		);
-		// sending 期：零清空零请求
+		// sending 期切会话：按 abort-on-switch 策略中止旧流、不落「（已停止生成）」并载入目标历史
 		const stream = openStream();
+		let chatSignal = null;
 		deps.fetchImpl = async (url, init) => {
 			const req = record(init?.method || "GET", url, null);
-			if (req.url.indexOf("/api/agent/chat") === 0) return stream.response;
+			if (req.url.indexOf("/api/agent/chat") === 0) {
+				chatSignal = init?.signal || null;
+				return stream.response;
+			}
 			const r = defaultRoute(req);
 			return r ? jsonResponse(r.body) : jsonResponse({}, 404);
 		};
@@ -653,23 +657,22 @@ describe("T4 use-agent-workspace（装配）", () => {
 		const beforeCount = requests.filter(
 			(r) => r.url.indexOf("/messages") > 0,
 		).length;
-		const beforeBubbles = bubbles().length;
 		await act(async () => {
 			const s2 = $("agent-conversation-select");
 			s2.value = "c-global";
 			s2.dispatchEvent(new Event("change", { bubbles: true }));
 		});
+		expect(chatSignal?.aborted).toBe(true);
+		expect(chatSignal?.reason).toBe("switch");
 		expect(requests.filter((r) => r.url.indexOf("/messages") > 0).length).toBe(
-			beforeCount,
+			beforeCount + 1,
 		);
-		expect(bubbles().length).toBeGreaterThanOrEqual(beforeBubbles);
+		expect($("btn-agent-stop").classList.contains("hidden")).toBe(true);
 		await act(async () => {
-			$("btn-agent-stop").dispatchEvent(
-				new MouseEvent("click", { bubbles: true }),
-			);
 			stream.close();
 			await new Promise((r) => setTimeout(r, 20));
 		});
+		expect(flat(bubbles())).not.toContain("（已停止生成）");
 	});
 
 	// :1883-2000 —— 发送
@@ -944,7 +947,51 @@ describe("T4 use-agent-workspace（装配）", () => {
 				},
 			]),
 		);
-		await boot({ seed: { agent_scope_v1: "global" } });
+		let resumed = false;
+		await boot({
+			seed: { agent_scope_v1: "global" },
+			route: (req) => {
+				if (
+					req.method === "POST" &&
+					req.url === "/api/agent/actions/a-9/resume"
+				) {
+					resumed = true;
+					return null;
+				}
+				if (
+					resumed &&
+					req.method === "GET" &&
+					req.url.indexOf("/api/conversations/c-global/messages") === 0
+				) {
+					return {
+						body: {
+							messages: [
+								{
+									id: 1,
+									role: "user",
+									content: "之前聊过的内容",
+									source: "agent",
+								},
+								{
+									id: 2,
+									role: "assistant",
+									content: "这是服务端历史回复",
+									source: "agent",
+								},
+								{
+									id: 3,
+									role: "assistant",
+									content: "续跑回复",
+									source: "agent",
+									run: { id: "run-r", status: "finished" },
+								},
+							],
+						},
+					};
+				}
+				return null;
+			},
+		});
 		const cards = [
 			...container.querySelectorAll("#agent-messages .msg-action"),
 		];
@@ -1180,5 +1227,503 @@ describe("T4 use-agent-workspace（装配）", () => {
 		expect(
 			requests.filter((r) => r.method === "PUT" || r.method === "PATCH").length,
 		).toBe(0);
+	});
+
+	it("T4-18 切会话中止与隔离：中止旧流、清空工具错误与轮次工具、迟到 onToolOutput 不绑定到新会话", async () => {
+		const convs = [
+			...CONVERSATIONS,
+			{
+				id: "c-global-2",
+				kind: "agent",
+				scope: "global",
+				book_id: null,
+				title: "全局会话二",
+				status: "active",
+			},
+		];
+		await boot({
+			seed: { agent_scope_v1: "global", agent_conversation_v1: "c-global" },
+			route: (req) => {
+				if (
+					req.method === "GET" &&
+					req.url.indexOf("/api/conversations?") === 0
+				)
+					return { body: convs };
+				if (
+					req.method === "GET" &&
+					req.url.indexOf("/api/conversations/c-global-2/messages") === 0
+				) {
+					return {
+						body: {
+							messages: [
+								{
+									id: 21,
+									role: "assistant",
+									content: "会话二历史",
+									source: "agent",
+								},
+							],
+						},
+					};
+				}
+				return null;
+			},
+		});
+		const stream = openStream();
+		let chatSignal = null;
+		deps.fetchImpl = async (url, init) => {
+			const req = record(init?.method || "GET", url, null);
+			if (req.url === "/api/agent/chat") {
+				chatSignal = init?.signal || null;
+				return stream.response;
+			}
+			const r = defaultRoute(req);
+			return r ? jsonResponse(r.body) : jsonResponse({}, 404);
+		};
+		void submit("会话一提问");
+		await act(async () => {
+			await new Promise((r) => setTimeout(r, 15));
+		});
+		await act(async () => {
+			stream.push([
+				{
+					type: "tool-input-available",
+					toolCallId: "tc-1",
+					toolName: "update_chapter",
+					input: { chapterId: 3 },
+				},
+				{
+					type: "tool-output-error",
+					toolCallId: "tc-err",
+					toolName: "update_chapter",
+					errorText: "[TOOL_NOT_ALLOWED] 禁止执行",
+				},
+			]);
+			await new Promise((r) => setTimeout(r, 15));
+		});
+		// 切换到会话二：应中止旧流并清空旧会话的工具错误与轮次工具
+		rs.cardModel.mockClear();
+		await act(async () => {
+			const sel = $("agent-conversation-select");
+			sel.value = "c-global-2";
+			sel.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		expect(chatSignal?.aborted).toBe(true);
+		expect(chatSignal?.reason).toBe("switch");
+		const lastCardInput = rs.cardModel.mock.calls.at(-1)?.[0];
+		expect(lastCardInput.conversationId).toBe("c-global-2");
+		expect(lastCardInput.tools).toEqual([]);
+		expect(lastCardInput.toolErrors).toEqual([]);
+		// 旧流迟到的确认卡输出不得写入存储并绑定到 c-global-2，也不得渲染到会话二
+		await act(async () => {
+			stream.push([
+				{
+					type: "tool-output-available",
+					toolCallId: "tc-1",
+					output: {
+						requires_confirmation: true,
+						confirmation: {
+							id: "a-late",
+							summary: "迟到确认卡",
+						},
+					},
+				},
+			]);
+			stream.close();
+			await new Promise((r) => setTimeout(r, 20));
+		});
+		expect(JSON.parse(storageMap.get("agent_pending_v1") || "[]")).toEqual([]);
+		expect(
+			container.querySelectorAll("#agent-messages .msg-action").length,
+		).toBe(0);
+		expect(flat(bubbles())).toContain("会话二历史");
+		expect(flat(bubbles())).not.toContain("（已停止生成）");
+	});
+
+	it("T4-19 pendingCards 按会话隔离：切换会话只展示当前会话确认卡，不删其他会话持久化条目", async () => {
+		const convs = [
+			...CONVERSATIONS,
+			{
+				id: "c-global-2",
+				kind: "agent",
+				scope: "global",
+				book_id: null,
+				title: "全局会话二",
+				status: "active",
+			},
+		];
+		storageMap.set(
+			"agent_pending_v1",
+			JSON.stringify([
+				{
+					id: "a-c1",
+					conf: { id: "a-c1", summary: "会话一待确认" },
+					toolName: "update_chapter",
+					input: { chapterId: 1 },
+					expiresAt: null,
+					conversationId: "c-global",
+				},
+				{
+					id: "a-c2",
+					conf: { id: "a-c2", summary: "会话二待确认" },
+					toolName: "update_chapter",
+					input: { chapterId: 1 },
+					expiresAt: null,
+					conversationId: "c-global-2",
+				},
+			]),
+		);
+		await boot({
+			seed: { agent_scope_v1: "global", agent_conversation_v1: "c-global" },
+			route: (req) => {
+				if (
+					req.method === "GET" &&
+					req.url.indexOf("/api/conversations?") === 0
+				)
+					return { body: convs };
+				return null;
+			},
+		});
+		expect(
+			container.querySelectorAll("#agent-messages .msg-action").length,
+		).toBe(1);
+		expect($("agent-messages").textContent).toContain("会话一待确认");
+		expect($("agent-messages").textContent).not.toContain("会话二待确认");
+		expect(
+			JSON.parse(storageMap.get("agent_pending_v1")).map((e) => e.id),
+		).toEqual(["a-c1", "a-c2"]);
+		// 切换到会话二：只看到会话二的确认卡，会话一的仍保留在存储中
+		await act(async () => {
+			const sel = $("agent-conversation-select");
+			sel.value = "c-global-2";
+			sel.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		expect(
+			container.querySelectorAll("#agent-messages .msg-action").length,
+		).toBe(1);
+		expect($("agent-messages").textContent).toContain("会话二待确认");
+		expect($("agent-messages").textContent).not.toContain("会话一待确认");
+		expect(
+			JSON.parse(storageMap.get("agent_pending_v1")).map((e) => e.id),
+		).toEqual(["a-c1", "a-c2"]);
+	});
+
+	it("T4-20 轮次对账：send 与 runResume 完成后自动拉取服务端历史、更新 lastLoadedMessageId 并支持立即勾选与压缩", async () => {
+		let serverMessages = [
+			{ id: 1, role: "user", content: "初始问题", source: "agent" },
+			{ id: 2, role: "assistant", content: "初始回复", source: "agent" },
+		];
+		await boot({
+			seed: { agent_scope_v1: "global" },
+			route: (req) => {
+				if (
+					req.method === "GET" &&
+					req.url.indexOf("/api/conversations/c-global/messages") === 0
+				) {
+					return { body: { messages: serverMessages.slice() } };
+				}
+				if (req.method === "POST" && req.url === "/api/agent/chat") {
+					serverMessages = [
+						...serverMessages,
+						{ id: 3, role: "user", content: "新一轮提问", source: "agent" },
+						{
+							id: 4,
+							role: "assistant",
+							content: "新一轮服务端回复",
+							source: "agent",
+						},
+					];
+					return {
+						sse: [
+							{ type: "text-delta", delta: "新一轮服务端回复" },
+							{
+								type: "finish",
+								messageMetadata: {
+									run: { id: "run-s", status: "finished" },
+									finalContent: "新一轮服务端回复",
+								},
+							},
+						],
+					};
+				}
+				if (
+					req.method === "POST" &&
+					req.url === "/api/agent/actions/a-9/resume"
+				) {
+					serverMessages = [
+						...serverMessages,
+						{
+							id: 5,
+							role: "assistant",
+							content: "续跑服务端回复",
+							source: "agent",
+						},
+					];
+					return {
+						sse: [
+							{ type: "text-delta", delta: "续跑服务端回复" },
+							{
+								type: "finish",
+								messageMetadata: {
+									run: { id: "run-r", status: "finished" },
+									finalContent: "续跑服务端回复",
+								},
+							},
+						],
+					};
+				}
+				return null;
+			},
+		});
+		await submit("新一轮提问");
+		await act(async () => {
+			await new Promise((r) => setTimeout(r, 20));
+		});
+		// 新回复已对账为可勾选的服务端消息（id=4）
+		const msg4Box = container.querySelector(
+			'.agent-pick-toggle input[data-message-id="4"]',
+		);
+		expect(msg4Box).toBeTruthy();
+		// 立即压缩应携带更新后的 expectedLastMessageId = 4
+		requests.length = 0;
+		await act(async () => {
+			$("btn-agent-compress").dispatchEvent(
+				new MouseEvent("click", { bubbles: true }),
+			);
+		});
+		await act(async () => {
+			await new Promise((r) => setTimeout(r, 20));
+		});
+		const compressAfterSend = matched("/compress")[0];
+		expect(compressAfterSend.body).toEqual({ expectedLastMessageId: 4 });
+		// runResume 完成后同样对账，expectedLastMessageId 更新为 5
+		await act(async () => {
+			await ws.resumeAction("a-9");
+		});
+		expect(
+			container.querySelector('.agent-pick-toggle input[data-message-id="5"]'),
+		).toBeTruthy();
+		requests.length = 0;
+		await act(async () => {
+			$("btn-agent-compress").dispatchEvent(
+				new MouseEvent("click", { bubbles: true }),
+			);
+		});
+		await act(async () => {
+			await new Promise((r) => setTimeout(r, 20));
+		});
+		expect(matched("/compress")[0].body).toEqual({ expectedLastMessageId: 5 });
+	});
+
+	it("T4-21 单飞锁：send 飞行期调用 resumeAction 不并发发起续跑，也不覆盖 agentAbort", async () => {
+		await boot({ seed: { agent_scope_v1: "global" } });
+		const stream = openStream();
+		let chatSignal = null;
+		deps.fetchImpl = async (url, init) => {
+			const req = record(init?.method || "GET", url, null);
+			if (req.url === "/api/agent/chat") {
+				chatSignal = init?.signal || null;
+				return stream.response;
+			}
+			const r = defaultRoute(req);
+			return r ? jsonResponse(r.body) : jsonResponse({}, 404);
+		};
+		void submit("进行中的发送");
+		await act(async () => {
+			await new Promise((r) => setTimeout(r, 15));
+		});
+		await act(async () => {
+			await ws.resumeAction("a-9");
+		});
+		expect(matched("/resume").length).toBe(0);
+		expect(chatSignal?.aborted).toBe(false);
+		// 点击停止仍能准确中止原 send 的 AbortController
+		await act(async () => {
+			$("btn-agent-stop").dispatchEvent(
+				new MouseEvent("click", { bubbles: true }),
+			);
+			stream.close();
+			await new Promise((r) => setTimeout(r, 20));
+		});
+		expect(chatSignal?.aborted).toBe(true);
+		expect(chatSignal?.reason).toBe("user");
+	});
+
+	it("T4-22 卸载清理：组件 unmount 中止在途流并阻止后续状态更新", async () => {
+		await boot({ seed: { agent_scope_v1: "global" } });
+		const stream = openStream();
+		let chatSignal = null;
+		deps.fetchImpl = async (url, init) => {
+			const req = record(init?.method || "GET", url, null);
+			if (req.url === "/api/agent/chat") {
+				chatSignal = init?.signal || null;
+				return stream.response;
+			}
+			const r = defaultRoute(req);
+			return r ? jsonResponse(r.body) : jsonResponse({}, 404);
+		};
+		void submit("卸载前的流");
+		await act(async () => {
+			await new Promise((r) => setTimeout(r, 15));
+		});
+		expect(chatSignal?.aborted).toBe(false);
+		await act(async () => {
+			root.unmount();
+		});
+		expect(chatSignal?.aborted).toBe(true);
+		expect(chatSignal?.reason).toBe("unmount");
+		await act(async () => {
+			stream.push([{ type: "error", errorText: "迟到错误" }]);
+			stream.close();
+			await new Promise((r) => setTimeout(r, 15));
+		});
+		expect(toasts).not.toContain("助手出错：迟到错误");
+	});
+
+	it("T4-23 资源与预览请求序号守卫：快速切换类型与预览行时仅采用最新响应（迟到成功/失败均丢弃）", async () => {
+		let resolveSlowList;
+		const slowList = new Promise((r) => {
+			resolveSlowList = r;
+		});
+		let rejectSlowPreview;
+		const slowPreview = new Promise((_r, rej) => {
+			rejectSlowPreview = rej;
+		});
+		await boot({ seed: { agent_scope_v1: "book:7" } });
+		deps.api = async (method, url, body) => {
+			const req = record(method, url, body);
+			if (req.url.indexOf("id=1") >= 0) {
+				await slowPreview;
+			}
+			if (req.url.indexOf("id=2") >= 0) {
+				return {
+					resource: {
+						type: "character",
+						id: 2,
+						title: "角色乙详情",
+						status: "active",
+						meta: {},
+						details: {},
+						route: null,
+					},
+				};
+			}
+			if (req.url.indexOf("/api/resources?type=chapter") === 0) {
+				await slowList;
+				return {
+					type: "chapter",
+					bookId: 7,
+					nextCursor: null,
+					items: [
+						{
+							type: "chapter",
+							id: 12,
+							title: "迟到章节项",
+							status: "draft",
+							meta: {},
+						},
+					],
+				};
+			}
+			if (req.url.indexOf("/api/resources?type=character") === 0) {
+				return {
+					type: "character",
+					bookId: 7,
+					nextCursor: null,
+					items: [
+						{
+							type: "character",
+							id: 1,
+							title: "角色甲",
+							status: "active",
+							meta: {},
+						},
+						{
+							type: "character",
+							id: 2,
+							title: "角色乙",
+							status: "active",
+							meta: {},
+						},
+					],
+				};
+			}
+			const r = defaultRoute(req);
+			if (!r) throw Object.assign(new Error("STUB_NO_ROUTE"), { status: 404 });
+			return r.body;
+		};
+		// 打开资源面板（触发 chapter 慢请求），立即切换到 character（快请求）
+		await act(async () => {
+			$("btn-agent-tab-resources").dispatchEvent(
+				new MouseEvent("click", { bubbles: true }),
+			);
+		});
+		await act(async () => {
+			const tsel = $("agent-res-type");
+			tsel.value = "character";
+			tsel.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		// 放行迟到的 chapter 列表响应：不得覆盖 character 列表
+		await act(async () => {
+			resolveSlowList();
+			await new Promise((r) => setTimeout(r, 15));
+		});
+		expect($("agent-res-list").textContent).toContain("角色甲");
+		expect($("agent-res-list").textContent).toContain("角色乙");
+		expect($("agent-res-list").textContent).not.toContain("迟到章节项");
+		// 快速先后点击两行预览：第一行迟到 reject 不得覆盖第二行成功结果
+		const rows = [
+			...container.querySelectorAll("#agent-res-list button.agent-res-item"),
+		];
+		expect(rows).toHaveLength(2);
+		await act(async () => {
+			rows[0].dispatchEvent(new MouseEvent("click", { bubbles: true }));
+			rows[1].dispatchEvent(new MouseEvent("click", { bubbles: true }));
+		});
+		await act(async () => {
+			rejectSlowPreview(new Error("旧预览超时"));
+			await new Promise((r) => setTimeout(r, 15));
+		});
+		expect($("agent-preview-body").textContent).toContain("角色乙详情");
+		expect($("agent-preview-body").textContent).not.toContain("旧预览超时");
+	});
+
+	it("T4-24 legacy 导入完整字段：导入会话带 scope=global、book_id=null、status=active，留在全局列表且可立即勾选", async () => {
+		storageMap.set(
+			"agent_history_v1",
+			JSON.stringify([{ role: "user", content: "旧消息一回" }]),
+		);
+		await boot({ seed: { agent_scope_v1: "global" } });
+		await act(async () => {
+			$("btn-agent-import").dispatchEvent(
+				new MouseEvent("click", { bubbles: true }),
+			);
+		});
+		await act(async () => {
+			await new Promise((r) => setTimeout(r, 20));
+		});
+		// 应出现在全局会话下拉框与侧栏会话列表中
+		const optionValues = [...$("agent-conversation-select").options].map(
+			(o) => o.value,
+		);
+		expect(optionValues).toContain("c-legacy");
+		expect($("agent-conversation-select").value).toBe("c-legacy");
+		// status === "active" → 勾选栏不禁用
+		expect(ws.spaceProps.pickBar.disabled).toBe(false);
+		const importedItem = ws.spaceProps.sidePanel.conversations.find(
+			(c) => c.id === "c-legacy",
+		);
+		expect(importedItem).toBeTruthy();
+		expect(importedItem.scope).toBe("global");
+		expect(importedItem.archived).toBe(false);
+		const box = container.querySelector(
+			'.agent-pick-toggle input[type="checkbox"]',
+		);
+		expect(box).toBeTruthy();
+		await act(async () => {
+			box.click();
+		});
+		expect($("agent-pick-bar").classList.contains("hidden")).toBe(false);
+		expect($("btn-agent-save-note").disabled).toBe(false);
 	});
 });

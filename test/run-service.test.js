@@ -14,6 +14,8 @@ const enc = (s) => new TextEncoder().encode(s);
 // ---------------- fetch 计数 mock（与 chat-abort 同款：只拦 /chat/completions） ----------------
 function installFetchStub() {
   const orig = global.fetch;
+  const prevAllowPrivate = process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+  process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = '1';
   const calls = [];
   const responders = [];
   global.fetch = async (url, init) => {
@@ -23,7 +25,15 @@ function installFetchStub() {
     if (!respond) throw new Error('fetch stub exhausted: 意料之外的额外 LLM 调用');
     return respond(init);
   };
-  return { calls, responders, restore: () => { global.fetch = orig; } };
+  return {
+    calls,
+    responders,
+    restore: () => {
+      global.fetch = orig;
+      if (prevAllowPrivate === undefined) delete process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+      else process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = prevAllowPrivate;
+    },
+  };
 }
 
 function sseDone(text) {

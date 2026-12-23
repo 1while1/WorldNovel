@@ -94,7 +94,7 @@
 	color: var(--muted);
 }
 .card-tag.on {
-	background: color-mix(in srgb, var(--mz-success) 12%, transparent);
+	background: var(--mz-success-soft);
 	color: var(--mz-success);
 }
 .card-tag.off {

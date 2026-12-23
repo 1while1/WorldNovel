@@ -71,12 +71,11 @@ function initialTier(renderer) {
 	return coarse ? "medium" : "high";
 }
 
-function makeLabel(className, text, aria) {
-	const el = document.createElement(aria ? "button" : "span");
+function makeLabel(className, text, interactive = false) {
+	const el = document.createElement(interactive ? "button" : "span");
 	el.className = className;
-	if (aria) {
+	if (interactive) {
 		el.type = "button";
-		el.setAttribute("aria-label", aria);
 	} else {
 		el.setAttribute("aria-hidden", "true");
 	}
@@ -213,11 +212,7 @@ export function createWorldScene(container, options) {
 		}
 		const walkers = createWalkers(plan, built, walkerShared);
 
-		const label = makeLabel(
-			"start-island-label",
-			"",
-			`${w.title || "未命名"}，${w.chapters || 0} 章`,
-		);
+		const label = makeLabel("start-island-label", "", true);
 		label.dataset.worldId = String(w.id);
 		const name = document.createElement("span");
 		name.className = "start-island-name";
@@ -225,7 +220,7 @@ export function createWorldScene(container, options) {
 		const meta = document.createElement("span");
 		meta.className = "start-island-meta";
 		meta.textContent = w.chapters ? `${w.chapters} 章` : "空白之岛";
-		label.append(name, meta);
+		label.append(name, " ", meta);
 		label.addEventListener("click", () => choose(w.id));
 		label.addEventListener("dblclick", () => opts.onEnter?.(w.id));
 		label.addEventListener("focus", () => opts.onSelect?.(w.id));

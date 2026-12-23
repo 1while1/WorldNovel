@@ -24,6 +24,8 @@ function fakeUpstream(reply) {
 }
 
 async function setup(t, title) {
+  const prevAllowPrivate = process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+  process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = '1';
   const location = createTempLocation();
   await db.init({ filePath: location.filePath });
   const fake = await listen(fakeUpstream('卷概要：角辰北上，冻港遇袭，卷末留下悬念。'));
@@ -43,6 +45,8 @@ async function setup(t, title) {
     await http.close();
     await fake.close();
     cleanup(location);
+    if (prevAllowPrivate === undefined) delete process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+    else process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = prevAllowPrivate;
   });
   return { bookId, volId, ch1, ch2, http };
 }

@@ -13,6 +13,8 @@ const enc = (s) => new TextEncoder().encode(s);
 // ---------------- fetch 计数 mock（仅拦截 LLM 端点） ----------------
 function installFetchStub() {
   const orig = global.fetch;
+  const prevAllowPrivate = process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+  process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = '1';
   const calls = [];
   const responders = []; // 队列：每个 () => Response | Promise；耗尽即抛错（不该发生）
   global.fetch = async (url, init) => {
@@ -25,7 +27,11 @@ function installFetchStub() {
   return {
     calls,
     responders,
-    restore: () => { global.fetch = orig; },
+    restore: () => {
+      global.fetch = orig;
+      if (prevAllowPrivate === undefined) delete process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+      else process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = prevAllowPrivate;
+    },
   };
 }
 

@@ -138,51 +138,64 @@ describe("T6 模块装载序契约（桥/桩退役后的唯一样式）", () => 
 		expect(tags[0]).toMatch(/src\s*=\s*["']\/entry\.jsx["']/);
 	});
 
-	it("T6-2 entry.jsx 源码序：取得运行时（含 observeApi）→ 自挂载件 → createRoot", () => {
+	it("T6-2 entry.jsx 源码序：同步核心启动（getApp/observeApi）→ createRoot；5 件写作页挂件延后至 ensureBookRuntime 动态装载", () => {
 		const iCreate = ENTRY.indexOf("createRoot(");
 		expect(iCreate).toBeGreaterThan(-1);
-		// 运行时初始化入口＝initFrontendRuntime（⑨ 切换笔形态：桥/桩退役后唯一初始化函数，
-		// 调用点必须在 createRoot 之前）。HEAD 上仍是 registerLegacyBridges/registerAppBridges
-		// ⇒ 本条为真红（非「必然绿」），切换笔转绿。
 		const iInit = ENTRY.indexOf("initFrontendRuntime(");
-		expect(
-			iInit,
-			"entry.jsx 未调 initFrontendRuntime（⑨ 切换笔尚未落地）",
-		).toBeGreaterThan(-1);
+		expect(iInit, "entry.jsx 未调 initFrontendRuntime").toBeGreaterThan(-1);
 		expect(iInit).toBeLessThan(iCreate);
-		// 自挂载件与 observeApi 必须在 createRoot 之前（模块执行序承接 legacy 加载期副作用）
 		const bridge = fs.readFileSync(
 			path.join(REPO_ROOT, "frontend", "bridges", "legacy-bridge.jsx"),
 			"utf8",
 		);
-		const iObserve = bridge.indexOf("observeApi()");
-		const iMountChat = bridge.indexOf("mountChatJumpBottom()");
-		expect(iObserve).toBeGreaterThan(-1);
-		expect(iMountChat).toBeGreaterThan(-1);
-		// 运行时初始化体在 bridges 侧导出（⑨ 笔：legacy-bridge.jsx 重构为纯初始化函数）
+		// 两阶段导出均在位
 		expect(bridge).toMatch(/export function initFrontendRuntime/);
-		// 运行时初始化内部：observeApi 早于自挂载件（等值 legacy 装载期一次猴补）
-		expect(iObserve).toBeLessThan(iMountChat);
+		expect(bridge).toMatch(/export function ensureBookRuntime/);
+		// 核心启动：getApp + observeApi；5 件写作页挂件不得静态 import
+		expect(bridge).not.toMatch(
+			/^import\s+.*from\s+["']\.\.\/components\/(ChapterEditorPanel|ChatJumpBottom|FocusModeOverlay|StyleHealthPanel|WorkbenchResizer)\.jsx["']/m,
+		);
+		const iObserve = bridge.indexOf("observeApi()");
+		const iEnsure = bridge.indexOf("export function ensureBookRuntime");
+		const iMountChat = bridge.indexOf("chatJumpBottom.mount()");
+		expect(iObserve).toBeGreaterThan(-1);
+		expect(iEnsure).toBeGreaterThan(iObserve);
+		expect(iMountChat).toBeGreaterThan(iEnsure);
+		for (const mod of [
+			"ChatJumpBottom.jsx",
+			"WorkbenchResizer.jsx",
+			"StyleHealthPanel.jsx",
+			"ChapterEditorPanel.jsx",
+			"FocusModeOverlay.jsx",
+		]) {
+			expect(bridge, `ensureBookRuntime 应动态 import ${mod}`).toContain(
+				`import("../components/${mod}")`,
+			);
+		}
 	});
 
-	it("T6-3 模块图见证：导入 entry.jsx 后 App 单例/命令面/提示路径齐备，且零窗口名", async () => {
+	it("T6-3 两阶段模块图见证：导入 entry.jsx 完成核心启动，ensureBookRuntime() 后编辑器与聊天命令面齐备，且全程零窗口名", async () => {
 		vi.resetModules();
+		window.location.hash = "#/start";
 		const runtime = await import("../lib/app-runtime.js");
-		const editor = await import("../components/ChapterEditorPanel.jsx");
-		const chat = await import("../components/ChatWorkspace.jsx");
+		const bridge = await import("./legacy-bridge.jsx");
 		await act(async () => {
 			await import("../entry.jsx");
 		});
 		expect(mountedRoots.length).toBeGreaterThan(0);
-		// App 单例（与 entry 同一模块图）
+		// Phase 1：App 单例与 #toast 路径已就绪
 		const app = runtime.getApp();
 		expect(app).toBeTruthy();
 		for (const m of ["api", "toast", "escapeHtml", "openModal", "closeModal"])
 			expect(typeof app[m], m).toBe("function");
-		// #toast 文案路径可用（等值 App.toast）
 		app.toast("装载序见证");
 		expect(document.getElementById("toast").textContent).toBe("装载序见证");
-		// 编辑器 8 名与聊天 11 名命令面齐备
+		// Phase 2：按需启动写作页 5 件挂件后，编辑器 8 名与聊天 11 名命令面齐备
+		await act(async () => {
+			await bridge.ensureBookRuntime();
+		});
+		const editor = await import("../components/ChapterEditorPanel.jsx");
+		const chat = await import("../components/ChatWorkspace.jsx");
 		for (const n of EDITOR_METHODS)
 			expect(typeof editor.chapterEditorApi()[n], `editor.${n}`).toBe(
 				"function",
@@ -191,9 +204,68 @@ describe("T6 模块装载序契约（桥/桩退役后的唯一样式）", () => 
 		for (const n of CHAT_API_NAMES)
 			expect(typeof chat.chatApi()[n], `chat.${n}`).toBe("function");
 		expect(typeof chat.bindChatEvents).toBe("function");
-		// 零窗口名（入口装载后也不得回填）
+		// 零窗口名（两阶段装载后也不得回填）
 		expect(window.BookPage).toBe(undefined);
 		expect(window.MozhenChapterEditor).toBe(undefined);
 		expect(window.MozhenBookChat).toBe(undefined);
+	});
+
+	it("T6-4 幂等回归：并发与重复调用 ensureBookRuntime() 时 5 件写作页挂件各最多挂载一次", async () => {
+		vi.resetModules();
+		const counts = {
+			chatJumpBottom: 0,
+			workbenchResizer: 0,
+			styleHealth: 0,
+			chapterEditor: 0,
+			focusMode: 0,
+		};
+		vi.doMock("../components/ChatJumpBottom.jsx", () => ({
+			mount: () => {
+				counts.chatJumpBottom += 1;
+			},
+		}));
+		vi.doMock("../components/WorkbenchResizer.jsx", () => ({
+			mount: () => {
+				counts.workbenchResizer += 1;
+			},
+		}));
+		vi.doMock("../components/StyleHealthPanel.jsx", () => ({
+			mountStyleHealth: () => {
+				counts.styleHealth += 1;
+			},
+		}));
+		vi.doMock("../components/ChapterEditorPanel.jsx", () => ({
+			mountChapterEditor: () => {
+				counts.chapterEditor += 1;
+			},
+		}));
+		vi.doMock("../components/FocusModeOverlay.jsx", () => ({
+			mountFocusMode: () => {
+				counts.focusMode += 1;
+			},
+		}));
+		try {
+			const bridge = await import("./legacy-bridge.jsx");
+			bridge.resetBookRuntimeForTests();
+			await Promise.all([
+				bridge.ensureBookRuntime(),
+				bridge.ensureBookRuntime(),
+				bridge.ensureBookRuntime(),
+			]);
+			await bridge.ensureBookRuntime();
+			expect(counts).toEqual({
+				chatJumpBottom: 1,
+				workbenchResizer: 1,
+				styleHealth: 1,
+				chapterEditor: 1,
+				focusMode: 1,
+			});
+		} finally {
+			vi.doUnmock("../components/ChatJumpBottom.jsx");
+			vi.doUnmock("../components/WorkbenchResizer.jsx");
+			vi.doUnmock("../components/StyleHealthPanel.jsx");
+			vi.doUnmock("../components/ChapterEditorPanel.jsx");
+			vi.doUnmock("../components/FocusModeOverlay.jsx");
+		}
 	});
 });

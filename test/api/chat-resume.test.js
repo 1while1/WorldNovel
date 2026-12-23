@@ -87,10 +87,19 @@ async function postStreamJson(baseUrl, bookId, body) {
 }
 
 let fake;
+let prevAllowPrivate;
 const state = { requests: [], responder: () => ({ json: { choices: [{ message: { content: '' } }] } }) };
 
-before(async () => { fake = await listen(makeFakeApp(state)); });
-after(async () => { await fake.close(); });
+before(async () => {
+  prevAllowPrivate = process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+  process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = '1';
+  fake = await listen(makeFakeApp(state));
+});
+after(async () => {
+  await fake.close();
+  if (prevAllowPrivate === undefined) delete process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+  else process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = prevAllowPrivate;
+});
 
 async function setup(t, title) {
   state.requests = [];
