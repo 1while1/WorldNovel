@@ -18,6 +18,7 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { FormField } from "../components/ui/field.jsx";
+import { ScrollRegion } from "../components/ui/scroll-region.jsx";
 import { getApp } from "../lib/app-runtime.js";
 
 // 指纹 textarea <-> 对象：一行一条「键: 值」，空行忽略（cards.js:155-167 逐字）。
@@ -506,13 +507,18 @@ export default function CardsPage({ bookId }) {
 							</>
 						) : null}
 					</div>
-					<pre id="cards-preview" className="cards-preview">
+					<ScrollRegion
+						as="pre"
+						id="cards-preview"
+						className="cards-preview"
+						aria-label="注入预览"
+					>
 						{previewError
 							? `预览失败：${previewError}`
 							: preview
 								? preview.text || "（当前无卡生效，风格层不注入任何内容）"
 								: "载入中…"}
-					</pre>
+					</ScrollRegion>
 				</section>
 			</main>
 

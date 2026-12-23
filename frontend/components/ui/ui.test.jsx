@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, createRef } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { cn } from "../../lib/cn.js";
 import Select from "../Select.jsx";
 import { Button } from "./button.jsx";
 import { FormField, Label } from "./field.jsx";
+import { ScrollRegion } from "./scroll-region.jsx";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./tabs.jsx";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -151,5 +152,67 @@ describe("ui 基础组件", () => {
 		expect(textareaLabel.className).toContain("sr-only");
 		expect(textareaLabel.textContent).toBe("章节正文");
 		expect(textarea.closest('[data-slot="form-field"]')).toBeNull();
+	});
+
+	it("ScrollRegion：默认 div、tabIndex=0、具名时自动设 role=region，无名时不设 role", () => {
+		const ref = createRef();
+		const host = mount(
+			<>
+				<ScrollRegion
+					ref={ref}
+					id="named-scroll"
+					className="cards-preview"
+					aria-label="注入预览"
+				>
+					内容
+				</ScrollRegion>
+				<ScrollRegion id="labelledby-scroll" aria-labelledby="scroll-heading">
+					内容二
+				</ScrollRegion>
+				<ScrollRegion id="unnamed-scroll">无名滚动区</ScrollRegion>
+			</>,
+		);
+		const named = host.querySelector("#named-scroll");
+		expect(named.tagName).toBe("DIV");
+		expect(ref.current).toBe(named);
+		expect(named.dataset.slot).toBe("scroll-region");
+		expect(named.getAttribute("tabindex")).toBe("0");
+		expect(named.tabIndex).toBe(0);
+		expect(named.getAttribute("role")).toBe("region");
+		expect(named.getAttribute("aria-label")).toBe("注入预览");
+		expect(named.className).toContain("scroll-region");
+		expect(named.className).toContain("cards-preview");
+
+		const labelledBy = host.querySelector("#labelledby-scroll");
+		expect(labelledBy.getAttribute("role")).toBe("region");
+		expect(labelledBy.getAttribute("aria-labelledby")).toBe("scroll-heading");
+
+		const unnamed = host.querySelector("#unnamed-scroll");
+		expect(unnamed.getAttribute("tabindex")).toBe("0");
+		expect(unnamed.getAttribute("role")).toBeNull();
+	});
+
+	it("ScrollRegion：支持 as 多态标签与显式 role 覆写并可键盘聚焦", () => {
+		const host = mount(
+			<>
+				<ScrollRegion as="pre" id="pre-scroll" aria-label="代码预览">
+					preview text
+				</ScrollRegion>
+				<ScrollRegion id="panel-scroll" role="tabpanel" aria-label="会话列表">
+					panel
+				</ScrollRegion>
+			</>,
+		);
+		const pre = host.querySelector("#pre-scroll");
+		expect(pre.tagName).toBe("PRE");
+		expect(pre.getAttribute("tabindex")).toBe("0");
+		expect(pre.getAttribute("role")).toBe("region");
+		pre.focus();
+		expect(document.activeElement).toBe(pre);
+
+		const panel = host.querySelector("#panel-scroll");
+		expect(panel.getAttribute("role")).toBe("tabpanel");
+		expect(panel.getAttribute("aria-label")).toBe("会话列表");
+		expect(panel.dataset.slot).toBe("scroll-region");
 	});
 });

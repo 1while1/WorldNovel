@@ -46,14 +46,14 @@ function fail(status, code, message) {
   return err;
 }
 
-// 保留区：从最新往回累计 tokens（chars/4 与 contextBudget.estimateText 同口径），
+// 保留区：从最新往回累计 tokens（CJK 感知，与 contextBudget.estimateTokens 同口径），
 // 界内保留——当前用户请求与正在结算的工具配对永远在保留区内（任务书预算要求）。
 function keepBoundary(active, targetTokens) {
-  const { estimateText } = require('../contextBudget');
+  const { estimateTokens } = require('../contextBudget');
   let acc = 0;
   let keepCount = 0;
   for (let i = active.length - 1; i >= 0; i--) {
-    acc += estimateText(active[i].content);
+    acc += estimateTokens(active[i].content);
     if (acc > targetTokens) break;
     keepCount++;
   }
@@ -122,7 +122,8 @@ async function compressConversation({ conversationId, expectedLastMessageId, tar
   const fingerprint = crypto.createHash('sha256')
     .update(JSON.stringify({ conversationId, coveredIds, transcriptLength: sourceText.length, previousSummaryIds: activeSummaries.map(row => row.id) }))
     .digest('hex');
-  const usageEstimate = Math.ceil(sourceText.length / 4);
+  const { estimateTokens } = require('../contextBudget');
+  const usageEstimate = estimateTokens(sourceText);
 
   // 落库单事务（A12 原则：归档标记、存档行、摘要记录同生同死，不留半更新）
   const ids = coveredIds;
@@ -171,4 +172,4 @@ function restoreConversation(conversationId) {
   return { conversationId, restored: (archived && archived.n) || 0 };
 }
 
-module.exports = { compressConversation, restoreConversation, buildCompressTranscript, getCompressionRatio, SUMMARY_SYSTEM };
+module.exports = { compressConversation, restoreConversation, buildCompressTranscript, getCompressionRatio, keepBoundary, SUMMARY_SYSTEM };

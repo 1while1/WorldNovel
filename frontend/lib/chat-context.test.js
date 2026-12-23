@@ -1,6 +1,7 @@
 // S5-7 红测 T3（Plan §4 T3）：frontend/lib/chat-context.js —— 上下文仪表/明细/压缩/还原纯逻辑。
 // 语义唯一事实源＝public/legacy/book-chat.js :665-827（逐例头注行号锚点；该文件本片 git rm）。
 // harness＝vitest node 环境；零新增依赖；全部入参注入（无 DOM/网络）。
+import { JSDOM } from "jsdom";
 import { describe, expect, it } from "vitest";
 import {
 	breakdownHTML,
@@ -268,5 +269,109 @@ describe("T3 chat-context（legacy :665-827）", () => {
 		});
 		expect(compressToast(3)).toBe("已压缩 3 条早期对话");
 		expect(restoreToast(2)).toBe("已还原 2 条归档对话");
+	});
+
+	it("T3-8 XSS 防护：breakdownHTML 转义所有动态字段并以纯文本渲染", () => {
+		const imgPayload = '<img src=x onerror="alert(1)">';
+		const scriptPayload = "<script>alert('xss')</script>";
+		const svgPayload = '<svg onload="alert(2)">&test';
+		const quotePayload = `"'<b>bold</b>&amp;`;
+		const { bodyHTML } = breakdownHTML(
+			breakdown({
+				clamped: true,
+				note: `钳制提示 ${imgPayload}`,
+				officialFetchedAt: "2026-09-28T<b>01</b>",
+				lastBreakdown: {
+					system: 100,
+					history: 50,
+					tool: 10,
+					schema: 10,
+					outputReserve: 100,
+					promptTokens: 170,
+					parts: [{ name: `层名 ${scriptPayload}`, tokens: 100 }],
+					scope: `scope-${svgPayload}`,
+					at: "2026-09-28T<i>02</i>",
+				},
+				recentCalls: [
+					{
+						at: "2026-<b>09</b>-28",
+						scope: `chat-${quotePayload}`,
+						prompt_tokens: 100,
+						completion_tokens: 50,
+						cache_hit_tokens: 0,
+						duration_ms: 500,
+						status: "ok",
+						finish_reason: imgPayload,
+					},
+					{
+						at: "2026-09-28T03:04:05.000Z",
+						scope: "chat",
+						status: scriptPayload,
+						finish_reason: null,
+					},
+				],
+			}),
+		);
+
+		// 转义后不包含未转义的危险标签
+		expect(bodyHTML).not.toContain("<img ");
+		expect(bodyHTML).not.toContain("<script>");
+		expect(bodyHTML).not.toContain("<svg ");
+		expect(bodyHTML).toContain(
+			"&lt;img src=x onerror=&quot;alert(1)&quot;&gt;",
+		);
+		expect(bodyHTML).toContain(
+			"&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;",
+		);
+
+		// 经真实 innerHTML 挂载（模拟 openModal）：零恶意节点注入，原样展示为文本
+		const dom = new JSDOM('<div id="modal-body"></div>');
+		const container = dom.window.document.getElementById("modal-body");
+		container.innerHTML = bodyHTML;
+		expect(container.querySelectorAll("img, script, svg, b, i").length).toBe(0);
+
+		const text = container.textContent;
+		expect(text).toContain(`钳制提示 ${imgPayload}`);
+		expect(text).toContain(`层名 ${scriptPayload}`);
+		expect(text).toContain(`scope-${svgPayload}`);
+		expect(text).toContain(`chat-${quotePayload}`);
+		expect(text).toContain(imgPayload);
+		expect(text).toContain(`✗ ${scriptPayload}`);
+		expect(text).toContain("2026-09-28 <b>01</b");
+		expect(text).toContain("2026-09-28 <i>02</i");
+		expect(text).toContain("<b>09</b>-2");
+	});
+
+	it("T3-9 边界值：null/undefined/非字符串 finish_reason 与 status 安全兜底", () => {
+		const { bodyHTML } = breakdownHTML(
+			breakdown({
+				clamped: true,
+				note: null,
+				recentCalls: [
+					{ at: "2026-09-28T02:03:04.000Z", status: "ok", finish_reason: null },
+					{
+						at: "2026-09-28T02:03:04.000Z",
+						status: "ok",
+						finish_reason: undefined,
+					},
+					{
+						at: "2026-09-28T02:03:04.000Z",
+						status: "ok",
+						finish_reason: { bad: true },
+					},
+					{
+						at: "2026-09-28T02:03:04.000Z",
+						status: "ok",
+						finish_reason: 12345,
+					},
+					{ at: "2026-09-28T02:03:04.000Z", status: null },
+				],
+			}),
+		);
+		expect(bodyHTML).toContain('<div class="ctx-bd-note">⚠ </div>');
+		expect(bodyHTML).not.toContain("[object Object]");
+		expect(bodyHTML).not.toContain("undefined");
+		expect(bodyHTML).toContain("<td>ok</td>");
+		expect(bodyHTML).toContain("<td>✗ error</td>");
 	});
 });
