@@ -26,6 +26,7 @@ import { createRoot } from "react-dom/client";
 import { useWritingPrefs } from "../hooks/use-writing-prefs.js";
 import { getApp } from "../lib/app-runtime.js";
 import { createStore } from "../lib/chapter-collapse.js";
+import { bindEditorBridge } from "../lib/editor-bridge.js";
 import { getWorkspaceState } from "../lib/workspace-state.js";
 import { getChapterTarget } from "../lib/writing-prefs.js";
 import { bindEditorDirtyProvider } from "../lib/writing-status.js";
@@ -406,26 +407,26 @@ function createChapterEditorController({ listEl }) {
 	}
 
 	// 卷头交互：折叠/编辑/删除（:349-382）
-	async function onVolumeRowClick(ev, vol) {
-		if (ev.target.closest(".edit-vol")) {
-			volumeModal(vol);
-			return;
+	function onEditVolume(vol) {
+		volumeModal(vol);
+	}
+
+	async function onDeleteVolume(vol) {
+		if (!confirm(`删除《${vol.title}》？卷内章节会移到其他卷`)) return;
+		try {
+			await App.api("DELETE", `${volPath()}/${vol.id}`);
+			if (App.state.currentVolumeId === vol.id)
+				App.state.currentVolumeId = null;
+			// 清掉该卷的折叠记录：卷 id 会被 SQLite 复用（:363-365）
+			collapseStore.expand(currentBookId(), vol.id);
+			await refreshChapterRevision(App.state.currentChapterId);
+			await chapterEditorApi().loadChapters();
+		} catch (err) {
+			App.toast(err.message);
 		}
-		if (ev.target.closest(".del-vol")) {
-			if (!confirm(`删除《${vol.title}》？卷内章节会移到其他卷`)) return;
-			try {
-				await App.api("DELETE", `${volPath()}/${vol.id}`);
-				if (App.state.currentVolumeId === vol.id)
-					App.state.currentVolumeId = null;
-				// 清掉该卷的折叠记录：卷 id 会被 SQLite 复用（:363-365）
-				collapseStore.expand(currentBookId(), vol.id);
-				await refreshChapterRevision(App.state.currentChapterId);
-				await chapterEditorApi().loadChapters();
-			} catch (err) {
-				App.toast(err.message);
-			}
-			return;
-		}
+	}
+
+	function onToggleVolume(vol) {
 		// 折叠/展开本卷章节（状态写入 collapseStore，供后续重渲染回放；:371-379）
 		const collapsed = !collapseStore.isCollapsed(currentBookId(), vol.id);
 		collapseStore.setCollapsed(currentBookId(), vol.id, collapsed);
@@ -433,51 +434,51 @@ function createChapterEditorController({ listEl }) {
 	}
 
 	// 章节交互（:384-429）
-	async function onChapterRowClick(ev, ch) {
-		if (ev.target.closest(".edit-chapter")) {
-			chapterRenameModal(ch);
-			return;
-		}
-		if (ev.target.closest(".reindex-missing")) {
-			// 一键补建缺失向量索引（:395-405）
-			try {
-				const r = await App.api("POST", `${basePath()}/reindex`, {});
-				App.toast(
-					r.missing > 0
-						? `后台重建 ${r.missing} 章索引中…（模型冷加载可能需 10~30 秒，稍后列表自动刷新）`
-						: "没有缺失的索引",
-				);
-				if (r.missing > 0) {
-					setTimeout(() => {
-						chapterEditorApi().loadChapters();
-					}, 12000);
-				}
-			} catch (err) {
-				App.toast(err.message);
+	function onEditChapter(ch) {
+		chapterRenameModal(ch);
+	}
+
+	async function onReindexMissing() {
+		// 一键补建缺失向量索引（:395-405）
+		try {
+			const r = await App.api("POST", `${basePath()}/reindex`, {});
+			App.toast(
+				r.missing > 0
+					? `后台重建 ${r.missing} 章索引中…（模型冷加载可能需 10~30 秒，稍后列表自动刷新）`
+					: "没有缺失的索引",
+			);
+			if (r.missing > 0) {
+				setTimeout(() => {
+					chapterEditorApi().loadChapters();
+				}, 12000);
 			}
-			return;
+		} catch (err) {
+			App.toast(err.message);
 		}
-		if (ev.target.closest(".open-read")) {
-			window.location.hash = `#/book/${App.state.currentBook.id}/read/${ch.id}`;
+	}
+
+	function onOpenReadChapter(ch) {
+		window.location.hash = `#/book/${App.state.currentBook.id}/read/${ch.id}`;
+	}
+
+	async function onDeleteChapter(ch) {
+		if (!confirm("删除该章节？正文与历史版本会进入回收站，可随时恢复。"))
 			return;
-		}
-		if (ev.target.closest(".del-chapter")) {
-			if (!confirm("删除该章节？正文与历史版本会进入回收站，可随时恢复。"))
-				return;
-			try {
-				await App.api("DELETE", `${basePath()}/${ch.id}`);
-				if (ch.id === App.state.currentChapterId) {
-					App.state.currentChapterId = null;
-					$("editor-body").classList.add("hidden");
-					$("editor-empty").classList.remove("hidden");
-					clearEditState();
-				}
-				await chapterEditorApi().loadChapters();
-			} catch (err) {
-				App.toast(err.message);
+		try {
+			await App.api("DELETE", `${basePath()}/${ch.id}`);
+			if (ch.id === App.state.currentChapterId) {
+				App.state.currentChapterId = null;
+				$("editor-body").classList.add("hidden");
+				$("editor-empty").classList.remove("hidden");
+				clearEditState();
 			}
-			return;
+			await chapterEditorApi().loadChapters();
+		} catch (err) {
+			App.toast(err.message);
 		}
+	}
+
+	function onSelectChapter(ch) {
 		chapterEditorApi().selectChapter(ch.id);
 	}
 
@@ -1076,8 +1077,14 @@ function createChapterEditorController({ listEl }) {
 			metaListeners.add(fn);
 			return () => metaListeners.delete(fn);
 		},
-		onVolumeRowClick,
-		onChapterRowClick,
+		onToggleVolume,
+		onEditVolume,
+		onDeleteVolume,
+		onSelectChapter,
+		onEditChapter,
+		onReindexMissing,
+		onOpenReadChapter,
+		onDeleteChapter,
 		handleBeforeUnload,
 		// 8 名旧名方法（与 legacy BookPage.* 逐名对应；_doSaveChapter 必须在列——单飞内部经它调用）
 		// P6-1：仅 saveChapter／selectChapter 经 withWritingStatusRefresh 包住（等值已退役的
@@ -1100,31 +1107,18 @@ function createChapterEditorController({ listEl }) {
 // 目录行：等价 legacy :282-346 的 innerHTML 整表（同一 controller 的两处渲染面之一）
 function ChapterRow({ ch, volId, collapsed, controller, target }) {
 	const active = controller.isActiveChapter(ch.id);
-	let lockBadge = null;
+	let lockStaticBadge = null;
 	if (ch.locked) {
-		lockBadge = (
-			<>
-				<span
-					className="lock-badge"
-					title={`已定稿${ch.locked_at ? `（${ch.locked_at}）` : ""}：内容已进入向量检索`}
-				>
-					定稿
-				</span>
-				{ch.indexed ? null : (
-					// biome-ignore lint/a11y/useSemanticElements: 等值 legacy :315 的 span.lock-badge[role=button]（innerHTML 原样，样式依赖 .lock-badge）
-					// biome-ignore lint/a11y/useFocusableInteractive: 等值 legacy :315——重新定稿入口是整行 li 的鼠标点击，不新增键盘语义（行为零变化红线）
-					<span
-						className="lock-badge reindex-missing"
-						title="已定稿但向量索引缺失：AI 语义检索找不到这章。点击重建"
-						role="button"
-					>
-						索引缺失·点此重建
-					</span>
-				)}
-			</>
+		lockStaticBadge = (
+			<span
+				className="lock-badge"
+				title={`已定稿${ch.locked_at ? `（${ch.locked_at}）` : ""}：内容已进入向量检索`}
+			>
+				定稿
+			</span>
 		);
 	} else if (ch.relock_pending) {
-		lockBadge = (
+		lockStaticBadge = (
 			<span
 				className="lock-badge relock"
 				title="本章曾定稿，正文已修改：语义检索暂停覆盖，请核对后重新定稿"
@@ -1134,42 +1128,67 @@ function ChapterRow({ ch, volId, collapsed, controller, target }) {
 		);
 	}
 	return (
-		// biome-ignore lint/a11y/useKeyWithClickEvents: 等值 legacy :390 的 li.onclick 纯鼠标交互（行内四按钮各自处理），不加键盘语义
 		<li
 			className={`item-row chapter-row${active ? " active" : ""}`}
 			data-id={ch.id}
 			data-vol={volId}
 			style={collapsed ? { display: "none" } : undefined}
-			onClick={(ev) => controller.onChapterRowClick(ev, ch)}
 		>
-			<span className={`summary-dot${ch.summary ? "" : " none"}`}></span>
-			<span className="item-name">{ch.title}</span>
-			{ch.drift_status === "minor" || ch.drift_status === "major" ? (
-				<span
-					className={`drift-badge ${ch.drift_status}`}
-					title={ch.drift_note || ""}
+			<button
+				type="button"
+				className="chapter-row-btn"
+				aria-current={active ? "true" : undefined}
+				onClick={() => controller.onSelectChapter(ch)}
+			>
+				<span className={`summary-dot${ch.summary ? "" : " none"}`} />
+				<span className="item-name">{ch.title}</span>
+				{ch.drift_status === "minor" || ch.drift_status === "major" ? (
+					<span
+						className={`drift-badge ${ch.drift_status}`}
+						title={ch.drift_note || ""}
+					>
+						{ch.drift_status === "major" ? "严重偏离" : "轻度偏离"}
+					</span>
+				) : null}
+				{lockStaticBadge}
+				<ChapterRowMeta ch={ch} target={target} />
+			</button>
+			{ch.locked && !ch.indexed ? (
+				<button
+					type="button"
+					className="lock-badge reindex-missing"
+					title="已定稿但向量索引缺失：AI 语义检索找不到这章。点击重建"
+					onClick={() => controller.onReindexMissing()}
 				>
-					{ch.drift_status === "major" ? "严重偏离" : "轻度偏离"}
-				</span>
+					索引缺失·点此重建
+				</button>
 			) : null}
-			{lockBadge}
-			<ChapterRowMeta ch={ch} target={target} />
 			<span className="item-ops">
 				<button
 					className="icon-btn edit-chapter"
 					title="重命名本章"
+					aria-label="重命名本章"
 					type="button"
+					onClick={() => controller.onEditChapter(ch)}
 				>
 					✎
 				</button>
 				<button
 					className="icon-btn open-read"
 					title="在阅读/精修页打开本章"
+					aria-label="在阅读/精修页打开本章"
 					type="button"
+					onClick={() => controller.onOpenReadChapter(ch)}
 				>
 					读
 				</button>
-				<button className="icon-btn del-chapter" type="button">
+				<button
+					className="icon-btn del-chapter"
+					title="删除章节"
+					aria-label="删除章节"
+					type="button"
+					onClick={() => controller.onDeleteChapter(ch)}
+				>
 					×
 				</button>
 			</span>
@@ -1180,48 +1199,62 @@ function ChapterRow({ ch, volId, collapsed, controller, target }) {
 function OrphanChapterRow({ ch, controller, target }) {
 	const active = controller.isActiveChapter(ch.id);
 	return (
-		// biome-ignore lint/a11y/useKeyWithClickEvents: 等值 legacy :390 的 li.onclick 纯鼠标交互，不加键盘语义
 		<li
 			className={`item-row chapter-row${active ? " active" : ""}`}
 			data-id={ch.id}
 			data-vol=""
-			onClick={(ev) => controller.onChapterRowClick(ev, ch)}
 		>
-			<span className={`summary-dot${ch.summary ? "" : " none"}`}></span>
-			<span className="item-name">{ch.title}</span>
-			{ch.locked ? (
-				<span className="lock-badge" title="已定稿">
-					定稿
-				</span>
-			) : null}
+			<button
+				type="button"
+				className="chapter-row-btn"
+				aria-current={active ? "true" : undefined}
+				onClick={() => controller.onSelectChapter(ch)}
+			>
+				<span className={`summary-dot${ch.summary ? "" : " none"}`} />
+				<span className="item-name">{ch.title}</span>
+				{ch.locked ? (
+					<span className="lock-badge" title="已定稿">
+						定稿
+					</span>
+				) : null}
+				<ChapterRowMeta ch={ch} target={target} />
+			</button>
 			{ch.locked && !ch.indexed ? (
-				// biome-ignore lint/a11y/useSemanticElements: 等值 legacy :342 的 span.lock-badge[role=button]（innerHTML 原样，样式依赖 .lock-badge）
-				// biome-ignore lint/a11y/useFocusableInteractive: 等值 legacy :342——补建索引入口是整行 li 的鼠标点击，不新增键盘语义
-				<span
+				<button
+					type="button"
 					className="lock-badge reindex-missing"
 					title="已定稿但向量索引缺失，点击重建"
-					role="button"
+					onClick={() => controller.onReindexMissing()}
 				>
 					索引缺失
-				</span>
+				</button>
 			) : null}
-			<ChapterRowMeta ch={ch} target={target} />
 			<span className="item-ops">
 				<button
 					className="icon-btn edit-chapter"
 					title="重命名本章"
+					aria-label="重命名本章"
 					type="button"
+					onClick={() => controller.onEditChapter(ch)}
 				>
 					✎
 				</button>
 				<button
 					className="icon-btn open-read"
 					title="在阅读/精修页打开本章"
+					aria-label="在阅读/精修页打开本章"
 					type="button"
+					onClick={() => controller.onOpenReadChapter(ch)}
 				>
 					读
 				</button>
-				<button className="icon-btn del-chapter" title="删除章节" type="button">
+				<button
+					className="icon-btn del-chapter"
+					title="删除章节"
+					aria-label="删除章节"
+					type="button"
+					onClick={() => controller.onDeleteChapter(ch)}
+				>
 					×
 				</button>
 			</span>
@@ -1246,36 +1279,51 @@ function DirectoryRows({ model, controller, filter = "all", target }) {
 		const volWords = allInVol.reduce((sum, c) => sum + chapterWords(c), 0);
 		const collapsed = controller.isVolumeCollapsed(vol.id);
 		rows.push(
-			// biome-ignore lint/a11y/useKeyWithClickEvents: 等值 legacy :353 的卷头 li.onclick 纯鼠标交互（编辑/删除/折叠三态），不加键盘语义
 			<li
 				key={`vol-${vol.id}`}
 				className={`volume-row${collapsed ? " collapsed" : ""}`}
 				data-vol={vol.id}
-				onClick={(ev) => controller.onVolumeRowClick(ev, vol)}
 			>
-				<span className="vol-toggle">{collapsed ? "▸" : "▾"}</span>
-				<span className="vol-name">{vol.title}</span>
-				{vol.summary_stale ? (
-					<span
-						className="vol-stale"
-						title="卷内章节总结已变化，本卷总结基于旧内容生成，建议重新生成"
-					>
-						总结过期
+				<button
+					type="button"
+					className="volume-row-btn"
+					aria-expanded={!collapsed}
+					onClick={() => controller.onToggleVolume(vol)}
+				>
+					<span className="vol-toggle" aria-hidden="true">
+						{collapsed ? "▸" : "▾"}
 					</span>
-				) : null}
-				<span className="vol-count">{volChapters.length} 章</span>
-				<span className="vol-words" title="本卷约计字数">
-					{formatWordCount(volWords)}
-				</span>
+					<span className="vol-name">{vol.title}</span>
+					{vol.summary_stale ? (
+						<span
+							className="vol-stale"
+							title="卷内章节总结已变化，本卷总结基于旧内容生成，建议重新生成"
+						>
+							总结过期
+						</span>
+					) : null}
+					<span className="vol-count">{volChapters.length} 章</span>
+					<span className="vol-words" title="本卷约计字数">
+						{formatWordCount(volWords)}
+					</span>
+				</button>
 				<span className="item-ops">
 					<button
 						className="icon-btn edit-vol"
 						type="button"
 						title="编辑卷信息/大纲"
+						aria-label={`编辑分卷《${vol.title}》`}
+						onClick={() => controller.onEditVolume(vol)}
 					>
 						✎
 					</button>
-					<button className="icon-btn del-vol" type="button" title="删除分卷">
+					<button
+						className="icon-btn del-vol"
+						type="button"
+						title="删除分卷"
+						aria-label={`删除分卷《${vol.title}》`}
+						onClick={() => controller.onDeleteVolume(vol)}
+					>
 						×
 					</button>
 				</span>
@@ -1566,6 +1614,10 @@ export function mountChapterEditor() {
 	// P6-2（Plan §2.5-D2）：把编辑器脏标记接入 lib 供给缝——等值 run-status.js:238-239 读
 	// `chapterEditorApi().hasUnsavedChanges?.()`（该名此前由本文件的 api 承接）；去全局后由本缝供给。
 	bindEditorDirtyProvider(() => chapterEditorApi().hasUnsavedChanges());
+	bindEditorBridge({
+		getApi: chapterEditorApi,
+		getListModel: getEditorListModel,
+	});
 	installBeforeUnload(controller);
 	// 首挂 flushSync：保证 show() 内后续 bindStatusInputs()/selectChapter() 见到的已是 React 节点
 	const chrome = {

@@ -310,17 +310,12 @@ export default function ShelfPage() {
 					{books.map((book) => {
 						const updated = (book.updated_at || "").slice(5, 10);
 						return (
-							// biome-ignore lint/a11y/noStaticElementInteractions: 等值 legacy 的 div 点卡跳转（:252-275），不新增可访问性行为
-							// biome-ignore lint/a11y/useKeyWithClickEvents: 同上
-							<div
-								className="book-card"
-								data-id={book.id}
-								key={book.id}
-								onClick={() => {
-									window.location.hash = `#/book/${book.id}`;
-								}}
-							>
-								<h3>{book.title}</h3>
+							<div className="book-card" data-id={book.id} key={book.id}>
+								<h3>
+									<a href={`#/book/${book.id}`} className="book-card-link">
+										{book.title}
+									</a>
+								</h3>
 								<p className="book-intro">{book.intro || "暂无简介"}</p>
 								<div className="book-meta">
 									<span>
@@ -330,10 +325,8 @@ export default function ShelfPage() {
 										type="button"
 										className="icon-btn book-del"
 										title="删除"
-										onClick={(e) => {
-											e.stopPropagation();
-											deleteBook(book);
-										}}
+										aria-label={`删除《${book.title}》`}
+										onClick={() => deleteBook(book)}
 									>
 										×
 									</button>

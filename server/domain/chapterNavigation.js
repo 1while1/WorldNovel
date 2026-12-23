@@ -5,19 +5,24 @@ const { requireBook, requireVolume } = require('./chapterCatalog');
 const PAGE_CHARS = 2800;
 const clip = (value, limit) => Array.from(String(value || '')).slice(0, limit).join('');
 
-function listChapterPositions(bookId) {
-  const id = requireBook(bookId);
-  const volumes = db.all('SELECT id FROM volumes WHERE book_id = ? ORDER BY sort_order, id', [id]);
+function assignChapterOrdinals(rows, volumes) {
   const volumeOrdinals = new Map(volumes.map((volume, index) => [volume.id, index + 1]));
   const counts = new Map();
-  return db.all(
-    'SELECT c.id, c.book_id, c.volume_id, c.title, c.beat, c.sort_order, c.updated_at, c.locked, v.title AS volume, LENGTH(c.content) AS chars, LENGTH(TRIM(c.content)) > 0 AS has_content FROM chapters c LEFT JOIN volumes v ON v.id = c.volume_id WHERE c.book_id = ? ORDER BY COALESCE(v.sort_order, 2147483647), COALESCE(v.id, 2147483647), c.sort_order, c.id',
-    [id]
-  ).map((chapter, index) => {
+  return rows.map((chapter, index) => {
     const ordinal = (counts.get(chapter.volume_id) || 0) + 1;
     counts.set(chapter.volume_id, ordinal);
     return { ...chapter, volume_ordinal: volumeOrdinals.get(chapter.volume_id) || null, chapter_ordinal: ordinal, global_ordinal: index + 1 };
   });
+}
+
+function listChapterPositions(bookId) {
+  const id = requireBook(bookId);
+  const volumes = db.all('SELECT id FROM volumes WHERE book_id = ? ORDER BY sort_order, id', [id]);
+  const rows = db.all(
+    'SELECT c.id, c.book_id, c.volume_id, c.title, c.beat, c.sort_order, c.updated_at, c.locked, v.title AS volume, LENGTH(c.content) AS chars, LENGTH(TRIM(c.content)) > 0 AS has_content FROM chapters c LEFT JOIN volumes v ON v.id = c.volume_id WHERE c.book_id = ? ORDER BY COALESCE(v.sort_order, 2147483647), COALESCE(v.id, 2147483647), c.sort_order, c.id',
+    [id]
+  );
+  return assignChapterOrdinals(rows, volumes);
 }
 
 function positive(value, name) {
@@ -103,4 +108,4 @@ function readChapterPage(bookId, args = {}) {
   return page;
 }
 
-module.exports = { listChapterPositions, resolveChapter, listChapterPage, readChapterPage };
+module.exports = { assignChapterOrdinals, listChapterPositions, resolveChapter, listChapterPage, readChapterPage };

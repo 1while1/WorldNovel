@@ -812,4 +812,25 @@ describe("CardsPage 组件（路由页范式 P）", () => {
 			"预览失败：网络故障",
 		);
 	});
+
+	it("A13 可访问性与键盘可达性：.card-item 为原生 button、可聚焦且激活后打开编辑器", async () => {
+		await mountAndLoad();
+		const cardBtn = document.querySelector(
+			'#cards-list .card-item[data-id="1"]',
+		);
+		expect(cardBtn.tagName).toBe("BUTTON");
+		expect(cardBtn.type).toBe("button");
+		expect(cardBtn.querySelector("button, a")).toBeNull();
+		cardBtn.focus();
+		expect(document.activeElement).toBe(cardBtn);
+		await act(async () => {
+			cardBtn.click();
+		});
+		expect(document.getElementById("card-editor").className).not.toContain(
+			"hidden",
+		);
+		expect(document.getElementById("card-editor-title").textContent).toBe(
+			"编辑：主卡·冷峻",
+		);
+	});
 });

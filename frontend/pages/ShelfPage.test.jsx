@@ -201,8 +201,13 @@ describe("ShelfPage（legacy app.js:226-280 ＋ :397-505）", () => {
 
 	it("R6-3 点击卡进书：location.hash='#/book/7'（:274）", async () => {
 		await mountPage();
+		const link = document.querySelector(
+			'.book-card[data-id="7"] a.book-card-link',
+		);
+		expect(link).toBeTruthy();
+		expect(link.getAttribute("href")).toBe("#/book/7");
 		await act(async () => {
-			document.querySelector('.book-card[data-id="7"]').click();
+			link.click();
 			await sleep(5);
 		});
 		expect(window.location.hash).toBe("#/book/7");
@@ -461,5 +466,23 @@ describe("ShelfPage（legacy app.js:226-280 ＋ :397-505）", () => {
 		await waitFor(() => cards().length === 2);
 		expect(cards().length).toBe(2);
 		expect(byId("btn-recycle-bin")).toBeTruthy();
+	});
+
+	it("R6-11 可访问性与键盘可达性：标题为原生链接、删除钮为同级且带 aria-label、无嵌套交互元素", async () => {
+		await mountPage();
+		const card = document.querySelector('.book-card[data-id="7"]');
+		const link = card.querySelector("h3 a.book-card-link");
+		const delBtn = card.querySelector("button.book-del");
+		expect(link).toBeTruthy();
+		expect(link.getAttribute("href")).toBe("#/book/7");
+		expect(delBtn.getAttribute("aria-label")).toBe("删除《测试<b>书》");
+		// 不得存在嵌套的 <a>/<button>
+		expect(link.querySelector("button, a")).toBeNull();
+		expect(delBtn.querySelector("button, a")).toBeNull();
+		// 链接与删除钮均可获得焦点
+		link.focus();
+		expect(document.activeElement).toBe(link);
+		delBtn.focus();
+		expect(document.activeElement).toBe(delBtn);
 	});
 });

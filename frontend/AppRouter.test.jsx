@@ -16,7 +16,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // P6-2 转写（Plan §2.4 T-F）：委托面由「mock window.<名>」改为「mock 承接模块」——
 // 断言对象/次数逐条不变；WorkspaceState 守卫改 spy `getWorkspaceState()` 单例（旧名桥退役）。
-const rec = vi.hoisted(() => ({ calls: null }));
+const rec = vi.hoisted(() => ({
+	calls: null,
+	bookRuntimeImpl: null,
+}));
+vi.mock("./lib/shell-events.js", () => ({
+	bindShellEvents: () => {},
+}));
+vi.mock("./bridges/legacy-bridge.jsx", () => ({
+	ensureBookRuntime: () => {
+		rec.calls?.bookRuntime.push("ensure");
+		if (rec.bookRuntimeImpl) return rec.bookRuntimeImpl();
+		return Promise.resolve();
+	},
+}));
 vi.mock("./pages/WorkbenchPage.jsx", () => ({
 	mountWorkbenchPage: (h) => rec.calls.workbench.push(h),
 }));
@@ -114,11 +127,13 @@ function installBridgeMocks() {
 		shelf: 0,
 		settings: 0,
 		bookShell: [],
+		bookRuntime: [],
 		noteDeparture: [],
 		beforeNavigate: [],
 	};
 	// 承接模块 mock 的记录面（模块工厂在文件顶部 vi.mock；此处只换装载记录容器）
 	rec.calls = calls;
+	rec.bookRuntimeImpl = null;
 }
 
 function installWorkspaceState() {
@@ -446,5 +461,45 @@ describe("AppRouter B 组：守卫门（legacy :698-730）", () => {
 		expect(calls.settings).toBe(0); // 目标路由从不渲染/从不委托
 		expect(calls.bookShell).toEqual(["7"]); // 不重复委托写作页
 		expect(calls.noteDeparture).toEqual([]); // 未提交旧目标
+	});
+
+	it("R3-8 快速切页丢弃迟到的动态路由装载，且进入写作页时 ensureBookRuntime 先于 BookShell.mount", async () => {
+		const order = [];
+		let releaseFirstBook;
+		rec.bookRuntimeImpl = () =>
+			new Promise((resolve) => {
+				order.push("ensureBookRuntime:start");
+				releaseFirstBook = () => {
+					order.push("ensureBookRuntime:resolved");
+					resolve();
+				};
+			});
+		await mountRouter("#/book/8");
+		// 首次 #/book/8 正在等待 ensureBookRuntime，尚未挂载 BookShell
+		expect(calls.bookRuntime).toHaveLength(1);
+		expect(calls.bookShell).toEqual([]);
+
+		// 用户迅速切到 #/settings
+		await navigate("#/settings");
+		expect(calls.settings).toBe(1);
+		expect(hidden("page-settings")).toBe(false);
+
+		// 迟到的 #/book/8 动态装载完成：单调令牌应丢弃，不得回挂 BookShell("8")
+		await act(async () => {
+			releaseFirstBook();
+			await sleep(50);
+		});
+		expect(calls.bookShell).toEqual([]);
+		expect(hidden("page-settings")).toBe(false);
+		expect(hidden("page-book")).toBe(true);
+
+		// 再次正常进入 #/book/9：ensureBookRuntime 完成后才调用 BookShell.mount("9")
+		rec.bookRuntimeImpl = async () => {
+			order.push("ensureBookRuntime:9");
+		};
+		await navigate("#/book/9");
+		expect(calls.bookShell).toEqual(["9"]);
+		expect(order.at(-1)).toBe("ensureBookRuntime:9");
+		expect(hidden("page-book")).toBe(false);
 	});
 });

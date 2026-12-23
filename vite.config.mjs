@@ -31,6 +31,16 @@ export default defineConfig({
     rollupOptions: {
       output: {
         entryFileNames: 'app/entry.js',
+        manualChunks(id) {
+          if (
+            id.includes('node_modules/react/') ||
+            id.includes('node_modules/react-dom/') ||
+            id.includes('node_modules/scheduler/') ||
+            id.includes('node_modules/react-router/')
+          ) {
+            return 'vendor-react'
+          }
+        },
       },
     },
   },

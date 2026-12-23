@@ -431,7 +431,7 @@ describe("T5 AgentWorkspace（挂载件）", () => {
 		// React 重渲染（切会话）后命令式内容仍在、类名不被复位
 		await act(async () => {
 			const sel = el("agent-conversation-select");
-			sel.value = "c-book-7";
+			sel.value = "c-global";
 			sel.dispatchEvent(new Event("change", { bubbles: true }));
 		});
 		expect(card.textContent).toContain("任务卡（命令式）");
@@ -531,5 +531,53 @@ describe("T5 AgentWorkspace（挂载件）", () => {
 		expect(list).not.toContain("addEventListener");
 		expect(list).not.toContain("queueMicrotask");
 		expect(space).not.toContain("onInput");
+	});
+
+	it("T5-11 重挂中止：showAgentWorkspace 重挂时中止上一挂载的在途流并阻断后续更新", async () => {
+		await boot();
+		await show();
+		let capturedSignal = null;
+		let streamCtrl = null;
+		const prevFetch = globalThis.fetch;
+		globalThis.fetch = vi.fn(async (url, init) => {
+			if (String(url).indexOf("/api/agent/chat") === 0) {
+				capturedSignal = init?.signal || null;
+				const body = new ReadableStream({
+					start(c) {
+						streamCtrl = c;
+					},
+				});
+				return new Response(body, {
+					headers: { "Content-Type": "text/event-stream" },
+				});
+			}
+			return prevFetch(url, init);
+		});
+		await act(async () => {
+			setInputValue(el("agent-text"), "重挂前的流式请求");
+		});
+		await act(async () => {
+			el("agent-form").dispatchEvent(
+				new Event("submit", { bubbles: true, cancelable: true }),
+			);
+			await new Promise((r) => setTimeout(r, 15));
+		});
+		expect(capturedSignal).toBeTruthy();
+		expect(capturedSignal.aborted).toBe(false);
+		// 重挂（visit++）：旧挂载 unmount 触发 dispose，中止旧流
+		await show();
+		expect(capturedSignal.aborted).toBe(true);
+		expect(capturedSignal.reason).toBe("unmount");
+		await act(async () => {
+			streamCtrl.enqueue(
+				new TextEncoder().encode(
+					`data: ${JSON.stringify({ type: "text-delta", delta: "旧挂载迟到帧" })}\n\n`,
+				),
+			);
+			streamCtrl.close();
+			await new Promise((r) => setTimeout(r, 15));
+		});
+		expect(el("agent-messages").textContent).not.toContain("旧挂载迟到帧");
+		expect(el("agent-messages").textContent).not.toContain("（已停止生成）");
 	});
 });

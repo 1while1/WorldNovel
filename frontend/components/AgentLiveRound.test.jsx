@@ -1,14 +1,16 @@
 // @vitest-environment jsdom
-// S5-9 红测 T6（Plan §4 T6）：frontend/components/AgentLiveRound.jsx —— 实时轮次渲染
-// （≙ public/legacy/agent.js :1395-1518 consumeStream 的 DOM 半，逐例头注 legacy 行号锚点）。
-// 驱动＝agent-round 的累积器 ops 直接喂组件 applyOp（同一条真实链路）；harness＝jsdom＋React 19
-// act＋createRoot＋裸 DOM 断言（CharacterWorkbenchPanel.test.jsx:1-19 同款）。
+// S5-9 红测 T6（Plan §4 T6）：frontend/components/AgentLiveRound.jsx —— 声明式有序时间线实时轮次渲染
+// （消息源＝agent-round 的累积器 ops 直接喂组件 applyOp；harness＝jsdom＋React 19 act＋createRoot＋裸 DOM 断言）。
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRoundAccumulator } from "../lib/agent-round.js";
 import { attachBottomFollow } from "../lib/scroll-follow.js";
-import AgentLiveRound from "./AgentLiveRound.jsx";
+import AgentLiveRound, { FLUSH_INTERVAL_MS } from "./AgentLiveRound.jsx";
+import {
+	FOLLOW_THROTTLE_MS,
+	resetFollowMessagesThrottle,
+} from "./AgentMessageList.jsx";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -17,6 +19,8 @@ let root;
 let ref;
 
 beforeEach(() => {
+	vi.useFakeTimers();
+	resetFollowMessagesThrottle();
 	container = document.createElement("div");
 	document.body.appendChild(container);
 	root = createRoot(container);
@@ -26,6 +30,8 @@ beforeEach(() => {
 afterEach(async () => {
 	await act(async () => root.unmount());
 	container.remove();
+	vi.useRealTimers();
+	resetFollowMessagesThrottle();
 	vi.restoreAllMocks();
 });
 
@@ -48,17 +54,23 @@ function apply(acc, name, ...args) {
 	});
 }
 
+function flushBatch() {
+	act(() => {
+		vi.advanceTimersByTime(FLUSH_INTERVAL_MS);
+	});
+}
+
 function shell() {
 	return container.querySelector(".msg.assistant");
 }
 
-function _contentNodes() {
+function contentNodes() {
 	return [...shell().children].filter((n) => !n.classList.contains("msg-role"));
 }
 
 describe("T6 AgentLiveRound（实时轮次）", () => {
-	// :1401-1424 —— 思考块插在 shell 首个子节点之后
-	it("T6-1 思考块：details.msg-reasoning 在 role 之后；delta 追加；end 后丢弃", async () => {
+	// :1401-1424 —— 思考块按时间线追加，120ms 合并 delta，end 前即时 flush，end 后丢弃
+	it("T6-1 思考块：details.msg-reasoning 在 role 之后；120ms 合并 delta；end 后丢弃", async () => {
 		await render({});
 		const acc = createRoundAccumulator();
 		apply(acc, "onReasoningStart");
@@ -70,28 +82,38 @@ describe("T6 AgentLiveRound（实时轮次）", () => {
 		const body = details.querySelector(".reasoning-body");
 		expect(body).not.toBeNull();
 		apply(acc, "onReasoningDelta", "先想");
-		expect(body.textContent).toBe("先想");
 		apply(acc, "onReasoningDelta", "一下");
+		expect(body.textContent).toBe(""); // 120ms 窗口内合并缓冲，不逐 token 重渲
+		flushBatch();
 		expect(body.textContent).toBe("先想一下");
+		apply(acc, "onReasoningDelta", "再补");
+		// 结构性 op（reasoning-end）前立即 flush
 		apply(acc, "onReasoningEnd");
+		expect(body.textContent).toBe("先想一下再补");
 		apply(acc, "onReasoningDelta", "丢弃");
-		expect(body.textContent).toBe("先想一下");
+		flushBatch();
+		expect(body.textContent).toBe("先想一下再补");
 	});
 
-	// :1402-1405／:1425-1431 —— 文本段：段内合并、段间新气泡
-	it("T6-2 文本：onDelta 追加同一 .msg-bubble；onTextEnd 后新段新气泡", async () => {
+	// :1402-1405／:1425-1431 —— 文本段：120ms 批处理段内合并、onTextEnd 立即 flush 且新段新气泡
+	it("T6-2 文本：onDelta 按 120ms 合并到同一 .msg-bubble；onTextEnd 立即 flush 并新段新气泡", async () => {
 		await render({});
 		const acc = createRoundAccumulator();
 		apply(acc, "onDelta", "甲");
 		apply(acc, "onDelta", "乙");
+		expect(container.querySelectorAll(".msg-bubble").length).toBe(0);
+		flushBatch();
 		expect(container.querySelectorAll(".msg-bubble").length).toBe(1);
 		expect(container.querySelector(".msg-bubble").textContent).toBe("甲乙");
+		apply(acc, "onDelta", "续");
 		apply(acc, "onTextEnd");
+		expect(container.querySelector(".msg-bubble").textContent).toBe("甲乙续");
 		apply(acc, "onDelta", "丙");
+		flushBatch();
 		expect(container.querySelectorAll(".msg-bubble").length).toBe(2);
 		expect(
 			[...container.querySelectorAll(".msg-bubble")].map((b) => b.textContent),
-		).toEqual(["甲乙", "丙"]);
+		).toEqual(["甲乙续", "丙"]);
 	});
 
 	// :1432-1458 —— 工具块结构
@@ -129,9 +151,10 @@ describe("T6 AgentLiveRound（实时轮次）", () => {
 		);
 	});
 
-	// :1466-1484 —— 工具输出两分支＋确认卡挂槽
+	// :1466-1484 —— 工具输出两分支＋确认卡内联挂槽
 	it("T6-4 工具输出：确认信封→待作者确认＋卡；普通→完成（done 类）/未执行或失败；结果 2000 截断", async () => {
-		await render({});
+		const rememberPending = vi.fn();
+		await render({ cardDeps: { rememberPending } });
 		const acc = createRoundAccumulator();
 		apply(acc, "onToolCall", {
 			toolCallId: "c1",
@@ -153,10 +176,12 @@ describe("T6 AgentLiveRound（实时轮次）", () => {
 		);
 		const card = shell().querySelector(".msg-action");
 		expect(card).not.toBeNull();
+		expect(card.parentElement).toBe(shell());
 		expect(card.getAttribute("data-action-status")).toBe("pending");
 		expect(card.querySelector(".action-head").textContent).toBe(
 			"AI 请求写操作：改标题",
 		);
+		expect(rememberPending).toHaveBeenCalledTimes(1);
 		// 普通结果
 		apply(acc, "onToolOutput", { toolCallId: "c2", output: { ok: true } });
 		expect(blocks()[1].querySelector(".tool-call-status").textContent).toBe(
@@ -216,13 +241,14 @@ describe("T6 AgentLiveRound（实时轮次）", () => {
 		]);
 	});
 
-	// :1486-1492 —— onDone 全文替换
-	it("T6-6 onDone 全文替换：气泡清后重写为新文本（恰 1 个）", async () => {
+	// :1486-1492 —— 纯文本轮次 onDone 全文替换
+	it("T6-6 onDone 全文替换（纯文本轮次）：就地合并重写为新文本（恰 1 个）", async () => {
 		await render({});
 		const acc = createRoundAccumulator();
 		apply(acc, "onDelta", "流式片段一");
 		apply(acc, "onTextEnd");
 		apply(acc, "onDelta", "片段二");
+		flushBatch();
 		expect(container.querySelectorAll(".msg-bubble").length).toBe(2);
 		apply(acc, "onDone", { text: "服务端定稿全文" });
 		const bubbles = [...container.querySelectorAll(".msg-bubble")];
@@ -262,6 +288,7 @@ describe("T6 AgentLiveRound（实时轮次）", () => {
 		expect(shell().querySelector(".typing")).toBeNull();
 		const acc = createRoundAccumulator();
 		apply(acc, "onDelta", "半个回答");
+		// bubble 属于结构性 op，触发缓冲 flush 后追加独立气泡
 		act(() => {
 			ref.current.applyOp({ kind: "bubble", text: "（已停止生成）" });
 		});
@@ -306,13 +333,130 @@ describe("T6 AgentLiveRound（实时轮次）", () => {
 		expect(statusEl.classList.contains("error")).toBe(true);
 		expect(resultPre.classList.contains("hidden")).toBe(false);
 		expect(resultPre.textContent).toContain("TOOL_NOT_ALLOWED");
+		expect(container.querySelector(".msg-tool-error").textContent).toContain(
+			"TOOL_NOT_ALLOWED",
+		);
 	});
 
-	it("P0-4 流式输出使用 followTick：用户上滑脱离底部后不再强抢滚动条", async () => {
+	it("T6-8 多步时间线保序：reasoning→text→tool→确认卡→text 在流式期间及 onDone 后保持到达顺序", async () => {
+		await render({});
+		const acc = createRoundAccumulator();
+		apply(acc, "onReasoningStart");
+		apply(acc, "onReasoningDelta", "先分析需求");
+		apply(acc, "onReasoningEnd");
+		apply(acc, "onDelta", "我先检查章节。");
+		apply(acc, "onToolCall", {
+			toolCallId: "tc-1",
+			toolName: "update_chapter",
+			input: { chapterId: 1 },
+		});
+		apply(acc, "onToolOutput", {
+			toolCallId: "tc-1",
+			output: {
+				ok: true,
+				data: {
+					status: "confirmation_required",
+					confirmation: { id: "conf-1", summary: "修改第一章" },
+				},
+			},
+		});
+		apply(acc, "onDelta", "请确认上方修改。");
+		flushBatch();
+
+		const nodeKinds = () =>
+			contentNodes().map((n) => {
+				if (n.classList.contains("msg-reasoning")) return "reasoning";
+				if (n.classList.contains("msg-bubble")) return `text:${n.textContent}`;
+				if (n.classList.contains("tool-call")) return "tool";
+				if (n.classList.contains("msg-action")) return "card";
+				return n.className;
+			});
+
+		expect(nodeKinds()).toEqual([
+			"reasoning",
+			"text:我先检查章节。",
+			"tool",
+			"card",
+			"text:请确认上方修改。",
+		]);
+
+		// onDone 下发定稿全文时：不删除工具前文本、不把文本挪到工具/确认卡下面
+		apply(acc, "onDone", { text: "我先检查章节。请确认上方修改（已定稿）。" });
+		expect(nodeKinds()).toEqual([
+			"reasoning",
+			"text:我先检查章节。",
+			"tool",
+			"card",
+			"text:请确认上方修改（已定稿）。",
+		]);
+	});
+
+	it("T6-9 工具调用后的第二次 reasoning-open 追加到工具块之后，不跳回顶部", async () => {
+		await render({});
+		const acc = createRoundAccumulator();
+		apply(acc, "onReasoningStart");
+		apply(acc, "onReasoningDelta", "第一段思考");
+		apply(acc, "onReasoningEnd");
+		apply(acc, "onToolCall", {
+			toolCallId: "tc-2",
+			toolName: "list_chapters",
+			input: {},
+		});
+		apply(acc, "onToolOutput", {
+			toolCallId: "tc-2",
+			output: { ok: true },
+		});
+		apply(acc, "onReasoningStart");
+		apply(acc, "onReasoningDelta", "第二段思考");
+		apply(acc, "onReasoningEnd");
+
+		expect(
+			contentNodes().map((n) => {
+				if (n.classList.contains("msg-reasoning"))
+					return `reasoning:${n.querySelector(".reasoning-body").textContent}`;
+				if (n.classList.contains("tool-call")) return "tool";
+				return n.className;
+			}),
+		).toEqual(["reasoning:第一段思考", "tool", "reasoning:第二段思考"]);
+	});
+
+	it("T6-10 text-replace 在仅有工具前文本时不把文本移到工具块和确认卡之下", async () => {
+		await render({});
+		const acc = createRoundAccumulator();
+		apply(acc, "onDelta", "准备写入");
+		apply(acc, "onToolCall", {
+			toolCallId: "tc-3",
+			toolName: "update_chapter",
+			input: { chapterId: 2 },
+		});
+		apply(acc, "onToolOutput", {
+			toolCallId: "tc-3",
+			output: {
+				ok: true,
+				data: {
+					status: "confirmation_required",
+					confirmation: { id: "conf-2", summary: "修改第二章" },
+				},
+			},
+		});
+		apply(acc, "onDone", { text: "准备写入（已更新）" });
+
+		expect(
+			contentNodes().map((n) => {
+				if (n.classList.contains("msg-bubble")) return `text:${n.textContent}`;
+				if (n.classList.contains("tool-call")) return "tool";
+				if (n.classList.contains("msg-action")) return "card";
+				return n.className;
+			}),
+		).toEqual(["text:准备写入（已更新）", "tool", "card"]);
+	});
+
+	it("P0-4 流式滚动：贴底时按 200ms 节流跟随；用户上滑脱离底部后所有流式 op 不再强抢滚动条", async () => {
 		const scroller = document.createElement("div");
 		scroller.id = "agent-messages";
+		let height = 1000;
 		Object.defineProperty(scroller, "scrollHeight", {
-			value: 1000,
+			get: () => height,
 			configurable: true,
 		});
 		Object.defineProperty(scroller, "clientHeight", {
@@ -325,21 +469,95 @@ describe("T6 AgentLiveRound（实时轮次）", () => {
 		try {
 			await render({});
 			const acc = createRoundAccumulator();
-			// 贴底时：流式输出继续跟到底部
+			// 贴底时：delta flush 后跟到底部
 			apply(acc, "onDelta", "第一段");
+			flushBatch();
 			expect(scroller.scrollTop).toBe(1000);
+
+			// 200ms 节流窗口内再次输出不重复改 scrollTop
+			height = 1200;
+			apply(acc, "onDelta", "补充");
+			flushBatch(); // 120ms < 200ms
+			expect(scroller.scrollTop).toBe(1000);
+
+			// 超过 200ms 后恢复贴底跟随
+			act(() => {
+				vi.advanceTimersByTime(FOLLOW_THROTTLE_MS);
+			});
+			apply(acc, "onDelta", "再补");
+			flushBatch();
+			expect(scroller.scrollTop).toBe(1200);
 
 			// 模拟用户主动上滑离开底部
 			scroller.dispatchEvent(new Event("wheel"));
 			scroller.scrollTop = 120;
 			scroller.dispatchEvent(new Event("scroll"));
+			height = 1600;
 
-			// 上滑后继续流式输出：不得强抢回底部
+			// 上滑后继续经历各类流式 op：全部不得强抢回底部
+			act(() => {
+				vi.advanceTimersByTime(FOLLOW_THROTTLE_MS);
+			});
 			apply(acc, "onDelta", "第二段");
+			flushBatch();
+			expect(scroller.scrollTop).toBe(120);
+
+			act(() => {
+				vi.advanceTimersByTime(FOLLOW_THROTTLE_MS);
+			});
+			apply(acc, "onToolCall", {
+				toolCallId: "s1",
+				toolName: "read",
+				input: {},
+			});
+			expect(scroller.scrollTop).toBe(120);
+
+			act(() => {
+				vi.advanceTimersByTime(FOLLOW_THROTTLE_MS);
+			});
+			apply(acc, "onToolOutput", { toolCallId: "s1", output: { ok: true } });
+			expect(scroller.scrollTop).toBe(120);
+
+			act(() => {
+				vi.advanceTimersByTime(FOLLOW_THROTTLE_MS);
+			});
+			apply(acc, "onToolError", {
+				toolCallId: "s2",
+				toolName: "read",
+				message: "失败",
+			});
+			expect(scroller.scrollTop).toBe(120);
+
+			act(() => {
+				vi.advanceTimersByTime(FOLLOW_THROTTLE_MS);
+			});
+			apply(acc, "onDone", { text: "最终定稿" });
+			expect(scroller.scrollTop).toBe(120);
+
+			act(() => {
+				vi.advanceTimersByTime(FOLLOW_THROTTLE_MS);
+			});
+			act(() => {
+				ref.current.applyOp({ kind: "bubble", text: "（已停止生成）" });
+			});
 			expect(scroller.scrollTop).toBe(120);
 		} finally {
 			dispose();
 			scroller.remove();
 		}
+	});
+
+	it("T6-11 卸载时清理未触发的 120ms 批处理定时器且不抛错", async () => {
+		await render({});
+		const acc = createRoundAccumulator();
+		apply(acc, "onDelta", "未落盘文本");
+		await act(async () => {
+			root.unmount();
+		});
+		expect(() => {
+			vi.advanceTimersByTime(FLUSH_INTERVAL_MS * 2);
+		}).not.toThrow();
+		// 重新挂空 root 避免 afterEach 二次 unmount 告警
+		root = createRoot(container);
 	});
 });

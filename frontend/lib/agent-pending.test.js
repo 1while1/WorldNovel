@@ -118,6 +118,32 @@ describe("T1 agent-pending（pending 持久化 / session id）", () => {
 		expect(kept.map((e) => e.id)).toEqual(["other", "new"]);
 	});
 
+	it("T1-11 planPendingRebuild 去重按 conversationId 隔离：不同会话相同 toolName+input 均保留", () => {
+		const now = Date.now();
+		const list = [
+			pendingEntry({
+				id: "a-conv-1",
+				conversationId: "c-1",
+				toolName: "update_chapter",
+				input: { chapterId: 3, title: "新标题" },
+			}),
+			pendingEntry({
+				id: "a-conv-2",
+				conversationId: "c-2",
+				toolName: "update_chapter",
+				input: { chapterId: 3, title: "新标题" },
+			}),
+			pendingEntry({
+				id: "a-conv-1-newer",
+				conversationId: "c-1",
+				toolName: "update_chapter",
+				input: { chapterId: 3, title: "新标题" },
+			}),
+		];
+		const { kept } = planPendingRebuild(list, now);
+		expect(kept.map((e) => e.id)).toEqual(["a-conv-2", "a-conv-1-newer"]);
+	});
+
 	// :1316-1330 —— 返回 {kept, expired} 两数组，顺序＝原列表序
 	it("T1-4 planPendingRebuild：两数组顺序＝原列表序；缺 toolName/input 时键＝'|{}'", () => {
 		const now = Date.now();

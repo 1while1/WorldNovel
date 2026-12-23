@@ -593,7 +593,7 @@ describe("ChapterEditorPanel 组件（范式 A·判定 C 旧名桥＋死锚点�
 	it("C4 折叠回放：collapsed 类＋▸＋行内 display:none；loadChapters 重建后保持；点卷头切换→store 同步；删卷清残留（:294/:371-379/:365）", async () => {
 		await loadEditor();
 		await act(async () => {
-			volRow(10).click();
+			volRow(10).querySelector(".volume-row-btn").click();
 		});
 		expect(volRow(10).classList.contains("collapsed")).toBe(true);
 		expect(volRow(10).querySelector(".vol-toggle").textContent).toBe("▸");
@@ -610,7 +610,7 @@ describe("ChapterEditorPanel 组件（范式 A·判定 C 旧名桥＋死锚点�
 
 		// 再点展开 → store 与持久化同步清除
 		await act(async () => {
-			volRow(10).click();
+			volRow(10).querySelector(".volume-row-btn").click();
 		});
 		expect(volRow(10).classList.contains("collapsed")).toBe(false);
 		expect(row(101).style.display).toBe("");
@@ -618,7 +618,7 @@ describe("ChapterEditorPanel 组件（范式 A·判定 C 旧名桥＋死锚点�
 
 		// 折叠后删卷：expand 清残留（:365）
 		await act(async () => {
-			volRow(10).click();
+			volRow(10).querySelector(".volume-row-btn").click();
 		});
 		expect(localStorage.getItem("novel-collapse:B1")).toBe('["10"]');
 		const deletesBefore = apiCalls.filter(
@@ -1400,7 +1400,7 @@ describe("ChapterEditorPanel 组件（范式 A·判定 C 旧名桥＋死锚点�
 		const diffBody = byId("diff-body");
 		const diffView = byId("diff-view");
 		// 触发 React 重渲染（折叠开关 → loadChapters 重建）
-		volRow(10).click();
+		volRow(10).querySelector(".volume-row-btn").click();
 		await loadEditor();
 		expect(contentEl.value).toContain("AI 插入段落");
 		expect(byId("word-count").textContent).toBe(
@@ -1546,7 +1546,7 @@ describe("ChapterEditorPanel 组件（范式 A·判定 C 旧名桥＋死锚点�
 		expect(puts[0].body.content).toBe("经名义入口保存");
 
 		await act(async () => {
-			row(102).click();
+			row(102).querySelector(".chapter-row-btn").click();
 			await new Promise((r) => setTimeout(r, 20));
 		});
 		expect(selectSpy.mock.calls.length).toBe(1);
@@ -1620,5 +1620,62 @@ describe("ChapterEditorPanel 组件（范式 A·判定 C 旧名桥＋死锚点�
 		expect(typeof chatApi().renderActionCard).toBe("function");
 		expect(typeof chatApi().currentWritingConversationId).toBe("function");
 		expect(dom.window.BookPage).toBe(undefined);
+	});
+
+	it("C19 可访问性与键盘可达性：卷头 aria-expanded、章节 aria-current、重建索引原生 button、.del-chapter aria-label、无嵌套按钮", async () => {
+		window.App.state.currentChapterId = 101;
+		await loadEditor();
+		const vBtn = volRow(10).querySelector("button.volume-row-btn");
+		expect(vBtn).toBeTruthy();
+		expect(vBtn.getAttribute("aria-expanded")).toBe("true");
+		expect(vBtn.querySelector("button, a")).toBeNull();
+		await act(async () => {
+			vBtn.click();
+		});
+		expect(
+			volRow(10)
+				.querySelector("button.volume-row-btn")
+				.getAttribute("aria-expanded"),
+		).toBe("false");
+
+		const ch101Btn = row(101).querySelector("button.chapter-row-btn");
+		const ch102Btn = row(102).querySelector("button.chapter-row-btn");
+		expect(ch101Btn.getAttribute("aria-current")).toBe("true");
+		expect(ch102Btn.getAttribute("aria-current")).toBeNull();
+		expect(ch101Btn.querySelector("button, a")).toBeNull();
+		expect(
+			row(101).querySelector(".del-chapter").getAttribute("aria-label"),
+		).toBe("删除章节");
+		expect(
+			row(104).querySelector(".del-chapter").getAttribute("aria-label"),
+		).toBe("删除章节");
+
+		const reindex106 = row(106).querySelector(
+			"button.lock-badge.reindex-missing",
+		);
+		const reindex104 = row(104).querySelector(
+			"button.lock-badge.reindex-missing",
+		);
+		expect(reindex106).toBeTruthy();
+		expect(reindex106.type).toBe("button");
+		expect(reindex104).toBeTruthy();
+		expect(reindex104.type).toBe("button");
+		// reindex 按钮与主行按钮为同级，不嵌套
+		expect(
+			row(106)
+				.querySelector("button.chapter-row-btn")
+				.querySelector(".reindex-missing"),
+		).toBeNull();
+
+		reindexResult = { missing: 2 };
+		await act(async () => {
+			reindex106.click();
+			await new Promise((r) => setTimeout(r, 10));
+		});
+		expect(
+			apiCalls.some(
+				(c) => c.method === "POST" && c.path === `${BASE}/chapters/reindex`,
+			),
+		).toBe(true);
 	});
 });

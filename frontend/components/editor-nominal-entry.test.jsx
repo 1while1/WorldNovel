@@ -224,7 +224,7 @@ describe("T5 编辑器名义入口内部化（零 window.BookPage）", () => {
 		const selectSpy = vi.spyOn(chapterEditorApi(), "selectChapter");
 		const base = badgeCalls();
 		await act(async () => {
-			row(102).click();
+			row(102).querySelector(".chapter-row-btn").click();
 			await new Promise((r) => setTimeout(r, 20));
 		});
 		expect(selectSpy.mock.calls.length).toBe(1);

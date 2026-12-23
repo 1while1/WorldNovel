@@ -42,6 +42,7 @@
 	--color-surface: var(--mz-surface);
 	--color-destructive: var(--mz-danger);
 	--color-success: var(--mz-success);
+	--color-success-soft: var(--mz-success-soft);
 	--color-warn: var(--mz-warn);
 	--color-warn-soft: var(--mz-warn-soft);
 	--color-border: var(--mz-line);

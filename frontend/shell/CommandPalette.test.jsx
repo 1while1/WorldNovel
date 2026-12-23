@@ -14,9 +14,9 @@ const editor = vi.hoisted(() => ({
 	model: { volumes: [], chapters: [], version: 0 },
 }));
 
-vi.mock("../components/ChapterEditorPanel.jsx", () => ({
-	chapterEditorApi: () => editor,
-	getEditorListModel: () => editor.model,
+vi.mock("../lib/editor-bridge.js", () => ({
+	getEditorActions: () => editor,
+	getEditorListModelIfBound: () => editor.model,
 }));
 
 import { buildPaletteGroups, CommandPalette } from "./CommandPalette.jsx";

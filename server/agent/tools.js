@@ -1,6 +1,17 @@
 // 兼容入口：Agent 工具由统一 registry + AI SDK adapter 生成，不再维护第二套业务实现。
 const { toAISDKTools } = require('../tools/adapters/ai-sdk');
 
+function parsePositiveInt(value) {
+  if (typeof value === 'number') return Number.isInteger(value) && value > 0 ? value : null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
 async function buildTools(context = {}) {
   // S3-05：discuss=只读工具面（agent-discuss）；execute=完整 agent 面（写操作仍走确认）
   const profile = context.mode === 'discuss' ? 'agent-discuss' : 'agent';
@@ -9,6 +20,7 @@ async function buildTools(context = {}) {
     model: context.model || '',
     source: 'agent',
     actor: context.actor || 'author',
+    bookId: parsePositiveInt(context.bookId),
     runGate: context.runGate,
     settledAction: context.settledAction,
     // S2-02：确认卡创建时快照发起运行 id（中断恢复可关联展示）

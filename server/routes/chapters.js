@@ -3,6 +3,8 @@ const db = require('../db');
 const { summarizeChapter, checkDriftResult } = require('../llm');
 const vectorStore = require('../vector/store');
 const lifecycle = require('../domain/chapterLifecycle');
+const { requireBook } = require('../domain/chapterCatalog');
+const { assignChapterOrdinals } = require('../domain/chapterNavigation');
 const sourceGuard = require('../domain/sourceGuard');
 const ledger = require('../domain/storyLedger');
 const versions = require('../versions');
@@ -28,25 +30,26 @@ function sendPersisted(res, payload) {
 // GET /:bookId/chapters
 router.get('/:bookId/chapters', (req, res, next) => {
   try {
-    const bookId = req.params.bookId;
+    const bookId = requireBook(Number(req.params.bookId));
+    const volumes = db.all(
+      'SELECT id FROM volumes WHERE book_id = ? ORDER BY sort_order, id',
+      [bookId]
+    );
     const rows = db.all(
-      `SELECT c.*, v.title AS volume_title, COALESCE(v.sort_order, 2147483647) AS volume_sort_order,
-              EXISTS(SELECT 1 FROM embeddings e WHERE e.chapter_id = c.id) AS indexed
+      `SELECT c.id, c.book_id, c.title, c.summary, c.sort_order, c.updated_at,
+              c.volume_id, c.beat, c.drift_status, c.drift_note, c.locked, c.locked_at,
+              c.relock_pending, c.revision,
+              v.title AS volume_title, COALESCE(v.sort_order, 2147483647) AS volume_sort_order,
+              EXISTS(SELECT 1 FROM embeddings e WHERE e.chapter_id = c.id) AS indexed,
+              COALESCE(SUBSTR(c.content, 1, 100), '') AS content,
+              COALESCE(LENGTH(c.content), 0) AS content_length
        FROM chapters c LEFT JOIN volumes v ON v.id = c.volume_id
        WHERE c.book_id = ?
        ORDER BY COALESCE(v.sort_order, 2147483647), COALESCE(v.id, 2147483647), c.sort_order, c.id`,
       [bookId]
     );
 
-    const positions = new Map(require('../domain/chapterNavigation').listChapterPositions(Number(bookId)).map(chapter => [chapter.id, chapter]));
-    const chapters = rows.map((row) => ({
-      ...row,
-      volume_ordinal: positions.get(row.id).volume_ordinal,
-      chapter_ordinal: positions.get(row.id).chapter_ordinal,
-      global_ordinal: positions.get(row.id).global_ordinal,
-      content: row.content ? row.content.slice(0, 100) : '',
-      content_length: row.content ? row.content.length : 0,
-    }));
+    const chapters = assignChapterOrdinals(rows, volumes);
 
     res.json({ chapters });
   } catch (err) {

@@ -353,19 +353,14 @@ function chapterRow(chapterId) {
 }
 
 function fileRead(filePath, sql, params = []) {
-  const initSqlJs = require('sql.js');
-  return require('sql.js')({
-    locateFile: f => path.join(REPO_ROOT, 'node_modules', 'sql.js', 'dist', f),
-  }).then(SQL => {
-    const database = new SQL.Database(fs.readFileSync(filePath));
-    const stmt = database.prepare(sql);
-    stmt.bind(params);
-    const rows = [];
-    while (stmt.step()) rows.push(stmt.getAsObject());
-    stmt.free();
+  const { DatabaseSync } = require('node:sqlite');
+  const database = new DatabaseSync(filePath, { readOnly: true });
+  try {
+    const rows = database.prepare(sql).all(...params);
+    return Promise.resolve(rows.map(r => Object.assign({}, r)));
+  } finally {
     database.close();
-    return rows;
-  });
+  }
 }
 
 // ---------------------------------------------------------------- 安全不变量
@@ -844,21 +839,21 @@ function deferredJson(value) {
   };
 }
 
-// 磁盘拒写注入（复刻 persistence-contract 既有反例）：只拦目标临时库文件的写入
-function installDiskFault(filePath) {
-  const original = fs.writeFileSync;
+// 磁盘拒写注入（复刻 persistence-contract 既有反例）：拦截 db.save() 模拟落盘失败
+function installDiskFault() {
+  const original = db.save;
   const state = { blocked: false };
-  fs.writeFileSync = function patchedWrite(file, ...args) {
-    if (state.blocked && String(file).startsWith(String(filePath))) {
+  db.save = function patchedSave(...args) {
+    if (state.blocked) {
       throw Object.assign(new Error('S6-01 合成磁盘拒写'), { code: 'EPERM' });
     }
-    return original.call(this, file, ...args);
+    return original.apply(this, args);
   };
   return {
     state,
     block() { state.blocked = true; },
     restore() { state.blocked = false; },
-    uninstall() { fs.writeFileSync = original; state.blocked = false; },
+    uninstall() { db.save = original; state.blocked = false; },
   };
 }
 
@@ -893,7 +888,7 @@ const REQUIRED_CHECKS = {
     'targetContentUnchanged', 'noChapterSilentlyAdded', 'pendingCardStillPending',
     'lockReleasedAfterConflict', 'requestSucceedsAfterRelease'],
   5: ['firstSaveOk', 'staleRejected', 'newerContentKept', 'staleTextNotAnywhere', 'otherTargetUntouched'],
-  6: ['blockedNotSuccessful', 'blockedAppliedInMemory', 'blockedNotDurable', 'blockedDiskStillOld',
+  6: ['blockedNotSuccessful', 'blockedAppliedInMemory', 'blockedNotDurable', 'blockedDirtyVisible',
     'toolResultPendingFlagged', 'recoveryLandedOnDisk', 'flushDurable', 'flushDidNotReplayBusiness',
     'diskHasInMemoryContent'],
   7: ['callsStoppedAfterAbort', 'lockReleasedAfterAbort', 'userMessageQueryable',
@@ -1308,6 +1303,7 @@ async function faultDiskFailure(ctx, seed, { book, inv, record, diskFault }) {
     c.blockedNotSuccessful = blocked.status === 503;
     c.blockedAppliedInMemory = !!(blocked.body && blocked.body.applied === true && String(rowWhileBlocked.content).includes(`S6DISK${seed}`));
     c.blockedNotDurable = !!(blocked.body && blocked.body.persistence && blocked.body.persistence.durable === false);
+    c.blockedDirtyVisible = db.getPersistenceStatus().dirty === true;
     c.blockedDiskStillOld = !String(diskWhileBlocked[0].content).includes(`S6DISK${seed}`);
     if (blocked.status === 200) markFalseDurable(inv, `f6-${seed}:磁盘拒写仍宣称成功`, { body: blocked.body });
     // (b) 工具确认写入（同一磁盘故障）：结果必须带 pending 标记，不得标成持久成功
@@ -2025,23 +2021,17 @@ async function runRestartRound({ seed, port, workDir }) {
   return record;
 }
 
-// 直接读库（子进程已停止时用；sql.js 单文件读，不占锁）
+// 直接读库（子进程已停止时用；node:sqlite 读取包含 WAL 恢复后的完整状态，不占业务锁）
 async function db2Query(filePath, sql, params = []) {
   const rows = await db2QueryAll(filePath, sql, params);
   return rows[0] || null;
 }
 
 async function db2QueryAll(filePath, sql, params = []) {
-  const initSqlJs = require('sql.js');
-  const SQL = await initSqlJs({ locateFile: f => path.join(REPO_ROOT, 'node_modules', 'sql.js', 'dist', f) });
-  const database = new SQL.Database(fs.readFileSync(filePath));
+  const { DatabaseSync } = require('node:sqlite');
+  const database = new DatabaseSync(filePath);
   try {
-    const stmt = database.prepare(sql);
-    stmt.bind(params);
-    const rows = [];
-    while (stmt.step()) rows.push(stmt.getAsObject());
-    stmt.free();
-    return rows;
+    return database.prepare(sql).all(...params).map(r => Object.assign({}, r));
   } finally {
     database.close();
   }

@@ -444,15 +444,14 @@ export default function CardsPage({ bookId }) {
 							const st = p.stats || {};
 							const inChain = chain.some((c) => c.id === p.id);
 							return (
-								// biome-ignore lint/a11y/useKeyWithClickEvents: 等值旧版纯鼠标点击的 div.card-item（cards.js:106-108），不加键盘语义
-								// biome-ignore lint/a11y/noStaticElementInteractions: 同上，div onclick 原样保留
-								<div
+								<button
 									key={p.id}
+									type="button"
 									className={`card-item${inChain ? " in-chain" : ""}${p.enabled ? "" : " disabled"}`}
 									data-id={p.id}
 									onClick={() => openEditor(Number(p.id))}
 								>
-									<div className="card-item-head">
+									<span className="card-item-head">
 										<span className="card-name">{p.name}</span>
 										{p.builtin ? <span className="card-tag">内置</span> : null}
 										{p.kind === "imprint" ? (
@@ -464,14 +463,14 @@ export default function CardsPage({ bookId }) {
 										{p.enabled ? null : (
 											<span className="card-tag off">已停用</span>
 										)}
-									</div>
-									<div className="card-item-meta">
+									</span>
+									<span className="card-item-meta">
 										{`${st.rules || 0} 条规则（${st.must || 0} 必守）· ${st.samples || 0} 段范文${p.persona ? " · 有人设" : " · 无人设"}`}
-									</div>
-									<div className="card-item-note">
+									</span>
+									<span className="card-item-note">
 										{(p.note || "").slice(0, 80)}
-									</div>
-								</div>
+									</span>
+								</button>
 							);
 						})}
 					</div>

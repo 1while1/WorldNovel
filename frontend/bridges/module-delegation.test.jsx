@@ -18,8 +18,16 @@ const mocks = vi.hoisted(() => ({
 	mountShelf: vi.fn(),
 	showAgentWorkspace: vi.fn(),
 	bindShellEvents: vi.fn(),
+	ensureBookRuntime: vi.fn(() => Promise.resolve()),
 	renderWritingStatus: vi.fn(),
 	withWritingStatusRefresh: vi.fn((fn) => fn),
+}));
+
+vi.mock("../lib/shell-events.js", () => ({
+	bindShellEvents: mocks.bindShellEvents,
+}));
+vi.mock("../bridges/legacy-bridge.jsx", () => ({
+	ensureBookRuntime: mocks.ensureBookRuntime,
 }));
 
 vi.mock("../pages/WorkbenchPage.jsx", () => ({
@@ -104,13 +112,15 @@ function installShell() {
 	).join("");
 }
 
-function renderAt(hash) {
+async function renderAt(hash) {
 	window.location.hash = hash;
 	container = document.createElement("div");
 	document.body.appendChild(container);
 	root = createRoot(container);
-	act(() => {
+	await act(async () => {
 		root.render(<AppRouter />);
+		await Promise.resolve();
+		await Promise.resolve();
 	});
 }
 
@@ -145,7 +155,7 @@ describe("T2 路由委托改模块直取（零窗口名）", () => {
 		for (const n of NAMES) expect(window[n], n).toBe(undefined);
 	});
 
-	it("T2-1 10 条 hash 逐条命中对应挂载件、实参逐字、目标页可见其余隐藏", () => {
+	it("T2-1 10 条 hash 逐条命中对应挂载件、实参逐字、目标页可见其余隐藏", async () => {
 		const cases = [
 			[
 				"#/book/7/workbench/outline",
@@ -170,7 +180,7 @@ describe("T2 路由委托改模块直取（零窗口名）", () => {
 		];
 		for (const [hash, fn, args, pageId] of cases) {
 			for (const f of Object.values(mocks)) f.mockClear();
-			renderAt(hash);
+			await renderAt(hash);
 			expect(fn.mock.calls.length, `${hash} → 委托命中`).toBe(1);
 			expect(fn.mock.calls[0], `${hash} 实参`).toEqual(args);
 			expect(visible(), `${hash} 可见页`).toEqual([pageId]);
@@ -183,11 +193,12 @@ describe("T2 路由委托改模块直取（零窗口名）", () => {
 		ws.clearGuards();
 		const before = vi.spyOn(ws, "beforeNavigate").mockResolvedValue(true);
 		const note = vi.spyOn(ws, "noteDeparture");
-		renderAt("#/");
+		await renderAt("#/");
 		for (const f of Object.values(mocks)) f.mockClear();
 		await act(async () => {
 			window.location.hash = "#/book/7/cards";
 			window.dispatchEvent(new window.Event("hashchange"));
+			await Promise.resolve();
 			await Promise.resolve();
 		});
 		expect(before).toHaveBeenCalledTimes(1);
@@ -204,7 +215,7 @@ describe("T2 路由委托改模块直取（零窗口名）", () => {
 		const ws = getWorkspaceState();
 		ws.clearGuards();
 		vi.spyOn(ws, "beforeNavigate").mockResolvedValue(false);
-		renderAt("#/");
+		await renderAt("#/");
 		for (const f of Object.values(mocks)) f.mockClear();
 		await act(async () => {
 			window.location.hash = "#/book/7/cards";
@@ -215,8 +226,8 @@ describe("T2 路由委托改模块直取（零窗口名）", () => {
 		expect(window.location.hash).toBe("#/");
 	});
 
-	it("T2-4 挂载时 bindShellEvents 直取（加载期副作用承接，等值 book.js:168）", () => {
-		renderAt("#/");
+	it("T2-4 挂载时 bindShellEvents 直取（加载期副作用承接，等值 book.js:168）", async () => {
+		await renderAt("#/");
 		expect(mocks.bindShellEvents).toHaveBeenCalled();
 	});
 });

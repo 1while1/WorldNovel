@@ -901,19 +901,22 @@ export default function ReadPage({ bookId, chapterId }) {
 	const orphans = s.chapters.filter(
 		(c) => !c.volume_id || !volumeIds[c.volume_id],
 	);
-	const tocItem = (c) => (
-		// 等值旧 renderTOC :93-96 的纯鼠标 li onclick（data-id 形态保留）——键盘可达性属行为新增，
-		// 「不新增用户可见行为」红线（charter §2 P4 判例）要求原样，故不加键盘语义。
-		// biome-ignore lint/a11y/useKeyWithClickEvents: 等值 legacy :93-96 纯鼠标 li onclick
-		<li
-			key={c.id}
-			className={`read-toc-item${c.id === s.chapterId ? " active" : ""}`}
-			data-id={c.id}
-			onClick={() => selectChapter(c.id)}
-		>
-			{c.title}
-		</li>
-	);
+	const tocItem = (c) => {
+		const active = c.id === s.chapterId;
+		return (
+			<li key={c.id} className="read-toc-li">
+				<button
+					type="button"
+					className={`read-toc-item${active ? " active" : ""}`}
+					data-id={c.id}
+					aria-current={active ? "true" : undefined}
+					onClick={() => selectChapter(c.id)}
+				>
+					{c.title}
+				</button>
+			</li>
+		);
+	};
 	const titleText = s.chapter?.title || "";
 
 	return (
@@ -1071,25 +1074,15 @@ export default function ReadPage({ bookId, chapterId }) {
 						>
 							← 上一章
 						</button>
-						{/* 同 id 同 tag 同 class 等值 index.html:708 静态壳（legacy :672-675 亦为 span＋onclick/onkeydown）；
-						    styles/pages/read.css 的选择器是 .read-chapter-title[role="button"]，换 <button> 即改壳与样式命中面 */}
-						{/* biome-ignore lint/a11y/useSemanticElements: 等值静态壳 span role=button（:708/:672-675） */}
-						<span
+						<button
 							id="read-chapter-title"
 							className={`read-chapter-title${s.titleEditing ? " hidden" : ""}`}
-							role="button"
-							tabIndex={0}
+							type="button"
 							title="点击重命名本章（只改标题，不影响正文与定稿状态）"
 							onClick={showTitleInput}
-							onKeyDown={(e) => {
-								if (e.key === "Enter" || e.key === " ") {
-									e.preventDefault();
-									showTitleInput();
-								}
-							}}
 						>
 							{titleText}
-						</span>
+						</button>
 						<input
 							id="read-chapter-title-input"
 							className={`read-chapter-title-input${s.titleEditing ? "" : " hidden"}`}

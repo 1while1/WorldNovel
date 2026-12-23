@@ -250,6 +250,8 @@ test('④ 退避 sleep 可被 AbortSignal 中断（真实定时器，不等满 5
 
 test('④ fetchChatCompletion：429 + retry-after 120s → 立即上抛（1 次调用，不重试）', async () => {
   const orig = global.fetch;
+  const prevAllowPrivate = process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+  process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = '1';
   let calls = 0;
   global.fetch = async () => {
     calls++;
@@ -261,11 +263,17 @@ test('④ fetchChatCompletion：429 + retry-after 120s → 立即上抛（1 次�
       (err) => err.status === 429 && err.retryAfter === 120000 && err.__retryDeferredByServer === 120000
     );
     assert.equal(calls, 1);
-  } finally { global.fetch = orig; }
+  } finally {
+    global.fetch = orig;
+    if (prevAllowPrivate === undefined) delete process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+    else process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = prevAllowPrivate;
+  }
 });
 
 test('④ fetchChatCompletion：429 + retry-after-ms 短延迟 → 遵守后第 2 次成功', async () => {
   const orig = global.fetch;
+  const prevAllowPrivate = process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+  process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = '1';
   let calls = 0;
   global.fetch = async () => {
     calls++;
@@ -276,11 +284,17 @@ test('④ fetchChatCompletion：429 + retry-after-ms 短延迟 → 遵守后第 
     const res = await fetchChatCompletion({ baseUrl: 'https://llm-test.local/v1', apiKey: 'sk-test-xxx', body: {} });
     assert.equal(res.ok, true);
     assert.equal(calls, 2);
-  } finally { global.fetch = orig; }
+  } finally {
+    global.fetch = orig;
+    if (prevAllowPrivate === undefined) delete process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+    else process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = prevAllowPrivate;
+  }
 });
 
 test('④ fetchChatCompletion：429 + insufficient_quota → 不重试直接上抛', async () => {
   const orig = global.fetch;
+  const prevAllowPrivate = process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+  process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = '1';
   let calls = 0;
   global.fetch = async () => {
     calls++;
@@ -292,5 +306,9 @@ test('④ fetchChatCompletion：429 + insufficient_quota → 不重试直接上�
       /quota/
     );
     assert.equal(calls, 1);
-  } finally { global.fetch = orig; }
+  } finally {
+    global.fetch = orig;
+    if (prevAllowPrivate === undefined) delete process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+    else process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = prevAllowPrivate;
+  }
 });

@@ -1,5 +1,5 @@
-// SQLite 数据层：基于 sql.js（纯 WASM，免编译），提供同步查询、事务与版本化迁移。
-const initSqlJs = require('sql.js');
+// SQLite 数据层：基于 Node.js 内置 node:sqlite（DatabaseSync + WAL，免编译），提供同步查询、事务与版本化迁移。
+const { DatabaseSync } = require('node:sqlite');
 const fs = require('fs');
 const path = require('path');
 
@@ -128,20 +128,43 @@ function assertOpen() {
   if (!db) throw new Error('数据库尚未初始化');
 }
 
-function rows(stmt) {
-  const out = [];
-  while (stmt.step()) out.push(stmt.getAsObject());
-  stmt.free();
-  return out;
+function normalizeParam(value) {
+  if (value === undefined) return null;
+  if (typeof value === 'boolean') return value ? 1n : 0n;
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return BigInt(value);
+  return value;
+}
+
+function invokeStatement(sql, params, method) {
+  assertOpen();
+  const stmt = db.prepare(sql);
+  if (params === undefined) {
+    return stmt[method]();
+  }
+  if (Array.isArray(params)) {
+    if (params.length === 0) return stmt[method]();
+    return stmt[method](...params.map(normalizeParam));
+  }
+  if (typeof params === 'object' && params !== null && !ArrayBuffer.isView(params)) {
+    const normalized = {};
+    for (const [key, val] of Object.entries(params)) {
+      normalized[key] = normalizeParam(val);
+    }
+    return stmt[method](normalized);
+  }
+  return stmt[method](normalizeParam(params));
+}
+
+function toPlainRow(row) {
+  return row ? Object.assign({}, row) : null;
 }
 
 function all(sql, params = []) {
-  assertOpen();
-  return rows(db.prepare(sql, params));
+  return invokeStatement(sql, params, 'all').map(toPlainRow);
 }
 
 function get(sql, params = []) {
-  return all(sql, params)[0] || null;
+  return toPlainRow(invokeStatement(sql, params, 'get'));
 }
 
 function markDirty() {
@@ -150,15 +173,9 @@ function markDirty() {
 }
 
 function run(sql, params = []) {
-  assertOpen();
-  const stmt = db.prepare(sql);
-  try {
-    stmt.run(params);
-  } finally {
-    stmt.free();
-  }
-  const lastInsertRowid = get('SELECT last_insert_rowid() AS id').id;
-  const changes = db.getRowsModified();
+  const res = invokeStatement(sql, params, 'run');
+  const lastInsertRowid = Number(res.lastInsertRowid || 0);
+  const changes = Number(res.changes || 0);
   markDirty();
   return { lastInsertRowid, changes };
 }
@@ -170,33 +187,17 @@ function exec(sql) {
 }
 
 function save() {
-  if (!db) return;
-  fs.mkdirSync(path.dirname(dbFile), { recursive: true });
-  const exported = Buffer.from(db.export());
-  // db.export() 会关闭并重开底层连接，PRAGMA foreign_keys 随之被重置为 OFF。
-  // 不补回的话，首次落盘之后全库外键就永久处于关闭状态，
-  // 各表的 ON DELETE CASCADE 全部失效，删书不再级联删卷/章/事件，孤儿行持续累积。
-  db.run('PRAGMA foreign_keys = ON');
-  // 原子写：先写 .tmp 再 rename，避免落盘中途崩溃/断电留下半截库文件
-  const tmp = dbFile + '.tmp';
-  fs.writeFileSync(tmp, exported);
-  try {
-    fs.renameSync(tmp, dbFile);
-  } catch (_) {
-    // Windows 下目标文件被占用时 rename 会失败，回退为直接覆盖写
-    fs.writeFileSync(dbFile, exported);
-    try { fs.unlinkSync(tmp); } catch (_) { /* 忽略清理失败 */ }
-  }
+  if (!db) return false;
   dirty = false;
   lastSaveAt = new Date().toISOString();
   lastSaveError = null;
-  // 落盘成功后，遗留的 debounce/重试计时器都无事可做，一并清掉，
-  // 否则 init（SCHEMA/迁移标记的脏）之后长达 1s 谎报 pending=true
+  // WAL 模式下每次提交已直接增量写入磁盘，清理遗留 debounce/重试计时器即可。
   if (saveTimer) {
     clearTimeout(saveTimer);
     saveTimer = null;
   }
   clearRetryTimer();
+  return true;
 }
 
 // 重试耗尽后的低频自愈间隔：磁盘满/文件被占用类故障恢复后，
@@ -230,7 +231,7 @@ function scheduleSave() {
     saveTimer = null;
     if (!dirty) return;
     try {
-      save();
+      module.exports.save();
       saveRetry = 0;
     } catch (err) {
       // 定时器回调里抛错会成为 uncaughtException 直接崩掉整个服务。
@@ -254,7 +255,7 @@ function saveNow() {
     saveTimer = null;
   }
   try {
-    save();
+    module.exports.save();
     saveRetry = 0;
     return true;
   } catch (err) {
@@ -279,19 +280,19 @@ function transaction(work) {
     clearTimeout(saveTimer);
     saveTimer = null;
   }
-  db.run('BEGIN IMMEDIATE');
+  db.exec('BEGIN IMMEDIATE');
   transactionDepth = 1;
   try {
     const result = work();
     if (result && typeof result.then === 'function') {
       throw new Error('数据库事务回调必须是同步函数');
     }
-    db.run('COMMIT');
+    db.exec('COMMIT');
     transactionDepth = 0;
     markDirty();
     return result;
   } catch (err) {
-    try { db.run('ROLLBACK'); } catch (_) { /* 保留原始错误 */ }
+    try { db.exec('ROLLBACK'); } catch (_) { /* 保留原始错误 */ }
     transactionDepth = 0;
     dirty = dirtyBefore;
     if (dirty) scheduleSave();
@@ -358,24 +359,24 @@ async function init(options = {}) {
   if (db) close();
   dbFile = path.resolve(options.filePath || process.env.NOVEL_DB_FILE || DEFAULT_DB_FILE);
   const fileExisted = fs.existsSync(dbFile);
-  const SQL = await initSqlJs({
-    locateFile: file => path.join(__dirname, '..', 'node_modules', 'sql.js', 'dist', file),
-  });
   fs.mkdirSync(path.dirname(dbFile), { recursive: true });
   acquireLock(dbFile);
-  db = fileExisted ? new SQL.Database(fs.readFileSync(dbFile)) : new SQL.Database();
   try {
-    db.run('PRAGMA foreign_keys = ON');
+    db = new DatabaseSync(dbFile);
+    db.exec('PRAGMA journal_mode = WAL');
+    db.exec('PRAGMA synchronous = NORMAL');
+    db.exec('PRAGMA foreign_keys = ON');
+    db.exec('PRAGMA busy_timeout = 5000');
     db.exec(SCHEMA);
-    // SCHEMA 全是 CREATE ... IF NOT EXISTS：对已存在的库是幂等 no-op，不该仅因跑了它就重写整个库文件。
-    // 先把 dirty 归零作为基线，之后只有真正的结构/数据迁移才重新置脏（A-15/D4-06：每次启动全量重写）。
-    // exec(SCHEMA) 已武装了一个 1s debounce 计时器，但它触发时 dirty 必为 false——
-    // 清掉这个幽灵计时器，避免 init 后长达 1s 谎报 pending=true。
+    // SCHEMA 全是 CREATE ... IF NOT EXISTS：对已存在的库是幂等 no-op，不该仅因跑了它就触发 checkpoint。
     dirty = false;
+    saveRetry = 0;
+    lastSaveError = null;
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
     }
+    clearRetryTimer();
     const structChanged = migrateLegacyColumns();
 
     let migrated = false;
@@ -384,11 +385,12 @@ async function init(options = {}) {
       const r = migrations.applyPending(module.exports, { filePath: dbFile, fileExisted });
       migrated = Boolean(r && r.backupPath); // backupPath 非空 = 确实执行了 pending 迁移
     }
-    // 只有「新库」或「确实发生了结构/数据迁移」才落盘；否则内存态已就绪（pragma 已 ON），无需写盘。
+    // 只有「新库」或「确实发生了结构/数据迁移」才执行一次 checkpoint；否则库已就绪。
     if (!fileExisted || structChanged || migrated) save();
     return module.exports;
   } catch (err) {
     close({ save: false });
+    releaseLock();
     throw err;
   }
 }
@@ -400,7 +402,13 @@ function close(options = {}) {
     saveTimer = null;
   }
   clearRetryTimer();
-  if (dirty && options.save !== false) save();
+  if (options.save !== false) {
+    try {
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      lastSaveAt = new Date().toISOString();
+      lastSaveError = null;
+    } catch (_) { /* 关闭路径不覆盖原错误 */ }
+  }
   db.close();
   db = null;
   transactionDepth = 0;
@@ -433,9 +441,11 @@ function getPersistenceStatus() {
   };
 }
 
-// 优雅落盘：仅在有未落盘改动（dirty）时才写，避免干净退出也无谓重写整个库文件。
+// 优雅关闭：将 WAL 页完整截断回主库并释放连接与单实例锁。
 function flushOnExit() {
-  if (db && dirty) { try { save(); } catch (_) { /* 退出不覆盖原错误 */ } }
+  if (db) {
+    try { close(); } catch (_) { /* 退出不覆盖原错误 */ }
+  }
   releaseLock();
 }
 process.on('exit', flushOnExit);

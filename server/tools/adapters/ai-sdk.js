@@ -37,9 +37,54 @@ function toolErrorText(error) {
   return '[' + serialized.code + '] ' + safeText(serialized.message || '工具执行失败', 200);
 }
 
+function coerceNumber(value) {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (!trimmed) return value;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : value;
+}
+
+function coerceBoolean(value) {
+  if (typeof value !== 'string') return value;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'true') return true;
+  if (normalized === 'false') return false;
+  return value;
+}
+
+function toCamelCase(key) {
+  return key.replace(/_([a-z])/g, (_, ch) => ch.toUpperCase());
+}
+
+function toSnakeCase(key) {
+  return key.replace(/[A-Z]/g, ch => `_${ch.toLowerCase()}`);
+}
+
+function normalizeObjectKeys(raw, keys) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  let normalized = null;
+  for (const key of keys) {
+    if (raw[key] !== undefined) continue;
+    const alt = key.includes('_') ? toCamelCase(key) : toSnakeCase(key);
+    if (alt !== key && raw[alt] !== undefined) {
+      if (!normalized) normalized = { ...raw };
+      normalized[key] = raw[alt];
+    }
+  }
+  return normalized || raw;
+}
+
 function schemaToZod(schema, z) {
   if (!schema || schema.type === undefined) return z.any();
   if (schema.enum) return z.enum(schema.enum);
+  if (Array.isArray(schema.type)) {
+    const members = schema.type.map(type => schemaToZod({ ...schema, type }, z));
+    if (members.length === 0) return z.any();
+    if (members.length === 1) return members[0];
+    return z.union(members);
+  }
+  if (schema.type === 'null') return z.null();
   if (schema.type === 'string') {
     let value = z.string();
     if (schema.minLength) value = value.min(schema.minLength);
@@ -49,10 +94,15 @@ function schemaToZod(schema, z) {
     let value = z.number().int();
     if (schema.minimum !== undefined) value = value.min(schema.minimum);
     if (schema.maximum !== undefined) value = value.max(schema.maximum);
-    return value;
+    return z.preprocess(coerceNumber, value);
   }
-  if (schema.type === 'number') return z.number();
-  if (schema.type === 'boolean') return z.boolean();
+  if (schema.type === 'number') {
+    let value = z.number();
+    if (schema.minimum !== undefined) value = value.min(schema.minimum);
+    if (schema.maximum !== undefined) value = value.max(schema.maximum);
+    return z.preprocess(coerceNumber, value);
+  }
+  if (schema.type === 'boolean') return z.preprocess(coerceBoolean, z.boolean());
   if (schema.type === 'array') return z.array(schemaToZod(schema.items || {}, z));
   if (schema.type === 'object') {
     const required = new Set(schema.required || []);
@@ -61,7 +111,10 @@ function schemaToZod(schema, z) {
       const parsed = schemaToZod(child, z);
       shape[key] = required.has(key) ? parsed : parsed.optional();
     }
-    return schema.additionalProperties === false ? z.object(shape).strict() : z.object(shape);
+    const base = z.object(shape);
+    const keys = Object.keys(shape);
+    if (!keys.length) return base;
+    return z.preprocess(raw => normalizeObjectKeys(raw, keys), base);
   }
   return z.any();
 }

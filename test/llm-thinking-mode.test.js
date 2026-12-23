@@ -27,6 +27,8 @@ async function setup(t) {
 // 抓住 fetchChatCompletion 实际发出的请求体
 async function captureBody(body) {
   const orig = global.fetch;
+  const prevAllowPrivate = process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+  process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = '1';
   let seen = null;
   global.fetch = async (url, init) => {
     seen = JSON.parse(init.body);
@@ -34,7 +36,11 @@ async function captureBody(body) {
   };
   try {
     await llm.fetchChatCompletion({ baseUrl: 'https://llm-test.local/v1', apiKey: 'sk-test-xxx', body });
-  } finally { global.fetch = orig; }
+  } finally {
+    global.fetch = orig;
+    if (prevAllowPrivate === undefined) delete process.env.NOVEL_ALLOW_PRIVATE_BASE_URL;
+    else process.env.NOVEL_ALLOW_PRIVATE_BASE_URL = prevAllowPrivate;
+  }
   return seen;
 }
 
