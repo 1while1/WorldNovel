@@ -53,6 +53,7 @@ import {
 	show as showDiff,
 } from "./DiffOverlay.jsx";
 import { focusModeBridge } from "./FocusModeOverlay.jsx";
+import { FormField } from "./ui/field.jsx";
 
 const AUTO_SAVE_DELAY_MS = 3000;
 
@@ -1459,12 +1460,18 @@ function EditorShell({ controller }) {
 				<div className="editor-doc">
 					<EditorEyebrow controller={controller} />
 					<div className="editor-head">
-						<input
+						<FormField
+							bare
 							id="chapter-title-input"
-							className="chapter-title-input"
-							type="text"
-							placeholder="章节标题"
-						/>
+							label="章节标题"
+							visuallyHidden
+						>
+							<input
+								className="chapter-title-input"
+								type="text"
+								placeholder="章节标题"
+							/>
+						</FormField>
 					</div>
 					<label className="chapter-beat-box">
 						<span className="chapter-beat-label">节拍</span>
@@ -1475,11 +1482,12 @@ function EditorShell({ controller }) {
 							placeholder="本章节拍（可选）：本章必须完成的剧情节点，AI 写作时会参考"
 						/>
 					</label>
-					<textarea
-						id="chapter-content"
-						className="chapter-content"
-						placeholder="在这里写作，或从对话中插入 AI 生成的内容…"
-					></textarea>
+					<FormField bare id="chapter-content" label="章节正文" visuallyHidden>
+						<textarea
+							className="chapter-content"
+							placeholder="在这里写作，或从对话中插入 AI 生成的内容…"
+						></textarea>
+					</FormField>
 					<ContinuePreview controller={controller} />
 					<div className="editor-foot">
 						<button

@@ -391,7 +391,9 @@ async function executeRead(bookId, name, args) {
     case 'list_characters':
       return db.all('SELECT name, role, appearance, personality, background, note FROM characters WHERE book_id = ? ORDER BY id', [bookId]);
     case 'list_worldview':
-      return db.all('SELECT title, content FROM world_entries WHERE book_id = ? ORDER BY id', [bookId]);
+      return require('./domain/worldEntities')
+        .listMergedWorldview(bookId)
+        .map(item => ({ title: item.title, content: item.content, entity_type: item.entity_type, entity_id: item.entity_id }));
     case 'get_book_info': {
       const book = db.get('SELECT title, intro, master_outline FROM books WHERE id = ?', [bookId]);
       const volumes = db.all('SELECT id, title, outline, summary FROM volumes WHERE book_id = ? ORDER BY sort_order, id', [bookId]);
@@ -496,11 +498,16 @@ async function executeWrite(bookId, name, args) {
       return { ok: true, volumeId: vol.id };
     }
     case 'add_worldview': {
-      const r = db.run(
-        'INSERT INTO world_entries (book_id, title, content) VALUES (?, ?, ?)',
-        [bookId, args.title, args.content]
-      );
-      return { ok: true, entryId: r.lastInsertRowid };
+      const { entryId, entityId } = db.transaction(() => {
+        const r = db.run(
+          'INSERT INTO world_entries (book_id, title, content) VALUES (?, ?, ?)',
+          [bookId, args.title, args.content]
+        );
+        const created = db.get('SELECT * FROM world_entries WHERE id = ?', [r.lastInsertRowid]);
+        const mirrored = require('./domain/worldEntities').syncFromWorldEntry(bookId, created);
+        return { entryId: r.lastInsertRowid, entityId: mirrored.id };
+      });
+      return { ok: true, entryId, entityId };
     }
     default:
       throw fail('TOOL_NOT_FOUND', '未知写工具: ' + name, 404);

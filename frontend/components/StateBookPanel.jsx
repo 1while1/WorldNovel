@@ -17,6 +17,7 @@ import { Fragment, useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { getApp } from "../lib/app-runtime.js";
 import { showToast } from "./toast.js";
+import { Label } from "./ui/field.jsx";
 
 export const LOAD_UNSET = -1;
 
@@ -95,7 +96,9 @@ export default function StateBookPanel({ loadSignal }) {
 						className="pane-head"
 						style={index === 0 ? undefined : { marginTop: "14px" }}
 					>
-						<span className="pane-title">{TITLES[kind]}</span>
+						<Label htmlFor={elId(kind)} className="pane-title">
+							{TITLES[kind]}
+						</Label>
 						<span id={`${elId(kind)}-time`} className="state-time">
 							{states?.[kind]?.updated_at
 								? `更新于 ${String(states[kind].updated_at).slice(5, 16)}`

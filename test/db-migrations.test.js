@@ -30,6 +30,7 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
       { version: 'conversations_v1' },
       { version: 'corpus_tables_v1' },
       { version: 'embedding_runtime_q8_v1' },
+      { version: 'entity_event_ontology_v1' },
       { version: 'ledger_repair_v1' },
       { version: 'llm_call_conversations_v1' },
       { version: 'llm_call_parts_v1' },
@@ -67,6 +68,10 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
     'sidebar_preferences',
     'tool_audit_logs',
     'proposal_discards',
+    'world_entities',
+    'entity_field_definitions',
+    'entity_state_values',
+    'world_rules',
   ]) {
     assert.equal(tables.has(name), true, `missing table ${name}`);
   }
@@ -118,7 +123,7 @@ test('migration is idempotent and seedBook initializes books created later', asy
   db.close();
   await db.init({ filePath: location.filePath });
 
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 32);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 33);
   assert.equal(
     db.get('SELECT COUNT(*) AS n FROM state_field_definitions WHERE book_id = ?', [location.bookId]).n,
     8
@@ -133,7 +138,7 @@ test('migration is idempotent and seedBook initializes books created later', asy
   );
   assert.equal(
     db.get('SELECT COUNT(*) AS n FROM projection_watermarks WHERE book_id = ?', [newBookId]).n,
-    2
+    4
   );
 });
 

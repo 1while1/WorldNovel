@@ -1,9 +1,22 @@
+const crypto = require('crypto');
 const db = require('../db');
 const { DomainError } = require('./errors');
 
 const TYPES = new Set(['foreshadow', 'mystery', 'promise', 'debt', 'plan']);
 const STATUSES = new Set(['open', 'progressing', 'resolved', 'abandoned']);
 const IMPORTANCE = new Set(['low', 'normal', 'high', 'critical']);
+const MUTABLE_FIELDS = new Set([
+  'snapshot',
+  'type',
+  'title',
+  'summary',
+  'status',
+  'importance',
+  'opened_chapter_id',
+  'target_chapter_id',
+  'resolved_event_id',
+  'character_ids',
+]);
 
 function text(value) {
   return value === undefined || value === null ? '' : String(value).trim();
@@ -112,6 +125,220 @@ function replaceCharacters(threadId, characterIds) {
   }
 }
 
+function snapshotFromThread(thread) {
+  if (!thread) return null;
+  return {
+    type: thread.type,
+    title: thread.title,
+    summary: thread.summary || '',
+    status: thread.status,
+    importance: thread.importance,
+    opened_chapter_id: thread.opened_chapter_id == null ? null : Number(thread.opened_chapter_id),
+    target_chapter_id: thread.target_chapter_id == null ? null : Number(thread.target_chapter_id),
+    resolved_event_id: thread.resolved_event_id == null ? null : Number(thread.resolved_event_id),
+    character_ids: Array.isArray(thread.character_ids) ? [...thread.character_ids].map(Number).sort((a, b) => a - b) : [],
+  };
+}
+
+function sameJson(left, right) {
+  return JSON.stringify(left === undefined ? null : left) === JSON.stringify(right === undefined ? null : right);
+}
+
+function parseJson(value) {
+  try { return JSON.parse(value); } catch (_) { return null; }
+}
+
+function threadChecksum(bookId) {
+  const threads = db.all(
+    `SELECT id, type, title, summary, status, importance, opened_chapter_id, target_chapter_id, resolved_event_id
+     FROM story_threads WHERE book_id = ? ORDER BY id`,
+    [bookId]
+  );
+  const links = db.all(
+    `SELECT tc.thread_id, tc.character_id
+     FROM story_thread_characters tc
+     JOIN story_threads t ON t.id = tc.thread_id
+     WHERE t.book_id = ?
+     ORDER BY tc.thread_id, tc.character_id`,
+    [bookId]
+  );
+  return crypto.createHash('sha256').update(JSON.stringify({ threads, links })).digest('hex');
+}
+
+function updateThreadWatermark(bookId, lastEventId, rebuiltAt = null) {
+  db.run(
+    `INSERT INTO projection_watermarks
+     (book_id, projection_name, last_event_id, rebuilt_at, checksum)
+     VALUES (?, 'story_threads', ?, ?, ?)
+     ON CONFLICT(book_id, projection_name) DO UPDATE SET
+       last_event_id = excluded.last_event_id,
+       rebuilt_at = excluded.rebuilt_at,
+       checksum = excluded.checksum`,
+    [bookId, lastEventId || 0, rebuiltAt, threadChecksum(bookId)]
+  );
+}
+
+function normalizeThreadTransitionChange(bookId, raw, options = {}) {
+  const bid = ensureBook(bookId);
+  const threadId = positiveId(raw.subject_ref, 'subject_ref');
+  const existing = db.get('SELECT * FROM story_threads WHERE id = ? AND book_id = ?', [threadId, bid]);
+  if (!existing) {
+    throw new DomainError('THREAD_NOT_FOUND', '故事线索不存在或不属于当前书籍', 404, { field: 'subject_ref' });
+  }
+  const fullExisting = getThread(bid, threadId);
+  const currentSnapshot = snapshotFromThread(fullExisting);
+  const fieldKey = text(raw.field_key) || 'status';
+  if (!MUTABLE_FIELDS.has(fieldKey)) {
+    throw new DomainError('VALIDATION_ERROR', `线索字段「${fieldKey}」不可修改`, 400, { field: 'field_key' });
+  }
+  if (fieldKey === 'snapshot') {
+    if (!raw.new_value || typeof raw.new_value !== 'object') {
+      throw new DomainError('VALIDATION_ERROR', '线索快照必须是对象', 400, { field: 'new_value' });
+    }
+    const normalized = normalize(bid, raw.new_value, fullExisting);
+    const nextSnapshot = {
+      type: normalized.type,
+      title: normalized.title,
+      summary: normalized.summary,
+      status: normalized.status,
+      importance: normalized.importance,
+      opened_chapter_id: normalized.opened_chapter_id,
+      target_chapter_id: normalized.target_chapter_id,
+      resolved_event_id: normalized.resolved_event_id,
+      character_ids: normalized.character_ids === null
+        ? currentSnapshot.character_ids
+        : [...normalized.character_ids].sort((a, b) => a - b),
+    };
+    const hasOld = Object.hasOwn(raw, 'old_value');
+    if (options.checkOld !== false && hasOld && !sameJson(raw.old_value, currentSnapshot)) {
+      throw new DomainError('STALE_OLD_VALUE', '线索当前状态已经变化', 409, {
+        subject_ref: String(threadId),
+        field_key: 'snapshot',
+        expected: raw.old_value,
+        actual: currentSnapshot,
+      });
+    }
+    return {
+      change_kind: 'thread_transition',
+      subject_ref: String(threadId),
+      field_key: 'snapshot',
+      old_value: hasOld ? raw.old_value : currentSnapshot,
+      new_value: nextSnapshot,
+      metadata: raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {},
+    };
+  }
+  const normalized = normalize(bid, { [fieldKey]: raw.new_value }, fullExisting);
+  const nextVal = fieldKey === 'character_ids'
+    ? [...(normalized.character_ids || [])].sort((a, b) => a - b)
+    : normalized[fieldKey];
+  const currentVal = currentSnapshot[fieldKey];
+  const hasOld = Object.hasOwn(raw, 'old_value');
+  const oldVal = hasOld ? raw.old_value : currentVal;
+  if (options.checkOld !== false && hasOld && !sameJson(oldVal, currentVal)) {
+    throw new DomainError('STALE_OLD_VALUE', `线索的「${fieldKey}」已经变化`, 409, {
+      subject_ref: String(threadId),
+      field_key: fieldKey,
+      expected: oldVal,
+      actual: currentVal,
+    });
+  }
+  return {
+    change_kind: 'thread_transition',
+    subject_ref: String(threadId),
+    field_key: fieldKey,
+    old_value: oldVal,
+    new_value: nextVal,
+    metadata: raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {},
+  };
+}
+
+function applyThreadTransitionProjection(bookId, eventId, change) {
+  const threadId = Number(change.subject_ref);
+  const existing = db.get('SELECT * FROM story_threads WHERE id = ? AND book_id = ?', [threadId, bookId]);
+  if (!existing) return;
+  const time = new Date().toISOString();
+  if (change.field_key === 'snapshot' && change.new_value && typeof change.new_value === 'object') {
+    const val = change.new_value;
+    const resolvedEventId = val.resolved_event_id !== undefined && val.resolved_event_id !== null
+      ? Number(val.resolved_event_id)
+      : (val.status === 'resolved' ? eventId : null);
+    db.run(
+      `UPDATE story_threads SET
+       type = ?, title = ?, summary = ?, status = ?, importance = ?,
+       opened_chapter_id = ?, target_chapter_id = ?, resolved_event_id = ?, updated_at = ?
+       WHERE id = ? AND book_id = ?`,
+      [
+        val.type || existing.type,
+        val.title || existing.title,
+        val.summary !== undefined ? String(val.summary) : existing.summary,
+        val.status || existing.status,
+        val.importance || existing.importance,
+        val.opened_chapter_id !== undefined ? val.opened_chapter_id : existing.opened_chapter_id,
+        val.target_chapter_id !== undefined ? val.target_chapter_id : existing.target_chapter_id,
+        resolvedEventId,
+        time,
+        threadId,
+        bookId,
+      ]
+    );
+    if (Array.isArray(val.character_ids)) {
+      replaceCharacters(threadId, val.character_ids);
+    }
+    return;
+  }
+  if (change.field_key === 'character_ids') {
+    replaceCharacters(threadId, Array.isArray(change.new_value) ? change.new_value : []);
+    db.run('UPDATE story_threads SET updated_at = ? WHERE id = ? AND book_id = ?', [time, threadId, bookId]);
+    return;
+  }
+  if (change.field_key === 'status') {
+    const nextStatus = String(change.new_value || existing.status);
+    const nextResolved = nextStatus === 'resolved'
+      ? (existing.resolved_event_id || eventId)
+      : (nextStatus === 'open' || nextStatus === 'progressing' ? null : existing.resolved_event_id);
+    db.run(
+      'UPDATE story_threads SET status = ?, resolved_event_id = ?, updated_at = ? WHERE id = ? AND book_id = ?',
+      [nextStatus, nextResolved, time, threadId, bookId]
+    );
+    return;
+  }
+  if (MUTABLE_FIELDS.has(change.field_key)) {
+    db.run(
+      `UPDATE story_threads SET ${change.field_key} = ?, updated_at = ? WHERE id = ? AND book_id = ?`,
+      [change.new_value, time, threadId, bookId]
+    );
+  }
+}
+
+function rebuildThreadProjectionInternal(bookId) {
+  const ledger = require('./storyLedger');
+  let lastEventId = 0;
+  for (const item of ledger.effectiveEvents(bookId)) {
+    const changes = db.all(
+      `SELECT * FROM story_event_changes
+       WHERE event_id = ? AND change_kind = 'thread_transition'
+       ORDER BY sort_order, id`,
+      [item.id]
+    );
+    for (const row of changes) {
+      applyThreadTransitionProjection(bookId, item.id, {
+        subject_ref: row.subject_ref,
+        field_key: row.field_key,
+        new_value: parseJson(row.new_value_json),
+      });
+    }
+    if (changes.length) lastEventId = Math.max(lastEventId, item.id);
+  }
+  const rebuiltAt = new Date().toISOString();
+  updateThreadWatermark(bookId, lastEventId, rebuiltAt);
+  return {
+    projection: 'story_threads',
+    last_event_id: lastEventId,
+    checksum: threadChecksum(bookId),
+    rebuilt_at: rebuiltAt,
+  };
+}
+
 function createThread(bookId, input = {}) {
   const value = normalize(bookId, input);
   return db.transaction(() => {
@@ -135,8 +362,14 @@ function createThread(bookId, input = {}) {
         time,
       ]
     );
-    replaceCharacters(result.lastInsertRowid, value.character_ids || []);
-    return getThread(value.book_id, result.lastInsertRowid);
+    const threadId = result.lastInsertRowid;
+    replaceCharacters(threadId, value.character_ids || []);
+    const wm = db.get(
+      "SELECT last_event_id, rebuilt_at FROM projection_watermarks WHERE book_id = ? AND projection_name = 'story_threads'",
+      [value.book_id]
+    );
+    updateThreadWatermark(value.book_id, wm ? wm.last_event_id : 0, wm ? wm.rebuilt_at : null);
+    return getThread(value.book_id, threadId);
   });
 }
 
@@ -144,26 +377,35 @@ function updateThread(bookId, threadId, patch = {}) {
   const existing = getThread(bookId, threadId);
   const value = normalize(existing.book_id, patch, existing);
   return db.transaction(() => {
-    db.run(
-      `UPDATE story_threads SET
-       type = ?, title = ?, summary = ?, status = ?, importance = ?,
-       opened_chapter_id = ?, target_chapter_id = ?, resolved_event_id = ?, updated_at = ?
-       WHERE id = ? AND book_id = ?`,
-      [
-        value.type,
-        value.title,
-        value.summary,
-        value.status,
-        value.importance,
-        value.opened_chapter_id,
-        value.target_chapter_id,
-        value.resolved_event_id,
-        new Date().toISOString(),
-        existing.id,
-        existing.book_id,
-      ]
-    );
-    if (value.character_ids) replaceCharacters(existing.id, value.character_ids);
+    const oldSnap = snapshotFromThread(existing);
+    const nextSnap = {
+      type: value.type,
+      title: value.title,
+      summary: value.summary,
+      status: value.status,
+      importance: value.importance,
+      opened_chapter_id: value.opened_chapter_id,
+      target_chapter_id: value.target_chapter_id,
+      resolved_event_id: value.resolved_event_id,
+      character_ids: value.character_ids === null
+        ? oldSnap.character_ids
+        : [...value.character_ids].sort((a, b) => a - b),
+    };
+    const ledger = require('./storyLedger');
+    ledger.commitEventInTransaction(existing.book_id, {
+      title: `更新线索：${value.title}`,
+      summary: value.summary,
+      chapter_id: value.target_chapter_id || value.opened_chapter_id || null,
+      importance: value.importance,
+      origin: 'manual',
+      changes: [{
+        change_kind: 'thread_transition',
+        subject_ref: String(existing.id),
+        field_key: 'snapshot',
+        old_value: oldSnap,
+        new_value: nextSnap,
+      }],
+    }, 'author', { checkOld: false, skipWorldRules: true });
     return getThread(existing.book_id, existing.id);
   });
 }
@@ -198,4 +440,14 @@ function listThreads(bookId, filters = {}) {
   return rows.map(row => getThread(bid, row.id));
 }
 
-module.exports = { createThread, updateThread, getThread, listThreads };
+module.exports = {
+  createThread,
+  updateThread,
+  getThread,
+  listThreads,
+  normalizeThreadTransitionChange,
+  applyThreadTransitionProjection,
+  threadChecksum,
+  updateThreadWatermark,
+  rebuildThreadProjectionInternal,
+};

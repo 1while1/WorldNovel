@@ -272,41 +272,130 @@ async function guardedFetch(url, init = {}, { label = 'base_url', lookup, fetchI
   }
 }
 
-// 从 Host/Origin 头提取主机名（剥离端口与方括号）
+const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const INVALID_HOST_CHARS_RE = /[\s@/\\?#\u0000-\u001f\u007f]/;
+
+// 严格解析 Host 头（RFC 9110 uri-host [ ":" port ]），借助 WHATWG URL 校验并拒绝
+// 空白、@ userinfo、路径/查询/片段字符、控制字符、前导或尾随冒号与空主机名。
+function parseHostHeader(hostHeader, protocol = 'http:') {
+  if (typeof hostHeader !== 'string' || hostHeader.length === 0) return null;
+  if (INVALID_HOST_CHARS_RE.test(hostHeader)) return null;
+  if (hostHeader.startsWith(':') || hostHeader.endsWith(':')) return null;
+  const scheme = protocol === 'https:' ? 'https:' : 'http:';
+  try {
+    const parsed = new URL(`${scheme}//${hostHeader}`);
+    if (
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== '/' ||
+      parsed.search ||
+      parsed.hash ||
+      !parsed.hostname
+    ) {
+      return null;
+    }
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, '');
+    if (!hostname) return null;
+    return {
+      hostname,
+      host: parsed.host,
+      port: parsed.port,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// 从 Host 头提取规范化主机名（剥离端口与 IPv6 方括号）；非法值返回空串
 function hostnameOf(hostHeader) {
-  if (!hostHeader) return '';
-  return String(hostHeader).toLowerCase().replace(/^\[|\]$/g, '').split(':')[0].replace(/^.*@/, '');
+  const parsed = parseHostHeader(hostHeader);
+  return parsed ? parsed.hostname : '';
 }
 
 function extraAllowedHosts() {
-  return new Set(String(process.env.NOVEL_ALLOWED_HOSTS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
+  const result = new Set();
+  for (const raw of String(process.env.NOVEL_ALLOWED_HOSTS || '').split(',')) {
+    const trimmed = raw.trim().toLowerCase();
+    if (!trimmed) continue;
+    const stripped = trimmed.replace(/^\[|\]$/g, '');
+    if (!stripped) continue;
+    if (net.isIP(stripped) === 6) {
+      try {
+        const canonical = new URL(`http://[${stripped}]`).hostname.replace(/^\[|\]$/g, '');
+        if (canonical) result.add(canonical);
+      } catch {
+        // 忽略非法 IPv6 白名单项
+      }
+      continue;
+    }
+    result.add(stripped);
+  }
+  return result;
 }
 
-// Host 头校验（DNS rebinding 防线）：无 Host 或指向本机（或 NOVEL_ALLOWED_HOSTS 白名单）才放行
+function isHostnameAllowed(hostname) {
+  if (!hostname) return false;
+  if (DEFAULT_ALLOWED_HOSTNAMES.has(hostname)) return true;
+  return extraAllowedHosts().has(hostname);
+}
+
+// Host 头校验（DNS rebinding 防线，fail-closed）：
+// 未携带 Host（非浏览器客户端）放行；只要携带了 Host，必须合法解析且命中本机或 NOVEL_ALLOWED_HOSTS 白名单
 function isAllowedHost(hostHeader) {
-  if (!hostHeader) return true; // 非浏览器客户端（curl/测试）可不带
-  const host = hostnameOf(hostHeader);
-  if (!host) return true;
-  if (DEFAULT_ALLOWED_HOSTNAMES.has(host)) return true;
-  if (host.endsWith('.local') || host.endsWith('.internal')) return false;
-  return extraAllowedHosts().has(host);
+  if (hostHeader === undefined || hostHeader === null) return true;
+  const parsed = parseHostHeader(hostHeader);
+  if (!parsed) return false;
+  return isHostnameAllowed(parsed.hostname);
 }
 
-// Origin 头校验：非浏览器请求（无 Origin）放行；有 Origin 则必须指向本机或白名单
+// Origin 头校验（fail-closed）：
+// 非浏览器请求（未携带 Origin）放行；只要携带了 Origin，必须为合法 http(s) 源、
+// 且解析后的 host:port 与当前受信任的请求 Host 头完全一致（防止跨端口/跨源与空串误匹配）
 function isAllowedOrigin(originHeader, hostHeader) {
-  if (!originHeader) return true;
+  if (originHeader === undefined || originHeader === null) return true;
+  if (typeof originHeader !== 'string' || originHeader.length === 0) return false;
   if (originHeader === 'null') return false; // sandboxed iframe / file:// —— 一律拒绝
+  if (/[\s\u0000-\u001f\u007f]/.test(originHeader)) return false;
+  if (originHeader.endsWith('/') || originHeader.endsWith(':')) return false;
+  let parsedOrigin;
   try {
-    const o = new URL(String(originHeader));
-    const host = hostnameOf(o.host);
-    if (DEFAULT_ALLOWED_HOSTNAMES.has(host)) return true;
-    if (extraAllowedHosts().has(host)) return true;
-    // Origin 与本次请求 Host 同源也放行（例如通过 NOVEL_ALLOWED_HOSTS 配置的局域网域名访问）
-    if (hostHeader && host === hostnameOf(hostHeader)) return true;
-    return false;
+    parsedOrigin = new URL(originHeader);
   } catch {
     return false;
   }
+  if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') return false;
+  if (!parsedOrigin.origin || parsedOrigin.origin === 'null') return false;
+  if (
+    parsedOrigin.username ||
+    parsedOrigin.password ||
+    parsedOrigin.pathname !== '/' ||
+    parsedOrigin.search ||
+    parsedOrigin.hash
+  ) {
+    return false;
+  }
+  const originHostname = parsedOrigin.hostname.replace(/^\[|\]$/g, '');
+  if (!originHostname) return false;
+
+  const parsedHost = parseHostHeader(hostHeader, parsedOrigin.protocol);
+  if (!parsedHost) return false;
+  if (!isHostnameAllowed(parsedHost.hostname)) return false;
+
+  return parsedOrigin.host === parsedHost.host && originHostname === parsedHost.hostname;
+}
+
+// Sec-Fetch-Site 校验：对状态变更请求（POST/PUT/PATCH/DELETE）拒绝 cross-site；
+// 非浏览器客户端省略该头时放行
+function isAllowedFetchSite(method, secFetchSiteHeader) {
+  if (!STATE_CHANGING_METHODS.has(String(method || '').toUpperCase())) return true;
+  if (secFetchSiteHeader === undefined || secFetchSiteHeader === null) return true;
+  const values = Array.isArray(secFetchSiteHeader)
+    ? secFetchSiteHeader
+    : String(secFetchSiteHeader).split(',');
+  for (const val of values) {
+    if (String(val).trim().toLowerCase() === 'cross-site') return false;
+  }
+  return true;
 }
 
 // 解析 URL 的 origin（协议 + 主机 + 端口）；空值或非法 URL 返回 null
@@ -349,6 +438,8 @@ module.exports = {
   guardedFetch,
   isAllowedHost,
   isAllowedOrigin,
+  isAllowedFetchSite,
+  parseHostHeader,
   hostnameOf,
   parseUrlOrigin,
   hasBaseUrlOriginChanged,

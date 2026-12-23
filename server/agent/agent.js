@@ -4,6 +4,7 @@ const { getModel, PROVIDER_NAME } = require('./model');
 const { buildTools } = require('./tools');
 const { toolErrorText } = require('../tools/adapters/ai-sdk');
 const runPolicy = require('../chat/run-policy');
+const { formatSystemEventEnvelope, isSystemEventEnvelope } = require('./history-messages');
 
 // 台账修复守则（评审 §8）：提示词只负责「决策顺序」，权限、版本校验与正典顺序均由代码强制
 // （投影不变量 P0、乐观锁 P2、确认闭环 P1、受限建字段 P7、审计 P6）。此处仅引导模型按正确顺序取证与修复。
@@ -82,13 +83,12 @@ async function performRequiredReads({ bookId, requiredReads, readReceipts, readA
       if (!out || out.ok !== true || !out.data) continue;
       const page = out.data;
       const receipt = readReceipts.filter(entry => entry.chapterId === chapterId).pop();
-      evidence.push({
-        role: 'system',
-        content: '【本轮实际读取·系统核验】第' + (page.title || chapterId) + '章 chapterId=' + chapterId
-          + '（读取时 revision=' + (receipt ? receipt.revision : '?') + '，observedAt=' + (receipt ? receipt.observedAt : '?') + '）\n'
-          + String(page.content || '').slice(0, 6000)
-          + '\n（以上为服务端读取到的当前正文，可作为本轮依据；不足部分请自行调用 read_chapter_range 续读。）',
-      });
+      evidence.push(
+        '【本轮实际读取·系统核验】第' + (page.title || chapterId) + '章 chapterId=' + chapterId
+        + '（读取时 revision=' + (receipt ? receipt.revision : '?') + '，observedAt=' + (receipt ? receipt.observedAt : '?') + '）\n'
+        + String(page.content || '').slice(0, 6000)
+        + '\n（以上为服务端读取到的当前正文，可作为本轮依据；不足部分请自行调用 read_chapter_range 续读。）'
+      );
     } catch (_) { /* 读取失败留空：收尾核验给出 read_not_verified/read_failed，不谎称已读 */ }
   }
   return evidence;
@@ -131,15 +131,32 @@ async function runAgent(messages, res, context = {}) {
   const { model, modelName } = await getModel();
   // S3-02：服务端工具事件收集（onToolResult 观察钩子）——落会话的可信证据来源
   const toolEvents = [];
+  // 所有静态与本轮系统上下文合并进单一顶层 system 提示（对齐 llm.js 单一前导 system 约束，
+  // 避免中段/尾部 role='system' 触发严格网关 400 及 AI SDK 安全告警）
+  const systemBlocks = [AGENT_SYSTEM];
+  if (Array.isArray(context.systemBlocks)) {
+    for (const block of context.systemBlocks) {
+      if (typeof block === 'string' && block.trim()) systemBlocks.push(block);
+    }
+  }
+  const modelMessages = [];
+  for (const msg of (Array.isArray(messages) ? messages : [])) {
+    if (msg && msg.role === 'system') {
+      if (typeof msg.content === 'string' && msg.content.trim()) systemBlocks.push(msg.content);
+    } else if (msg) {
+      modelMessages.push(msg);
+    }
+  }
   // S5-02 / R01：本运行真实读取凭据/失败尝试（共享执行器唯一写入点）+ 服务端生成的重读要求
   const readReceipts = [];
   const readAttempts = [];
   let requiredReads = [];
   try {
-    // 本轮输入＝最后一条消息（/chat 是用户消息；确认续跑是系统事件——两者都不会被误判成重读要求）
-    const lastMessage = messages[messages.length - 1];
+    // 本轮输入＝最后一条消息（/chat 是用户消息；确认续跑是服务端系统事件信封，不触发重读要求）
+    const lastMessage = modelMessages[modelMessages.length - 1];
     const userText = lastMessage && typeof lastMessage.content === 'string' ? lastMessage.content : '';
-    const target = context.bookId
+    const isResumeEvent = Boolean(context.settledAction) || isSystemEventEnvelope(userText);
+    const target = !isResumeEvent && context.bookId
       ? require('../context/writing-target').resolveWritingTarget(Number(context.bookId), context.chapterId ?? null, userText)
       : null;
     requiredReads = target
@@ -153,10 +170,11 @@ async function runAgent(messages, res, context = {}) {
           actor: context.actor || 'author', runId: context.runId || null, signal: controller.signal,
         },
       });
-      // 证据插在最后一条用户消息之前（不改变会话顺序语义，也不冒充模型自己的工具调用）
-      if (evidence.length) messages = [...messages.slice(0, -1), ...evidence, messages[messages.length - 1]];
+      // 真实读取证据并入顶层 system，不在 messages 中段插入 role='system'
+      if (evidence.length) systemBlocks.push(...evidence);
     }
   } catch (_) { /* 要求生成/预备读取失败不阻断运行：收尾核验会给出未核验状态 */ }
+  const consolidatedSystem = systemBlocks.join('\n\n');
   const tools = await buildTools({
     ...context,
     model: modelName,
@@ -204,15 +222,15 @@ async function runAgent(messages, res, context = {}) {
   let finishReason = '';
   const result = streamText({
     model,
-    system: AGENT_SYSTEM,
-    messages,
+    system: consolidatedSystem,
+    messages: modelMessages,
     tools,
     stopWhen: options => gate.stop(options),
     // A-5：上一步真被拒时，下一步带一句纠正话（命中 InvalidToolInputError 同族也给）。
-    // system 在该步是**覆盖**语义，所以必须带上基础系统提示，不能只发纠正话。
+    // system 在该步是**覆盖**语义，所以必须带上完整合并后的本轮系统提示，不能丢失书快照/证据/摘要。
     prepareStep: ({ steps }) => {
       const nudge = toolRefusalNudge(steps, { readOnly: context.mode === 'discuss' });
-      return nudge ? { system: AGENT_SYSTEM + '\n\n' + nudge } : undefined;
+      return nudge ? { system: consolidatedSystem + '\n\n' + nudge } : undefined;
     },
     abortSignal: controller.signal,
     // ai SDK v6 的输出上限参数名为 maxOutputTokens（v4 旧名 maxTokens 已移除，
@@ -336,25 +354,29 @@ function persistConversationTurn(conversationId, runId, emittedText, toolEvents)
   });
 }
 
-// 确认执行结果 → 系统事件消息（可信、非用户消息）：把服务端真实执行/拒绝/失败结果注入对话，
-// 让已结束的 Agent loop 据此续跑。评审 §2：确认发生在另一条 HTTP 请求，原 loop 已结束，
-// 必须以系统事件重启，而不是伪装成用户消息。
-function buildActionResumeMessages(history, action) {
+// 确认执行结果 → 服务端系统事件原文（供落库与用户角色信封包装共用）。
+function buildActionResumeContent(action) {
   const argsText = safeJson(action.args);
-  let content;
   if (action.status === 'rejected') {
-    content = '[确认执行结果·系统事件] 作者拒绝了你请求的写操作「' + action.name + '」(confirmation_id=' + action.id + ')。'
+    return '[确认执行结果·系统事件] 作者拒绝了你请求的写操作「' + action.name + '」(confirmation_id=' + action.id + ')。'
       + '请求参数：' + argsText + '。请尊重该决定，不要重复请求同一操作；如仍需推进，先向作者说明理由并等待新指示。';
-  } else if (action.status === 'failed') {
-    content = '[确认执行结果·系统事件] 你请求的写操作「' + action.name + '」(confirmation_id=' + action.id + ') 已执行但失败。'
+  }
+  if (action.status === 'failed') {
+    return '[确认执行结果·系统事件] 你请求的写操作「' + action.name + '」(confirmation_id=' + action.id + ') 已执行但失败。'
       + '请求参数：' + argsText + '。失败详情（可信，来自服务端真实执行，非模型推测）：' + safeJson(action.result || {}) + '。'
       + '请据错误码判断能否修正后重新请求；在未成功前，不得声称该操作已完成。';
-  } else {
-    content = '[确认执行结果·系统事件] 作者已确认，写操作「' + action.name + '」(confirmation_id=' + action.id + ') 已真实执行成功。'
-      + '请求参数：' + argsText + '。执行结果（可信，来自服务端真实执行，非模型推测）：' + safeJson(action.result) + '。'
-      + '请基于该真实结果继续任务，不要重复此写操作，也不要臆造未发生的动作。';
   }
-  return [...(Array.isArray(history) ? history : []), { role: 'system', content }];
+  return '[确认执行结果·系统事件] 作者已确认，写操作「' + action.name + '」(confirmation_id=' + action.id + ') 已真实执行成功。'
+    + '请求参数：' + argsText + '。执行结果（可信，来自服务端真实执行，非模型推测）：' + safeJson(action.result) + '。'
+    + '请基于该真实结果继续任务，不要重复此写操作，也不要臆造未发生的动作。';
 }
 
-module.exports = { runAgent, buildActionResumeMessages };
+// 确认执行结果 → 结构化 user 角色系统事件信封（带显式服务端来源标记）：
+// 严格协议要求请求以 user 轮结尾且不得在中段/尾部注入 role='system'；
+// 服务端仍通过信封边界区分可信系统事件与作者手输文本。
+function buildActionResumeMessages(history, action) {
+  const content = formatSystemEventEnvelope(buildActionResumeContent(action));
+  return [...(Array.isArray(history) ? history : []), { role: 'user', content }];
+}
+
+module.exports = { runAgent, buildActionResumeMessages, buildActionResumeContent };

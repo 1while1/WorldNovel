@@ -23,6 +23,7 @@ import { getApp } from "../lib/app-runtime.js";
 import { chapterEditorApi } from "./ChapterEditorPanel.jsx";
 import { LOAD_UNSET } from "./StateBookPanel.jsx";
 import { showToast } from "./toast.js";
+import { Label } from "./ui/field.jsx";
 
 // 旧 DRIFT_LABEL 逐字移植（book-outline.js:12）
 const DRIFT_LABEL = {
@@ -87,7 +88,9 @@ export default function BookOutlinePanel({ loadSignal }) {
 	return (
 		<>
 			<div className="pane-head">
-				<span className="pane-title">全书总纲</span>
+				<Label htmlFor="master-outline" className="pane-title">
+					全书总纲
+				</Label>
 				<button
 					id="btn-save-outline"
 					className="btn btn-small"
