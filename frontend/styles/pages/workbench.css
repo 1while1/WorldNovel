@@ -2049,3 +2049,486 @@ select:focus-visible {
 .notify-link:hover {
 	text-decoration: underline;
 }
+
+/* ---- World-Model Studio: Interactive RelationMap & Causal Timeline ---- */
+.relation-map-toolbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	margin-bottom: 10px;
+	padding: 8px 12px;
+	background: color-mix(in srgb, var(--mz-surface) 75%, transparent);
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	font-size: 12px;
+}
+.relation-map-controls {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 10px;
+}
+.relation-map-hop-group,
+.relation-map-zoom {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+}
+.relation-map-slider {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	color: var(--ink-soft);
+}
+.relation-map-slider input[type="range"] {
+	width: 120px;
+	accent-color: var(--accent);
+}
+.relation-map-edge-detail {
+	margin-top: 8px;
+	padding: 8px 12px;
+	border: 1px solid var(--accent);
+	border-radius: 7px;
+	background: var(--accent-soft);
+	font-size: 12px;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+}
+.causal-timeline-panel {
+	margin-top: 20px;
+	padding: 16px;
+	background: color-mix(in srgb, var(--mz-surface) 72%, transparent);
+	border: 1px solid var(--border);
+	border-radius: 10px;
+}
+.causal-timeline-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 10px;
+	margin-bottom: 12px;
+}
+.causal-timeline-head h3 {
+	margin: 0;
+	font-size: 15px;
+	font-family: var(--serif);
+}
+.causal-event-list {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+.causal-event-item {
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	background: var(--surface);
+	transition: border-color 0.15s;
+}
+.causal-event-item.is-selected,
+.causal-event-item.is-highlighted {
+	border-color: var(--accent);
+	box-shadow: 0 0 0 1px var(--accent);
+}
+.causal-event-btn {
+	width: 100%;
+	padding: 12px 14px;
+	text-align: left;
+	background: none;
+	border: none;
+	color: inherit;
+	cursor: pointer;
+}
+.causal-event-meta {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+	font-size: 11px;
+	color: var(--muted);
+	margin-bottom: 4px;
+}
+.causal-delta-list {
+	margin: 8px 0 0;
+	padding-left: 16px;
+	font-size: 12px;
+	color: var(--ink-soft);
+}
+.causal-sync-banner {
+	margin-bottom: 10px;
+	padding: 8px 12px;
+	border-radius: 7px;
+	background: var(--accent-soft);
+	border: 1px solid var(--accent);
+	font-size: 12px;
+}
+
+/* ---- Director Simulation Sandbox (exact class hooks) ---- */
+.director-sandbox {
+	display: flex;
+	flex-direction: column;
+	gap: 14px;
+}
+.director-sandbox-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+}
+.director-tick-controls {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+}
+.director-status-pill {
+	padding: 3px 10px;
+	border-radius: 999px;
+	border: 1px solid var(--border);
+	font-size: 11.5px;
+	color: var(--ink-soft);
+}
+.director-status-pill.is-running {
+	border-color: var(--accent);
+	background: var(--accent-soft);
+	color: var(--accent);
+}
+.director-config-grid,
+.director-interventions {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+	gap: 10px;
+}
+.director-field {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	font-size: 12px;
+}
+.director-cue-form,
+.director-belief-form {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	padding: 10px 12px;
+	background: color-mix(in srgb, var(--mz-surface) 75%, transparent);
+	border: 1px solid var(--border);
+	border-radius: 9px;
+}
+.director-cue-form input,
+.director-belief-form input {
+	flex: 1;
+	min-width: 180px;
+}
+.director-lanes-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+	gap: 12px;
+}
+.director-actor-lane {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 14px;
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: 10px;
+}
+.director-lane-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	border-bottom: 1px solid var(--border);
+	padding-bottom: 6px;
+}
+.director-actor-role,
+.director-lane-status {
+	margin-left: 6px;
+	font-size: 11px;
+	color: var(--muted);
+}
+.director-lane-pov,
+.director-lane-beliefs {
+	font-size: 12px;
+	color: var(--ink-soft);
+}
+.director-lane-beliefs ul {
+	margin: 4px 0 0;
+	padding-left: 16px;
+}
+.director-lane-cues {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+.director-cue-chip {
+	padding: 2px 8px;
+	border-radius: 999px;
+	background: var(--accent-soft);
+	border: 1px solid var(--accent);
+	font-size: 11px;
+}
+.director-lane-output {
+	min-height: 80px;
+	max-height: 200px;
+	overflow-y: auto;
+	font-size: 12.5px;
+	line-height: 1.6;
+	white-space: pre-wrap;
+	padding: 8px 10px;
+	border-radius: 7px;
+	background: color-mix(in srgb, var(--mz-surface) 70%, transparent);
+}
+
+.causal-timeline-card {
+	padding: 12px 14px;
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	background: var(--surface);
+	cursor: pointer;
+	transition: border-color 0.15s;
+}
+.causal-timeline-card.active,
+.causal-timeline-card.is-synced {
+	border-color: var(--accent);
+	box-shadow: 0 0 0 1px var(--accent);
+}
+.causal-timeline-meta {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	font-size: 11px;
+	color: var(--muted);
+	margin-bottom: 4px;
+}
+.causal-timeline-deltas {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-top: 8px;
+}
+.causal-delta-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 2px 8px;
+	border-radius: 999px;
+	border: 1px solid var(--border);
+	background: color-mix(in srgb, var(--mz-surface) 80%, transparent);
+	font-size: 11px;
+	color: var(--ink-soft);
+}
+
+/* ---- Ledger Proposals: Structured Diff, Conflicts & Batch Review ---- */
+.ledger-batch-bar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 10px;
+	margin-bottom: 12px;
+	padding: 10px 14px;
+	background: color-mix(in srgb, var(--mz-surface) 80%, transparent);
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	font-size: 12px;
+}
+.ledger-batch-actions {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+.proposal-card.has-conflict {
+	border-color: var(--danger);
+}
+.proposal-select {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	margin-right: 8px;
+	cursor: pointer;
+}
+.proposal-conflict-badge {
+	display: inline-flex;
+	align-items: center;
+	padding: 2px 8px;
+	margin-left: 8px;
+	border-radius: 999px;
+	background: color-mix(in srgb, var(--danger) 14%, transparent);
+	color: var(--danger);
+	font-size: 11px;
+	font-weight: 600;
+}
+.proposal-diff-table {
+	width: 100%;
+	margin-top: 10px;
+	border-collapse: collapse;
+	font-size: 12px;
+}
+.proposal-diff-table th,
+.proposal-diff-table td {
+	padding: 5px 8px;
+	border: 1px solid var(--border);
+	text-align: left;
+}
+.proposal-diff-table th {
+	background: color-mix(in srgb, var(--mz-surface) 80%, transparent);
+	color: var(--muted);
+	font-weight: 600;
+}
+.proposal-diff-table tr.is-conflict {
+	background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+.proposal-impact-box {
+	margin-top: 8px;
+	padding: 8px 10px;
+	border-left: 3px solid var(--accent);
+	background: var(--accent-soft);
+	border-radius: 0 6px 6px 0;
+	font-size: 11.5px;
+	color: var(--ink-soft);
+}
+
+/* ---- World Bible: Categories & Linked Story Events ---- */
+.world-category-pills {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 5px;
+	margin: 10px 0 12px;
+}
+.world-cat-pill {
+	padding: 3px 9px;
+	border: 1px solid var(--border);
+	border-radius: 999px;
+	background: transparent;
+	color: var(--muted);
+	font-size: 11px;
+	cursor: pointer;
+}
+.world-cat-pill.active {
+	background: var(--accent);
+	border-color: var(--accent);
+	color: var(--mz-accent-fg, #fff);
+}
+.world-entry-cat-badge {
+	align-self: flex-start;
+	font-style: normal;
+	font-size: 10px;
+	padding: 1px 6px;
+	border-radius: 999px;
+	border: 1px solid var(--border);
+	color: var(--accent);
+}
+.world-linked-events {
+	margin-top: 18px;
+	padding-top: 14px;
+	border-top: 1px solid var(--border);
+}
+.world-linked-events h3 {
+	margin: 0 0 8px;
+	font-size: 13px;
+}
+.world-linked-events ul {
+	margin: 0;
+	padding-left: 18px;
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	font-size: 12px;
+}
+
+/* ---- Director Simulation Sandbox ---- */
+.director-sim-workspace {
+	display: flex;
+	flex-direction: column;
+	gap: 14px;
+}
+.director-sim-controls {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 12px 16px;
+	background: color-mix(in srgb, var(--mz-surface) 75%, transparent);
+	border: 1px solid var(--border);
+	border-radius: 10px;
+}
+.director-sim-actors {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+.director-sim-actor-toggle {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	padding: 4px 10px;
+	border: 1px solid var(--border);
+	border-radius: 999px;
+	font-size: 12px;
+	cursor: pointer;
+}
+.director-sim-actor-toggle.active {
+	border-color: var(--accent);
+	background: var(--accent-soft);
+}
+.director-sim-lanes {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+	gap: 12px;
+}
+.director-sim-lane {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 14px;
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: 10px;
+}
+.director-sim-lane-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	border-bottom: 1px solid var(--border);
+	padding-bottom: 8px;
+}
+.director-sim-stream {
+	min-height: 96px;
+	max-height: 220px;
+	overflow-y: auto;
+	font-size: 12.5px;
+	line-height: 1.6;
+	white-space: pre-wrap;
+	color: var(--ink);
+}
+.director-sim-beliefs {
+	padding: 8px 10px;
+	background: color-mix(in srgb, var(--mz-surface) 70%, transparent);
+	border-radius: 7px;
+	font-size: 11.5px;
+	color: var(--ink-soft);
+}
+.director-sim-cue-form {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	padding: 12px 14px;
+	background: color-mix(in srgb, var(--mz-surface) 72%, transparent);
+	border: 1px solid var(--border);
+	border-radius: 10px;
+}
+.director-sim-cue-form input {
+	flex: 1;
+	min-width: 220px;
+}

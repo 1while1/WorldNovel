@@ -25,6 +25,7 @@
 import { useEffect, useReducer, useRef, useState } from "react";
 import { getApp } from "../lib/app-runtime.js";
 import { getWorkspaceState } from "../lib/workspace-state.js";
+import CausalTimelinePanel from "./CausalTimelinePanel.jsx";
 import CharacterAdvisorPanel from "./CharacterAdvisorPanel.jsx";
 import { TimelinePanel } from "./CharacterTimelinePanel.jsx";
 import ListPager, { slice } from "./ListPager.jsx";
@@ -103,6 +104,11 @@ export function CharacterWorkbenchPanel({ route }) {
 			missingEntityId: null,
 			rosterPager: { page: 1, pageSize: 30, total: 0 },
 			relations: null,
+			chapters: [],
+			asOfChapter: null,
+			selectedEdge: null,
+			selectedEdgeKey: null,
+			selectedEventId: null,
 			relationView: "map",
 			error: null,
 			loaded: false,
@@ -345,13 +351,30 @@ export function CharacterWorkbenchPanel({ route }) {
 		window.location.hash = `#/book/${route.bookId}/workbench/characters/${state.selected.id}?tab=${key}`;
 	}
 
-	async function loadRelations() {
+	async function loadRelations(nextAsOfChapter) {
+		const asOf =
+			nextAsOfChapter !== undefined ? nextAsOfChapter : state.asOfChapter;
+		state.asOfChapter = asOf;
+		const qs = asOf
+			? `?secrecy=all&lifecycle=all&as_of_chapter=${encodeURIComponent(asOf)}`
+			: "?secrecy=all&lifecycle=all";
 		const response = await api(
 			"GET",
-			`/characters/${state.selected.id}/relations?secrecy=all&lifecycle=all`,
+			`/characters/${state.selected.id}/relations${qs}`,
 		);
 		state.relations = response.items || [];
-		state.relationView = "map";
+		if (!state.chapters.length) {
+			api("GET", "/chapters")
+				.then((chRes) => {
+					const list = chRes?.chapters || chRes?.items || [];
+					if (Array.isArray(list) && list.length) {
+						state.chapters = list;
+						bump();
+					}
+				})
+				.catch(() => {});
+		}
+		if (nextAsOfChapter === undefined) state.relationView = "map";
 		bump();
 	}
 
@@ -843,7 +866,35 @@ export function CharacterWorkbenchPanel({ route }) {
 				id="relation-map-panel"
 				className={`relation-map-panel${s.relationView !== "map" ? " hidden" : ""}`}
 			>
-				<RelationMap focus={s.selected} relations={s.relations} />
+				<RelationMap
+					focus={s.selected}
+					relations={s.relations}
+					chapters={s.chapters}
+					asOfChapter={s.asOfChapter}
+					onAsOfChapterChange={(chapterId) => {
+						loadRelations(chapterId).catch(() => {});
+					}}
+					selectedEdgeKey={s.selectedEdgeKey}
+					onSelectEdge={(relation, key) => {
+						s.selectedEdge = relation;
+						s.selectedEdgeKey = key;
+						bump();
+					}}
+					showControls
+				/>
+				<CausalTimelinePanel
+					bookId={route.bookId}
+					asOfChapter={s.asOfChapter}
+					selectedCharacterIds={s.selected ? [s.selected.id] : []}
+					selectedEdge={s.selectedEdge}
+					selectedEventId={s.selectedEventId}
+					onSelectEvent={(ev) => {
+						s.selectedEventId = ev.id;
+						bump();
+					}}
+					characters={s.characters}
+					compact
+				/>
 			</div>
 			<div
 				id="relation-list-panel"

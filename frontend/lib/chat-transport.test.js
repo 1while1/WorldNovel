@@ -1076,4 +1076,88 @@ describe("抗短连 E：streamChatOnce 流 POST 网络级重试一次（STREAM_F
 		expect(n).toBe(1);
 		expect(t.fetches.length).toBe(1);
 	});
+
+	it("M-1 按 (bookId, runId, actorId) 隔离并发流：写作流进行中不阻塞模拟角色流", async () => {
+		const store = hubModule.createStreamStore();
+		let releaseWriting;
+		const writingDone = new Promise((r) => {
+			releaseWriting = r;
+		});
+		const t = setup({
+			fetchImpl: (url, init) => {
+				if (url === "/api/sim/stream") {
+					const body = JSON.parse(init.body);
+					return Promise.resolve(
+						sseResponse([
+							ev({
+								runId: "sim-1",
+								actorId: body.actorId,
+								seq: 1,
+								type: "content",
+								payload: { text: `actor:${body.actorId}` },
+							}),
+							ev({
+								runId: "sim-1",
+								actorId: body.actorId,
+								seq: 2,
+								type: "done",
+								payload: { content: `actor:${body.actorId}` },
+							}),
+						]),
+					);
+				}
+				return new Promise((resolve) => {
+					writingDone.then(() =>
+						resolve(
+							sseResponse([
+								ev({ type: "content", text: "正文" }),
+								ev({ type: "done", content: "正文" }),
+							]),
+						),
+					);
+				});
+			},
+		});
+
+		const pWrite = t.transport.sendText("写一段");
+		expect(t.transport.isBusy()).toBe(true);
+
+		// 写作流仍在飞行时，两个模拟角色流并发启动并立即完成
+		await Promise.all([
+			t.transport.sendStream(
+				{ actorId: "char-1" },
+				{
+					bookId: 1,
+					runId: "sim-1",
+					actorId: "char-1",
+					endpoint: "/api/sim/stream",
+					store,
+				},
+			),
+			t.transport.sendStream(
+				{ actorId: "char-2" },
+				{
+					bookId: 1,
+					runId: "sim-1",
+					actorId: "char-2",
+					endpoint: "/api/sim/stream",
+					store,
+				},
+			),
+		]);
+		expect(store.getStream("sim-1", "char-1").transcript.content).toBe(
+			"actor:char-1",
+		);
+		expect(store.getStream("sim-1", "char-2").transcript.content).toBe(
+			"actor:char-2",
+		);
+		// 写作流未被打断也未误弹排队提示
+		expect(t.transport.isBusy()).toBe(true);
+		expect(t.calls.toast).toEqual([]);
+
+		releaseWriting();
+		await pWrite;
+		expect(t.transport.isBusy()).toBe(false);
+		expect(t.calls.commit.at(-1).content).toBe("正文");
+	});
 });

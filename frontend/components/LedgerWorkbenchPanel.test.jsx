@@ -13,7 +13,7 @@
 
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setAppForTests } from "../lib/app-runtime.js";
 import { setWorkspaceStateForTests } from "../lib/workspace-state.js";
 import { LedgerWorkbenchPanel } from "./LedgerWorkbenchPanel.jsx";
@@ -1123,5 +1123,87 @@ describe("LedgerWorkbenchPanel 组件（范式 A·判定 C 旧名桥）", () => 
 		await act(async () => {});
 		expect(window.WorkspaceState.guards().length).toBe(1);
 		expect(window.WorkspaceState.guards()[0].key).toBe("ledger");
+	});
+
+	it("L16 提案结构化差异表、重叠字段冲突标记与批量审核", async () => {
+		proposalsPage1 = [
+			{
+				id: 501,
+				source_type: "ai_extract",
+				title: "更新沈砚位置 A",
+				summary: "前往北城",
+				revision: 2,
+				changes: [
+					{
+						change_kind: "state",
+						subject_ref: 1,
+						field_key: "location",
+						old_value: "内城",
+						new_value: "北城",
+					},
+				],
+			},
+			{
+				id: 502,
+				source_type: "ai_extract",
+				title: "更新沈砚位置 B",
+				summary: "前往南港",
+				revision: 3,
+				changes: [
+					{
+						change_kind: "state",
+						subject_ref: 1,
+						field_key: "location",
+						old_value: "内城",
+						new_value: "南港",
+					},
+				],
+			},
+		];
+		proposalsTotal = 2;
+		const prevApi = window.App.api;
+		window.App.api = vi.fn((method, path, body) => {
+			if (
+				method === "POST" &&
+				path === "/api/books/B1/ledger/proposals/batch-review"
+			) {
+				apiCalls.push({ method, path, body });
+				return Promise.resolve({
+					results: body.proposal_ids.map((id) => ({ id, ok: true })),
+				});
+			}
+			return prevApi(method, path, body);
+		});
+
+		const page = await showAndLoad({ ...ROUTE, tab: "proposals" });
+		// 渲染结构化 diff 表与冲突标记
+		expect(page.querySelectorAll(".proposal-diff-table").length).toBe(2);
+		expect(page.querySelectorAll(".proposal-conflict-badge").length).toBe(2);
+
+		// 勾选全部提案并点击批量接受
+		const checkboxes = page.querySelectorAll("input[data-select-proposal]");
+		expect(checkboxes.length).toBe(2);
+		await act(async () => {
+			checkboxes[0].click();
+			checkboxes[1].click();
+		});
+		const batchBtn = page.querySelector("[data-batch-accept]");
+		expect(batchBtn).not.toBeNull();
+		await act(async () => {
+			batchBtn.click();
+		});
+		for (let i = 0; i < 4; i++) {
+			await act(async () => {
+				await Promise.resolve();
+			});
+		}
+		const batchCall = apiCalls.find(
+			(c) =>
+				c.method === "POST" &&
+				c.path === "/api/books/B1/ledger/proposals/batch-review",
+		);
+		expect(batchCall).toBeTruthy();
+		expect(batchCall.body.action).toBe("accept");
+		expect(batchCall.body.proposal_ids).toEqual([501, 502]);
 	});
 });

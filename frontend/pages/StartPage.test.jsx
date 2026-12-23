@@ -268,4 +268,53 @@ describe("开始界面 StartPage", () => {
 		await act(async () => unmount());
 		expect(s.disposed).toBe(true);
 	});
+
+	it("S9 实时世界状态检视：点击人物/地标或世界状态按钮拉取实时数据并给出工作台深链接", async () => {
+		globalThis.fetch = vi.fn(async (url, opts) => {
+			calls.push({ url, opts });
+			if (url === "/api/start/worlds") return worldsReply();
+			if (url === "/api/books/18/characters?limit=12") {
+				return new Response(
+					JSON.stringify({
+						characters: [{ id: 101, name: "守灯人", role: "主角" }],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			if (url === "/api/books/18/world") {
+				return new Response(
+					JSON.stringify({
+						entries: [{ id: 202, title: "[地点] 潮汐灯塔", content: "..." }],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			if (url === "/api/books/18/ledger/events?limit=8") {
+				return new Response(
+					JSON.stringify({
+						items: [{ id: 303, title: "灯火重燃", chapter_num: 36 }],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			throw new Error(`unexpected ${url}`);
+		});
+
+		await open();
+		const s = scene.created[0];
+		await act(async () =>
+			s.opts.onInspectEntity({ worldId: 18, kind: "walker", name: "守灯人" }),
+		);
+		await waitFor(() => $(".start-inspector-grid"));
+		expect($(".start-inspector").textContent).toContain("守灯人");
+		expect($(".start-inspector").textContent).toContain("潮汐灯塔");
+		expect($(".start-inspector").textContent).toContain("灯火重燃");
+		const hrefs = [...document.querySelectorAll(".start-inspector a")].map(
+			(a) => a.getAttribute("href"),
+		);
+		expect(hrefs).toContain("#/book/18/workbench/characters/101?tab=relations");
+		expect(hrefs).toContain("#/book/18/workbench/world/202");
+		expect(hrefs).toContain("#/book/18/workbench/ledger?tab=timeline");
+		expect(hrefs).toContain("#/book/18/workbench/ledger?tab=simulation");
+	});
 });

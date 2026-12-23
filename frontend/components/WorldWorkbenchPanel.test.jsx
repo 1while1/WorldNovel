@@ -514,4 +514,46 @@ describe("R13 世界面板 D9~D10：守卫/竞态/错误态（legacy :69-108）"
 		await mountPanel();
 		expect(document.querySelector(".workbench-error").textContent).toBe(FIVE);
 	});
+
+	it("D13 结构化分类筛选与关联故事事件列表", async () => {
+		apiImpl = async (method, path) => {
+			if (method === "GET" && path === "/api/books/7/world") {
+				return {
+					entries: [
+						{ id: 41, title: "[地点] 雾港灯塔", content: "位于北岸峭壁。" },
+						{ id: 42, title: "[势力] 守夜盟", content: "守卫灯塔的组织。" },
+					],
+				};
+			}
+			if (method === "GET" && path.includes("/ledger/events")) {
+				return {
+					items: [
+						{
+							id: 901,
+							chapter_num: 4,
+							title: "雾港灯塔熄火",
+							summary: "暴风雨夜雾港灯塔突然熄灭。",
+						},
+					],
+				};
+			}
+			return {};
+		};
+		await mountPanel({ ...ROUTE, entityId: null });
+		await flush();
+		// 默认显示 2 条，选中第一条时显示关联事件
+		expect(
+			document.querySelectorAll("#world-entry-list [data-world-id]").length,
+		).toBe(2);
+		expect(
+			document.querySelector(".world-linked-events").textContent,
+		).toContain("雾港灯塔熄火");
+		// 点击「势力」分类筛选后只保留守夜盟
+		await act(async () => {
+			document.querySelector("[data-world-category='faction']").click();
+		});
+		const rows = document.querySelectorAll("#world-entry-list [data-world-id]");
+		expect(rows.length).toBe(1);
+		expect(rows[0].dataset.worldId).toBe("42");
+	});
 });

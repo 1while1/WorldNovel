@@ -6,7 +6,7 @@
 // circle r=35/27+text、端点缺失的边跳过、名称含 <>&" 时按文本转义。
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import RelationMap from "./RelationMap.jsx";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -112,5 +112,77 @@ describe("RelationMap（SVG JSX 镜像）", () => {
 		const svg = renderMap(FOCUS, []);
 		expect(svg.querySelectorAll("g.relation-node").length).toBe(1);
 		expect(svg.querySelectorAll("g.relation-edge").length).toBe(0);
+	});
+
+	it("T15c 交互式缩放、多跳邻域筛选、章节滑块与边点击联动", () => {
+		const onAsOfChapterChange = vi.fn();
+		const onSelectEdge = vi.fn();
+		const c = document.createElement("div");
+		document.body.appendChild(c);
+		const r = createRoot(c);
+		act(() => {
+			r.render(
+				<RelationMap
+					focus={FOCUS}
+					relations={RELS}
+					interactive
+					chapters={[
+						{ id: 1, title: "第1章" },
+						{ id: 2, title: "第2章" },
+					]}
+					asOfChapter={1}
+					onAsOfChapterChange={onAsOfChapterChange}
+					onSelectEdge={onSelectEdge}
+				/>,
+			);
+		});
+
+		// 默认 1 跳不包含二跳节点 GHOST
+		expect(c.querySelectorAll("g.relation-node").length).toBe(4);
+		// 切换到 2 跳后显示二跳节点
+		act(() => {
+			c.querySelector("[data-hop-filter='2']").click();
+		});
+		expect(c.querySelectorAll("g.relation-node").length).toBe(5);
+		expect(c.textContent).toContain("幽灵");
+
+		// 缩放按钮更新 viewBox
+		const beforeBox = c
+			.querySelector("svg.relation-map")
+			.getAttribute("viewBox");
+		act(() => {
+			c.querySelector("[data-zoom-in]").click();
+		});
+		const afterBox = c
+			.querySelector("svg.relation-map")
+			.getAttribute("viewBox");
+		expect(afterBox).not.toBe(beforeBox);
+
+		// 点击边触发 onSelectEdge
+		act(() => {
+			c.querySelector("g.relation-edge").dispatchEvent(
+				new MouseEvent("click", { bubbles: true }),
+			);
+		});
+		expect(onSelectEdge).toHaveBeenCalledTimes(1);
+
+		// 章节滑块回调
+		const slider = c.querySelector("[data-as-of-slider]");
+		expect(slider).not.toBeNull();
+		const desc = Object.getOwnPropertyDescriptor(
+			window.HTMLInputElement.prototype,
+			"value",
+		);
+		act(() => {
+			desc.set.call(slider, "2");
+			slider.dispatchEvent(new Event("input", { bubbles: true }));
+			slider.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		expect(onAsOfChapterChange).toHaveBeenCalled();
+
+		act(() => {
+			r.unmount();
+		});
+		c.remove();
 	});
 });

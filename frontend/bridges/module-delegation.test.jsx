@@ -1,22 +1,31 @@
 // @vitest-environment jsdom
-// T2（P6-2 Plan §4-T2）路由委托改静态 import：`window.*` 全部删除后 10 条 hash 仍逐条命中挂载件，
-// 实参逐字；WorkspaceState 守卫经 `getWorkspaceState()` 单例（非 window）。
-// 红态成因：今日 `runDelegate` 全经 `window.<名>` 守卫读取，窗口名缺 ⇒ 10 条委托全 no-op。
+// T2（P6-2 Plan §4-T2）统一单根 React 路由视图树（零窗口名）：`window.*` 全部删除后
+// 10 条 hash 仍逐条命中对应页面组件、实参逐字；WorkspaceState 守卫经 `getWorkspaceState()` 单例（非 window）。
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-	mountWorkbenchPage: vi.fn(),
-	mountTimelineFullPage: vi.fn(),
-	mountCards: vi.fn(),
-	mountStyleLab: vi.fn(),
-	mountRead: vi.fn(),
+	WorkbenchPage: vi.fn(({ initialHash }) => (
+		<div data-mock="workbench" data-hash={initialHash} />
+	)),
+	TimelineFullPageView: vi.fn(({ bookId, charId }) => (
+		<div data-mock="timeline" data-book={bookId} data-char={charId} />
+	)),
+	CardsPage: vi.fn(({ bookId }) => (
+		<div data-mock="cards" data-book={bookId} />
+	)),
+	StyleLabPage: vi.fn(({ bookId }) => (
+		<div data-mock="stylelab" data-book={bookId} />
+	)),
+	ReadPage: vi.fn(({ bookId, chapterId }) => (
+		<div data-mock="read" data-book={bookId} data-chapter={chapterId} />
+	)),
 	mountBookShell: vi.fn(),
-	mountProfile: vi.fn(),
-	mountSettings: vi.fn(),
-	mountShelf: vi.fn(),
-	showAgentWorkspace: vi.fn(),
+	ProfilePage: vi.fn(() => <div data-mock="profile" />),
+	SettingsPage: vi.fn(() => <div data-mock="settings" />),
+	ShelfPage: vi.fn(() => <div data-mock="shelf" />),
+	AgentWorkspaceView: vi.fn(() => <div data-mock="agent" />),
 	bindShellEvents: vi.fn(),
 	ensureBookRuntime: vi.fn(() => Promise.resolve()),
 	renderWritingStatus: vi.fn(),
@@ -31,25 +40,26 @@ vi.mock("../bridges/legacy-bridge.jsx", () => ({
 }));
 
 vi.mock("../pages/WorkbenchPage.jsx", () => ({
-	mountWorkbenchPage: mocks.mountWorkbenchPage,
+	default: mocks.WorkbenchPage,
+	WorkbenchPage: mocks.WorkbenchPage,
 }));
 vi.mock("../components/CharacterTimelinePanel.jsx", () => ({
-	mountTimelineFullPage: mocks.mountTimelineFullPage,
+	TimelineFullPageView: mocks.TimelineFullPageView,
 }));
-vi.mock("../pages/CardsPage.jsx", () => ({ mount: mocks.mountCards }));
-vi.mock("../pages/StyleLabPage.jsx", () => ({ mount: mocks.mountStyleLab }));
-vi.mock("../pages/ReadPage.jsx", () => ({ mount: mocks.mountRead }));
+vi.mock("../pages/CardsPage.jsx", () => ({ default: mocks.CardsPage }));
+vi.mock("../pages/StyleLabPage.jsx", () => ({ default: mocks.StyleLabPage }));
+vi.mock("../pages/ReadPage.jsx", () => ({ default: mocks.ReadPage }));
 vi.mock("../pages/BookShell.jsx", () => ({
 	mount: mocks.mountBookShell,
 	bindShellEvents: mocks.bindShellEvents,
 	renderWritingStatus: mocks.renderWritingStatus,
 	withWritingStatusRefresh: mocks.withWritingStatusRefresh,
 }));
-vi.mock("../pages/ProfilePage.jsx", () => ({ mount: mocks.mountProfile }));
-vi.mock("../pages/SettingsPage.jsx", () => ({ mount: mocks.mountSettings }));
-vi.mock("../pages/ShelfPage.jsx", () => ({ mount: mocks.mountShelf }));
+vi.mock("../pages/ProfilePage.jsx", () => ({ default: mocks.ProfilePage }));
+vi.mock("../pages/SettingsPage.jsx", () => ({ default: mocks.SettingsPage }));
+vi.mock("../pages/ShelfPage.jsx", () => ({ default: mocks.ShelfPage }));
 vi.mock("../components/AgentWorkspace.jsx", () => ({
-	showAgentWorkspace: mocks.showAgentWorkspace,
+	AgentWorkspaceView: mocks.AgentWorkspaceView,
 }));
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -110,6 +120,7 @@ function installShell() {
 	document.body.innerHTML = PAGE_IDS.map(
 		(p) => `<div id="page-${p}" class="page hidden"></div>`,
 	).join("");
+	delete document.body.dataset.activeRoute;
 }
 
 async function renderAt(hash) {
@@ -119,6 +130,7 @@ async function renderAt(hash) {
 	root = createRoot(container);
 	await act(async () => {
 		root.render(<AppRouter />);
+		await Promise.resolve();
 		await Promise.resolve();
 		await Promise.resolve();
 	});
@@ -132,11 +144,6 @@ function unmount() {
 	if (container?.parentNode) container.parentNode.removeChild(container);
 	container = null;
 }
-
-const visible = () =>
-	PAGE_IDS.filter(
-		(p) => !document.getElementById(`page-${p}`).classList.contains("hidden"),
-	);
 
 beforeEach(() => {
 	installShell();
@@ -155,35 +162,50 @@ describe("T2 路由委托改模块直取（零窗口名）", () => {
 		for (const n of NAMES) expect(window[n], n).toBe(undefined);
 	});
 
-	it("T2-1 10 条 hash 逐条命中对应挂载件、实参逐字、目标页可见其余隐藏", async () => {
+	it("T2-1 10 条 hash 逐条命中对应页面组件、实参逐字、声明式路由状态正确", async () => {
 		const cases = [
 			[
 				"#/book/7/workbench/outline",
-				mocks.mountWorkbenchPage,
-				["#/book/7/workbench/outline"],
+				mocks.WorkbenchPage,
+				{ hash: "#/book/7/workbench/outline" },
 				"workbench",
 			],
 			[
 				"#/book/7/characters/5/timeline",
-				mocks.mountTimelineFullPage,
-				["7", "5"],
+				mocks.TimelineFullPageView,
+				{ bookId: "7", characterId: "5" },
 				"timeline",
 			],
-			["#/book/7/cards", mocks.mountCards, ["7"], "cards"],
-			["#/book/7/stylelab", mocks.mountStyleLab, ["7"], "stylelab"],
-			["#/book/7/read/9", mocks.mountRead, ["7", 9], "read"],
-			["#/book/7", mocks.mountBookShell, ["7"], "book"],
-			["#/profile", mocks.mountProfile, [], "profile"],
-			["#/settings", mocks.mountSettings, [], "settings"],
-			["#/agent", mocks.showAgentWorkspace, [], "agent"],
-			["#/", mocks.mountShelf, [], "shelf"],
+			["#/book/7/cards", mocks.CardsPage, { bookId: "7" }, "cards"],
+			["#/book/7/stylelab", mocks.StyleLabPage, { bookId: "7" }, "stylelab"],
+			[
+				"#/book/7/read/9",
+				mocks.ReadPage,
+				{ bookId: "7", chapterId: 9 },
+				"read",
+			],
+			["#/book/7", mocks.mountBookShell, "book-shell", "book"],
+			["#/profile", mocks.ProfilePage, {}, "profile"],
+			["#/settings", mocks.SettingsPage, {}, "settings"],
+			["#/agent", mocks.AgentWorkspaceView, {}, "agent"],
+			["#/", mocks.ShelfPage, {}, "shelf"],
 		];
-		for (const [hash, fn, args, pageId] of cases) {
+		for (const [hash, fn, expectedProps, pageId] of cases) {
 			for (const f of Object.values(mocks)) f.mockClear();
 			await renderAt(hash);
-			expect(fn.mock.calls.length, `${hash} → 委托命中`).toBe(1);
-			expect(fn.mock.calls[0], `${hash} 实参`).toEqual(args);
-			expect(visible(), `${hash} 可见页`).toEqual([pageId]);
+			expect(fn.mock.calls.length, `${hash} → 路由命中`).toBeGreaterThanOrEqual(
+				1,
+			);
+			if (expectedProps === "book-shell") {
+				expect(fn).toHaveBeenCalledWith("7");
+			} else {
+				expect(fn.mock.calls[0][0], `${hash} props`).toMatchObject(
+					expectedProps,
+				);
+			}
+			expect(document.body.dataset.activeRoute, `${hash} activeRoute`).toBe(
+				pageId,
+			);
 			unmount();
 		}
 	});
@@ -200,6 +222,7 @@ describe("T2 路由委托改模块直取（零窗口名）", () => {
 			window.dispatchEvent(new window.Event("hashchange"));
 			await Promise.resolve();
 			await Promise.resolve();
+			await Promise.resolve();
 		});
 		expect(before).toHaveBeenCalledTimes(1);
 		expect(before.mock.calls[0][0]).toMatchObject({
@@ -207,11 +230,12 @@ describe("T2 路由委托改模块直取（零窗口名）", () => {
 			to: "#/book/7/cards",
 		});
 		expect(note).toHaveBeenCalledWith("#/", "#/book/7/cards");
-		expect(mocks.mountCards).toHaveBeenCalledWith("7");
-		expect(visible()).toEqual(["cards"]);
+		expect(mocks.CardsPage).toHaveBeenCalled();
+		expect(mocks.CardsPage.mock.calls[0][0]).toMatchObject({ bookId: "7" });
+		expect(document.body.dataset.activeRoute).toBe("cards");
 	});
 
-	it("T2-3 守卫拦截时委托不执行、hash 回退（等值 legacy 语义）", async () => {
+	it("T2-3 守卫拦截时路由不切换、hash 回退（等值 legacy 语义）", async () => {
 		const ws = getWorkspaceState();
 		ws.clearGuards();
 		vi.spyOn(ws, "beforeNavigate").mockResolvedValue(false);
@@ -222,7 +246,7 @@ describe("T2 路由委托改模块直取（零窗口名）", () => {
 			window.dispatchEvent(new window.Event("hashchange"));
 			await Promise.resolve();
 		});
-		expect(mocks.mountCards).not.toHaveBeenCalled();
+		expect(mocks.CardsPage).not.toHaveBeenCalled();
 		expect(window.location.hash).toBe("#/");
 	});
 

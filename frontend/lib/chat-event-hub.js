@@ -545,5 +545,343 @@ export async function waitRunEvents(opts) {
 	}
 }
 
+// ---------- 多路复用 SSE 信封与多流订阅存储（versioned envelope + per-(runId, actorId) store） ----------
+export const ENVELOPE_VERSION = 1;
+
+export function streamKey(runId, actorId) {
+	return `${String(runId == null || runId === "" ? "default" : runId)}::${String(actorId == null || actorId === "" ? "default" : actorId)}`;
+}
+
+export function createEnvelope(input) {
+	const src = input || {};
+	return {
+		version: src.version ?? ENVELOPE_VERSION,
+		runId: String(
+			src.runId == null || src.runId === "" ? "default" : src.runId,
+		),
+		seq:
+			typeof src.seq === "number" && Number.isFinite(src.seq) ? src.seq : null,
+		actorId: String(
+			src.actorId == null || src.actorId === "" ? "default" : src.actorId,
+		),
+		type: String(src.type || ""),
+		payload: src.payload !== undefined ? src.payload : {},
+		ts: typeof src.ts === "number" ? src.ts : Date.now(),
+	};
+}
+
+export function normalizeEnvelope(raw, defaults) {
+	const d = defaults || {};
+	if (!raw || typeof raw !== "object") {
+		return createEnvelope({
+			runId: d.runId,
+			seq: d.seq,
+			actorId: d.actorId,
+			type: "unknown",
+			payload: { raw },
+		});
+	}
+	const hasEnvelopePayload =
+		Object.hasOwn(raw, "payload") &&
+		(Object.hasOwn(raw, "runId") ||
+			Object.hasOwn(raw, "actorId") ||
+			Object.hasOwn(raw, "seq") ||
+			Object.hasOwn(raw, "version"));
+	if (hasEnvelopePayload) {
+		return createEnvelope({
+			version: raw.version ?? ENVELOPE_VERSION,
+			runId: raw.runId ?? d.runId,
+			seq: raw.seq ?? d.seq,
+			actorId: raw.actorId ?? d.actorId,
+			type: raw.type,
+			payload: raw.payload,
+			ts: raw.ts,
+		});
+	}
+	return createEnvelope({
+		version: ENVELOPE_VERSION,
+		runId: raw.runId ?? raw.run_id ?? d.runId ?? "default",
+		seq: typeof raw.seq === "number" ? raw.seq : (d.seq ?? null),
+		actorId: raw.actorId ?? raw.actor_id ?? d.actorId ?? "default",
+		type: raw.type || "event",
+		payload: raw,
+		ts: raw.ts,
+	});
+}
+
+function foldEnvelopeIntoTranscript(state, env) {
+	const p = env.payload && typeof env.payload === "object" ? env.payload : {};
+	switch (env.type) {
+		case "content":
+		case "delta":
+		case "text-delta":
+			state.content += p.text ?? p.delta ?? "";
+			break;
+		case "reasoning":
+		case "reasoning-delta":
+			state.reasoning += p.text ?? p.delta ?? "";
+			break;
+		case "retrieval":
+			state.retrieval = p.hits || [];
+			break;
+		case "tool":
+			state.tools.push({ name: p.name, args: p.args, result: p.result });
+			break;
+		case "tool-input-available":
+			state.tools.push({
+				toolCallId: p.toolCallId,
+				name: p.toolName,
+				args: p.input,
+				result: null,
+			});
+			break;
+		case "tool-output-available": {
+			const hit = state.tools.find((t) => t.toolCallId === p.toolCallId);
+			if (hit) hit.result = p.output;
+			break;
+		}
+		case "action":
+			state.actions.push({ id: p.id, name: p.name, args: p.args });
+			break;
+		case "recovering":
+			state.recovering += 1;
+			break;
+		case "auto_compact":
+			state.autoCompact += p.archived || 0;
+			break;
+		case "belief":
+			if (!Array.isArray(state.beliefs)) state.beliefs = [];
+			if (p.belief !== undefined) state.beliefs.push(p.belief);
+			else if (p.text !== undefined) state.beliefs.push(p.text);
+			break;
+		case "pov":
+			state.pov = p.pov ?? p.text ?? null;
+			break;
+		case "director_cue":
+			if (!Array.isArray(state.cues)) state.cues = [];
+			state.cues.push(p.cue ?? p.text ?? "");
+			break;
+		case "status":
+		case "tick_status":
+			state.status = p.status || state.status;
+			break;
+		case "phase":
+			state.phase = p.label || p.name || p.kind || "";
+			break;
+		case "done":
+		case "finish":
+			state.done = true;
+			state.status = "done";
+			if (p.run || p.messageMetadata?.run)
+				state.run = p.run || p.messageMetadata.run;
+			if (typeof p.content === "string") state.finalContent = p.content;
+			else if (typeof p.messageMetadata?.finalContent === "string")
+				state.finalContent = p.messageMetadata.finalContent;
+			if (typeof p.reasoning === "string" && p.reasoning)
+				state.reasoning = p.reasoning;
+			if (p.usage) state.usage = p.usage;
+			break;
+		case "error":
+			state.errors.push(normalizeError(p.error || p.errorText || p));
+			state.status = "error";
+			break;
+		default:
+			foldEvent(state, { ...p, type: env.type });
+			break;
+	}
+	return state;
+}
+
+export function createStreamStore() {
+	const lanes = new Map();
+	const listeners = new Set();
+
+	function ensureLane(runId, actorId) {
+		const key = streamKey(runId, actorId);
+		let lane = lanes.get(key);
+		if (!lane) {
+			const transcript = createTranscript();
+			transcript.beliefs = [];
+			transcript.pov = null;
+			transcript.cues = [];
+			transcript.status = "streaming";
+			transcript.phase = "";
+			lane = {
+				key,
+				runId: String(runId == null || runId === "" ? "default" : runId),
+				actorId: String(
+					actorId == null || actorId === "" ? "default" : actorId,
+				),
+				transcript,
+				lastSeq: 0,
+				pending: new Map(),
+				events: [],
+			};
+			lanes.set(key, lane);
+		}
+		return lane;
+	}
+
+	function notify(env, lane) {
+		for (const sub of listeners) {
+			const f = sub.filter;
+			if (f) {
+				if (f.runId != null && String(f.runId) !== lane.runId) continue;
+				if (f.actorId != null && String(f.actorId) !== lane.actorId) continue;
+				if (f.type != null && f.type !== env.type) continue;
+			}
+			call(sub.listener, [env, lane], "streamStore.subscribe");
+		}
+	}
+
+	function applyNow(lane, env) {
+		lane.lastSeq = typeof env.seq === "number" ? env.seq : lane.lastSeq + 1;
+		const stamped =
+			typeof env.seq === "number" ? env : { ...env, seq: lane.lastSeq };
+		foldEnvelopeIntoTranscript(lane.transcript, stamped);
+		lane.events.push(stamped);
+		notify(stamped, lane);
+		return stamped;
+	}
+
+	function ingest(rawOrEnvelope, defaults) {
+		const env = normalizeEnvelope(rawOrEnvelope, defaults);
+		const lane = ensureLane(env.runId, env.actorId);
+		if (typeof env.seq === "number" && Number.isFinite(env.seq)) {
+			if (env.seq <= lane.lastSeq) {
+				return { applied: [], buffered: false, duplicate: true, lane };
+			}
+			const expected = lane.lastSeq + 1;
+			if (env.seq > expected) {
+				lane.pending.set(env.seq, env);
+				return { applied: [], buffered: true, duplicate: false, lane };
+			}
+			const applied = [applyNow(lane, env)];
+			while (lane.pending.has(lane.lastSeq + 1)) {
+				const nextSeq = lane.lastSeq + 1;
+				const queued = lane.pending.get(nextSeq);
+				lane.pending.delete(nextSeq);
+				applied.push(applyNow(lane, queued));
+			}
+			return { applied, buffered: false, duplicate: false, lane };
+		}
+		const applied = [applyNow(lane, env)];
+		return { applied, buffered: false, duplicate: false, lane };
+	}
+
+	function flushPending(runId, actorId) {
+		const targets =
+			runId != null
+				? actorId != null
+					? [lanes.get(streamKey(runId, actorId))].filter(Boolean)
+					: [...lanes.values()].filter((l) => l.runId === String(runId))
+				: [...lanes.values()];
+		const flushed = [];
+		for (const lane of targets) {
+			const seqs = [...lane.pending.keys()].sort((a, b) => a - b);
+			for (const seq of seqs) {
+				const queued = lane.pending.get(seq);
+				lane.pending.delete(seq);
+				flushed.push(applyNow(lane, queued));
+			}
+		}
+		return flushed;
+	}
+
+	function subscribe(filterOrListener, maybeListener) {
+		const filter =
+			typeof filterOrListener === "function" ? null : filterOrListener || null;
+		const listener =
+			typeof filterOrListener === "function" ? filterOrListener : maybeListener;
+		if (typeof listener !== "function") return () => {};
+		const entry = { filter, listener };
+		listeners.add(entry);
+		return () => {
+			listeners.delete(entry);
+		};
+	}
+
+	function getStream(runId, actorId) {
+		return lanes.get(streamKey(runId, actorId)) || null;
+	}
+
+	function getRun(runId) {
+		const rid = String(runId == null || runId === "" ? "default" : runId);
+		const actors = [...lanes.values()].filter((l) => l.runId === rid);
+		return { runId: rid, actors };
+	}
+
+	function listStreams() {
+		return [...lanes.values()];
+	}
+
+	function clearRun(runId) {
+		const rid = String(runId == null || runId === "" ? "default" : runId);
+		for (const [k, lane] of lanes.entries()) {
+			if (lane.runId === rid) lanes.delete(k);
+		}
+	}
+
+	function reset() {
+		lanes.clear();
+		listeners.clear();
+	}
+
+	return {
+		ingest,
+		flushPending,
+		subscribe,
+		getStream,
+		getRun,
+		listStreams,
+		clearRun,
+		reset,
+	};
+}
+
+let defaultStreamStore = null;
+
+export function getDefaultStreamStore() {
+	if (!defaultStreamStore) defaultStreamStore = createStreamStore();
+	return defaultStreamStore;
+}
+
+export async function consumeMultiplexedStream(response, opts) {
+	const o = opts || {};
+	const store = o.store || getDefaultStreamStore();
+	const defaults = {
+		runId: o.runId || "default",
+		actorId: o.actorId || "default",
+	};
+	let aborted = false;
+	try {
+		await readSSE(response, (raw) => {
+			const res = store.ingest(raw, defaults);
+			for (const env of res.applied) {
+				call(o.onEnvelope, [env, res.lane], "onEnvelope");
+			}
+		});
+	} catch (e) {
+		if (isAbortError(e)) {
+			aborted = true;
+			const run = store.getRun(defaults.runId);
+			for (const lane of run.actors) {
+				lane.transcript.aborted = true;
+				lane.transcript.status = "aborted";
+			}
+		} else {
+			throw e;
+		}
+	}
+	store.flushPending(defaults.runId);
+	const snapshot = {
+		runId: String(defaults.runId),
+		aborted,
+		actors: store.getRun(defaults.runId).actors,
+	};
+	call(o.onDone, [snapshot], "onDone");
+	return snapshot;
+}
+
 // 旧 IIFE 的 window.ChatEventHub 面（16 API）由本模块 ES 命名导出逐一对应；
 // 旧名桥注册见 bridges/legacy-bridge.jsx（legacy :385-402 赋值块逐名对应，零 default 聚合导出）。

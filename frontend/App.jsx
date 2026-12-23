@@ -13,7 +13,7 @@ import { CommandPalette } from "./shell/CommandPalette.jsx";
 export default function App() {
 	return (
 		<>
-			<div style={{ display: "none" }} id="app-shell">
+			<div id="app-shell" className="app-shell">
 				<AppRouter />
 			</div>
 			<AppRail />
