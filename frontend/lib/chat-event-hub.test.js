@@ -41,21 +41,28 @@ function jsonResponse(body, status) {
 }
 
 const API_NAMES = [
+	"ENVELOPE_VERSION",
 	"consumeAgentStream",
 	"consumeBookStream",
+	"consumeMultiplexedStream",
 	"createAbort",
+	"createEnvelope",
+	"createStreamStore",
 	"createTranscript",
 	"error",
 	"foldEvent",
+	"getDefaultStreamStore",
 	"isAbortError",
 	"isActiveStatus",
 	"isJsonResponse",
 	"newRequestId",
+	"normalizeEnvelope",
 	"normalizeError",
 	"parseErrorBody",
 	"parseResponseError",
 	"parseToolErrorText",
 	"readSSE",
+	"streamKey",
 	"waitRunEvents",
 ];
 
@@ -926,5 +933,99 @@ describe("chat-event-hub 引擎（逐字移植，镜像 Node 侧冻结口径）"
 			),
 		).rejects.toThrow("运行超时");
 		expect(wdErrors.length).toBe(1);
+	});
+
+	it("M1 多路复用信封与乱序 seq 折叠：按 (runId, seq, actorId) 排序去重且不丢增量", () => {
+		const store = hub.createStreamStore();
+		const seen = [];
+		const unsub = store.subscribe({ runId: "sim-1" }, (env) => {
+			seen.push(`${env.actorId}:${env.seq}:${env.type}`);
+		});
+		// actorA 收到乱序 seq=3、seq=1、seq=2、重复 seq=2
+		const r3 = store.ingest({
+			runId: "sim-1",
+			actorId: "actorA",
+			seq: 3,
+			type: "content",
+			payload: { text: "！" },
+		});
+		expect(r3.buffered).toBe(true);
+		expect(r3.applied).toEqual([]);
+
+		// actorB 并发穿插
+		store.ingest({
+			runId: "sim-1",
+			actorId: "actorB",
+			seq: 1,
+			type: "content",
+			payload: { text: "退后" },
+		});
+		store.ingest({
+			runId: "sim-1",
+			actorId: "actorB",
+			seq: 2,
+			type: "belief",
+			payload: { belief: "怀疑城门已被封锁" },
+		});
+
+		store.ingest({
+			runId: "sim-1",
+			actorId: "actorA",
+			seq: 1,
+			type: "content",
+			payload: { text: "开门" },
+		});
+		const r2 = store.ingest({
+			runId: "sim-1",
+			actorId: "actorA",
+			seq: 2,
+			type: "content",
+			payload: { text: "吧" },
+		});
+		expect(r2.applied.map((e) => e.seq)).toEqual([2, 3]);
+
+		const dup = store.ingest({
+			runId: "sim-1",
+			actorId: "actorA",
+			seq: 2,
+			type: "content",
+			payload: { text: "重复" },
+		});
+		expect(dup.duplicate).toBe(true);
+		unsub();
+
+		const laneA = store.getStream("sim-1", "actorA");
+		const laneB = store.getStream("sim-1", "actorB");
+		expect(laneA.transcript.content).toBe("开门吧！");
+		expect(laneB.transcript.content).toBe("退后");
+		expect(laneB.transcript.beliefs).toEqual(["怀疑城门已被封锁"]);
+		expect(seen).toEqual([
+			"actorB:1:content",
+			"actorB:2:belief",
+			"actorA:1:content",
+			"actorA:2:content",
+			"actorA:3:content",
+		]);
+	});
+
+	it("M2 consumeMultiplexedStream 消费并发多角色 SSE 并支持新旧载荷归一化", async () => {
+		const store = hub.createStreamStore();
+		const res = sseResponse([
+			`data: ${JSON.stringify({ runId: "r9", actorId: "lin", seq: 2, type: "content", payload: { text: "灯火未灭" } })}\n\n`,
+			`data: ${JSON.stringify({ runId: "r9", actorId: "gu", seq: 1, type: "content", payload: { text: "风雪将至" } })}\n\n`,
+			`data: ${JSON.stringify({ runId: "r9", actorId: "lin", seq: 1, type: "content", payload: { text: "远处" } })}\n\n`,
+			`data: ${JSON.stringify({ runId: "r9", actorId: "lin", seq: 3, type: "done", payload: { content: "远处灯火未灭" } })}\n\n`,
+		]);
+		const snap = await hub.consumeMultiplexedStream(res, {
+			store,
+			runId: "r9",
+		});
+		expect(snap.aborted).toBe(false);
+		expect(snap.actors.length).toBe(2);
+		expect(store.getStream("r9", "lin").transcript.content).toBe(
+			"远处灯火未灭",
+		);
+		expect(store.getStream("r9", "lin").transcript.done).toBe(true);
+		expect(store.getStream("r9", "gu").transcript.content).toBe("风雪将至");
 	});
 });

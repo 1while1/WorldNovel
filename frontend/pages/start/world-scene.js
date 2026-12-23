@@ -226,30 +226,57 @@ export function createWorldScene(container, options) {
 		label.addEventListener("focus", () => opts.onSelect?.(w.id));
 		labelLayer.appendChild(label);
 
-		// 选中后才显示的细节标签：各卷岛名＋聚落等级、地标名、主角名
+		// 选中后才显示的细节标签：各卷岛名＋聚落等级、地标名、主角名（保持 span aria-hidden，点击可检视世界状态）
 		const details = [];
 		const many = plan.islands.length > 1;
 		built.regions.forEach((r, k) => {
 			if (!many && !r.title) return;
 			const text = `${r.title || "本卷"} · ${TIER_NAMES[r.tier]}`;
+			const el = makeLabel("start-detail-label is-region", text);
+			el.addEventListener("click", (ev) => {
+				ev.stopPropagation();
+				opts.onInspectEntity?.({
+					kind: "region",
+					worldId: w.id,
+					name: r.title || "本卷",
+				});
+			});
 			details.push({
-				el: makeLabel("start-detail-label is-region", text),
+				el,
 				anchor: r.anchor,
 				local: true,
 				k,
 			});
 		});
 		for (const lm of built.landmarks) {
+			const el = makeLabel("start-detail-label is-landmark", lm.name);
+			el.addEventListener("click", (ev) => {
+				ev.stopPropagation();
+				opts.onInspectEntity?.({
+					kind: "landmark",
+					worldId: w.id,
+					name: lm.name,
+				});
+			});
 			details.push({
-				el: makeLabel("start-detail-label is-landmark", lm.name),
+				el,
 				anchor: lm.anchor,
 				local: true,
 			});
 		}
 		for (const wk of walkers) {
 			if (wk.tier !== "lead") continue;
+			const el = makeLabel("start-detail-label is-lead", wk.name);
+			el.addEventListener("click", (ev) => {
+				ev.stopPropagation();
+				opts.onInspectEntity?.({
+					kind: "walker",
+					worldId: w.id,
+					name: wk.name,
+				});
+			});
 			details.push({
-				el: makeLabel("start-detail-label is-lead", wk.name),
+				el,
 				walker: wk,
 			});
 		}

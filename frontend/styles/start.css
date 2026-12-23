@@ -1,6 +1,6 @@
 /* 开始界面「掌中世界」（#/start）。一方墨砚做沙盘：雾青天色、砚石黛灰、鎏金点睛、朱砂只用在印章上。
    颜色只在本页作用域内定义，不进全站 token；三维场景经 --st-fog 读取雾色，与 CSS 背景同色接缝。 */
-#page-start {
+:is(#page-start, [data-route-kind="start"]) {
 	--st-mist: #e9f1ee;
 	--st-mist-2: #cfe0dc;
 	--st-mist-3: #a3bfbd;
@@ -19,7 +19,7 @@
 	color: var(--st-ink);
 	font-family: var(--mz-ui-font);
 }
-[data-theme="dark"] #page-start {
+[data-theme="dark"] :is(#page-start, [data-route-kind="start"]) {
 	--st-mist: #22303b;
 	--st-mist-2: #16212b;
 	--st-mist-3: #0b1118;
@@ -30,7 +30,7 @@
 	--st-line: rgba(230, 238, 234, 0.14);
 }
 
-#page-start .start {
+:is(#page-start, [data-route-kind="start"]) .start {
 	position: relative;
 	min-height: 100vh;
 	overflow: hidden;
@@ -43,22 +43,22 @@
 }
 
 /* 标签按深度写 z-index（最高约 1000），舞台自成层叠上下文，免得盖住停靠区面板 */
-#page-start .start-stage {
+:is(#page-start, [data-route-kind="start"]) .start-stage {
 	position: absolute;
 	inset: 0;
 	z-index: 0;
 }
-#page-start .start-canvas {
+:is(#page-start, [data-route-kind="start"]) .start-canvas {
 	display: block;
 	width: 100%;
 	height: 100%;
 	cursor: grab;
 	touch-action: none;
 }
-#page-start .start-canvas:active {
+:is(#page-start, [data-route-kind="start"]) .start-canvas:active {
 	cursor: grabbing;
 }
-#page-start .start-stage-hint {
+:is(#page-start, [data-route-kind="start"]) .start-stage-hint {
 	position: absolute;
 	inset: 0;
 	display: grid;
@@ -71,12 +71,12 @@
 }
 
 /* 岛名标签：DOM 按钮跟随三维坐标，下方一根细线落到岛顶 */
-#page-start .start-labels {
+:is(#page-start, [data-route-kind="start"]) .start-labels {
 	position: absolute;
 	inset: 0;
 	pointer-events: none;
 }
-#page-start .start-island-label {
+:is(#page-start, [data-route-kind="start"]) .start-island-label {
 	position: absolute;
 	top: 0;
 	left: 0;
@@ -96,7 +96,7 @@
 		color 0.2s;
 	will-change: transform;
 }
-#page-start .start-island-label::after {
+:is(#page-start, [data-route-kind="start"]) .start-island-label::after {
 	content: "";
 	position: absolute;
 	left: 50%;
@@ -106,15 +106,15 @@
 	background: currentColor;
 	opacity: 0.45;
 }
-#page-start .start-island-label:hover {
+:is(#page-start, [data-route-kind="start"]) .start-island-label:hover {
 	background: rgba(22, 31, 42, 0.9);
 }
-#page-start .start-island-label.is-selected {
+:is(#page-start, [data-route-kind="start"]) .start-island-label.is-selected {
 	background: var(--st-gilt);
 	border-color: var(--st-gilt-hi);
 	color: #1c2633;
 }
-#page-start .start-island-name {
+:is(#page-start, [data-route-kind="start"]) .start-island-name {
 	font-family: var(--st-display);
 	font-size: 15px;
 	letter-spacing: 0.04em;
@@ -122,14 +122,14 @@
 	overflow: hidden;
 	text-overflow: ellipsis;
 }
-#page-start .start-island-meta {
+:is(#page-start, [data-route-kind="start"]) .start-island-meta {
 	font-family: var(--mz-mono);
 	font-size: 11px;
 	opacity: 0.75;
 }
 
 /* 页眉：印章＋品牌＋去书架 */
-#page-start .start-head {
+:is(#page-start, [data-route-kind="start"]) .start-head {
 	position: absolute;
 	top: 20px;
 	left: 28px;
@@ -139,10 +139,10 @@
 	gap: 12px;
 	pointer-events: none;
 }
-#page-start .start-head > * {
+:is(#page-start, [data-route-kind="start"]) .start-head > * {
 	pointer-events: auto;
 }
-#page-start .start-seal {
+:is(#page-start, [data-route-kind="start"]) .start-seal {
 	display: inline-grid;
 	place-items: center;
 	width: 40px;
@@ -158,17 +158,17 @@
 	box-shadow: inset 0 0 0 2px rgba(251, 238, 232, 0.35);
 	transform: rotate(-4deg);
 }
-#page-start .start-brand {
+:is(#page-start, [data-route-kind="start"]) .start-brand {
 	font-size: 13px;
 	letter-spacing: 0.3em;
 	color: var(--st-ink-2);
 }
-#page-start .start-shelf-link {
+:is(#page-start, [data-route-kind="start"]) .start-shelf-link {
 	margin-left: auto;
 }
 
 /* 竖排题签：像贴在砚盒上的签条 */
-#page-start .start-title {
+:is(#page-start, [data-route-kind="start"]) .start-title {
 	position: absolute;
 	top: 84px;
 	left: 30px;
@@ -178,11 +178,11 @@
 	gap: 8px;
 	pointer-events: none;
 }
-#page-start .start-title h1,
-#page-start .start-title p {
+:is(#page-start, [data-route-kind="start"]) .start-title h1,
+:is(#page-start, [data-route-kind="start"]) .start-title p {
 	writing-mode: vertical-rl;
 }
-#page-start .start-title h1 {
+:is(#page-start, [data-route-kind="start"]) .start-title h1 {
 	margin: 0;
 	padding: 14px 10px;
 	border: 1px solid var(--st-line);
@@ -196,7 +196,7 @@
 	color: var(--st-ink);
 	box-shadow: 0 10px 24px -18px rgba(16, 24, 32, 0.5);
 }
-#page-start .start-title p {
+:is(#page-start, [data-route-kind="start"]) .start-title p {
 	margin: 6px 0 0;
 	font-size: 12px;
 	letter-spacing: 0.3em;
@@ -204,7 +204,7 @@
 }
 
 /* 底部停靠区：左为世界卡与图例，右为砚灵 */
-#page-start .start-dock {
+:is(#page-start, [data-route-kind="start"]) .start-dock {
 	position: absolute;
 	left: 28px;
 	right: 28px;
@@ -216,54 +216,58 @@
 	pointer-events: none;
 	z-index: 1;
 }
-#page-start .start-dock > * {
+:is(#page-start, [data-route-kind="start"]) .start-dock > * {
 	pointer-events: auto;
 }
-#page-start .start-dock-left {
+:is(#page-start, [data-route-kind="start"]) .start-dock-left {
 	display: flex;
 	flex-direction: column;
 	gap: 10px;
 	width: min(380px, 100%);
 }
 
-#page-start .start-card,
-#page-start .start-guide {
+:is(#page-start, [data-route-kind="start"]) .start-card,
+:is(#page-start, [data-route-kind="start"]) .start-guide {
 	border: 1px solid var(--st-line);
 	border-radius: 14px;
 	background: var(--st-paper);
 	box-shadow: 0 18px 40px -22px rgba(16, 24, 32, 0.45);
 	backdrop-filter: blur(10px) saturate(1.1);
 }
-#page-start .start-card {
+:is(#page-start, [data-route-kind="start"]) .start-card {
 	padding: 18px 20px 16px;
 }
-#page-start .start-eyebrow {
+:is(#page-start, [data-route-kind="start"]) .start-eyebrow {
 	margin: 0 0 6px;
 	font-size: 12px;
 	letter-spacing: 0.12em;
 	color: var(--st-ink-2);
 }
-#page-start .start-card-title {
+:is(#page-start, [data-route-kind="start"]) .start-card-title {
 	margin: 0;
 	font-family: var(--st-display);
 	font-weight: 400;
 	font-size: 28px;
 	line-height: 1.2;
 }
-#page-start .start-card-title::before {
+:is(#page-start, [data-route-kind="start"]) .start-card-title::before {
 	content: "《";
 	margin-left: -0.5em;
 	opacity: 0.5;
 }
-#page-start .start-card-title::after {
+:is(#page-start, [data-route-kind="start"]) .start-card-title::after {
 	content: "》";
 	opacity: 0.5;
 }
-#page-start .start-card.is-empty .start-card-title::before,
-#page-start .start-card.is-empty .start-card-title::after {
+:is(#page-start, [data-route-kind="start"])
+	.start-card.is-empty
+	.start-card-title::before,
+:is(#page-start, [data-route-kind="start"])
+	.start-card.is-empty
+	.start-card-title::after {
 	content: none;
 }
-#page-start .start-card-intro {
+:is(#page-start, [data-route-kind="start"]) .start-card-intro {
 	display: -webkit-box;
 	margin: 8px 0 0;
 	overflow: hidden;
@@ -273,7 +277,7 @@
 	-webkit-line-clamp: 2;
 	-webkit-box-orient: vertical;
 }
-#page-start .start-facts {
+:is(#page-start, [data-route-kind="start"]) .start-facts {
 	display: grid;
 	grid-template-columns: repeat(3, 1fr);
 	gap: 8px;
@@ -281,19 +285,19 @@
 	padding: 12px 0 0;
 	border-top: 1px solid var(--st-line);
 }
-#page-start .start-fact dt {
+:is(#page-start, [data-route-kind="start"]) .start-fact dt {
 	display: flex;
 	align-items: center;
 	gap: 6px;
 	font-size: 12px;
 	color: var(--st-ink-2);
 }
-#page-start .start-fact dd {
+:is(#page-start, [data-route-kind="start"]) .start-fact dd {
 	margin: 2px 0 0;
 	font-size: 12px;
 	color: var(--st-ink-2);
 }
-#page-start .start-fact dd b {
+:is(#page-start, [data-route-kind="start"]) .start-fact dd b {
 	margin-right: 3px;
 	font-family: var(--mz-mono);
 	font-size: 22px;
@@ -301,31 +305,31 @@
 	font-variant-numeric: tabular-nums;
 	color: var(--st-ink);
 }
-#page-start .start-card-last {
+:is(#page-start, [data-route-kind="start"]) .start-card-last {
 	margin: 10px 0 0;
 	font-size: 13px;
 	color: var(--st-ink-2);
 }
-#page-start .start-card-actions {
+:is(#page-start, [data-route-kind="start"]) .start-card-actions {
 	display: flex;
 	align-items: center;
 	gap: 10px;
 	margin-top: 14px;
 }
-#page-start .start-stepper {
+:is(#page-start, [data-route-kind="start"]) .start-stepper {
 	display: inline-flex;
 	align-items: center;
 	gap: 2px;
 	margin-left: auto;
 }
-#page-start .start-step-count {
+:is(#page-start, [data-route-kind="start"]) .start-step-count {
 	min-width: 3.2em;
 	font-family: var(--mz-mono);
 	font-size: 12px;
 	text-align: center;
 	color: var(--st-ink-2);
 }
-#page-start .start-load-error {
+:is(#page-start, [data-route-kind="start"]) .start-load-error {
 	margin: 0;
 	padding: 10px 14px;
 	border-radius: 10px;
@@ -334,7 +338,7 @@
 }
 
 /* 图例：形状与三维地貌一一对应 */
-#page-start .start-legend {
+:is(#page-start, [data-route-kind="start"]) .start-legend {
 	display: flex;
 	flex-wrap: wrap;
 	gap: 4px 14px;
@@ -349,12 +353,12 @@
 	font-size: 12px;
 	color: var(--st-ink-2);
 }
-#page-start .start-legend li,
-#page-start .start-fact dt {
+:is(#page-start, [data-route-kind="start"]) .start-legend li,
+:is(#page-start, [data-route-kind="start"]) .start-fact dt {
 	--mark: var(--st-ink-2);
 }
-#page-start .start-legend li::before,
-#page-start .start-fact dt::before {
+:is(#page-start, [data-route-kind="start"]) .start-legend li::before,
+:is(#page-start, [data-route-kind="start"]) .start-fact dt::before {
 	content: "";
 	display: inline-block;
 	width: 9px;
@@ -363,16 +367,16 @@
 	vertical-align: -1px;
 	background: var(--mark);
 }
-#page-start .start-fact dt::before {
+:is(#page-start, [data-route-kind="start"]) .start-fact dt::before {
 	margin-right: 0;
 }
-#page-start .is-isle::before {
+:is(#page-start, [data-route-kind="start"]) .is-isle::before {
 	--mark: #7fb069;
 	width: 12px;
 	clip-path: polygon(0 30%, 100% 30%, 70% 100%, 30% 100%);
 }
-#page-start .is-town::before,
-#page-start .is-town dt::before {
+:is(#page-start, [data-route-kind="start"]) .is-town::before,
+:is(#page-start, [data-route-kind="start"]) .is-town dt::before {
 	--mark: #b5452f;
 	clip-path: polygon(
 		50% 0,
@@ -384,8 +388,8 @@
 		0 45%
 	);
 }
-#page-start .is-folk::before,
-#page-start .is-folk dt::before {
+:is(#page-start, [data-route-kind="start"]) .is-folk::before,
+:is(#page-start, [data-route-kind="start"]) .is-folk dt::before {
 	--mark: var(--st-gilt);
 	clip-path: polygon(
 		50% 0,
@@ -399,14 +403,14 @@
 		50% 36%
 	);
 }
-#page-start .is-mark::before,
-#page-start .is-mark dt::before {
+:is(#page-start, [data-route-kind="start"]) .is-mark::before,
+:is(#page-start, [data-route-kind="start"]) .is-mark dt::before {
 	--mark: #3a4150;
 	clip-path: polygon(35% 0, 65% 0, 80% 100%, 20% 100%);
 }
 
 /* 选中群岛后的细节名牌：各卷岛名、地标、主角 */
-#page-start .start-detail-label {
+:is(#page-start, [data-route-kind="start"]) .start-detail-label {
 	position: absolute;
 	top: 0;
 	left: 0;
@@ -422,7 +426,7 @@
 	background: rgba(22, 31, 42, 0.62);
 	text-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
 }
-#page-start .start-detail-label.is-region {
+:is(#page-start, [data-route-kind="start"]) .start-detail-label.is-region {
 	padding: 2px 9px 3px;
 	border: 1px solid rgba(220, 184, 98, 0.55);
 	background: rgba(28, 38, 51, 0.72);
@@ -430,12 +434,12 @@
 	font-size: 13px;
 	letter-spacing: 0.06em;
 }
-#page-start .start-detail-label.is-landmark {
+:is(#page-start, [data-route-kind="start"]) .start-detail-label.is-landmark {
 	background: rgba(176, 64, 47, 0.78);
 	color: #fbeee8;
 	border-radius: 2px 8px 2px 8px;
 }
-#page-start .start-detail-label.is-lead {
+:is(#page-start, [data-route-kind="start"]) .start-detail-label.is-lead {
 	background: rgba(201, 162, 74, 0.86);
 	color: #1c2633;
 	border-radius: 999px;
@@ -443,7 +447,7 @@
 }
 
 /* 天色：时刻＋天气，跟写作状态挂钩 */
-#page-start .start-sky {
+:is(#page-start, [data-route-kind="start"]) .start-sky {
 	display: inline-flex;
 	align-items: baseline;
 	gap: 8px;
@@ -457,24 +461,34 @@
 	font-size: 13px;
 	color: var(--st-ink);
 }
-#page-start .start-sky small {
+:is(#page-start, [data-route-kind="start"]) .start-sky small {
 	font-family: inherit;
 	font-size: 11px;
 	color: var(--st-ink-2);
 }
-#page-start .start-sky + .start-shelf-link {
+:is(#page-start, [data-route-kind="start"]) .start-sky + .start-shelf-link {
 	margin-left: 0;
 }
-#page-start .start[data-daypart="night"] .start-brand,
-#page-start .start[data-daypart="dusk"] .start-brand,
-#page-start .start[data-daypart="night"] .start-title p,
-#page-start .start[data-daypart="dusk"] .start-title p {
+:is(#page-start, [data-route-kind="start"])
+	.start[data-daypart="night"]
+	.start-brand,
+:is(#page-start, [data-route-kind="start"])
+	.start[data-daypart="dusk"]
+	.start-brand,
+:is(#page-start, [data-route-kind="start"])
+	.start[data-daypart="night"]
+	.start-title
+	p,
+:is(#page-start, [data-route-kind="start"])
+	.start[data-daypart="dusk"]
+	.start-title
+	p {
 	color: #e9eef0;
 	text-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
 }
 
 /* 卡片里的各卷岛屿 */
-#page-start .start-regions {
+:is(#page-start, [data-route-kind="start"]) .start-regions {
 	display: flex;
 	flex-wrap: wrap;
 	gap: 6px;
@@ -484,24 +498,24 @@
 	font-size: 12px;
 	color: var(--st-ink);
 }
-#page-start .start-regions li {
+:is(#page-start, [data-route-kind="start"]) .start-regions li {
 	display: inline-flex;
 	gap: 5px;
 	padding: 2px 9px 3px;
 	border: 1px solid var(--st-line);
 	border-radius: 999px;
 }
-#page-start .start-regions span {
+:is(#page-start, [data-route-kind="start"]) .start-regions span {
 	color: var(--st-gilt);
 	font-family: var(--st-display);
 }
-#page-start .is-gem::before {
+:is(#page-start, [data-route-kind="start"]) .is-gem::before {
 	--mark: var(--st-glow);
 	clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
 }
 
 /* 按钮 */
-#page-start .start-btn {
+:is(#page-start, [data-route-kind="start"]) .start-btn {
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
@@ -520,66 +534,72 @@
 		border-color 0.18s,
 		color 0.18s;
 }
-#page-start .start-btn:disabled {
+:is(#page-start, [data-route-kind="start"]) .start-btn:disabled {
 	opacity: 0.45;
 	cursor: not-allowed;
 }
-#page-start .start-btn.is-gilt {
+:is(#page-start, [data-route-kind="start"]) .start-btn.is-gilt {
 	background: var(--st-gilt);
 	color: #1c2633;
 	font-weight: 600;
 	letter-spacing: 0.06em;
 }
-#page-start .start-btn.is-gilt:hover {
+:is(#page-start, [data-route-kind="start"]) .start-btn.is-gilt:hover {
 	background: var(--st-gilt-hi);
 }
-#page-start .start-btn.is-ink {
+:is(#page-start, [data-route-kind="start"]) .start-btn.is-ink {
 	background: #1c2633;
 	color: #eef4f1;
 }
-[data-theme="dark"] #page-start .start-btn.is-ink {
+[data-theme="dark"]
+	:is(#page-start, [data-route-kind="start"])
+	.start-btn.is-ink {
 	background: #e6eeea;
 	color: #1c2633;
 }
-#page-start .start-btn.is-ghost {
+:is(#page-start, [data-route-kind="start"]) .start-btn.is-ghost {
 	border-color: var(--st-line);
 	background: var(--st-paper);
 	backdrop-filter: blur(8px);
 }
-#page-start .start-btn.is-ghost:hover {
+:is(#page-start, [data-route-kind="start"]) .start-btn.is-ghost:hover {
 	border-color: var(--st-gilt);
 }
-#page-start .start-btn.is-quiet {
+:is(#page-start, [data-route-kind="start"]) .start-btn.is-quiet {
 	height: 30px;
 	padding: 0 10px;
 	font-size: 16px;
 }
-#page-start .start-btn.is-quiet:hover {
+:is(#page-start, [data-route-kind="start"]) .start-btn.is-quiet:hover {
 	background: rgba(28, 38, 51, 0.08);
 }
-#page-start .start-btn:focus-visible,
-#page-start .start-island-label:focus-visible,
-#page-start .start-guide-quick button:focus-visible,
-#page-start .start-fallback button:focus-visible {
+:is(#page-start, [data-route-kind="start"]) .start-btn:focus-visible,
+:is(#page-start, [data-route-kind="start"]) .start-island-label:focus-visible,
+:is(#page-start, [data-route-kind="start"])
+	.start-guide-quick
+	button:focus-visible,
+:is(#page-start, [data-route-kind="start"])
+	.start-fallback
+	button:focus-visible {
 	outline: 2px solid var(--st-gilt);
 	outline-offset: 2px;
 }
 
 /* 砚灵对话 */
-#page-start .start-guide {
+:is(#page-start, [data-route-kind="start"]) .start-guide {
 	display: flex;
 	flex-direction: column;
 	width: min(360px, 100%);
 	max-height: min(460px, calc(100vh - 140px));
 }
-#page-start .start-guide-head {
+:is(#page-start, [data-route-kind="start"]) .start-guide-head {
 	display: flex;
 	align-items: center;
 	gap: 10px;
 	padding: 12px 16px 10px;
 	border-bottom: 1px solid var(--st-line);
 }
-#page-start .start-guide-face {
+:is(#page-start, [data-route-kind="start"]) .start-guide-face {
 	position: relative;
 	display: inline-flex;
 	align-items: center;
@@ -591,7 +611,7 @@
 	background: radial-gradient(circle at 50% 58%, #18212c 0 46%, #f3f5f1 47%);
 	box-shadow: inset 0 -2px 0 rgba(0, 0, 0, 0.08);
 }
-#page-start .start-guide-face::before {
+:is(#page-start, [data-route-kind="start"]) .start-guide-face::before {
 	content: "";
 	position: absolute;
 	top: -7px;
@@ -603,7 +623,7 @@
 	background: var(--st-gilt);
 	transform: rotate(-45deg);
 }
-#page-start .start-guide-face i {
+:is(#page-start, [data-route-kind="start"]) .start-guide-face i {
 	width: 4px;
 	height: 7px;
 	margin-top: 5px;
@@ -611,7 +631,9 @@
 	background: var(--st-glow);
 	box-shadow: 0 0 6px var(--st-glow);
 }
-#page-start .start-guide-face[data-state="thinking"] i {
+:is(#page-start, [data-route-kind="start"])
+	.start-guide-face[data-state="thinking"]
+	i {
 	animation: start-eye 0.9s ease-in-out infinite alternate;
 }
 @keyframes start-eye {
@@ -622,19 +644,19 @@
 		opacity: 1;
 	}
 }
-#page-start .start-guide-name {
+:is(#page-start, [data-route-kind="start"]) .start-guide-name {
 	margin: 0;
 	font-family: var(--st-display);
 	font-weight: 400;
 	font-size: 18px;
 	line-height: 1.1;
 }
-#page-start .start-guide-status {
+:is(#page-start, [data-route-kind="start"]) .start-guide-status {
 	margin: 2px 0 0;
 	font-size: 12px;
 	color: var(--st-ink-2);
 }
-#page-start .start-guide-log {
+:is(#page-start, [data-route-kind="start"]) .start-guide-log {
 	flex: 1;
 	min-height: 0;
 	overflow-y: auto;
@@ -643,7 +665,7 @@
 	flex-direction: column;
 	gap: 8px;
 }
-#page-start .start-guide-msg {
+:is(#page-start, [data-route-kind="start"]) .start-guide-msg {
 	max-width: 88%;
 	margin: 0;
 	padding: 8px 12px;
@@ -653,44 +675,46 @@
 	white-space: pre-wrap;
 	word-break: break-word;
 }
-#page-start .start-guide-msg.is-guide {
+:is(#page-start, [data-route-kind="start"]) .start-guide-msg.is-guide {
 	align-self: flex-start;
 	border-top-left-radius: 4px;
 	background: rgba(95, 143, 120, 0.13);
 }
-#page-start .start-guide-msg.is-user {
+:is(#page-start, [data-route-kind="start"]) .start-guide-msg.is-user {
 	align-self: flex-end;
 	border-top-right-radius: 4px;
 	background: #1c2633;
 	color: #eef4f1;
 }
-[data-theme="dark"] #page-start .start-guide-msg.is-user {
+[data-theme="dark"]
+	:is(#page-start, [data-route-kind="start"])
+	.start-guide-msg.is-user {
 	background: #3b4b5b;
 }
-#page-start .start-guide-msg.is-pending {
+:is(#page-start, [data-route-kind="start"]) .start-guide-msg.is-pending {
 	color: var(--st-ink-2);
 }
-#page-start .start-guide-cut {
+:is(#page-start, [data-route-kind="start"]) .start-guide-cut {
 	margin-left: 4px;
 	font-size: 12px;
 	opacity: 0.7;
 }
-#page-start .start-guide-notice {
+:is(#page-start, [data-route-kind="start"]) .start-guide-notice {
 	margin: 4px 16px 0;
 	font-size: 12px;
 	color: var(--st-seal);
 }
-#page-start .start-guide-notice a {
+:is(#page-start, [data-route-kind="start"]) .start-guide-notice a {
 	color: inherit;
 	font-weight: 600;
 }
-#page-start .start-guide-quick {
+:is(#page-start, [data-route-kind="start"]) .start-guide-quick {
 	display: flex;
 	flex-wrap: wrap;
 	gap: 6px;
 	padding: 6px 16px 0;
 }
-#page-start .start-guide-quick button {
+:is(#page-start, [data-route-kind="start"]) .start-guide-quick button {
 	padding: 4px 10px;
 	border: 1px solid var(--st-line);
 	border-radius: 999px;
@@ -700,16 +724,16 @@
 	font-size: 12px;
 	cursor: pointer;
 }
-#page-start .start-guide-quick button:hover {
+:is(#page-start, [data-route-kind="start"]) .start-guide-quick button:hover {
 	border-color: var(--st-gilt);
 }
-#page-start .start-guide-form {
+:is(#page-start, [data-route-kind="start"]) .start-guide-form {
 	display: flex;
 	align-items: flex-end;
 	gap: 8px;
 	padding: 10px 12px 12px;
 }
-#page-start .start-guide-form textarea {
+:is(#page-start, [data-route-kind="start"]) .start-guide-form textarea {
 	flex: 1;
 	min-height: 36px;
 	max-height: 96px;
@@ -724,14 +748,19 @@
 	resize: none;
 	field-sizing: content;
 }
-[data-theme="dark"] #page-start .start-guide-form textarea {
+[data-theme="dark"]
+	:is(#page-start, [data-route-kind="start"])
+	.start-guide-form
+	textarea {
 	background: rgba(0, 0, 0, 0.2);
 }
-#page-start .start-guide-form textarea:focus-visible {
+:is(#page-start, [data-route-kind="start"])
+	.start-guide-form
+	textarea:focus-visible {
 	outline: 2px solid var(--st-gilt);
 	outline-offset: 1px;
 }
-#page-start .start-sr {
+:is(#page-start, [data-route-kind="start"]) .start-sr {
 	position: absolute;
 	width: 1px;
 	height: 1px;
@@ -741,7 +770,7 @@
 }
 
 /* WebGL 不可用时的列表兜底 */
-#page-start .start-fallback {
+:is(#page-start, [data-route-kind="start"]) .start-fallback {
 	position: absolute;
 	top: 30%;
 	left: 50%;
@@ -755,7 +784,7 @@
 	list-style: none;
 	transform: translateX(-50%);
 }
-#page-start .start-fallback button {
+:is(#page-start, [data-route-kind="start"]) .start-fallback button {
 	display: inline-flex;
 	gap: 6px;
 	align-items: baseline;
@@ -766,54 +795,54 @@
 	color: var(--st-ink);
 	cursor: pointer;
 }
-#page-start .start-fallback button.is-selected {
+:is(#page-start, [data-route-kind="start"]) .start-fallback button.is-selected {
 	background: var(--st-gilt);
 	color: #1c2633;
 }
 
 @media (max-width: 900px) {
-	#page-start .start {
+	:is(#page-start, [data-route-kind="start"]) .start {
 		display: flex;
 		flex-direction: column;
 	}
-	#page-start .start-stage {
+	:is(#page-start, [data-route-kind="start"]) .start-stage {
 		position: relative;
 		height: 60vh;
 		flex: none;
 	}
-	#page-start .start-title {
+	:is(#page-start, [data-route-kind="start"]) .start-title {
 		top: 70px;
 		left: 14px;
 	}
-	#page-start .start-title h1 {
+	:is(#page-start, [data-route-kind="start"]) .start-title h1 {
 		padding: 10px 7px;
 		font-size: 24px;
 	}
-	#page-start .start-title p {
+	:is(#page-start, [data-route-kind="start"]) .start-title p {
 		display: none;
 	}
-	#page-start .start-island-label {
+	:is(#page-start, [data-route-kind="start"]) .start-island-label {
 		padding: 3px 8px;
 	}
-	#page-start .start-island-name {
+	:is(#page-start, [data-route-kind="start"]) .start-island-name {
 		max-width: 6.5em;
 		font-size: 12px;
 	}
-	#page-start .start-island-meta,
-	#page-start .start-sky small,
-	#page-start .start-brand {
+	:is(#page-start, [data-route-kind="start"]) .start-island-meta,
+	:is(#page-start, [data-route-kind="start"]) .start-sky small,
+	:is(#page-start, [data-route-kind="start"]) .start-brand {
 		display: none;
 	}
-	#page-start .start-sky,
-	#page-start .start-shelf-link {
+	:is(#page-start, [data-route-kind="start"]) .start-sky,
+	:is(#page-start, [data-route-kind="start"]) .start-shelf-link {
 		white-space: nowrap;
 	}
-	#page-start .start-head {
+	:is(#page-start, [data-route-kind="start"]) .start-head {
 		left: 16px;
 		right: 16px;
 		top: 14px;
 	}
-	#page-start .start-dock {
+	:is(#page-start, [data-route-kind="start"]) .start-dock {
 		position: relative;
 		left: auto;
 		right: auto;
@@ -822,24 +851,118 @@
 		align-items: stretch;
 		margin: -40px 14px 18px;
 	}
-	#page-start .start-dock-left,
-	#page-start .start-guide {
+	:is(#page-start, [data-route-kind="start"]) .start-dock-left,
+	:is(#page-start, [data-route-kind="start"]) .start-guide {
 		width: auto;
 	}
-	#page-start .start-guide {
+	:is(#page-start, [data-route-kind="start"]) .start-guide {
 		max-height: none;
 	}
-	#page-start .start-guide-log {
+	:is(#page-start, [data-route-kind="start"]) .start-guide-log {
 		max-height: 260px;
 	}
 }
 
 @media (prefers-reduced-motion: reduce) {
-	#page-start .start-guide-face[data-state="thinking"] i {
+	:is(#page-start, [data-route-kind="start"])
+		.start-guide-face[data-state="thinking"]
+		i {
 		animation: none;
 	}
-	#page-start .start-btn,
-	#page-start .start-island-label {
+	:is(#page-start, [data-route-kind="start"]) .start-btn,
+	:is(#page-start, [data-route-kind="start"]) .start-island-label {
 		transition: none;
 	}
+}
+
+/* ---- 实时世界状态检视面板与可点击三维细节标签 ---- */
+:is(#page-start, [data-route-kind="start"]) .start-detail-label {
+	pointer-events: auto;
+	cursor: pointer;
+}
+:is(#page-start, [data-route-kind="start"]) .start-detail-label:hover {
+	border-color: var(--st-gilt);
+}
+:is(#page-start, [data-route-kind="start"]) .start-inspector {
+	margin-top: 10px;
+	padding: 14px 16px;
+	border: 1px solid var(--st-line);
+	border-radius: 14px;
+	background: var(--st-paper);
+	backdrop-filter: blur(12px);
+	box-shadow: 0 12px 32px rgba(20, 30, 42, 0.14);
+	max-height: 300px;
+	overflow-y: auto;
+	pointer-events: auto;
+}
+:is(#page-start, [data-route-kind="start"]) .start-inspector-head {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 8px;
+}
+:is(#page-start, [data-route-kind="start"]) .start-inspector-head h3 {
+	margin: 2px 0 0;
+	font-family: var(--st-display);
+	font-size: 16px;
+	font-weight: 500;
+}
+:is(#page-start, [data-route-kind="start"]) .start-inspector-links {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin: 10px 0;
+}
+:is(#page-start, [data-route-kind="start"]) .start-inspector-chip {
+	padding: 3px 10px;
+	border-radius: 999px;
+	border: 1px solid var(--st-line);
+	color: var(--st-ink);
+	font-size: 11.5px;
+	text-decoration: none;
+	background: rgba(201, 162, 74, 0.12);
+}
+:is(#page-start, [data-route-kind="start"]) .start-inspector-chip:hover {
+	border-color: var(--st-gilt);
+	background: rgba(201, 162, 74, 0.24);
+}
+:is(#page-start, [data-route-kind="start"]) .start-inspector-grid {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 10px;
+}
+:is(#page-start, [data-route-kind="start"]) .start-inspector-sec h4 {
+	margin: 0 0 6px;
+	font-size: 11.5px;
+	color: var(--st-ink-2);
+}
+:is(#page-start, [data-route-kind="start"]) .start-inspector-sec ul {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+:is(#page-start, [data-route-kind="start"]) .start-inspector-sec li a {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	padding: 3px 6px;
+	border-radius: 6px;
+	color: var(--st-ink);
+	font-size: 12px;
+	text-decoration: none;
+}
+:is(#page-start, [data-route-kind="start"]) .start-inspector-sec li.is-focus a,
+:is(#page-start, [data-route-kind="start"]) .start-inspector-sec li a:hover {
+	background: rgba(201, 162, 74, 0.2);
+}
+:is(#page-start, [data-route-kind="start"]) .start-inspector-sec li span,
+:is(#page-start, [data-route-kind="start"]) .start-inspector-empty,
+:is(#page-start, [data-route-kind="start"]) .start-inspector-status {
+	font-size: 11px;
+	color: var(--st-ink-2);
+	margin: 0;
 }

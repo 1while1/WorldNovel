@@ -40,7 +40,7 @@ function relativeDay(text) {
 	return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")} 动过笔`;
 }
 
-function WorldCard({ world, index, total, onStep }) {
+function WorldCard({ world, index, total, onStep, onInspect }) {
 	if (!world) {
 		return (
 			<section className="start-card is-empty" aria-label="沙盘还空着">
@@ -106,6 +106,16 @@ function WorldCard({ world, index, total, onStep }) {
 				<a className="start-btn is-gilt" href={bookHref(world.id)}>
 					进入这本书
 				</a>
+				{onInspect ? (
+					<button
+						type="button"
+						className="start-btn is-quiet"
+						data-start-inspect={world.id}
+						onClick={() => onInspect(world.id, "island", world.title)}
+					>
+						世界状态
+					</button>
+				) : null}
 				{total > 1 ? (
 					<span className="start-stepper">
 						<button
@@ -156,16 +166,181 @@ function FallbackList({ worlds, selectedId, onSelect }) {
 	);
 }
 
+function WorldStateInspector({ world, inspector, onClose }) {
+	if (!inspector || !world) return null;
+	const bookId = encodeURIComponent(world.id);
+	const kindLabel =
+		inspector.kind === "walker"
+			? "人物"
+			: inspector.kind === "landmark"
+				? "地标设定"
+				: inspector.kind === "region"
+					? "卷域"
+					: "浮空群岛";
+	const focusLower = String(inspector.focusName || "").toLowerCase();
+	const characters = Array.isArray(inspector.characters)
+		? inspector.characters
+		: [];
+	const worldEntries = Array.isArray(inspector.worldEntries)
+		? inspector.worldEntries
+		: [];
+	const events = Array.isArray(inspector.events) ? inspector.events : [];
+
+	return (
+		<aside
+			className="start-inspector"
+			aria-label="世界状态检视"
+			data-inspect-kind={inspector.kind}
+		>
+			<div className="start-inspector-head">
+				<div>
+					<span className="start-eyebrow">LIVE WORLD STATE · {kindLabel}</span>
+					<h3>
+						《{world.title}》
+						{inspector.focusName && inspector.focusName !== world.title
+							? ` · ${inspector.focusName}`
+							: ""}
+					</h3>
+				</div>
+				<button
+					type="button"
+					className="start-btn is-quiet"
+					onClick={onClose}
+					aria-label="关闭世界状态检视"
+				>
+					×
+				</button>
+			</div>
+
+			<nav className="start-inspector-links" aria-label="工作台深链接">
+				<a
+					className="start-inspector-chip"
+					href={`#/book/${bookId}/workbench/characters?tab=relations`}
+				>
+					关系图谱
+				</a>
+				<a
+					className="start-inspector-chip"
+					href={`#/book/${bookId}/workbench/ledger?tab=timeline`}
+				>
+					因果时间线
+				</a>
+				<a
+					className="start-inspector-chip"
+					href={`#/book/${bookId}/workbench/world`}
+				>
+					设定百科
+				</a>
+				<a
+					className="start-inspector-chip"
+					href={`#/book/${bookId}/workbench/ledger?tab=proposals`}
+				>
+					提案审核
+				</a>
+				<a
+					className="start-inspector-chip"
+					href={`#/book/${bookId}/workbench/ledger?tab=simulation`}
+				>
+					导演模拟沙盒
+				</a>
+			</nav>
+
+			{inspector.loading ? (
+				<p className="start-inspector-status" role="status">
+					正在读取实时世界状态…
+				</p>
+			) : (
+				<div className="start-inspector-grid">
+					<section className="start-inspector-sec">
+						<h4>人物 ({characters.length || world.characters || 0})</h4>
+						{characters.length ? (
+							<ul>
+								{characters.slice(0, 6).map((c) => {
+									const isHit =
+										focusLower &&
+										String(c.name || "")
+											.toLowerCase()
+											.includes(focusLower);
+									return (
+										<li key={c.id} className={isHit ? "is-focus" : ""}>
+											<a
+												href={`#/book/${bookId}/workbench/characters/${encodeURIComponent(c.id)}?tab=relations`}
+											>
+												<strong>{c.name}</strong>
+												{c.role ? <span>{c.role}</span> : null}
+											</a>
+										</li>
+									);
+								})}
+							</ul>
+						) : (
+							<p className="start-inspector-empty">暂无人物档案</p>
+						)}
+					</section>
+
+					<section className="start-inspector-sec">
+						<h4>设定地标 ({worldEntries.length || world.worldEntries || 0})</h4>
+						{worldEntries.length ? (
+							<ul>
+								{worldEntries.slice(0, 6).map((entry) => {
+									const isHit =
+										focusLower &&
+										String(entry.title || "")
+											.toLowerCase()
+											.includes(focusLower);
+									return (
+										<li key={entry.id} className={isHit ? "is-focus" : ""}>
+											<a
+												href={`#/book/${bookId}/workbench/world/${encodeURIComponent(entry.id)}`}
+											>
+												<strong>{entry.title}</strong>
+											</a>
+										</li>
+									);
+								})}
+							</ul>
+						) : (
+							<p className="start-inspector-empty">暂无世界设定</p>
+						)}
+					</section>
+
+					<section className="start-inspector-sec">
+						<h4>近期事件 ({events.length})</h4>
+						{events.length ? (
+							<ul>
+								{events.slice(0, 5).map((ev) => (
+									<li key={ev.id}>
+										<a href={`#/book/${bookId}/workbench/ledger?tab=timeline`}>
+											<strong>{ev.title || `事件 #${ev.id}`}</strong>
+											{ev.chapter_num != null ? (
+												<span>第{ev.chapter_num}章</span>
+											) : null}
+										</a>
+									</li>
+								))}
+							</ul>
+						) : (
+							<p className="start-inspector-empty">暂无已确认事件</p>
+						)}
+					</section>
+				</div>
+			)}
+		</aside>
+	);
+}
+
 export function StartPage() {
 	const [worlds, setWorlds] = useState(null);
 	const [loadError, setLoadError] = useState(null);
 	const [selectedId, setSelectedId] = useState(null);
 	const [sceneMode, setSceneMode] = useState("loading");
 	const [atmosphere, setAtmosphere] = useState(null);
+	const [inspector, setInspector] = useState(null);
 	const stageRef = useRef(null);
 	const sceneRef = useRef(null);
 	const inputRef = useRef(null);
 	const guideStateRef = useRef("idle");
+	const inspectSeqRef = useRef(0);
 
 	useEffect(() => {
 		let alive = true;
@@ -197,6 +372,52 @@ export function StartPage() {
 		inputRef.current?.focus();
 	}, []);
 
+	const openInspector = useCallback(
+		(worldId, kind = "island", focusName = "") => {
+			setSelectedId(worldId);
+			const seq = ++inspectSeqRef.current;
+			setInspector({
+				worldId,
+				kind,
+				focusName,
+				loading: true,
+				characters: [],
+				worldEntries: [],
+				events: [],
+			});
+			const bid = encodeURIComponent(worldId);
+			const fetchJson = (url) =>
+				fetch(url)
+					.then((r) => (r.ok ? r.json() : null))
+					.catch(() => null);
+			Promise.all([
+				fetchJson(`/api/books/${bid}/characters?limit=12`),
+				fetchJson(`/api/books/${bid}/world`),
+				fetchJson(`/api/books/${bid}/ledger/events?limit=8`),
+			]).then(([charsRes, worldRes, eventsRes]) => {
+				if (inspectSeqRef.current !== seq) return;
+				setInspector((prev) =>
+					prev && String(prev.worldId) === String(worldId)
+						? {
+								...prev,
+								loading: false,
+								characters: Array.isArray(charsRes?.characters)
+									? charsRes.characters
+									: Array.isArray(charsRes?.items)
+										? charsRes.items
+										: [],
+								worldEntries: Array.isArray(worldRes?.entries)
+									? worldRes.entries
+									: [],
+								events: Array.isArray(eventsRes?.items) ? eventsRes.items : [],
+							}
+						: prev,
+				);
+			});
+		},
+		[],
+	);
+
 	useEffect(() => {
 		if (!worlds || !stageRef.current) return;
 		let disposed = false;
@@ -215,6 +436,8 @@ export function StartPage() {
 					onEnter: enter,
 					onRobot: focusGuide,
 					onAtmosphere: setAtmosphere,
+					onInspectEntity: ({ worldId, kind, name }) =>
+						openInspector(worldId, kind, name),
 				});
 				sceneRef.current = handle;
 				handle.setGuideState(guideStateRef.current);
@@ -229,7 +452,7 @@ export function StartPage() {
 			sceneRef.current = null;
 			handle?.dispose();
 		};
-	}, [worlds, enter, focusGuide]);
+	}, [worlds, enter, focusGuide, openInspector]);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: 场景就绪后补一次选中态
 	useEffect(() => {
@@ -262,8 +485,13 @@ export function StartPage() {
 		const onKey = (e) => {
 			const tag = e.target?.tagName;
 			if (tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT") return;
+			if (!stageRef.current?.isConnected) return;
 			const page = document.getElementById("page-start");
-			if (!page || page.classList.contains("hidden")) return;
+			if (
+				page?.classList.contains("hidden") &&
+				!stageRef.current.closest("#app-router-root")
+			)
+				return;
 			if (document.querySelector("[role=dialog]")) return;
 			if (e.key === "ArrowRight" || e.key === "ArrowDown") {
 				e.preventDefault();
@@ -334,6 +562,16 @@ export function StartPage() {
 							index={index}
 							total={list.length}
 							onStep={step}
+							onInspect={openInspector}
+						/>
+					) : null}
+					{inspector &&
+					selected &&
+					String(inspector.worldId) === String(selected.id) ? (
+						<WorldStateInspector
+							world={selected}
+							inspector={inspector}
+							onClose={() => setInspector(null)}
 						/>
 					) : null}
 					<ul className="start-legend" aria-label="地貌图例">

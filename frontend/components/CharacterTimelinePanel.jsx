@@ -845,6 +845,69 @@ export function TimelinePanel({ mode, route, person }) {
 // key=visit++ 重挂重拉，等值旧 showFullPage 每次进入先 GET 人物再 loadAndRender。
 // 时序逐字等值旧 :224-241：loading（:229）→ 返回 href（:230-231，GET 之前）→ GET 人物（:233）
 // → 标题（:235-236）→ 渲染全屏面板；失败渲染 .workbench-error（:238-239）。
+export function TimelineFullPageView({ bookId, characterId }) {
+	const [person, setPerson] = useState(null);
+	const [error, setError] = useState(null);
+
+	useEffect(() => {
+		let alive = true;
+		setPerson(null);
+		setError(null);
+		getApp()
+			.api(
+				"GET",
+				`/api/books/${encodeURIComponent(bookId)}/characters/${encodeURIComponent(characterId)}`,
+			)
+			.then((res) => {
+				if (!alive) return;
+				setPerson(res.character || null);
+			})
+			.catch((err) => {
+				if (!alive) return;
+				setError(String(err?.message || "加载失败"));
+			});
+		return () => {
+			alive = false;
+		};
+	}, [bookId, characterId]);
+
+	const returnHref = `#/book/${encodeURIComponent(bookId)}/workbench/characters/${encodeURIComponent(characterId)}?tab=timeline`;
+	return (
+		<>
+			<header className="topbar workbench-topbar">
+				<div className="topbar-left">
+					<a
+						id="timeline-full-return"
+						href={returnHref}
+						className="btn btn-ghost"
+					>
+						← 返回人物
+					</a>
+					<div>
+						<span className="workbench-kicker">NARRATIVE TIMELINE</span>
+						<h1 id="timeline-full-title" className="book-title">
+							{person ? `${person.name} · 事件时间线` : "事件时间线"}
+						</h1>
+					</div>
+				</div>
+			</header>
+			<main id="timeline-full-content" className="special-workbench">
+				{error ? (
+					<div className="workbench-error">{error}</div>
+				) : person ? (
+					<TimelinePanel
+						mode="full"
+						route={{ bookId, tab: "timeline", entityId: String(characterId) }}
+						person={person}
+					/>
+				) : (
+					<div className="workbench-loading">正在整理人物时间线…</div>
+				)}
+			</main>
+		</>
+	);
+}
+
 let fullVisit = 0;
 
 export async function mountTimelineFullPage(bookId, cid) {

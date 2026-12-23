@@ -25,6 +25,49 @@ import ListPager, { slice } from "./ListPager.jsx";
 // 等值 legacy state.query（:4）：搜索词跨 show 保留（外壳重挂不清搜索框内容）
 let worldQuery = "";
 
+export const WORLD_CATEGORIES = [
+	{ key: "all", label: "全部" },
+	{ key: "location", label: "地点" },
+	{ key: "faction", label: "势力" },
+	{ key: "artifact", label: "器物" },
+	{ key: "rule", label: "规则" },
+	{ key: "other", label: "其他" },
+];
+
+const CATEGORY_LABEL_MAP = Object.fromEntries(
+	WORLD_CATEGORIES.map((c) => [c.key, c.label]),
+);
+
+const TAG_TO_CATEGORY = {
+	地点: "location",
+	势力: "faction",
+	器物: "artifact",
+	规则: "rule",
+	其他: "other",
+};
+
+export function inferWorldCategory(entry) {
+	if (!entry) return "other";
+	if (entry.category && CATEGORY_LABEL_MAP[entry.category])
+		return entry.category;
+	const title = String(entry.title || "");
+	const bracket = /^\[([^\]]+)\]/.exec(title.trim());
+	if (bracket && TAG_TO_CATEGORY[bracket[1]])
+		return TAG_TO_CATEGORY[bracket[1]];
+	const text = `${title} ${String(entry.content || "").slice(0, 120)}`;
+	if (/地点|城|山|海|镇|谷|岛|宫|殿|府|渡口|关|域/.test(text))
+		return "location";
+	if (/势力|宗|派|盟|帮|门|阁|教|会|军|朝|族/.test(text)) return "faction";
+	if (/器物|剑|刀|镜|印|玉|匙|钥匙|符|丹|卷|阵|宝|灯/.test(text))
+		return "artifact";
+	if (/规则|法|律|境界|体系|禁|咒|契约|历法|制度/.test(text)) return "rule";
+	return "other";
+}
+
+function stripCategoryTag(title) {
+	return String(title || "").replace(/^\[(地点|势力|器物|规则|其他)\]\s*/, "");
+}
+
 // 测试缝：模块级 query 的跨 show 存活语义需在用例间显式复位（产品代码不调用）
 export function resetWorldQueryForTest() {
 	worldQuery = "";
@@ -40,6 +83,8 @@ export default function WorldWorkbenchPanel({ route }) {
 	const [selected, setSelected] = useState(null);
 	const [missingEntityId, setMissingEntityId] = useState(null);
 	const [query, setQuery] = useState(worldQuery);
+	const [categoryFilter, setCategoryFilter] = useState("all");
+	const [linkedEvents, setLinkedEvents] = useState([]);
 	const [error, setError] = useState(null);
 	const [formSeq, setFormSeq] = useState(0);
 	const [, forceRender] = useReducer((n) => n + 1, 0);
@@ -72,11 +117,14 @@ export default function WorldWorkbenchPanel({ route }) {
 
 	function filtered() {
 		const q = (query || "").toLowerCase();
-		return entries.filter(
-			(e) =>
+		return entries.filter((e) => {
+			if (categoryFilter !== "all" && inferWorldCategory(e) !== categoryFilter)
+				return false;
+			return (
 				!q ||
-				`${e.title || ""} ${e.content || ""}`.toLowerCase().indexOf(q) >= 0,
-		);
+				`${e.title || ""} ${e.content || ""}`.toLowerCase().indexOf(q) >= 0
+			);
+		});
 	}
 
 	// 保存当前设定：返回 true 仅当写入成功且期间没有新输入；失败保留 dirty 并明确提示（legacy :48-67）
@@ -202,6 +250,22 @@ export default function WorldWorkbenchPanel({ route }) {
 		pagerRef.current.page = 1;
 		installGuard();
 		load(route.entityId).catch((e) => setError(e.message));
+		let alive = true;
+		getApp()
+			.api(
+				"GET",
+				`/api/books/${encodeURIComponent(route.bookId)}/ledger/events?limit=50`,
+			)
+			.then((res) => {
+				if (!alive) return;
+				setLinkedEvents(Array.isArray(res?.items) ? res.items : []);
+			})
+			.catch(() => {
+				if (alive) setLinkedEvents([]);
+			});
+		return () => {
+			alive = false;
+		};
 	}, [route.bookId, route.entityId, route.tab]);
 
 	if (error) {
@@ -209,6 +273,27 @@ export default function WorldWorkbenchPanel({ route }) {
 	}
 
 	const pageItems = slice(filtered(), pagerRef.current);
+	const selectedCategory = selected ? inferWorldCategory(selected) : "other";
+	const selectedCleanTitle = selected
+		? stripCategoryTag(selected.title).trim().toLowerCase()
+		: "";
+	const matchingEvents =
+		selected && selectedCleanTitle
+			? linkedEvents.filter((ev) => {
+					const hay =
+						`${ev.title || ""} ${ev.summary || ""} ${JSON.stringify(ev.changes || [])}`.toLowerCase();
+					return hay.includes(selectedCleanTitle);
+				})
+			: [];
+
+	function onChangeCategory(nextCat) {
+		const input = document.getElementById("world-entry-title");
+		if (!input) return;
+		const clean = stripCategoryTag(input.value).trim();
+		const label = CATEGORY_LABEL_MAP[nextCat];
+		input.value = nextCat === "other" || !label ? clean : `[${label}] ${clean}`;
+		markDirty();
+	}
 
 	return (
 		<div className="world-workspace">
@@ -236,19 +321,48 @@ export default function WorldWorkbenchPanel({ route }) {
 						onChange={onSearch}
 					/>
 				</label>
-				<div id="world-entry-list">
-					{pageItems.map((entry) => (
+				<div
+					className="world-category-pills"
+					role="tablist"
+					aria-label="设定分类筛选"
+				>
+					{WORLD_CATEGORIES.map((cat) => (
 						<button
-							key={entry.id}
+							key={cat.key}
 							type="button"
-							data-world-id={entry.id}
-							className={`world-entry-row${selected && entry.id === selected.id ? " active" : ""}`}
-							onClick={() => onPick(entry)}
+							role="tab"
+							data-world-category={cat.key}
+							aria-selected={categoryFilter === cat.key}
+							className={`world-cat-pill${categoryFilter === cat.key ? " active" : ""}`}
+							onClick={() => {
+								setCategoryFilter(cat.key);
+								pagerRef.current.page = 1;
+							}}
 						>
-							<strong>{entry.title}</strong>
-							<span>{(entry.content || "").slice(0, 60) || "暂无内容"}</span>
+							{cat.label}
 						</button>
 					))}
+				</div>
+				<div id="world-entry-list">
+					{pageItems.map((entry) => {
+						const cat = inferWorldCategory(entry);
+						return (
+							<button
+								key={entry.id}
+								type="button"
+								data-world-id={entry.id}
+								data-entry-category={cat}
+								className={`world-entry-row${selected && entry.id === selected.id ? " active" : ""}`}
+								onClick={() => onPick(entry)}
+							>
+								<strong>{entry.title}</strong>
+								<span>{(entry.content || "").slice(0, 60) || "暂无内容"}</span>
+								<em className="world-entry-cat-badge">
+									{CATEGORY_LABEL_MAP[cat] || "其他"}
+								</em>
+							</button>
+						);
+					})}
 				</div>
 				<div id="world-entry-pager">
 					<ListPager st={pagerRef.current} onChange={forceRender} />
@@ -293,6 +407,20 @@ export default function WorldWorkbenchPanel({ route }) {
 								onInput={markDirty}
 							/>
 						</label>
+						<label className="world-category-select-field">
+							实体分类
+							<select
+								id="world-entry-category"
+								defaultValue={selectedCategory}
+								onChange={(ev) => onChangeCategory(ev.target.value)}
+							>
+								{WORLD_CATEGORIES.filter((c) => c.key !== "all").map((c) => (
+									<option key={c.key} value={c.key}>
+										{c.label}
+									</option>
+								))}
+							</select>
+						</label>
 						<label>
 							详细设定
 							<textarea
@@ -302,6 +430,36 @@ export default function WorldWorkbenchPanel({ route }) {
 								onInput={markDirty}
 							/>
 						</label>
+						<section className="world-linked-events" aria-label="关联剧情事件">
+							<div className="world-linked-events-head">
+								<h3>关联剧情事件</h3>
+								<a
+									className="btn btn-ghost btn-small"
+									href={`#/book/${encodeURIComponent(route.bookId)}/workbench/ledger?tab=timeline`}
+								>
+									前往因果时间线 →
+								</a>
+							</div>
+							{matchingEvents.length > 0 ? (
+								<ul className="world-event-links">
+									{matchingEvents.map((ev) => (
+										<li key={ev.id} data-linked-event-id={ev.id}>
+											<a
+												href={`#/book/${encodeURIComponent(route.bookId)}/workbench/ledger?tab=timeline`}
+											>
+												<strong>{ev.title}</strong>
+												<span>{ev.chapter_title || "未绑定章节"}</span>
+											</a>
+										</li>
+									))}
+								</ul>
+							) : (
+								<p className="field-hint">
+									暂未在故事事件中检索到与「{stripCategoryTag(selected.title)}
+									」直接关联的记录。
+								</p>
+							)}
+						</section>
 					</form>
 				) : (
 					<section className="workbench-empty">

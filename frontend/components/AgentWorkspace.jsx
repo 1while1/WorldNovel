@@ -112,6 +112,12 @@ function AgentWorkspace({ deps, onReady }) {
 	return <AgentSpace {...ws.spaceProps} />;
 }
 
+export function AgentWorkspaceView() {
+	const depsRef = useRef(null);
+	if (!depsRef.current) depsRef.current = buildDeps();
+	return <AgentWorkspace deps={depsRef.current} />;
+}
+
 // 挂载（#page-agent 缺失即 no-op）；返回「本次 show 序列完成」的 promise
 export function mountAgentWorkspace() {
 	const host = document.getElementById("page-agent");

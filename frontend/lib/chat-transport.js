@@ -97,6 +97,16 @@ export function roundPhaseText(round, total) {
 	return `正在继续处理（第 ${round || 1}/${total || 1} 轮）…`;
 }
 
+export function buildStreamKey(parts) {
+	const p = parts || {};
+	const book =
+		p.bookId == null || p.bookId === "" ? "default" : String(p.bookId);
+	const run = p.runId == null || p.runId === "" ? "writing" : String(p.runId);
+	const actor =
+		p.actorId == null || p.actorId === "" ? "writer" : String(p.actorId);
+	return `${book}::${run}::${actor}`;
+}
+
 // ---------- 传输核心 ----------
 export function createChatTransport(deps) {
 	const d = deps || {};
@@ -126,22 +136,71 @@ export function createChatTransport(deps) {
 			(d.setTimer || globalThis.setTimeout)(resolve, ms),
 		);
 
-	// ≙ chatBusy / chatQueue / chatAbort（:1096-1099）：单飞闸门＝本地队列；在飞流 ≤1（AGENTS.md §4）
-	let inFlight = false;
-	const queue = [];
-	let currentAbort = null;
+	// 按 (bookId, runId, actorId) 隔离流队列与中止句柄；默认写作流仍保持单飞队列语义（AGENTS.md §4），
+	// 并发的 Agent 运行或导演模拟角色流使用独立 streamKey 互不阻塞。
+	const DEFAULT_LANE_KEY = "__default_writing__";
+	const lanes = new Map();
 
-	function isBusy() {
-		return inFlight;
+	function getLane(key) {
+		const k = key || DEFAULT_LANE_KEY;
+		let lane = lanes.get(k);
+		if (!lane) {
+			lane = { key: k, inFlight: false, queue: [], currentAbort: null };
+			lanes.set(k, lane);
+		}
+		return lane;
 	}
 
-	function queueLength() {
-		return queue.length;
+	function resolveLaneKey(keyOrOpts) {
+		if (!keyOrOpts) return DEFAULT_LANE_KEY;
+		if (typeof keyOrOpts === "string") return keyOrOpts;
+		if (
+			keyOrOpts.runId == null &&
+			keyOrOpts.actorId == null &&
+			keyOrOpts.bookId == null
+		) {
+			return DEFAULT_LANE_KEY;
+		}
+		return buildStreamKey(keyOrOpts);
+	}
+
+	function isBusy(keyOrOpts) {
+		const lane = lanes.get(resolveLaneKey(keyOrOpts));
+		return lane ? lane.inFlight : false;
+	}
+
+	function queueLength(keyOrOpts) {
+		const lane = lanes.get(resolveLaneKey(keyOrOpts));
+		return lane ? lane.queue.length : 0;
+	}
+
+	function isStreamBusy(keyOrOpts) {
+		return isBusy(keyOrOpts);
+	}
+
+	function getActiveStreams() {
+		const out = [];
+		for (const lane of lanes.values()) {
+			if (lane.inFlight || lane.queue.length > 0) {
+				out.push({
+					key: lane.key,
+					inFlight: lane.inFlight,
+					queueLength: lane.queue.length,
+				});
+			}
+		}
+		return out;
 	}
 
 	// ≙「停止生成」按钮 :1899（chatAbort.stop('user')）；无在飞句柄时静默
 	function stop(reason) {
-		if (currentAbort) currentAbort.stop(reason || "user");
+		const lane = lanes.get(DEFAULT_LANE_KEY);
+		if (lane?.currentAbort) lane.currentAbort.stop(reason || "user");
+	}
+
+	function stopStream(keyOrOpts, reason) {
+		const lane = lanes.get(resolveLaneKey(keyOrOpts));
+		if (lane?.currentAbort) lane.currentAbort.stop(reason || "user");
 	}
 
 	async function sendText(rawContent) {
@@ -181,43 +240,71 @@ export function createChatTransport(deps) {
 		});
 	}
 
-	async function runChatStream(body) {
+	async function runChatStream(body, streamOpts) {
 		// W9（排队切书修复，:1106-1110）：请求在**入队时**绑定书籍 id 与会话 id，执行时校验——
 		// 排队期间切了书/会话，该消息属于旧书旧会话，绝不发到新的 /chat/stream 里。
+		const bookId =
+			streamOpts?.bookId ??
+			// biome-ignore lint/complexity/useOptionalChain: 逐字移植 legacy :1109 (S.currentBook && S.currentBook.id) || null（W9 入队绑定）
+			((context.getBookId && context.getBookId()) || null);
+		const laneKey =
+			streamOpts &&
+			(streamOpts.streamKey ||
+				streamOpts.runId != null ||
+				streamOpts.actorId != null)
+				? streamOpts.streamKey ||
+					buildStreamKey({
+						bookId,
+						runId: streamOpts.runId,
+						actorId: streamOpts.actorId,
+					})
+				: DEFAULT_LANE_KEY;
 		return enqueueChat({
 			body,
-			// biome-ignore lint/complexity/useOptionalChain: 逐字移植 legacy :1109 (S.currentBook && S.currentBook.id) || null（W9 入队绑定）
-			bookId: (context.getBookId && context.getBookId()) || null,
+			bookId,
+			laneKey,
+			streamOpts: streamOpts || null,
 			conversationId:
 				// biome-ignore lint/complexity/useOptionalChain: 逐字移植 legacy :1109 currentConversationId()（W9/S3-03 会话绑定）
 				(context.getConversationId && context.getConversationId()) || null,
 		});
 	}
 
+	async function sendStream(body, streamOpts) {
+		return runChatStream(body, streamOpts || {});
+	}
+
 	async function enqueueChat(item) {
-		if (inFlight) {
-			queue.push(item);
-			callToast(QUEUE_TOAST);
+		const lane = getLane(item.laneKey);
+		if (lane.inFlight) {
+			lane.queue.push(item);
+			if (lane.key === DEFAULT_LANE_KEY) callToast(QUEUE_TOAST);
 			return;
 		}
-		inFlight = true;
+		lane.inFlight = true;
 		try {
-			await streamChatOnce(item, 0);
+			await streamChatOnce(item, 0, lane);
 		} finally {
-			inFlight = false;
-			const next = queue.shift();
+			lane.inFlight = false;
+			const next = lane.queue.shift();
 			// 队列项直接执行：bookId 沿用入队时的绑定，不重读当前书（W9，:1124-1125）
 			if (next) enqueueChat(next);
 		}
 	}
 
-	async function streamChatOnce(item, busyRetry) {
+	async function streamChatOnce(item, busyRetry, lane) {
+		const activeLane = lane || getLane(item.laneKey);
+		const isDefaultLane = activeLane.key === DEFAULT_LANE_KEY;
 		const body = item.body;
 		// W9/S3-03：执行时校验归属（:1134-1146）；会话守卫在前、书籍守卫在后，与 legacy 逐字同序
 		const convNow = context.getConversationId
 			? context.getConversationId()
 			: null;
-		if (item.conversationId != null && item.conversationId !== convNow) {
+		if (
+			isDefaultLane &&
+			item.conversationId != null &&
+			item.conversationId !== convNow
+		) {
 			callWarn(
 				"[book-chat] 丢弃排队消息：入队于另一写作会话，当前会话已切换",
 				body,
@@ -225,8 +312,16 @@ export function createChatTransport(deps) {
 			callToast(DROP_CONV_TOAST);
 			return;
 		}
-		const bookNow = context.getBookId ? context.getBookId() : null;
-		if (item.bookId != null && (bookNow == null || bookNow !== item.bookId)) {
+		const bookNow = isDefaultLane
+			? context.getBookId
+				? context.getBookId()
+				: null
+			: (item.bookId ?? (context.getBookId ? context.getBookId() : null));
+		if (
+			isDefaultLane &&
+			item.bookId != null &&
+			(bookNow == null || bookNow !== item.bookId)
+		) {
 			callWarn(
 				`[book-chat] 丢弃排队消息：入队于书籍 #${item.bookId}，当前书籍 #${bookNow}，不发到新书的会话`,
 				body,
@@ -234,12 +329,43 @@ export function createChatTransport(deps) {
 			callToast(DROP_BOOK_TOAST);
 			return;
 		}
+		// 独立多路复用流（非默认写作流）走独立 abort 与 consumeMultiplexedStream，不占用写作单飞闸门
+		if (!isDefaultLane && item.streamOpts?.endpoint) {
+			const runAbort = hubApi.createAbort();
+			activeLane.currentAbort = runAbort;
+			try {
+				const res = await fetchImpl(item.streamOpts.endpoint, {
+					method: item.streamOpts.method || "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify(body),
+					signal: runAbort.signal,
+				});
+				if (!res.ok || !res.body) throw new Error(STREAM_FAIL_ERROR);
+				return await hubApi.consumeMultiplexedStream(res, {
+					store: item.streamOpts.store,
+					runId: item.streamOpts.runId,
+					actorId: item.streamOpts.actorId,
+					onEnvelope: item.streamOpts.onEnvelope,
+					onDone: item.streamOpts.onDone,
+				});
+			} catch (e) {
+				if (!hubApi.isAbortError(e)) {
+					item.streamOpts.onError?.(e);
+					throw e;
+				}
+				return null;
+			} finally {
+				if (activeLane.currentAbort === runAbort) {
+					activeLane.currentAbort = null;
+				}
+			}
+		}
 		// 实时气泡（:1148-1157）：骨架/增量合并/滚动节流由 ChatLiveBubble 负责，本函数只推调用
 		// biome-ignore lint/complexity/useOptionalChain: 逐字移植 legacy :1156 body && body.source（无 source 静默不标）
 		const live = sink.beginLive({ source: body && body.source });
 		const runAbort = hubApi.createAbort();
-		currentAbort = runAbort;
-		setBusy(true); // ≙ updateStopBtn（:1220）
+		activeLane.currentAbort = runAbort;
+		if (isDefaultLane) setBusy(true); // ≙ updateStopBtn（:1220）
 		let finalRetrieval = []; // :1221
 		let finalIntent = null; // done 事件携带的意图标注（operation/prose/discussion/unknown）
 		const toolEvents = [];
@@ -333,7 +459,7 @@ export function createChatTransport(deps) {
 					}
 					callToast(BUSY_RETRY_TOAST);
 					await delay(BUSY_RETRY_DELAY_MS);
-					return streamChatOnce(item, busyRetry + 1);
+					return streamChatOnce(item, busyRetry + 1, activeLane);
 				}
 				const msg =
 					// biome-ignore lint/complexity/useOptionalChain: 逐字移植 legacy :1282 (payload.error.message || payload.error) 兜底形态
@@ -479,9 +605,9 @@ export function createChatTransport(deps) {
 			}
 		} finally {
 			// 句柄身份匹配才清（:1394）：并发/重试场景下旧帧不得清掉新帧的句柄与 streaming
-			if (currentAbort === runAbort) {
-				currentAbort = null;
-				setBusy(false);
+			if (activeLane.currentAbort === runAbort) {
+				activeLane.currentAbort = null;
+				if (isDefaultLane) setBusy(false);
 			}
 		}
 	}
@@ -507,9 +633,13 @@ export function createChatTransport(deps) {
 
 	return {
 		sendText,
+		sendStream,
 		resumeAction,
 		stop,
+		stopStream,
 		isBusy,
+		isStreamBusy,
 		queueLength,
+		getActiveStreams,
 	};
 }

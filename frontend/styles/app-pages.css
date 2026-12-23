@@ -13,6 +13,29 @@
 @import "./pages/cards.css";
 @import "./pages/profile.css";
 
+/* ---------- 统一 React 路由壳：声明式隐藏静态壳占位，零命令式 #page-* 显隐切换 ---------- */
+body[data-active-route] > .page {
+	display: none;
+}
+body[data-active-route="book"] > #page-book {
+	display: flex;
+}
+.app-shell {
+	min-height: 100vh;
+}
+.studio-route-view {
+	min-height: 100vh;
+}
+.studio-route-view[data-route-kind="workbench"],
+.studio-route-view[data-route-kind="agent"] {
+	height: 100vh;
+	min-height: 0;
+	overflow: hidden;
+}
+.studio-route-view[data-route-kind="book"] {
+	min-height: 0;
+}
+
 /* ---------- 全局导航栏（frontend/shell/AppRail.jsx） ---------- */
 .app-rail {
 	position: fixed;

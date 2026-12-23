@@ -35,6 +35,8 @@
 import { useEffect, useReducer, useRef } from "react";
 import { getApp } from "../lib/app-runtime.js";
 import { getWorkspaceState } from "../lib/workspace-state.js";
+import CausalTimelinePanel from "./CausalTimelinePanel.jsx";
+import DirectorSimulationPanel from "./DirectorSimulationPanel.jsx";
 import ListPager, { slice } from "./ListPager.jsx";
 
 // 后端 threads 契约（domain/threads.js TYPES）：type 必须是这五个枚举值，说明字段叫 summary（:19 逐字）
@@ -46,14 +48,51 @@ const THREAD_TYPE_LABELS = {
 	plan: "计划",
 };
 
-const TAB_KEYS = ["overview", "proposals", "events", "threads", "issues"];
+const TAB_KEYS = [
+	"overview",
+	"proposals",
+	"events",
+	"timeline",
+	"threads",
+	"issues",
+	"simulation",
+];
 const TAB_LABELS = {
 	overview: "总览",
 	proposals: "待审提案",
 	events: "事实事件",
+	timeline: "因果时间线",
 	threads: "故事线",
 	issues: "一致性问题",
+	simulation: "导演沙盘",
 };
+
+function detectProposalConflicts(items) {
+	const fieldOwners = new Map();
+	for (const item of items || []) {
+		for (const c of item.changes || []) {
+			const fkey = `${c.change_kind || "state"}:${c.subject_ref}:${c.field_key}`;
+			if (!fieldOwners.has(fkey)) fieldOwners.set(fkey, []);
+			fieldOwners.get(fkey).push(item.id);
+		}
+	}
+	const conflictsByField = new Map();
+	const conflictsByProposal = new Map();
+	for (const [fkey, ids] of fieldOwners.entries()) {
+		const uniq = [...new Set(ids)];
+		if (uniq.length > 1) {
+			conflictsByField.set(fkey, uniq);
+			for (const id of uniq) {
+				if (!conflictsByProposal.has(id)) conflictsByProposal.set(id, []);
+				conflictsByProposal.get(id).push({
+					fieldKey: fkey,
+					otherIds: uniq.filter((x) => x !== id),
+				});
+			}
+		}
+	}
+	return { conflictsByField, conflictsByProposal };
+}
 
 const PROPOSAL_SOURCES = {
 	history_backfill: "回填",
@@ -100,6 +139,9 @@ export function LedgerWorkbenchPanel({ route }) {
 			tab: route.tab || "overview",
 			overview: null,
 			proposalItems: [],
+			selectedProposalIds: new Set(),
+			impactByProposal: {},
+			batchBusy: false,
 			eventItems: [],
 			threadItems: [], // 故事线全量缓存：翻页不重拉（:12）
 			issueItems: [],
@@ -195,8 +237,16 @@ export function LedgerWorkbenchPanel({ route }) {
 						overview,
 						proposals: loadProposals,
 						events: loadEvents,
+						timeline: async () => {
+							state.error = null;
+							bump();
+						},
 						threads: loadThreads,
 						issues: loadIssues,
+						simulation: async () => {
+							state.error = null;
+							bump();
+						},
 					}[tab] || overview
 				)(token);
 			} catch (e) {
@@ -663,39 +713,176 @@ export function LedgerWorkbenchPanel({ route }) {
 		</>
 	) : null;
 
+	function toggleProposalSelect(id) {
+		if (state.selectedProposalIds.has(id)) state.selectedProposalIds.delete(id);
+		else state.selectedProposalIds.add(id);
+		bump();
+	}
+
+	function toggleSelectAllProposals() {
+		const allIds = state.proposalItems.map((p) => p.id);
+		const allSelected =
+			allIds.length > 0 &&
+			allIds.every((id) => state.selectedProposalIds.has(id));
+		state.selectedProposalIds.clear();
+		if (!allSelected) {
+			for (const id of allIds) state.selectedProposalIds.add(id);
+		}
+		bump();
+	}
+
+	async function loadImpactPreview(item) {
+		const id = item.id;
+		if (state.impactByProposal[id]?.open) {
+			state.impactByProposal[id] = {
+				...state.impactByProposal[id],
+				open: false,
+			};
+			bump();
+			return;
+		}
+		const subjects = [
+			...new Set(
+				(item.changes || []).map((c) =>
+					c.change_kind === "relation"
+						? `关系:${c.field_key}`
+						: `${state.charNames?.[String(c.subject_ref)] || `人物#${c.subject_ref}`}.${c.field_key}`,
+				),
+			),
+		];
+		let downstream = [];
+		if (item.supersedes_event_id) {
+			try {
+				const res = await api(
+					"GET",
+					`/events/${item.supersedes_event_id}/impact`,
+				);
+				downstream = res?.impact?.downstream || res?.impact?.events || [];
+			} catch (_e) {
+				downstream = [];
+			}
+		}
+		state.impactByProposal[id] = {
+			open: true,
+			subjects,
+			downstream,
+		};
+		bump();
+	}
+
+	async function batchReviewProposals(action) {
+		const ids = state.proposalItems
+			.filter((p) => state.selectedProposalIds.has(p.id))
+			.map((p) => p.id);
+		if (!ids.length) {
+			getApp().toast("请先勾选至少一条待审提案");
+			return;
+		}
+		const expectedRevisions = {};
+		for (const p of state.proposalItems) {
+			if (state.selectedProposalIds.has(p.id) && p.revision != null) {
+				expectedRevisions[p.id] = p.revision;
+			}
+		}
+		state.batchBusy = true;
+		bump();
+		try {
+			const res = await api("POST", "/proposals/batch-review", {
+				action,
+				proposal_ids: ids,
+				expected_revisions: expectedRevisions,
+			});
+			const results = Array.isArray(res?.results) ? res.results : [];
+			const okCount = results.filter((r) => r.ok).length;
+			const failCount = results.length - okCount;
+			state.selectedProposalIds.clear();
+			getApp().toast(
+				failCount > 0
+					? `批量${action === "accept" ? "接受" : "拒绝"}完成：成功 ${okCount} 项，失败 ${failCount} 项`
+					: `已批量${action === "accept" ? "接受" : "拒绝"} ${okCount || ids.length} 项提案`,
+			);
+			await runTabLoad("proposals");
+		} catch (err) {
+			getApp().toast(`批量评审失败：${err.message}`);
+		} finally {
+			state.batchBusy = false;
+			bump();
+		}
+	}
+
+	const { conflictsByField, conflictsByProposal } = detectProposalConflicts(
+		s.proposalItems,
+	);
+	const selectedCount = s.proposalItems.filter((p) =>
+		s.selectedProposalIds.has(p.id),
+	).length;
+
 	const proposalCards = s.proposalItems.map((item) => {
 		const src =
 			PROPOSAL_SOURCES[item.source_type] || item.source_type || "提案";
+		const itemConflicts = conflictsByProposal.get(item.id) || [];
+		const impact = s.impactByProposal[item.id];
 		const changes = (item.changes || []).map((c) => {
 			const who =
 				c.change_kind === "relation"
 					? "关系"
 					: s.charNames?.[String(c.subject_ref)] || `人物#${c.subject_ref}`;
+			const fkey = `${c.change_kind || "state"}:${c.subject_ref}:${c.field_key}`;
+			const conflictIds = (conflictsByField.get(fkey) || []).filter(
+				(id) => id !== item.id,
+			);
 			return (
-				<li key={`${c.change_kind}:${c.subject_ref}:${c.field_key}`}>
+				<li
+					key={`${c.change_kind}:${c.subject_ref}:${c.field_key}`}
+					className={conflictIds.length ? "is-conflict" : ""}
+				>
 					<span className="proposal-change-who">{who}</span> · {c.field_key}：
 					<s>{fmtVal(c.old_value)}</s> → <strong>{fmtVal(c.new_value)}</strong>
+					{conflictIds.length ? (
+						<span className="proposal-conflict-tag">
+							{`与提案 #${conflictIds.join(", #")} 冲突`}
+						</span>
+					) : null}
 				</li>
 			);
 		});
 		return (
-			<article key={item.id} className="proposal-card">
+			<article
+				key={item.id}
+				className={`proposal-card${itemConflicts.length ? " has-conflict" : ""}`}
+				data-proposal-id={item.id}
+			>
 				<div>
-					<span className="proposal-kind">
-						{src}
-						{item.chapter_title ? ` · ${item.chapter_title}` : ""}
-						{` · v${item.revision || 1} · `}
-						{item.supersedes_event_id ? (
-							<span
-								className="proposal-supersede"
-								title="该提案用于替换一条既有事件"
-							>
-								{`修正事件 #${item.supersedes_event_id}`}
+					<div className="proposal-card-top">
+						<label className="proposal-select-box">
+							<input
+								type="checkbox"
+								data-select-proposal={item.id}
+								checked={s.selectedProposalIds.has(item.id)}
+								onChange={() => toggleProposalSelect(item.id)}
+							/>
+							<span className="proposal-kind">
+								{src}
+								{item.chapter_title ? ` · ${item.chapter_title}` : ""}
+								{` · v${item.revision || 1} · `}
+								{item.supersedes_event_id ? (
+									<span
+										className="proposal-supersede"
+										title="该提案用于替换一条既有事件"
+									>
+										{`修正事件 #${item.supersedes_event_id}`}
+									</span>
+								) : null}
+								{item.supersedes_event_id ? " · " : ""}
+								{item.importance || "normal"}
+							</span>
+						</label>
+						{itemConflicts.length ? (
+							<span className="proposal-conflict-badge" role="status">
+								{`字段冲突 (${itemConflicts.length})`}
 							</span>
 						) : null}
-						{item.supersedes_event_id ? " · " : ""}
-						{item.importance || "normal"}
-					</span>
+					</div>
 					<h3>{item.title}</h3>
 					{item.summary ? <p>{item.summary}</p> : null}
 					{item.source_quote ? (
@@ -703,9 +890,72 @@ export function LedgerWorkbenchPanel({ route }) {
 							{item.source_quote}
 						</blockquote>
 					) : null}
+					{(item.changes || []).length > 0 ? (
+						<table className="proposal-diff-table" aria-label="字段变更对比">
+							<thead>
+								<tr>
+									<th>主体</th>
+									<th>字段</th>
+									<th>旧值</th>
+									<th>新值</th>
+								</tr>
+							</thead>
+							<tbody>
+								{(item.changes || []).map((c) => {
+									const who =
+										c.change_kind === "relation"
+											? "关系"
+											: s.charNames?.[String(c.subject_ref)] ||
+												`人物#${c.subject_ref}`;
+									const fkey = `${c.change_kind || "state"}:${c.subject_ref}:${c.field_key}`;
+									const isConf = (conflictsByField.get(fkey) || []).length > 1;
+									return (
+										<tr
+											key={`diff:${c.change_kind}:${c.subject_ref}:${c.field_key}`}
+											className={isConf ? "is-conflict" : ""}
+										>
+											<td>{who}</td>
+											<td>{c.field_key}</td>
+											<td className="diff-old">{fmtVal(c.old_value)}</td>
+											<td className="diff-new">{fmtVal(c.new_value)}</td>
+										</tr>
+									);
+								})}
+							</tbody>
+						</table>
+					) : null}
 					<ul className="proposal-changes">{changes}</ul>
+					{impact?.open ? (
+						<div className="proposal-impact-box" data-impact-preview={item.id}>
+							<strong>因果影响预览</strong>
+							<p>
+								涉及状态：
+								{impact.subjects.length
+									? impact.subjects.join("、")
+									: "无直接字段变更"}
+							</p>
+							{impact.downstream.length > 0 ? (
+								<p>
+									下游受影响事件：
+									{impact.downstream
+										.map((e) => e.title || `#${e.id}`)
+										.join("、")}
+								</p>
+							) : (
+								<p>下游受影响事件：未检测到下游级联冲突。</p>
+							)}
+						</div>
+					) : null}
 				</div>
 				<div className="proposal-actions">
+					<button
+						className="btn btn-ghost btn-small"
+						type="button"
+						data-impact={item.id}
+						onClick={() => loadImpactPreview(item)}
+					>
+						{impact?.open ? "收起影响" : "影响预览"}
+					</button>
 					<button
 						className="btn btn-primary btn-small"
 						type="button"
@@ -733,6 +983,37 @@ export function LedgerWorkbenchPanel({ route }) {
 				<h3>待审事实提案</h3>
 				<span>{s.pagers.proposals.total} 项</span>
 			</div>
+			{s.proposalItems.length > 0 ? (
+				<div className="ledger-batch-bar">
+					<button
+						type="button"
+						className="btn btn-ghost btn-small"
+						data-batch-select-all="1"
+						onClick={toggleSelectAllProposals}
+					>
+						{selectedCount === s.proposalItems.length ? "取消全选" : "全选本页"}
+					</button>
+					<span className="ledger-batch-count">{`已选 ${selectedCount} 项`}</span>
+					<button
+						type="button"
+						className="btn btn-primary btn-small"
+						data-batch-accept="1"
+						disabled={s.batchBusy || selectedCount === 0}
+						onClick={() => batchReviewProposals("accept")}
+					>
+						批量接受
+					</button>
+					<button
+						type="button"
+						className="btn btn-ghost btn-small"
+						data-batch-reject="1"
+						disabled={s.batchBusy || selectedCount === 0}
+						onClick={() => batchReviewProposals("reject")}
+					>
+						批量拒绝
+					</button>
+				</div>
+			) : null}
 			<div className="ledger-card-list">
 				{proposalCards.length ? (
 					proposalCards
@@ -868,10 +1149,14 @@ export function LedgerWorkbenchPanel({ route }) {
 		panelContent = proposalsContent;
 	} else if (s.tab === "events") {
 		panelContent = eventsContent;
+	} else if (s.tab === "timeline") {
+		panelContent = <CausalTimelinePanel bookId={route.bookId} />;
 	} else if (s.tab === "threads") {
 		panelContent = threadsContent;
 	} else if (s.tab === "issues") {
 		panelContent = issuesContent;
+	} else if (s.tab === "simulation") {
+		panelContent = <DirectorSimulationPanel bookId={route.bookId} />;
 	} else {
 		// 旧 load() 对非法 tab 回退 overview 加载器（:295 || overview）——面板内容随 overview
 		panelContent = overviewContent;
