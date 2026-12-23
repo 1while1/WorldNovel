@@ -17,7 +17,8 @@ const threads = require('../server/domain/threads');
 const worldEntities = require('../server/domain/worldEntities');
 const proposals = require('../server/domain/proposals');
 const { checkChapterInvariants, checkProposalInvariants } = require('../server/domain/consistencyInvariants');
-const { verifyChapterConsistency } = require('../server/domain/consistencyVerifier');
+const { verifyChapterConsistency, collectCanonicalLedgerEntries } = require('../server/domain/consistencyVerifier');
+const anchors = require('../server/evidence/anchors');
 const llm = require('../server/llm');
 
 async function createTestBook(t, title = '一致性测试书') {
@@ -443,7 +444,7 @@ test('Tier 2 verifier and checkDrift inspect full chapter text past 2,000 chars 
           message: '林青正典状态为右臂骨折无法提剑，但本章2400字后描写其右手稳稳挥舞重剑',
           conflicting_quote: lateContradiction,
           evidence_quote: '林青的健康状态为「右臂骨折无法提剑」',
-          source_anchor: `character_state:${hero.id}:health`,
+          source_anchor: `char:${hero.id}:health`,
           suggestion: '改为左手勉强招架或先交代伤势痊愈事件',
         },
       ],
@@ -465,8 +466,8 @@ test('Tier 2 verifier and checkDrift inspect full chapter text past 2,000 chars 
   assert.equal(finding.tier, 2);
   assert.equal(finding.severity, 'high');
   assert.equal(finding.conflicting_quote, lateContradiction);
-  assert.equal(finding.source_anchor, `character_state:${hero.id}:health`);
-  assert.ok(finding.citation && finding.citation.anchor === `character_state:${hero.id}:health`, 'finding must attach exact ledger citation');
+  assert.equal(finding.source_anchor, `char:${hero.id}:health`);
+  assert.ok(finding.citation && finding.citation.anchor === `char:${hero.id}:health`, 'finding must attach exact ledger citation');
 
   // Verify the decompose LLM call received the full text past 2,000 chars
   const decomposePrompt = stub.calls[1].body.messages[1].content;
@@ -505,4 +506,136 @@ test('Tier 2 verifier and checkDrift inspect full chapter text past 2,000 chars 
   assert.equal(searchCalled, 1, 'Tier 2 verifier must call searchEvidence');
   assert.equal(direct.tier2.findings[0].source_anchor, 'chapter:1#p1');
   assert.equal(direct.tier2.findings[0].citation.title, '第一章 受伤');
+});
+
+test('consistencyVerifier emits canonical anchors (char:, rel:, world:, thread:) that parse via anchors.js and resolve cleanly', async t => {
+  const { bookId } = await createTestBook(t, '锚点对齐验证书');
+  const volId = db.run("INSERT INTO volumes (book_id, title, sort_order) VALUES (?, '第一卷', 1)", [bookId]).lastInsertRowid;
+  const ch1 = db.run(
+    "INSERT INTO chapters (book_id, volume_id, title, content, sort_order, locked) VALUES (?, ?, '第一章', '林青与苏晚结盟守护青铜古剑。', 1, 1)",
+    [bookId, volId]
+  ).lastInsertRowid;
+
+  const hero = characters.createCharacter(bookId, { name: '林青', role: '主角', intro: '北境剑客。' }).character;
+  const ally = characters.createCharacter(bookId, { name: '苏晚', role: '同伴', intro: '星象师。' }).character;
+  const sword = worldEntities.createEntity(bookId, {
+    entity_type: 'item',
+    name: '青铜古剑',
+    is_unique: true,
+    summary: '镇守北境古塔的神兵。',
+  });
+  // Create a matching legacy world_entries row with same id so HTTP world anchor resolution can also be exercised
+  db.run('INSERT OR IGNORE INTO world_entries (id, book_id, title, content) VALUES (?, ?, ?, ?)', [
+    sword.id,
+    bookId,
+    '青铜古剑',
+    '镇守北境古塔的神兵。',
+  ]);
+
+  ledger.commitEvent(bookId, {
+    title: '林青持剑赴北境',
+    chapter_id: ch1,
+    changes: [
+      { change_kind: 'character_state', subject_ref: hero.id, field_key: 'location', new_value: '北境古塔' },
+      { change_kind: 'world_entity_state', subject_ref: sword.id, field_key: 'holder', new_value: hero.id },
+      { change_kind: 'world_entity_state', subject_ref: sword.id, field_key: 'status', new_value: '完好' },
+    ],
+  });
+
+  const relType = relations.listRelationTypes(bookId)[0];
+  const relRes = relations.recordRelationChange(bookId, {
+    event: { title: '北境结盟', summary: '林青与苏晚结为盟友', chapter_id: ch1 },
+    relation: {
+      character_a_id: hero.id,
+      character_b_id: ally.id,
+      relation_type_id: relType.id,
+      strength: 5,
+      polarity: 'positive',
+      secrecy: 'public',
+      note: '生死盟友',
+    },
+  });
+  const relPublicId = relRes.event.changes[0].subject_ref;
+
+  const thread = threads.createThread(bookId, {
+    type: 'mystery',
+    title: '古塔地宫之谜',
+    summary: '地宫深处封印着古剑来源。',
+    status: 'open',
+    importance: 'high',
+    opened_chapter_id: ch1,
+    character_ids: [hero.id],
+  });
+
+  const ledgerEntries = collectCanonicalLedgerEntries(bookId);
+  assert.ok(ledgerEntries.length >= 4, '应包含人物状态、关系、世界实体与线索四类正典台账');
+
+  const expectedAnchors = [
+    anchors.character(hero.id, 'location'),
+    anchors.relation(relPublicId),
+    anchors.world(sword.id),
+    anchors.thread(thread.id),
+  ];
+  for (const expected of expectedAnchors) {
+    assert.ok(ledgerEntries.some(e => e.anchor === expected), `台账应输出规范锚点 ${expected}`);
+  }
+
+  // Every single emitted anchor must parse cleanly via anchors.parseAnchor (zero legacy prefixes)
+  for (const entry of ledgerEntries) {
+    assert.ok(!entry.anchor.startsWith('character_state:'), `不得再输出旧前缀: ${entry.anchor}`);
+    assert.ok(!entry.anchor.startsWith('relation:'), `不得再输出旧前缀: ${entry.anchor}`);
+    assert.ok(!entry.anchor.startsWith('world_entity:'), `不得再输出旧前缀: ${entry.anchor}`);
+    const parsed = anchors.parseAnchor(entry.anchor);
+    assert.ok(parsed, `锚点 ${entry.anchor} 必须能被 anchors.parseAnchor 正确解析`);
+  }
+
+  // Multiple entity_state_values on the same world_entity are merged under one unique world:<id> anchor
+  const worldEntry = ledgerEntries.find(e => e.anchor === anchors.world(sword.id));
+  assert.ok(worldEntry.quote.includes('holder') && worldEntry.quote.includes('status'), '同一实体的多字段状态应合并保留');
+
+  // End-to-end Tier 2 verification + HTTP anchor resolution for rel:, world:, thread:
+  const verified = await verifyChapterConsistency(bookId, {
+    chapterId: ch1,
+    content: '苏晚独自在江南卖掉了青铜古剑，并与林青形同陌路。',
+    runTier1: false,
+    evidenceSearch: async () => ({ hits: [] }),
+    llmCall: async (_msgs, opts) => {
+      if (opts.meta.scope === 'consistency-decompose') {
+        return JSON.stringify({
+          claims: [
+            { id: 'c1', category: 'relation', subject: '林青', claim: '与苏晚形同陌路', quote: '与林青形同陌路' },
+            { id: 'c2', category: 'item', subject: '青铜古剑', claim: '被苏晚卖掉', quote: '卖掉了青铜古剑' },
+          ],
+        });
+      }
+      return JSON.stringify({
+        findings: [
+          {
+            claim_id: 'c1',
+            severity: 'high',
+            category: 'relation',
+            message: '与正典生死盟友关系冲突',
+            source_anchor: anchors.relation(relPublicId),
+          },
+          {
+            claim_id: 'c2',
+            severity: 'high',
+            category: 'item',
+            message: '与正典青铜古剑归属状态冲突',
+            source_anchor: anchors.world(sword.id),
+          },
+        ],
+      });
+    },
+  });
+
+  assert.equal(verified.tier2.findings.length, 2);
+  const http = await listen(createApp());
+  t.after(() => http.close());
+  for (const f of verified.tier2.findings) {
+    assert.ok(anchors.parseAnchor(f.source_anchor), `finding source_anchor ${f.source_anchor} 必须能被解析`);
+    assert.ok(f.citation && f.citation.anchor === f.source_anchor, 'finding 必须关联到正典台账 citation');
+    const res = await fetch(`${http.baseUrl}/api/books/${bookId}/evidence/anchors/${encodeURIComponent(f.source_anchor)}`);
+    assert.equal(res.status, 200, `锚点 ${f.source_anchor} 应通过证据解析端点返回 HTTP 200`);
+  }
 });

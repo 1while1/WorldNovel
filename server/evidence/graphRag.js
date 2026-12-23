@@ -5,12 +5,117 @@ const db = require('../db');
 const anchors = require('./anchors');
 const { paragraphs, revision } = require('./draftLexical');
 const { narrativeScope, allowsHit, chapterClause } = require('../domain/narrativeScope');
+const { listChapterPositions } = require('../domain/chapterNavigation');
 const { isEventVisibleToViewer, isRelationVisibleToViewer } = require('../domain/epistemic');
 
 const DEFAULT_MAX_NODES = 600;
 const DEFAULT_ALPHA = 0.85;
 const DEFAULT_MAX_ITERATIONS = 15;
 const DEFAULT_EPSILON = 1e-4;
+
+function hasTable(name) {
+  try {
+    return Boolean(db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [name]));
+  } catch (_) {
+    return false;
+  }
+}
+
+function resolveBranchId(options = {}) {
+  const raw = options.branchId !== undefined
+    ? options.branchId
+    : (options.branch_id !== undefined ? options.branch_id : options.narrativeScope?.branchId);
+  if (raw === undefined || raw === null || raw === '') return null;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function resolveBranchOverlay(bookId, branchId) {
+  if (branchId == null || !hasTable('timeline_branches')) return null;
+  const branch = db.get('SELECT * FROM timeline_branches WHERE id = ? AND book_id = ?', [branchId, bookId]);
+  if (!branch) return { missing: true, tombstones: new Set() };
+  const tombstones = hasTable('branch_event_tombstones')
+    ? new Set(
+      db.all('SELECT canonical_event_id FROM branch_event_tombstones WHERE branch_id = ?', [branchId])
+        .map(r => Number(r.canonical_event_id))
+    )
+    : new Set();
+  const positions = listChapterPositions(bookId);
+  const rankById = new Map(positions.map(p => [Number(p.id), p.global_ordinal]));
+  let forkScene = null;
+  if (branch.fork_scene_id != null && hasTable('scenes')) {
+    forkScene = db.get('SELECT id, chapter_id, scene_order, story_time_order FROM scenes WHERE id = ? AND book_id = ?', [branch.fork_scene_id, bookId]);
+  }
+  const forkStoryTime = branch.fork_story_time_order !== null && branch.fork_story_time_order !== undefined
+    ? Number(branch.fork_story_time_order)
+    : (forkScene && forkScene.story_time_order !== null && forkScene.story_time_order !== undefined
+      ? Number(forkScene.story_time_order)
+      : null);
+  const forkChapterId = branch.fork_chapter_id != null
+    ? Number(branch.fork_chapter_id)
+    : (forkScene ? Number(forkScene.chapter_id) : null);
+  const forkChapterRank = forkChapterId != null ? (rankById.get(forkChapterId) ?? null) : null;
+  const forkSceneOrder = forkScene ? Number(forkScene.scene_order) : null;
+  const forkEventId = branch.fork_event_id != null ? Number(branch.fork_event_id) : null;
+  return {
+    missing: false,
+    branch,
+    tombstones,
+    rankById,
+    forkStoryTime,
+    forkChapterRank,
+    forkSceneOrder,
+    forkEventId,
+  };
+}
+
+function canonicalEventIncludedInBranch(ev, overlay) {
+  if (!overlay || overlay.missing) return false;
+  if (overlay.tombstones.has(Number(ev.id))) return false;
+  const effectiveStoryTime = ev.story_time_order != null ? Number(ev.story_time_order) : (ev.scene_story_time_order != null ? Number(ev.scene_story_time_order) : null);
+  if (overlay.forkStoryTime !== null) {
+    if (effectiveStoryTime !== null) return effectiveStoryTime <= overlay.forkStoryTime;
+    if (overlay.forkChapterRank !== null) {
+      if (ev.chapter_id == null) return false;
+      const evRank = overlay.rankById.get(Number(ev.chapter_id));
+      if (evRank === undefined || evRank > overlay.forkChapterRank) return false;
+      if (evRank === overlay.forkChapterRank && overlay.forkSceneOrder !== null && ev.scene_order != null) {
+        return Number(ev.scene_order) <= overlay.forkSceneOrder;
+      }
+      return true;
+    }
+    return false;
+  }
+  if (overlay.forkChapterRank !== null) {
+    if (ev.chapter_id == null) return false;
+    const evRank = overlay.rankById.get(Number(ev.chapter_id));
+    if (evRank === undefined || evRank > overlay.forkChapterRank) return false;
+    if (evRank === overlay.forkChapterRank && overlay.forkSceneOrder !== null && ev.scene_order != null) {
+      return Number(ev.scene_order) <= overlay.forkSceneOrder;
+    }
+    return true;
+  }
+  if (overlay.forkEventId !== null) {
+    return Number(ev.id) <= overlay.forkEventId;
+  }
+  return true;
+}
+
+function parseRefTargetId(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number' && Number.isInteger(value) && value > 0) return value;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) return Number(trimmed);
+    const match = trimmed.match(/^(?:character|entity|location|faction|item|rule|lore):(\d+)$/);
+    if (match) return Number(match[1]);
+  }
+  if (typeof value === 'object' && value.id != null) {
+    const id = Number(value.id);
+    if (Number.isInteger(id) && id > 0) return id;
+  }
+  return null;
+}
 
 function addNode(graph, key, hit, maxNodes) {
   if (graph.nodes.has(key)) return true;
@@ -31,6 +136,8 @@ function addEdge(graph, a, b, weight = 1.0) {
 
 function buildEntityPassageGraph(bookId, options = {}) {
   const scope = options.narrativeScope || narrativeScope(bookId, options.chapterId);
+  const branchId = resolveBranchId(options);
+  const branchOverlay = resolveBranchOverlay(bookId, branchId);
   const maxNodes = options.maxNodes || DEFAULT_MAX_NODES;
   const isPov = scope?.epistemicMode === 'pov' && Boolean(scope.epistemic);
   const hiddenKeywords = isPov && Array.isArray(scope.epistemic.secretKeywords)
@@ -78,8 +185,9 @@ function buildEntityPassageGraph(bookId, options = {}) {
     }
   }
 
-  // 2. World entries
+  // 2. World entries (legacy)
   const worlds = db.all('SELECT * FROM world_entries WHERE book_id = ? ORDER BY id', [bookId]);
+  const worldAnchorById = new Map();
   for (const w of worlds) {
     if (hiddenKeywords.length && hiddenKeywords.some(kw => `${w.title} ${w.content}`.includes(kw))) continue;
     const key = anchors.world(w.id);
@@ -98,23 +206,163 @@ function buildEntityPassageGraph(bookId, options = {}) {
       stale: false,
     };
     if (addNode(graph, key, hit, maxNodes)) {
+      worldAnchorById.set(Number(w.id), key);
       const term = String(w.title || '').trim();
       if (term.length >= 2) graph.worldTerms.push({ anchor: key, term });
     }
   }
 
-  // 3. Non-superseded canonical story_events within scope
-  const events = db.all(
-    `SELECT e.* FROM story_events e
-     WHERE e.book_id = ? AND e.branch_id IS NULL ${chapterClause(scope, 'e.chapter_id')}
-       AND NOT EXISTS (
-         SELECT 1 FROM story_events s
-         WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL ${chapterClause(scope, 's.chapter_id')}
-       )
-     ORDER BY e.id DESC
-     LIMIT 200`,
-    [bookId]
-  );
+  // 2b. Ontology world_entities
+  const worldEntityAnchorById = new Map();
+  if (hasTable('world_entities')) {
+    const entities = db.all(
+      'SELECT * FROM world_entities WHERE book_id = ? AND archived_at IS NULL ORDER BY id',
+      [bookId]
+    );
+    for (const we of entities) {
+      if (hiddenKeywords.length && hiddenKeywords.some(kw => `${we.name} ${we.summary}`.includes(kw))) continue;
+      const key = `world_entity:${we.id}`;
+      const hit = {
+        anchor: key,
+        sourceType: 'world_entity',
+        sourceId: String(we.id),
+        title: `世界实体 · ${we.name}`,
+        quote: we.summary || we.name,
+        context: we.entity_type,
+        trustClass: 'canon',
+        canonicalStatus: 'canonical',
+        relevance: 0.5,
+        matchReason: '知识图谱多跳关联',
+        location: null,
+        stale: false,
+      };
+      if (addNode(graph, key, hit, maxNodes)) {
+        worldEntityAnchorById.set(Number(we.id), key);
+        const term = String(we.name || '').trim();
+        if (term.length >= 2) graph.worldTerms.push({ anchor: key, term });
+        if (we.legacy_world_entry_id != null && worldAnchorById.has(Number(we.legacy_world_entry_id))) {
+          addEdge(graph, key, worldAnchorById.get(Number(we.legacy_world_entry_id)), 1.0);
+        }
+      }
+    }
+    for (const we of entities) {
+      if (we.parent_entity_id != null) {
+        const childKey = worldEntityAnchorById.get(Number(we.id));
+        const parentKey = worldEntityAnchorById.get(Number(we.parent_entity_id));
+        if (childKey && parentKey) addEdge(graph, childKey, parentKey, 1.0);
+      }
+    }
+    if (worldEntityAnchorById.size > 0 && hasTable('entity_state_values')) {
+      for (const st of db.all(
+        'SELECT entity_id, field_key, value_json FROM entity_state_values WHERE book_id = ?',
+        [bookId]
+      )) {
+        const entityKey = worldEntityAnchorById.get(Number(st.entity_id));
+        if (!entityKey) continue;
+        let val = null;
+        try { val = JSON.parse(st.value_json); } catch (_) { val = st.value_json; }
+        const refId = parseRefTargetId(val);
+        if (!refId) continue;
+        if (st.field_key === 'holder' || st.field_key === 'leader') {
+          const cKey = charAnchorById.get(refId);
+          if (cKey) addEdge(graph, entityKey, cKey, 1.0);
+        } else if (st.field_key === 'location' || st.field_key === 'controller' || st.field_key === 'headquarters') {
+          const targetEntityKey = worldEntityAnchorById.get(refId);
+          if (targetEntityKey) addEdge(graph, entityKey, targetEntityKey, 1.0);
+        }
+      }
+    }
+  }
+
+  // 2c. Ontology world_rules (enabled)
+  if (hasTable('world_rules')) {
+    const rules = db.all(
+      'SELECT * FROM world_rules WHERE book_id = ? AND enabled = 1 ORDER BY id',
+      [bookId]
+    );
+    for (const wr of rules) {
+      if (hiddenKeywords.length && hiddenKeywords.some(kw => `${wr.name} ${wr.description}`.includes(kw))) continue;
+      const key = `world_rule:${wr.id}`;
+      const hit = {
+        anchor: key,
+        sourceType: 'world_rule',
+        sourceId: String(wr.id),
+        title: `世界规则 · ${wr.name}`,
+        quote: wr.description || wr.name,
+        context: `${wr.rule_type} / ${wr.enforcement} / ${wr.severity}`,
+        trustClass: 'canon',
+        canonicalStatus: 'canonical',
+        relevance: 0.5,
+        matchReason: '知识图谱多跳关联',
+        location: null,
+        stale: false,
+      };
+      if (addNode(graph, key, hit, maxNodes)) {
+        const term = String(wr.name || '').trim();
+        if (term.length >= 2) graph.worldTerms.push({ anchor: key, term });
+      }
+    }
+  }
+
+  // 3. Non-superseded story_events within scope & branchId
+  let rawEvents = [];
+  if (branchId != null) {
+    if (!branchOverlay || !branchOverlay.missing) {
+      const hasScenes = hasTable('scenes');
+      rawEvents = hasScenes
+        ? db.all(
+          `SELECT e.*, sc.scene_order, sc.story_time_order AS scene_story_time_order
+           FROM story_events e
+           LEFT JOIN scenes sc ON sc.id = e.scene_id
+           WHERE e.book_id = ? AND (e.branch_id IS NULL OR e.branch_id = ?) ${chapterClause(scope, 'e.chapter_id')}
+             AND NOT EXISTS (
+               SELECT 1 FROM story_events s
+               WHERE s.supersedes_event_id = e.id AND (s.branch_id IS NULL OR s.branch_id = ?) ${chapterClause(scope, 's.chapter_id')}
+             )
+           ORDER BY e.id DESC
+           LIMIT 200`,
+          [bookId, branchId, branchId]
+        )
+        : db.all(
+          `SELECT e.* FROM story_events e
+           WHERE e.book_id = ? AND (e.branch_id IS NULL OR e.branch_id = ?) ${chapterClause(scope, 'e.chapter_id')}
+             AND NOT EXISTS (
+               SELECT 1 FROM story_events s
+               WHERE s.supersedes_event_id = e.id AND (s.branch_id IS NULL OR s.branch_id = ?) ${chapterClause(scope, 's.chapter_id')}
+             )
+           ORDER BY e.id DESC
+           LIMIT 200`,
+          [bookId, branchId, branchId]
+        );
+    }
+  } else {
+    rawEvents = db.all(
+      `SELECT e.* FROM story_events e
+       WHERE e.book_id = ? AND e.branch_id IS NULL ${chapterClause(scope, 'e.chapter_id')}
+         AND NOT EXISTS (
+           SELECT 1 FROM story_events s
+           WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL ${chapterClause(scope, 's.chapter_id')}
+         )
+       ORDER BY e.id DESC
+       LIMIT 200`,
+      [bookId]
+    );
+  }
+  const replacedByBranch = new Set();
+  if (branchId != null) {
+    for (const ev of rawEvents) {
+      if (Number(ev.branch_id) === branchId && ev.replaces_canonical_event_id != null) {
+        replacedByBranch.add(Number(ev.replaces_canonical_event_id));
+      }
+    }
+  }
+  const events = rawEvents.filter(ev => {
+    if (branchId != null && ev.branch_id == null) {
+      if (replacedByBranch.has(Number(ev.id))) return false;
+      if (branchOverlay && !canonicalEventIncludedInBranch(ev, branchOverlay)) return false;
+    }
+    return true;
+  });
   const eventAnchorById = new Map();
   const validEventIds = new Set();
   for (const ev of events) {
@@ -152,18 +400,37 @@ function buildEntityPassageGraph(bookId, options = {}) {
   const relAnchorById = new Map();
   if (scope?.historical) {
     // Replay latest non-superseded relation change per public_id within historical scope
-    const changeRows = db.all(
-      `SELECT ec.subject_ref, ec.new_value_json, e.id AS event_id, e.chapter_id
-       FROM story_event_changes ec
-       JOIN story_events e ON e.id = ec.event_id
-       WHERE ec.book_id = ? AND ec.change_kind = 'relation' AND e.branch_id IS NULL ${chapterClause(scope, 'e.chapter_id')}
-         AND NOT EXISTS (
-           SELECT 1 FROM story_events s
-           WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL ${chapterClause(scope, 's.chapter_id')}
-         )
-       ORDER BY e.id ASC, ec.id ASC`,
-      [bookId]
-    );
+    const changeRows = branchId != null
+      ? db.all(
+        `SELECT ec.subject_ref, ec.new_value_json, e.id AS event_id, e.chapter_id, e.branch_id, e.story_time_order
+         FROM story_event_changes ec
+         JOIN story_events e ON e.id = ec.event_id
+         WHERE ec.book_id = ? AND ec.change_kind = 'relation' AND (e.branch_id IS NULL OR e.branch_id = ?) ${chapterClause(scope, 'e.chapter_id')}
+           AND NOT EXISTS (
+             SELECT 1 FROM story_events s
+             WHERE s.supersedes_event_id = e.id AND (s.branch_id IS NULL OR s.branch_id = ?) ${chapterClause(scope, 's.chapter_id')}
+           )
+         ORDER BY e.id ASC, ec.id ASC`,
+        [bookId, branchId, branchId]
+      ).filter(row => {
+        if (row.branch_id == null) {
+          if (replacedByBranch.has(Number(row.event_id))) return false;
+          if (branchOverlay && !canonicalEventIncludedInBranch({ id: row.event_id, chapter_id: row.chapter_id, story_time_order: row.story_time_order }, branchOverlay)) return false;
+        }
+        return true;
+      })
+      : db.all(
+        `SELECT ec.subject_ref, ec.new_value_json, e.id AS event_id, e.chapter_id
+         FROM story_event_changes ec
+         JOIN story_events e ON e.id = ec.event_id
+         WHERE ec.book_id = ? AND ec.change_kind = 'relation' AND e.branch_id IS NULL ${chapterClause(scope, 'e.chapter_id')}
+           AND NOT EXISTS (
+             SELECT 1 FROM story_events s
+             WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL ${chapterClause(scope, 's.chapter_id')}
+           )
+         ORDER BY e.id ASC, ec.id ASC`,
+        [bookId]
+      );
     const latestRelByPublicId = new Map();
     for (const row of changeRows) {
       let val = null;
@@ -307,6 +574,9 @@ function buildEntityPassageGraph(bookId, options = {}) {
       } else if (chg.change_kind === 'relation') {
         const rKey = relAnchorById.get(chg.subject_ref);
         if (rKey) addEdge(graph, evKey, rKey, 1.1);
+      } else if (chg.change_kind === 'world_entity_state') {
+        const weKey = worldEntityAnchorById.get(Number(chg.subject_ref));
+        if (weKey) addEdge(graph, evKey, weKey, 1.1);
       }
     }
     try {
@@ -317,7 +587,10 @@ function buildEntityPassageGraph(bookId, options = {}) {
       }
     } catch (_) { /* event_witnesses table optional in legacy fixtures */ }
     try {
-      for (const edge of db.all('SELECT source_event_id, target_event_id FROM event_causal_edges WHERE book_id = ? AND branch_id IS NULL', [bookId])) {
+      const causalEdges = branchId != null
+        ? db.all('SELECT source_event_id, target_event_id FROM event_causal_edges WHERE book_id = ? AND (branch_id IS NULL OR branch_id = ?)', [bookId, branchId])
+        : db.all('SELECT source_event_id, target_event_id FROM event_causal_edges WHERE book_id = ? AND branch_id IS NULL', [bookId]);
+      for (const edge of causalEdges) {
         const sKey = eventAnchorById.get(Number(edge.source_event_id));
         const tKey = eventAnchorById.get(Number(edge.target_event_id));
         if (sKey && tKey) addEdge(graph, sKey, tKey, 1.3);
@@ -466,6 +739,7 @@ function expandWithGraphPpr(bookId, seedHits, options = {}) {
   const graph = buildEntityPassageGraph(bookId, {
     narrativeScope: scope,
     chapterId: options.chapterId,
+    branchId: resolveBranchId(options),
     maxNodes: options.maxNodes || DEFAULT_MAX_NODES,
   });
   if (!graph.nodes.size) return [];
@@ -477,6 +751,8 @@ function expandWithGraphPpr(bookId, seedHits, options = {}) {
     if (!graph.nodes.has(key)) {
       if (hit.sourceType === 'character') key = anchors.character(hit.sourceId, 'name');
       else if (hit.sourceType === 'world') key = anchors.world(hit.sourceId);
+      else if (hit.sourceType === 'world_entity') key = `world_entity:${hit.sourceId}`;
+      else if (hit.sourceType === 'world_rule') key = `world_rule:${hit.sourceId}`;
       else if (hit.sourceType === 'event') key = anchors.event(hit.sourceId);
       else if (hit.sourceType === 'relation') key = anchors.relation(hit.sourceId);
       else if (hit.sourceType === 'thread') key = anchors.thread(hit.sourceId);

@@ -8,8 +8,12 @@ const characters = require('../server/domain/characters');
 const relations = require('../server/domain/relations');
 const ledger = require('../server/domain/storyLedger');
 const threads = require('../server/domain/threads');
+const worldEntities = require('../server/domain/worldEntities');
+const worldRules = require('../server/domain/worldRules');
+const branches = require('../server/domain/branches');
 const { narrativeScope } = require('../server/domain/narrativeScope');
 const ftsIndex = require('../server/evidence/ftsIndex');
+const graphRag = require('../server/evidence/graphRag');
 const { searchEvidence } = require('../server/evidence/search');
 const anchors = require('../server/evidence/anchors');
 const vectorStore = require('../server/vector/store');
@@ -403,4 +407,251 @@ test('search_evidence, search_story, grep_chapters, and characterAdvisor propaga
     false,
     'characterAdvisor 在历史 chapterId 边界下不得泄露未来章节证据'
   );
+});
+
+test('FTS5 and Graph RAG index world_entities and world_rules alongside legacy world_entries', async t => {
+  const { bookId, volumeId } = await setupBook(t, '本体图谱检索测试');
+
+  // Empty ontology tables should not break FTS or Graph RAG
+  assert.deepEqual(ftsIndex.searchFts(bookId, '星辰古殿'), []);
+  const emptyGraph = graphRag.buildEntityPassageGraph(bookId);
+  assert.ok(emptyGraph && emptyGraph.nodes instanceof Map);
+
+  const hero = characters.createCharacter(bookId, {
+    name: '陈默',
+    role: '主角',
+    intro: '星辰学派的年轻术士。',
+  }).character;
+  const ch1 = db.run(
+    "INSERT INTO chapters (book_id, volume_id, title, content, sort_order, locked) VALUES (?, ?, '第一章 禁域', '陈默在星辰古殿的石碑前读到了灵力守恒戒律。', 1, 1)",
+    [bookId, volumeId]
+  ).lastInsertRowid;
+
+  const palace = worldEntities.createEntity(bookId, {
+    entity_type: 'location',
+    name: '星辰古殿',
+    summary: '悬浮于云海之上的古代观星圣所。',
+  });
+  const relic = worldEntities.createEntity(bookId, {
+    entity_type: 'item',
+    name: '星陨怀表',
+    is_unique: true,
+    parent_entity_id: palace.id,
+    summary: '可以倒转三息时间的秘银怀表。',
+  });
+  const rule = worldRules.createRule(bookId, {
+    rule_key: 'mana_conservation',
+    name: '灵力守恒戒律',
+    description: '凡在云海圣所施展高阶星术，必以等量记忆为代价。',
+    rule_type: 'custom_guard',
+    enforcement: 'warn',
+    severity: 'high',
+    enabled: true,
+  });
+  const disabledRule = worldRules.createRule(bookId, {
+    rule_key: 'disabled_draft_rule',
+    name: '已停用废案规则',
+    description: '此规则已停用不应被检索。',
+    rule_type: 'custom_guard',
+    enforcement: 'warn',
+    severity: 'low',
+    enabled: false,
+  });
+
+  ledger.commitEvent(bookId, {
+    title: '陈默取得星陨怀表',
+    chapter_id: ch1,
+    changes: [
+      { change_kind: 'world_entity_state', subject_ref: relic.id, field_key: 'holder', new_value: hero.id },
+    ],
+  });
+
+  // 1. FTS5 + fallback lexical search retrieve world_entities and enabled world_rules
+  const entityHits = ftsIndex.searchFts(bookId, '星陨怀表');
+  assert.ok(
+    entityHits.some(h => h.sourceType === 'world_entity' && h.sourceId === String(relic.id)),
+    'FTS5 应能检索到 world_entities'
+  );
+  const ruleHits = ftsIndex.searchFts(bookId, '灵力守恒戒律');
+  assert.ok(
+    ruleHits.some(h => h.sourceType === 'world_rule' && h.sourceId === String(rule.id)),
+    'FTS5 应能检索到启用的 world_rules'
+  );
+  const disabledRuleHits = ftsIndex.searchFts(bookId, '已停用废案规则');
+  assert.equal(
+    disabledRuleHits.some(h => h.sourceType === 'world_rule' && h.sourceId === String(disabledRule.id)),
+    false,
+    '停用的 world_rules 不应被索引'
+  );
+
+  const fallbackEntityHits = ftsIndex.searchFts(bookId, '星辰古殿', { forceFallback: true });
+  assert.ok(
+    fallbackEntityHits.some(h => h.sourceType === 'world_entity' && h.sourceId === String(palace.id)),
+    '降级词法检索应能检索到 world_entities'
+  );
+  const fallbackRuleHits = ftsIndex.searchFts(bookId, '记忆为代价', { forceFallback: true });
+  assert.ok(
+    fallbackRuleHits.some(h => h.sourceType === 'world_rule' && h.sourceId === String(rule.id)),
+    '降级词法检索应能检索到 world_rules'
+  );
+
+  // 2. Graph RAG includes world_entities & world_rules nodes and multi-hop connects them
+  const graph = graphRag.buildEntityPassageGraph(bookId);
+  assert.ok(graph.nodes.has(`world_entity:${palace.id}`), '图谱应包含 world_entity 节点');
+  assert.ok(graph.nodes.has(`world_entity:${relic.id}`), '图谱应包含子实体节点');
+  assert.ok(graph.nodes.has(`world_rule:${rule.id}`), '图谱应包含 world_rule 节点');
+
+  // Seed from relic -> hops via parent_entity_id to palace & via holder/event to hero & via passage to world_rule!
+  const pprHits = graphRag.expandWithGraphPpr(
+    bookId,
+    [{ anchor: `world_entity:${relic.id}`, sourceType: 'world_entity', sourceId: String(relic.id), relevance: 0.9 }],
+    { limit: 15 }
+  );
+  assert.ok(pprHits.some(h => h.anchor === `world_entity:${palace.id}`), 'PPR 应通过父子实体边召回星辰古殿');
+  assert.ok(pprHits.some(h => h.sourceType === 'character' && h.sourceId === String(hero.id)), 'PPR 应通过持有者/事件边召回陈默');
+  assert.ok(pprHits.some(h => h.anchor === `world_rule:${rule.id}`), 'PPR 应通过多跳段落召回灵力守恒戒律');
+});
+
+test('FTS5 and Graph RAG isolate story_events by branchId (main canon vs what-if branches)', async t => {
+  const { bookId, volumeId } = await setupBook(t, '分支隔离检索测试');
+  const hero = characters.createCharacter(bookId, { name: '林栖', role: '主角' }).character;
+  const ch1 = db.run(
+    "INSERT INTO chapters (book_id, volume_id, title, content, sort_order, locked) VALUES (?, ?, '第一章 分岔口', '林栖站在雾岭岔路口。', 1, 1)",
+    [bookId, volumeId]
+  ).lastInsertRowid;
+
+  const baseEvent = ledger.commitEvent(bookId, {
+    title: '雾岭初遇白鹿',
+    summary: '林栖在雾岭分岔口遇见白鹿引路。',
+    chapter_id: ch1,
+    story_time_order: 1,
+    changes: [{ change_kind: 'character_state', subject_ref: hero.id, field_key: 'location', new_value: '雾岭' }],
+  }).event;
+
+  const canonLaterEvent = ledger.commitEvent(bookId, {
+    title: '正典线东行入城',
+    summary: '正典结局：林栖向东进入青霜城。',
+    chapter_id: ch1,
+    story_time_order: 2,
+    changes: [{ change_kind: 'character_state', subject_ref: hero.id, field_key: 'location', new_value: '青霜城' }],
+  }).event;
+
+  const branchA = branches.createBranch(bookId, {
+    name: '西行雪原线',
+    fork_event_id: baseEvent.id,
+    fork_story_time_order: 1,
+  });
+  const branchB = branches.createBranch(bookId, {
+    name: '隐居山谷线',
+    fork_event_id: baseEvent.id,
+    fork_story_time_order: 1,
+  });
+
+  const branchAEvent = ledger.commitEvent(bookId, {
+    title: '分支A西行黑松雪原',
+    summary: '假设线A：林栖放弃入城，独自踏入黑松雪原。',
+    chapter_id: ch1,
+    story_time_order: 2,
+    branch_id: branchA.id,
+    changes: [{ change_kind: 'character_state', subject_ref: hero.id, field_key: 'location', new_value: '黑松雪原' }],
+  }).event;
+
+  const branchBEvent = ledger.commitEvent(bookId, {
+    title: '分支B退隐云梦谷',
+    summary: '假设线B：林栖封剑退隐云梦谷。',
+    chapter_id: ch1,
+    story_time_order: 2,
+    branch_id: branchB.id,
+    changes: [{ change_kind: 'character_state', subject_ref: hero.id, field_key: 'location', new_value: '云梦谷' }],
+  }).event;
+
+  // Main canon (default branchId = null): sees baseEvent & canonLaterEvent, NOT branchA or branchB
+  const mainCanonHits = ftsIndex.searchFts(bookId, '黑松雪原');
+  assert.equal(mainCanonHits.some(h => h.anchor === anchors.event(branchAEvent.id)), false, '默认正典不得混入分支A事件');
+  const mainCanonCity = ftsIndex.searchFts(bookId, '青霜城');
+  assert.ok(mainCanonCity.some(h => h.anchor === anchors.event(canonLaterEvent.id)), '默认正典应命中正典事件');
+
+  // Branch A: sees baseEvent (pre-fork) and branchAEvent, excludes canonLaterEvent (post-fork) and branchBEvent
+  const branchAHits = ftsIndex.searchFts(bookId, '黑松雪原', { branchId: branchA.id });
+  assert.ok(branchAHits.some(h => h.anchor === anchors.event(branchAEvent.id)), '分支A应能检出分支A事件');
+  const branchABaseHits = ftsIndex.searchFts(bookId, '白鹿', { branchId: branchA.id });
+  assert.ok(branchABaseHits.some(h => h.anchor === anchors.event(baseEvent.id)), '分支A应继承分叉点前的正典事件');
+  const branchAPostFork = ftsIndex.searchFts(bookId, '青霜城', { branchId: branchA.id });
+  assert.equal(branchAPostFork.some(h => h.anchor === anchors.event(canonLaterEvent.id)), false, '分支A不应包含分叉点后的正典事件');
+  const branchALeakB = ftsIndex.searchFts(bookId, '云梦谷', { branchId: branchA.id });
+  assert.equal(branchALeakB.some(h => h.anchor === anchors.event(branchBEvent.id)), false, '分支A不得泄露分支B事件');
+
+  // Tombstone in Branch A excludes baseEvent from Branch A while preserving it in main canon
+  branches.tombstoneCanonicalEvent(bookId, branchA.id, baseEvent.id, '分支A抹除白鹿相遇');
+  const branchAAfterTombstone = ftsIndex.searchFts(bookId, '白鹿', { branchId: branchA.id });
+  assert.equal(branchAAfterTombstone.some(h => h.anchor === anchors.event(baseEvent.id)), false, '被 tombstone 的正典事件在分支A中应被排除');
+  const mainAfterTombstone = ftsIndex.searchFts(bookId, '白鹿');
+  assert.ok(mainAfterTombstone.some(h => h.anchor === anchors.event(baseEvent.id)), '主正典不受分支A tombstone 影响');
+
+  // Graph RAG respects branchId isolation identically
+  const mainGraph = graphRag.buildEntityPassageGraph(bookId);
+  assert.ok(mainGraph.nodes.has(anchors.event(canonLaterEvent.id)));
+  assert.equal(mainGraph.nodes.has(anchors.event(branchAEvent.id)), false);
+  assert.equal(mainGraph.nodes.has(anchors.event(branchBEvent.id)), false);
+
+  const graphA = graphRag.buildEntityPassageGraph(bookId, { branchId: branchA.id });
+  assert.ok(graphA.nodes.has(anchors.event(branchAEvent.id)), '分支A图谱应包含分支A事件');
+  assert.equal(graphA.nodes.has(anchors.event(baseEvent.id)), false, '分支A图谱应排除被 tombstone 的事件');
+  assert.equal(graphA.nodes.has(anchors.event(canonLaterEvent.id)), false, '分支A图谱应排除分叉点后正典事件');
+  assert.equal(graphA.nodes.has(anchors.event(branchBEvent.id)), false, '分支A图谱不得包含分支B事件');
+});
+
+test('FTS5 freshness cache skips redundant rebuilds and table scans on repeated queries and unrelated writes', async t => {
+  const { bookId, volumeId } = await setupBook(t, '缓存性能测试');
+  db.run(
+    "INSERT INTO chapters (book_id, volume_id, title, content, sort_order, locked) VALUES (?, ?, '第一章', '霜刃在古驿站闪过寒光。', 1, 0)",
+    [bookId, volumeId]
+  );
+
+  ftsIndex.resetFtsCache();
+
+  // First query triggers initial FTS5 build
+  const firstHits = ftsIndex.searchFts(bookId, '霜刃');
+  assert.ok(firstHits.length >= 1);
+  const statsAfterFirst = ftsIndex.getFtsSyncStats();
+  assert.equal(statsAfterFirst.rebuilds, 1, '首次查询应构建 1 次 FTS5');
+  assert.equal(statsAfterFirst.signatureChecks, 1);
+  assert.equal(statsAfterFirst.fastPathHits, 0);
+
+  // Repeated queries with no DB writes hit O(1) fast path: 0 rebuilds, 0 signature checks
+  for (let i = 0; i < 5; i += 1) {
+    const hits = ftsIndex.searchFts(bookId, '古驿站');
+    assert.ok(hits.length >= 1);
+  }
+  const statsAfterRepeats = ftsIndex.getFtsSyncStats();
+  assert.equal(statsAfterRepeats.rebuilds, 1, '重复查询不得触发 FTS5 重建');
+  assert.equal(statsAfterRepeats.signatureChecks, 1, '无写操作时应走 O(1) 快路径，不执行多表聚合检查');
+  assert.equal(statsAfterRepeats.fastPathHits, 5, '5 次重复查询应全部命中 O(1) 快路径');
+
+  // Unrelated table write (messages) advances total_changes, runs lightweight signature check, but does NOT rebuild FTS5
+  db.run("INSERT INTO messages (book_id, role, content) VALUES (?, 'user', '闲聊消息不影响词法索引')", [bookId]);
+  ftsIndex.searchFts(bookId, '霜刃');
+  const statsAfterUnrelated = ftsIndex.getFtsSyncStats();
+  assert.equal(statsAfterUnrelated.rebuilds, 1, '无关表写入不得触发 FTS5 重建');
+  assert.equal(statsAfterUnrelated.signatureChecks, 2, '写操作后应执行一次轻量签名校验');
+
+  // Subsequent read hits O(1) fast path again
+  ftsIndex.searchFts(bookId, '霜刃');
+  assert.equal(ftsIndex.getFtsSyncStats().fastPathHits, 6);
+
+  // Mutating an indexed ontology table triggers exactly one rebuild and makes the new entity searchable
+  worldEntities.createEntity(bookId, {
+    entity_type: 'item',
+    name: '玄冰短刃',
+    summary: '极北冰窟锻造的冷锋。',
+  });
+  const newEntityHits = ftsIndex.searchFts(bookId, '玄冰短刃');
+  assert.ok(newEntityHits.some(h => h.sourceType === 'world_entity' && h.title.includes('玄冰短刃')));
+  assert.equal(ftsIndex.getFtsSyncStats().rebuilds, 2, '底层索引表变更应触发精确 1 次重建');
+
+  // Explicit invalidation forces a refresh on next sync
+  ftsIndex.invalidateBookFts(bookId);
+  const resync = ftsIndex.syncBookFts(bookId);
+  assert.equal(resync.rebuilt, true, 'invalidateBookFts 后下次同步应重新构建');
+  assert.equal(ftsIndex.getFtsSyncStats().rebuilds, 3);
 });
