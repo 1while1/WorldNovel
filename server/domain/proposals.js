@@ -133,6 +133,25 @@ function validateChapter(bookId, chapterId) {
   return id;
 }
 
+function validateScene(bookId, sceneId) {
+  if (sceneId === undefined || sceneId === null || sceneId === '') return null;
+  const id = positiveId(sceneId, 'scene_id');
+  const row = db.get('SELECT id, chapter_id FROM scenes WHERE id = ? AND book_id = ?', [id, bookId]);
+  if (!row) {
+    throw new DomainError('SCENE_NOT_FOUND', '提案场景不属于当前书籍', 404, { field: 'scene_id' });
+  }
+  return row;
+}
+
+function optionalFiniteNumber(value, field) {
+  if (value === undefined || value === null || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) {
+    throw new DomainError('VALIDATION_ERROR', `${field} 必须是有限数字`, 400, { field });
+  }
+  return n;
+}
+
 // 修正提案：supersedes_event_id 必须指向本书一个真实事件；采纳时据此走修正事务而非普通提交。
 function validateSupersedes(bookId, eventId) {
   if (eventId === undefined || eventId === null || eventId === '') return null;
@@ -155,13 +174,27 @@ function normalizeProposal(bookId, input = {}) {
   if (!IMPORTANCE.has(importance)) {
     throw new DomainError('VALIDATION_ERROR', 'importance 无效', 400);
   }
+  const sceneRow = validateScene(bid, input.scene_id);
+  const sceneId = sceneRow ? sceneRow.id : null;
+  const chapterId = validateChapter(bid, input.chapter_id !== undefined && input.chapter_id !== null && input.chapter_id !== ''
+    ? input.chapter_id
+    : (sceneRow ? sceneRow.chapter_id : null));
+  const storyTimeOrder = optionalFiniteNumber(input.story_time_order, 'story_time_order');
+  const storyTimeLabel = text(input.story_time_label);
+  const sourceBranchId = input.source_branch_id === undefined || input.source_branch_id === null || input.source_branch_id === ''
+    ? null
+    : positiveId(input.source_branch_id, 'source_branch_id');
+  const sourceBranchEventId = input.source_branch_event_id === undefined || input.source_branch_event_id === null || input.source_branch_event_id === ''
+    ? null
+    : positiveId(input.source_branch_event_id, 'source_branch_event_id');
   const rawChanges = input.changes === undefined ? [] : input.changes;
-  const isPlotEvent = text(input.event_kind) === 'plot_event' || text(input.change_kind) === 'plot_event';
+  const isPlotEvent = text(input.event_kind) === 'plot_event'
+    || text(input.change_kind) === 'plot_event'
+    || sceneId !== null;
   if (!Array.isArray(rawChanges) || (!rawChanges.length && !isPlotEvent)) {
     throw new DomainError('VALIDATION_ERROR', '事件提案至少需要一项变化', 400, { field: 'changes' });
   }
   const changes = rawChanges.map(change => normalizeChange(bid, change));
-  const chapterId = validateChapter(bid, input.chapter_id);
   const supersedesEventId = validateSupersedes(bid, input.supersedes_event_id);
   const createdBy = text(input.created_by) || 'author';
   if (!CREATED_BY.has(createdBy)) {
@@ -186,6 +219,11 @@ function normalizeProposal(bookId, input = {}) {
     title,
     summary: text(input.summary),
     chapter_id: chapterId,
+    scene_id: sceneId,
+    story_time_order: storyTimeOrder,
+    story_time_label: storyTimeLabel,
+    source_branch_id: sourceBranchId,
+    source_branch_event_id: sourceBranchEventId,
     paragraph_index: input.paragraph_index === undefined || input.paragraph_index === null
       ? null
       : Math.max(0, Number(input.paragraph_index) || 0),
@@ -272,6 +310,9 @@ function computeContentHash(proposal) {
     title: proposal.title,
     summary: proposal.summary,
     chapter_id: proposal.chapter_id || null,
+    scene_id: proposal.scene_id || null,
+    story_time_order: proposal.story_time_order == null ? null : proposal.story_time_order,
+    story_time_label: proposal.story_time_label || '',
     paragraph_index: proposal.paragraph_index == null ? null : proposal.paragraph_index,
     narrative_sequence: proposal.narrative_sequence == null ? null : proposal.narrative_sequence,
     importance: proposal.importance,
@@ -359,16 +400,22 @@ function createProposalInTransaction(bookId, input = {}) {
   const createdAt = new Date().toISOString();
   const result = db.run(
     `INSERT INTO event_proposals
-     (book_id, title, summary, chapter_id, paragraph_index, narrative_sequence,
+     (book_id, title, summary, chapter_id, scene_id, story_time_order, story_time_label,
+      source_branch_id, source_branch_event_id, paragraph_index, narrative_sequence,
       importance, source_type, source_revision_hash, source_quote, confidence,
       extraction_model, status, dedupe_key, supersedes_event_id,
       created_by, created_via, created_session_id, created_model, job_id, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       proposal.book_id,
       proposal.title,
       proposal.summary,
       proposal.chapter_id,
+      proposal.scene_id,
+      proposal.story_time_order,
+      proposal.story_time_label,
+      proposal.source_branch_id,
+      proposal.source_branch_event_id,
       proposal.paragraph_index,
       proposal.narrative_sequence,
       proposal.importance,
@@ -571,6 +618,9 @@ function acceptProposal(bookId, proposalId, options = {}) {
       title: proposal.title,
       summary: proposal.summary,
       chapter_id: proposal.chapter_id,
+      scene_id: proposal.scene_id,
+      story_time_order: proposal.story_time_order,
+      story_time_label: proposal.story_time_label,
       paragraph_index: proposal.paragraph_index,
       narrative_sequence: proposal.narrative_sequence,
       importance: proposal.importance,
@@ -579,9 +629,12 @@ function acceptProposal(bookId, proposalId, options = {}) {
       source_quote: proposal.source_quote,
       changes: proposal.changes,
     };
+    const commitOptions = (proposal.source_type === 'history_backfill' || proposal.source_branch_id != null)
+      ? { checkOld: false }
+      : {};
     const result = proposal.supersedes_event_id
       ? ledger.correctEventInTransaction(bid, proposal.supersedes_event_id, payload, options.actor || 'author')
-      : ledger.commitEventInTransaction(bid, payload, options.actor || 'author', proposal.source_type === 'history_backfill' ? { checkOld: false } : {});
+      : ledger.commitEventInTransaction(bid, payload, options.actor || 'author', commitOptions);
     db.run(
       `UPDATE event_proposals
        SET status = 'accepted', accepted_event_id = ?, review_note = ?, reviewed_by = ?, reviewed_at = ?

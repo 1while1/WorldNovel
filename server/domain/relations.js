@@ -317,46 +317,51 @@ function updateRelationWatermark(bookId, lastEventId, rebuiltAt = null) {
 }
 
 function effectiveRelationEvents(bookId, cutoff = null) {
+  const { CHRONOLOGICAL_ORDER_SQL, NARRATIVE_ORDER_SQL } = require('./storyLedger');
   const params = [bookId];
   let maxClause = '';
+  let orderSql = CHRONOLOGICAL_ORDER_SQL;
   if (cutoff !== null) {
+    orderSql = NARRATIVE_ORDER_SQL;
     maxClause = `AND e.chapter_id IS NOT NULL
        AND (
          COALESCE(v.sort_order, ${UNVOLUMED_SORT_ORDER}) < ?
-         OR (COALESCE(v.sort_order, ${UNVOLUMED_SORT_ORDER}) = ? AND COALESCE(c.sort_order, ${UNVOLUMED_SORT_ORDER}) <= ?)
+         OR (COALESCE(v.sort_order, ${UNVOLUMED_SORT_ORDER}) = ? AND COALESCE(c.sort_order, ${UNVOLUMED_SORT_ORDER}) < ?)
+         OR (COALESCE(v.sort_order, ${UNVOLUMED_SORT_ORDER}) = ? AND COALESCE(c.sort_order, ${UNVOLUMED_SORT_ORDER}) = ? AND c.id <= ?)
        )`;
-    params.push(cutoff.volumeSort, cutoff.volumeSort, cutoff.chapterSort);
+    const chapterId = cutoff.chapterId !== undefined ? cutoff.chapterId : 2147483647;
+    params.push(cutoff.volumeSort, cutoff.volumeSort, cutoff.chapterSort, cutoff.volumeSort, cutoff.chapterSort, chapterId);
   }
-  // 重放排序与历史截断必须同时含卷序与章序（D1-01）：多卷书卷间章 sort_order 重叠，只按 c.sort_order
-  // 会取错「最后」事件或把后卷章节事件泄漏到前卷快照。与 storyLedger.effectiveEvents 的排序口径对齐。
   return db.all(
     `SELECT e.id
-     FROM story_events e LEFT JOIN chapters c ON c.id = e.chapter_id
+     FROM story_events e
+     LEFT JOIN chapters c ON c.id = e.chapter_id
      LEFT JOIN volumes v ON v.id = c.volume_id
+     LEFT JOIN scenes sc ON sc.id = e.scene_id
      WHERE e.book_id = ?
-       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+       AND e.branch_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL)
        ${maxClause}
-     ORDER BY CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
-       COALESCE(v.sort_order, ${UNVOLUMED_SORT_ORDER}), COALESCE(c.sort_order, ${UNVOLUMED_SORT_ORDER}),
-       e.narrative_sequence, e.id`,
+     ORDER BY ${orderSql}`,
     params
   );
 }
 
 function rebuildRelationProjectionInternal(bookId) {
+  const { CHRONOLOGICAL_ORDER_SQL } = require('./storyLedger');
   db.run('DELETE FROM character_relations WHERE book_id = ?', [bookId]);
   const rows = db.all(
     `SELECT e.id AS event_id, ec.id AS change_id, ec.subject_ref, ec.field_key, ec.new_value_json
      FROM story_events e
      LEFT JOIN chapters c ON c.id = e.chapter_id
      LEFT JOIN volumes v ON v.id = c.volume_id
+     LEFT JOIN scenes sc ON sc.id = e.scene_id
      LEFT JOIN story_event_changes ec
        ON ec.event_id = e.id AND ec.change_kind = 'relation'
      WHERE e.book_id = ?
-       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
-     ORDER BY CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
-       COALESCE(v.sort_order, ${UNVOLUMED_SORT_ORDER}), COALESCE(c.sort_order, ${UNVOLUMED_SORT_ORDER}),
-       e.narrative_sequence, e.id, ec.sort_order, ec.id`,
+       AND e.branch_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL)
+     ORDER BY ${CHRONOLOGICAL_ORDER_SQL}, ec.sort_order, ec.id`,
     [bookId]
   );
   let lastEventId = 0;
@@ -552,6 +557,7 @@ function currentRows(bookId) {
 }
 
 function rowsAsOf(bookId, chapterId) {
+  const { NARRATIVE_ORDER_SQL } = require('./storyLedger');
   const chapter = db.get(
     `SELECT c.id,
        COALESCE(v.sort_order, ${UNVOLUMED_SORT_ORDER}) AS volume_sort_order,
@@ -568,18 +574,18 @@ function rowsAsOf(bookId, chapterId) {
      FROM story_events e
      LEFT JOIN chapters c ON c.id = e.chapter_id
      LEFT JOIN volumes v ON v.id = c.volume_id
+     LEFT JOIN scenes sc ON sc.id = e.scene_id
      JOIN story_event_changes ec
        ON ec.event_id = e.id AND ec.change_kind = 'relation'
      WHERE e.book_id = ?
-       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+       AND e.branch_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL)
        AND e.chapter_id IS NOT NULL
        AND (
          COALESCE(v.sort_order, ${UNVOLUMED_SORT_ORDER}) < ?
          OR (COALESCE(v.sort_order, ${UNVOLUMED_SORT_ORDER}) = ? AND COALESCE(c.sort_order, ${UNVOLUMED_SORT_ORDER}) <= ?)
        )
-     ORDER BY CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
-       COALESCE(v.sort_order, ${UNVOLUMED_SORT_ORDER}), COALESCE(c.sort_order, ${UNVOLUMED_SORT_ORDER}),
-       e.narrative_sequence, e.id, ec.sort_order, ec.id`,
+     ORDER BY ${NARRATIVE_ORDER_SQL}, ec.sort_order, ec.id`,
     [bookId, chapter.volume_sort_order, chapter.volume_sort_order, chapter.chapter_sort_order]
   );
   for (const change of changes) {
@@ -612,9 +618,33 @@ function getRelations(bookId, characterId, filters = {}) {
   const bid = ensureBook(bookId);
   const focusId = positiveId(characterId, 'character_id');
   getCharacter(bid, focusId, 'character_id');
-  const rows = filters.as_of_chapter
-    ? rowsAsOf(bid, positiveId(filters.as_of_chapter, 'as_of_chapter'))
-    : currentRows(bid);
+  let rows;
+  if (filters.as_of_story_time !== undefined && filters.as_of_story_time !== '') {
+    const asOf = require('./temporalState').getAsOfState(bid, {
+      as_of_story_time: filters.as_of_story_time,
+      branch_id: filters.branch_id,
+      mode: 'story_time',
+    });
+    rows = asOf.relations;
+  } else if (filters.as_of_scene !== undefined && filters.as_of_scene !== '') {
+    const asOf = require('./temporalState').getAsOfState(bid, {
+      as_of_scene: filters.as_of_scene,
+      branch_id: filters.branch_id,
+      mode: filters.mode,
+    });
+    rows = asOf.relations;
+  } else if (filters.branch_id !== undefined && filters.branch_id !== '') {
+    const asOf = require('./temporalState').getAsOfState(bid, {
+      as_of_chapter: filters.as_of_chapter,
+      branch_id: filters.branch_id,
+      mode: filters.mode,
+    });
+    rows = asOf.relations;
+  } else if (filters.as_of_chapter) {
+    rows = rowsAsOf(bid, positiveId(filters.as_of_chapter, 'as_of_chapter'));
+  } else {
+    rows = currentRows(bid);
+  }
   return rows.filter(row => {
     if (Number(row.endpoint_a) !== focusId && Number(row.endpoint_b) !== focusId) return false;
     if (filters.lifecycle && filters.lifecycle !== 'all' && row.lifecycle !== filters.lifecycle) return false;

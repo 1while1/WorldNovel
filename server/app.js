@@ -33,6 +33,8 @@ function createApp() {
   app.use('/api/books', require('./routes/characters'));
   app.use('/api/books', require('./routes/advisor'));
   app.use('/api/books', require('./routes/ledger'));
+  app.use('/api/books', require('./routes/scenes'));
+  app.use('/api/books', require('./routes/branches'));
   app.use('/api/books', require('./routes/relations'));
   app.use('/api/books', require('./routes/evidence'));
   app.use('/api/books', require('./routes/sidebar'));

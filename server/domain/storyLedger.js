@@ -7,8 +7,33 @@ const IMPORTANCE = new Set(['low', 'normal', 'high', 'critical']);
 const ORIGINS = new Set(['manual', 'proposal', 'advisor', 'import']);
 const VALUE_TYPES = new Set(['text', 'enum', 'list', 'level', 'entity_ref']);
 
+const CHRONOLOGICAL_ORDER_SQL = `CASE WHEN COALESCE(e.story_time_order, sc.story_time_order) IS NULL THEN 1 ELSE 0 END,
+       COALESCE(e.story_time_order, sc.story_time_order),
+       CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
+       COALESCE(v.sort_order, 2147483647),
+       COALESCE(c.sort_order, 2147483647),
+       COALESCE(sc.scene_order, 0),
+       e.narrative_sequence,
+       e.id`;
+
+const NARRATIVE_ORDER_SQL = `CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
+       COALESCE(v.sort_order, 2147483647),
+       COALESCE(c.sort_order, 2147483647),
+       COALESCE(sc.scene_order, 0),
+       e.narrative_sequence,
+       e.id`;
+
 function text(value) {
   return value === undefined || value === null ? '' : String(value).trim();
+}
+
+function optionalFiniteNumber(value, field) {
+  if (value === undefined || value === null || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) {
+    throw new DomainError('VALIDATION_ERROR', `${field} 必须是有限数字`, 400, { field });
+  }
+  return n;
 }
 
 function positiveId(value, field, optional = false) {
@@ -217,7 +242,7 @@ function normalizeEvent(bookId, input = {}, options = {}) {
   if (!ORIGINS.has(origin)) {
     throw new DomainError('VALIDATION_ERROR', 'origin 无效', 400, { field: 'origin' });
   }
-  const chapterId = positiveId(input.chapter_id, 'chapter_id', true);
+  let chapterId = positiveId(input.chapter_id, 'chapter_id', true);
   if (chapterId && !db.get('SELECT id FROM chapters WHERE id = ? AND book_id = ?', [chapterId, bid])) {
     throw new DomainError(
       'CROSS_BOOK_REFERENCE',
@@ -226,21 +251,58 @@ function normalizeEvent(bookId, input = {}, options = {}) {
       { field: 'chapter_id' }
     );
   }
+  const sceneId = positiveId(input.scene_id, 'scene_id', true);
+  if (sceneId !== null) {
+    const scene = db.get('SELECT id, chapter_id FROM scenes WHERE id = ? AND book_id = ?', [sceneId, bid]);
+    if (!scene) {
+      throw new DomainError('SCENE_NOT_FOUND', '事件场景不存在或不属于当前书籍', 404, { field: 'scene_id' });
+    }
+    if (chapterId === null) {
+      chapterId = scene.chapter_id;
+    } else if (Number(scene.chapter_id) !== Number(chapterId)) {
+      throw new DomainError('VALIDATION_ERROR', '事件场景不属于指定的章节', 400, { field: 'scene_id' });
+    }
+  }
+  const storyTimeOrder = optionalFiniteNumber(input.story_time_order, 'story_time_order');
+  const storyTimeLabel = text(input.story_time_label);
+  const branchId = positiveId(options.branchId !== undefined ? options.branchId : input.branch_id, 'branch_id', true);
+  if (branchId !== null && !db.get('SELECT id FROM timeline_branches WHERE id = ? AND book_id = ?', [branchId, bid])) {
+    throw new DomainError('BRANCH_NOT_FOUND', '事件所属分支不存在', 404, { field: 'branch_id' });
+  }
+  const replacesCanonicalId = positiveId(input.replaces_canonical_event_id, 'replaces_canonical_event_id', true);
+  if (replacesCanonicalId !== null) {
+    const target = db.get('SELECT id, branch_id FROM story_events WHERE id = ? AND book_id = ?', [replacesCanonicalId, bid]);
+    if (!target || target.branch_id !== null) {
+      throw new DomainError('EVENT_NOT_FOUND', 'replaces_canonical_event_id 必须指向本书正典事件', 404, {
+        field: 'replaces_canonical_event_id',
+      });
+    }
+  }
+  const causalEdges = Array.isArray(input.causal_edges) ? input.causal_edges : [];
   const rawChanges = input.changes === undefined ? [] : input.changes;
   if (!Array.isArray(rawChanges)) {
     throw new DomainError('VALIDATION_ERROR', 'changes 必须是数组', 400, { field: 'changes' });
   }
   const isPlotEvent = text(input.event_kind) === 'plot_event'
     || text(input.change_kind) === 'plot_event'
+    || sceneId !== null
+    || causalEdges.length > 0
     || rawChanges.length === 0;
   if (!rawChanges.length && !isPlotEvent) {
     throw new DomainError('VALIDATION_ERROR', '故事事件至少需要一项变化', 400, { field: 'changes' });
   }
+  const effectiveCheckOld = branchId !== null ? false : options.checkOld;
   return {
     book_id: bid,
     title,
     summary: text(input.summary),
     chapter_id: chapterId,
+    scene_id: sceneId,
+    story_time_order: storyTimeOrder,
+    story_time_label: storyTimeLabel,
+    branch_id: branchId,
+    replaces_canonical_event_id: replacesCanonicalId,
+    causal_edges: causalEdges,
     paragraph_index: input.paragraph_index === undefined || input.paragraph_index === null
       ? null
       : Math.max(0, Number(input.paragraph_index) || 0),
@@ -251,7 +313,7 @@ function normalizeEvent(bookId, input = {}, options = {}) {
     source_revision_hash: text(input.source_revision_hash),
     source_quote: text(input.source_quote),
     changes: rawChanges.map(change => normalizeChange(bid, change, {
-      checkOld: options.checkOld,
+      checkOld: effectiveCheckOld,
     })),
   };
 }
@@ -324,17 +386,24 @@ function updateStateWatermark(bookId, lastEventId, rebuiltAt = null) {
 
 function insertEventRows(event, actor, applyProjection) {
   const createdAt = new Date().toISOString();
+  const shouldProject = Boolean(applyProjection) && (event.branch_id === null || event.branch_id === undefined);
   const result = db.run(
     `INSERT INTO story_events
-     (book_id, title, summary, chapter_id, paragraph_index, narrative_sequence,
+     (book_id, title, summary, chapter_id, scene_id, story_time_order, story_time_label,
+      branch_id, replaces_canonical_event_id, paragraph_index, narrative_sequence,
       importance, origin, supersedes_event_id, source_revision_hash, source_quote,
       source_stale, created_by, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
     [
       event.book_id,
       event.title,
       event.summary,
       event.chapter_id,
+      event.scene_id === undefined ? null : event.scene_id,
+      event.story_time_order === undefined ? null : event.story_time_order,
+      event.story_time_label || '',
+      event.branch_id === undefined ? null : event.branch_id,
+      event.replaces_canonical_event_id === undefined ? null : event.replaces_canonical_event_id,
       event.paragraph_index,
       event.narrative_sequence,
       event.importance,
@@ -365,9 +434,21 @@ function insertEventRows(event, actor, applyProjection) {
         index,
       ]
     );
-    if (applyProjection) applyProjectionChange(event.book_id, eventId, change);
+    if (shouldProject) applyProjectionChange(event.book_id, eventId, change);
   });
-  if (applyProjection) {
+  if (Array.isArray(event.causal_edges) && event.causal_edges.length > 0) {
+    const causalGraph = require('./causalGraph');
+    for (const edge of event.causal_edges) {
+      causalGraph.createCausalEdgeInTransaction(event.book_id, {
+        source_event_id: edge.source_event_id,
+        target_event_id: edge.target_event_id || eventId,
+        edge_type: edge.edge_type,
+        note: edge.note,
+        branch_id: event.branch_id === undefined ? null : event.branch_id,
+      });
+    }
+  }
+  if (shouldProject) {
     if (event.changes.some(change => change.change_kind === 'character_state')) {
       updateStateWatermark(event.book_id, eventId);
     }
@@ -390,11 +471,15 @@ function getEvent(bookId, eventId) {
   const event = db.get(
     `SELECT e.*, c.title AS chapter_title, c.sort_order AS chapter_sort_order,
        c.volume_id AS volume_id, v.title AS volume_title, v.sort_order AS volume_sort_order,
+       sc.title AS scene_title, sc.scene_order AS scene_order,
+       sc.story_time_order AS scene_story_time_order, sc.story_time_label AS scene_story_time_label,
+       COALESCE(e.story_time_order, sc.story_time_order) AS effective_story_time_order,
        (SELECT id FROM story_events s WHERE s.supersedes_event_id = e.id ORDER BY s.id DESC LIMIT 1)
          AS superseded_by_event_id
      FROM story_events e
      LEFT JOIN chapters c ON c.id = e.chapter_id
      LEFT JOIN volumes v ON v.id = c.volume_id
+     LEFT JOIN scenes sc ON sc.id = e.scene_id
      WHERE e.id = ? AND e.book_id = ?`,
     [eid, bid]
   );
@@ -411,40 +496,40 @@ function getEvent(bookId, eventId) {
   return { ...event, changes };
 }
 
-// 叙事最末判定：在所有「未被取代」的有效事件里，按叙事序（无章最后→卷序→章序→narrative_sequence→id）
-// 找出触及某 (角色,字段) / 某关系的最后一个事件 id。增量投影是 last-write-wins by commit order，
-// 若刚提交的事件并非叙事最末，它会把更晚事件的值覆盖掉 → 需重建该类投影。
+// 故事时序最末判定（双时态）：在所有正典（branch_id IS NULL）且未被取代的有效事件里，
+// 按故事时序（story_time_order 优先，缺失时回落卷序→章序→场景序→narrative_sequence→id）
+// 找出触及某 (角色,字段) / 关系 / 实体 / 线索的最后一个事件 id。
+// 若刚提交的回忆/倒叙事件并非故事时序最末，需重建对应投影以保持当前正典状态不被旧时点覆盖。
 function latestStateEventId(bookId, characterId, fieldKey) {
   const rows = db.all(
     `SELECT e.id FROM story_events e
      LEFT JOIN chapters c ON c.id = e.chapter_id
      LEFT JOIN volumes v ON v.id = c.volume_id
+     LEFT JOIN scenes sc ON sc.id = e.scene_id
      WHERE e.book_id = ?
-       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+       AND e.branch_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL)
        AND EXISTS (SELECT 1 FROM story_event_changes ec
          WHERE ec.event_id = e.id AND ec.change_kind = 'character_state'
            AND ec.subject_ref = ? AND ec.field_key = ?)
-     ORDER BY CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
-       COALESCE(v.sort_order, 2147483647), COALESCE(c.sort_order, 2147483647),
-       e.narrative_sequence, e.id`,
+     ORDER BY ${CHRONOLOGICAL_ORDER_SQL}`,
     [bookId, String(characterId), fieldKey]
   );
   return rows.length ? rows[rows.length - 1].id : null;
 }
 
 function latestRelationEventId(bookId, publicId) {
-  // 卷序前置（D1-02）：与 effectiveEvents 一致，否则多卷书乱序保护误判、关系投影滞留旧值。
   const rows = db.all(
     `SELECT e.id FROM story_events e
      LEFT JOIN chapters c ON c.id = e.chapter_id
      LEFT JOIN volumes v ON v.id = c.volume_id
+     LEFT JOIN scenes sc ON sc.id = e.scene_id
      WHERE e.book_id = ?
-       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+       AND e.branch_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL)
        AND EXISTS (SELECT 1 FROM story_event_changes ec
          WHERE ec.event_id = e.id AND ec.change_kind = 'relation' AND ec.subject_ref = ?)
-     ORDER BY CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
-       COALESCE(v.sort_order, 2147483647), COALESCE(c.sort_order, 2147483647),
-       e.narrative_sequence, e.id`,
+     ORDER BY ${CHRONOLOGICAL_ORDER_SQL}`,
     [bookId, String(publicId)]
   );
   return rows.length ? rows[rows.length - 1].id : null;
@@ -455,14 +540,14 @@ function latestEntityStateEventId(bookId, entityId, fieldKey) {
     `SELECT e.id FROM story_events e
      LEFT JOIN chapters c ON c.id = e.chapter_id
      LEFT JOIN volumes v ON v.id = c.volume_id
+     LEFT JOIN scenes sc ON sc.id = e.scene_id
      WHERE e.book_id = ?
-       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+       AND e.branch_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL)
        AND EXISTS (SELECT 1 FROM story_event_changes ec
          WHERE ec.event_id = e.id AND ec.change_kind = 'world_entity_state'
            AND ec.subject_ref = ? AND ec.field_key = ?)
-     ORDER BY CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
-       COALESCE(v.sort_order, 2147483647), COALESCE(c.sort_order, 2147483647),
-       e.narrative_sequence, e.id`,
+     ORDER BY ${CHRONOLOGICAL_ORDER_SQL}`,
     [bookId, String(entityId), fieldKey]
   );
   return rows.length ? rows[rows.length - 1].id : null;
@@ -473,14 +558,14 @@ function latestThreadEventId(bookId, threadId) {
     `SELECT e.id FROM story_events e
      LEFT JOIN chapters c ON c.id = e.chapter_id
      LEFT JOIN volumes v ON v.id = c.volume_id
+     LEFT JOIN scenes sc ON sc.id = e.scene_id
      WHERE e.book_id = ?
-       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+       AND e.branch_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL)
        AND EXISTS (SELECT 1 FROM story_event_changes ec
          WHERE ec.event_id = e.id AND ec.change_kind = 'thread_transition'
            AND ec.subject_ref = ?)
-     ORDER BY CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
-       COALESCE(v.sort_order, 2147483647), COALESCE(c.sort_order, 2147483647),
-       e.narrative_sequence, e.id`,
+     ORDER BY ${CHRONOLOGICAL_ORDER_SQL}`,
     [bookId, String(threadId)]
   );
   return rows.length ? rows[rows.length - 1].id : null;
@@ -488,50 +573,56 @@ function latestThreadEventId(bookId, threadId) {
 
 function commitEventInTransaction(bookId, input, actor = 'author', options = {}) {
   const checkOld = options.checkOld !== false;
-  const event = normalizeEvent(bookId, input, { checkOld });
-  event.changes = event.changes.map(change => normalizeChange(event.book_id, change, { checkOld }));
-  if (options.skipWorldRules !== true) {
+  const event = normalizeEvent(bookId, input, { checkOld, branchId: options.branchId });
+  const isBranch = event.branch_id !== null && event.branch_id !== undefined;
+  const effectiveCheckOld = isBranch ? false : checkOld;
+  event.changes = event.changes.map(change => normalizeChange(event.book_id, change, { checkOld: effectiveCheckOld }));
+  if (options.skipWorldRules !== true && !isBranch) {
     require('./worldRules').validateEventRules(event.book_id, event, event.changes);
   }
-  const eventId = insertEventRows(event, actor, true);
-  // 乱序保护：若新事件对某 (角色,字段) / 关系 / 实体状态 / 线索不是叙事最末，重建对应投影。
-  let stateRebuilt = false;
-  let relationRebuilt = false;
-  let entityRebuilt = false;
-  let threadRebuilt = false;
-  for (const change of event.changes) {
-    if (change.change_kind === 'character_state') {
-      if (!stateRebuilt && latestStateEventId(event.book_id, Number(change.subject_ref), change.field_key) !== eventId) {
-        rebuildStateProjectionInternal(event.book_id);
-        stateRebuilt = true;
-      }
-    } else if (change.change_kind === 'relation') {
-      if (!relationRebuilt && latestRelationEventId(event.book_id, change.subject_ref) !== eventId) {
-        require('./relations').rebuildRelationProjectionInternal(event.book_id);
-        relationRebuilt = true;
-      }
-    } else if (change.change_kind === 'world_entity_state') {
-      if (!entityRebuilt && latestEntityStateEventId(event.book_id, Number(change.subject_ref), change.field_key) !== eventId) {
-        require('./worldEntities').rebuildEntityStateProjectionInternal(event.book_id);
-        entityRebuilt = true;
-      }
-    } else if (change.change_kind === 'thread_transition') {
-      if (!threadRebuilt && latestThreadEventId(event.book_id, change.subject_ref) !== eventId) {
-        require('./threads').rebuildThreadProjectionInternal(event.book_id);
-        threadRebuilt = true;
+  const eventId = insertEventRows(event, actor, !isBranch);
+  if (!isBranch) {
+    // 乱序/回忆保护：若新事件对某 (角色,字段) / 关系 / 实体状态 / 线索不是故事时序最末，重建对应投影。
+    let stateRebuilt = false;
+    let relationRebuilt = false;
+    let entityRebuilt = false;
+    let threadRebuilt = false;
+    for (const change of event.changes) {
+      if (change.change_kind === 'character_state') {
+        if (!stateRebuilt && latestStateEventId(event.book_id, Number(change.subject_ref), change.field_key) !== eventId) {
+          rebuildStateProjectionInternal(event.book_id);
+          stateRebuilt = true;
+        }
+      } else if (change.change_kind === 'relation') {
+        if (!relationRebuilt && latestRelationEventId(event.book_id, change.subject_ref) !== eventId) {
+          require('./relations').rebuildRelationProjectionInternal(event.book_id);
+          relationRebuilt = true;
+        }
+      } else if (change.change_kind === 'world_entity_state') {
+        if (!entityRebuilt && latestEntityStateEventId(event.book_id, Number(change.subject_ref), change.field_key) !== eventId) {
+          require('./worldEntities').rebuildEntityStateProjectionInternal(event.book_id);
+          entityRebuilt = true;
+        }
+      } else if (change.change_kind === 'thread_transition') {
+        if (!threadRebuilt && latestThreadEventId(event.book_id, change.subject_ref) !== eventId) {
+          require('./threads').rebuildThreadProjectionInternal(event.book_id);
+          threadRebuilt = true;
+        }
       }
     }
   }
   return {
     event: getEvent(event.book_id, eventId),
-    projections: {
-      character_states: event.changes
-        .filter(change => change.change_kind === 'character_state')
-        .map(change => stateProjection(event.book_id, Number(change.subject_ref), change.field_key)),
-      world_entity_states: event.changes
-        .filter(change => change.change_kind === 'world_entity_state')
-        .map(change => require('./worldEntities').entityStateProjection(event.book_id, Number(change.subject_ref), change.field_key)),
-    },
+    projections: isBranch
+      ? { character_states: [], world_entity_states: [] }
+      : {
+        character_states: event.changes
+          .filter(change => change.change_kind === 'character_state')
+          .map(change => stateProjection(event.book_id, Number(change.subject_ref), change.field_key)),
+        world_entity_states: event.changes
+          .filter(change => change.change_kind === 'world_entity_state')
+          .map(change => require('./worldEntities').entityStateProjection(event.book_id, Number(change.subject_ref), change.field_key)),
+      },
   };
 }
 
@@ -539,20 +630,18 @@ function commitEvent(bookId, input, actor = 'author', options = {}) {
   return db.transaction(() => commitEventInTransaction(bookId, input, actor, options));
 }
 
-function effectiveEvents(bookId) {
+function effectiveEvents(bookId, options = {}) {
+  const orderSql = options.orderBy === 'narrative' ? NARRATIVE_ORDER_SQL : CHRONOLOGICAL_ORDER_SQL;
   return db.all(
     `SELECT e.id
      FROM story_events e
      LEFT JOIN chapters c ON c.id = e.chapter_id
      LEFT JOIN volumes v ON v.id = c.volume_id
+     LEFT JOIN scenes sc ON sc.id = e.scene_id
      WHERE e.book_id = ?
-       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
-     ORDER BY
-       CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
-       COALESCE(v.sort_order, 2147483647),
-       COALESCE(c.sort_order, 2147483647),
-       e.narrative_sequence,
-       e.id`,
+       AND e.branch_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL)
+     ORDER BY ${orderSql}`,
     [bookId]
   );
 }
@@ -564,16 +653,14 @@ function rebuildStateProjectionInternal(bookId) {
      FROM story_events e
      LEFT JOIN chapters c ON c.id = e.chapter_id
      LEFT JOIN volumes v ON v.id = c.volume_id
+     LEFT JOIN scenes sc ON sc.id = e.scene_id
      LEFT JOIN story_event_changes ec
        ON ec.event_id = e.id AND ec.change_kind = 'character_state'
      WHERE e.book_id = ?
-       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+       AND e.branch_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL)
      ORDER BY
-       CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
-       COALESCE(v.sort_order, 2147483647),
-       COALESCE(c.sort_order, 2147483647),
-       e.narrative_sequence,
-       e.id,
+       ${CHRONOLOGICAL_ORDER_SQL},
        ec.sort_order,
        ec.id`,
     [bookId]
@@ -601,7 +688,7 @@ function rebuildStateProjectionInternal(bookId) {
 
 const applyProjectionChange = applyProjection;
 
-// 只读重放：按叙事序（与 rebuildStateProjectionInternal 同源同序）重放有效事件，
+// 只读重放：按故事时序（与 rebuildStateProjectionInternal 同源同序）重放正典有效事件，
 // 计算每个 (角色,字段) 的期望当前值与末事件 id，不写库。供状态体检对比投影一致性（评审 §5）。
 function computeExpectedStates(bookId) {
   const bid = ensureBook(bookId);
@@ -611,16 +698,14 @@ function computeExpectedStates(bookId) {
      FROM story_events e
      LEFT JOIN chapters c ON c.id = e.chapter_id
      LEFT JOIN volumes v ON v.id = c.volume_id
+     LEFT JOIN scenes sc ON sc.id = e.scene_id
      JOIN story_event_changes ec
        ON ec.event_id = e.id AND ec.change_kind = 'character_state'
      WHERE e.book_id = ?
-       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+       AND e.branch_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL)
      ORDER BY
-       CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
-       COALESCE(v.sort_order, 2147483647),
-       COALESCE(c.sort_order, 2147483647),
-       e.narrative_sequence,
-       e.id,
+       ${CHRONOLOGICAL_ORDER_SQL},
        ec.sort_order,
        ec.id`,
     [bid]
@@ -674,12 +759,22 @@ function correctEventInTransaction(bookId, eventId, replacement, actor = 'author
       superseded_by_event_id: original.superseded_by_event_id,
     });
   }
-  const event = normalizeEvent(bid, replacement, {
+  const event = normalizeEvent(bid, {
+    scene_id: original.scene_id,
+    story_time_order: original.story_time_order,
+    story_time_label: original.story_time_label,
+    ...replacement,
+  }, {
     checkOld: false,
     supersedesEventId: original.id,
     defaultOrigin: 'manual',
   });
   const replacementId = insertEventRows(event, actor, false);
+  const flaggedDownstream = require('./causalGraph').flagDownstreamEvents(
+    bid,
+    original.id,
+    `因果前置事件 #${original.id}「${original.title}」已被修正为事件 #${replacementId}`
+  );
   const projection = {
     character_state: rebuildStateProjectionInternal(bid),
     relations: require('./relations').rebuildRelationProjectionInternal(bid),
@@ -689,6 +784,7 @@ function correctEventInTransaction(bookId, eventId, replacement, actor = 'author
   return {
     event: getEvent(bid, replacementId),
     superseded_event_id: original.id,
+    flagged_downstream_event_ids: flaggedDownstream,
     projection,
   };
 }
@@ -700,7 +796,7 @@ function correctEvent(bookId, eventId, replacement, actor = 'author') {
 // 追加式撤销（评审 §6）：修正链只能「替换错误事件」，无法「撤销一个本不该存在的事件」。
 // retractEvent 追加一个带 supersedes_event_id、零 changes 的 retraction 事件后全量重建投影：
 // 原事件记录保留（append-only，可审计回溯），但因被取代而不再参与有效事件重放，其状态变化被撤销。
-// 撤销事件继承原事件的叙事位置（chapter_id/narrative_sequence），使撤销标记落在时间线原处。
+// 撤销事件继承原事件的叙事位置与故事时点（chapter_id/scene_id/story_time_order/narrative_sequence）。
 function retractEventInTransaction(bookId, eventId, options = {}, actor = 'author') {
   const bid = ensureBook(bookId);
   const original = getEvent(bid, eventId);
@@ -716,6 +812,10 @@ function retractEventInTransaction(bookId, eventId, options = {}, actor = 'autho
     summary: text(options.summary) || text(options.reason)
       || `撤销事件 #${original.id}「${original.title}」，其状态变化不再生效。`,
     chapter_id: original.chapter_id,
+    scene_id: original.scene_id,
+    story_time_order: original.story_time_order,
+    story_time_label: original.story_time_label || '',
+    branch_id: original.branch_id,
     paragraph_index: original.paragraph_index,
     narrative_sequence: original.narrative_sequence,
     importance: IMPORTANCE.has(importance) ? importance : original.importance,
@@ -726,6 +826,11 @@ function retractEventInTransaction(bookId, eventId, options = {}, actor = 'autho
     changes: [], // 零 changes：撤销不引入任何新状态，只让原事件退出有效重放
   };
   const retractionId = insertEventRows(retraction, actor, false); // 不做增量投影，改由全量重建
+  const flaggedDownstream = require('./causalGraph').flagDownstreamEvents(
+    bid,
+    original.id,
+    `因果前置事件 #${original.id}「${original.title}」已被撤销`
+  );
   const projection = {
     character_state: rebuildStateProjectionInternal(bid),
     relations: require('./relations').rebuildRelationProjectionInternal(bid),
@@ -735,6 +840,7 @@ function retractEventInTransaction(bookId, eventId, options = {}, actor = 'autho
   return {
     event: getEvent(bid, retractionId),
     retracted_event_id: original.id,
+    flagged_downstream_event_ids: flaggedDownstream,
     projection,
   };
 }
@@ -746,12 +852,33 @@ function retractEvent(bookId, eventId, options = {}, actor = 'author') {
 function timelineClauses(bid, filters) {
   const clauses = ['e.book_id = ?'];
   const params = [bid];
+  if (filters.branch_id !== undefined && filters.branch_id !== '') {
+    clauses.push('e.branch_id = ?');
+    params.push(positiveId(filters.branch_id, 'branch_id'));
+  } else {
+    clauses.push('e.branch_id IS NULL');
+  }
   if (filters.include_superseded !== true && filters.include_superseded !== 'true') {
     clauses.push('NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)');
   }
   if (filters.chapter_id) {
     clauses.push('e.chapter_id = ?');
     params.push(positiveId(filters.chapter_id, 'chapter_id'));
+  }
+  if (filters.scene_id) {
+    clauses.push('e.scene_id = ?');
+    params.push(positiveId(filters.scene_id, 'scene_id'));
+  }
+  if (filters.story_time_min !== undefined && filters.story_time_min !== '') {
+    clauses.push('COALESCE(e.story_time_order, sc.story_time_order) >= ?');
+    params.push(optionalFiniteNumber(filters.story_time_min, 'story_time_min'));
+  }
+  if (filters.story_time_max !== undefined && filters.story_time_max !== '') {
+    clauses.push('COALESCE(e.story_time_order, sc.story_time_order) <= ?');
+    params.push(optionalFiniteNumber(filters.story_time_max, 'story_time_max'));
+  }
+  if (filters.causal_review_needed === true || filters.causal_review_needed === 'true' || filters.causal_review_needed === '1') {
+    clauses.push('e.causal_review_needed = 1');
   }
   if (filters.importance) {
     clauses.push('e.importance = ?');
@@ -783,9 +910,10 @@ function timelineClauses(bid, filters) {
 
 const TIMELINE_FROM = `FROM story_events e
      LEFT JOIN chapters c ON c.id = e.chapter_id
-     LEFT JOIN volumes v ON v.id = c.volume_id`;
-const TIMELINE_ORDER = `ORDER BY CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
-       COALESCE(v.sort_order, 2147483647), COALESCE(c.sort_order, 2147483647), e.narrative_sequence, e.id`;
+     LEFT JOIN volumes v ON v.id = c.volume_id
+     LEFT JOIN scenes sc ON sc.id = e.scene_id`;
+const TIMELINE_ORDER_NARRATIVE = `ORDER BY ${NARRATIVE_ORDER_SQL}`;
+const TIMELINE_ORDER_STORY_TIME = `ORDER BY ${CHRONOLOGICAL_ORDER_SQL}`;
 
 function pageWindow(filters) {
   const limit = Math.max(1, Math.min(200, Number(filters.limit) || 50));
@@ -819,15 +947,19 @@ function attachChangesToEvents(rows) {
   return rows.map(row => ({ ...row, changes: changesByEventId.get(row.id) || [] }));
 }
 
-function queryTimelineRows(clauses, params, limit, offset) {
+function queryTimelineRows(clauses, params, limit, offset, orderBy = 'narrative') {
+  const orderSql = text(orderBy) === 'story_time' ? TIMELINE_ORDER_STORY_TIME : TIMELINE_ORDER_NARRATIVE;
   const rows = db.all(
     `SELECT e.*, c.title AS chapter_title, c.sort_order AS chapter_sort_order,
        c.volume_id AS volume_id, v.title AS volume_title, v.sort_order AS volume_sort_order,
+       sc.title AS scene_title, sc.scene_order AS scene_order,
+       sc.story_time_order AS scene_story_time_order, sc.story_time_label AS scene_story_time_label,
+       COALESCE(e.story_time_order, sc.story_time_order) AS effective_story_time_order,
        (SELECT id FROM story_events s WHERE s.supersedes_event_id = e.id ORDER BY s.id DESC LIMIT 1)
          AS superseded_by_event_id
      ${TIMELINE_FROM}
      WHERE ${clauses.join(' AND ')}
-     ${TIMELINE_ORDER}
+     ${orderSql}
      LIMIT ? OFFSET ?`,
     [...params, limit, offset]
   );
@@ -838,7 +970,7 @@ function getTimeline(bookId, filters = {}) {
   const bid = ensureBook(bookId);
   const { clauses, params } = timelineClauses(bid, filters);
   const { limit, offset } = pageWindow(filters);
-  return queryTimelineRows(clauses, params, limit, offset);
+  return queryTimelineRows(clauses, params, limit, offset, filters.order_by);
 }
 
 // 分页时间线（方向报告 2.2）：集合工具统一 { items, total, next_cursor, truncated }，
@@ -851,7 +983,7 @@ function getTimelinePage(bookId, filters = {}) {
     `SELECT COUNT(*) AS n ${TIMELINE_FROM} WHERE ${clauses.join(' AND ')}`,
     params
   ).n;
-  const items = queryTimelineRows(clauses, params, limit, offset);
+  const items = queryTimelineRows(clauses, params, limit, offset, filters.order_by);
   const consumed = offset + items.length;
   return {
     items,
@@ -1020,4 +1152,6 @@ module.exports = {
   normalizeStateValue,
   computeExpectedStates,
   effectiveEvents,
+  CHRONOLOGICAL_ORDER_SQL,
+  NARRATIVE_ORDER_SQL,
 };
