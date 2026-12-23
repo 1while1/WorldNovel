@@ -9,10 +9,16 @@ const { runAgentHeadless } = require('../agent/agent');
 const runSvc = require('../runtime/run-service');
 const runPolicy = require('../chat/run-policy');
 const { DomainError } = require('../domain/errors');
+const disclosureGate = require('../domain/disclosureGate');
+const { narrativeScope } = require('../domain/narrativeScope');
 const { createScratchpad } = require('./scratchpad');
 
 const DEFAULT_TURNS = 3;
 const MAX_TURNS = 20;
+const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
+const REDACTED_ACTION_TEXT = '[已由视角保密门禁拦截：输出包含该角色未知的受控秘密]';
+
+let sessionTtlMs = DEFAULT_SESSION_TTL_MS;
 
 const GM_SYSTEM_PROMPT = `你是故事推演沙盒的「主持人（Game Master）」。
 你的职责：
@@ -76,12 +82,240 @@ function buildCharacterSystemPrompt(character, premise) {
   return lines.join('\n');
 }
 
+function parseJsonSafe(raw, fallback) {
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch (_) {
+    return fallback;
+  }
+}
+
+function hasSimulationTables() {
+  try {
+    return Boolean(db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'simulation_sessions'"));
+  } catch (_) {
+    return false;
+  }
+}
+
+function persistSession(session) {
+  if (!session || !hasSimulationTables()) return;
+  try {
+    const now = new Date().toISOString();
+    db.run(
+      `INSERT INTO simulation_sessions (
+         id, book_id, book_title, premise, characters_json, turns, current_turn,
+         chapter_id, branch_id, model_overrides_json, budgets_json, include_critic,
+         status, reason, error, critic_notes, scratchpad_json, events_json,
+         created_at, updated_at, finished_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         current_turn = excluded.current_turn,
+         status = excluded.status,
+         reason = excluded.reason,
+         error = excluded.error,
+         critic_notes = excluded.critic_notes,
+         scratchpad_json = excluded.scratchpad_json,
+         events_json = excluded.events_json,
+         updated_at = excluded.updated_at,
+         finished_at = excluded.finished_at`,
+      [
+        session.id,
+        session.bookId,
+        session.bookTitle || '',
+        session.premise || '',
+        JSON.stringify(session.characters || []),
+        session.turns,
+        session.currentTurn,
+        session.chapterId ?? null,
+        session.branchId ?? null,
+        JSON.stringify(session.modelOverrides || {}),
+        JSON.stringify(session.budgets || {}),
+        session.includeCritic ? 1 : 0,
+        session.status,
+        session.reason ?? null,
+        session.error ?? null,
+        session.criticNotes ?? null,
+        JSON.stringify(session.scratchpad.snapshot()),
+        JSON.stringify(session.events || []),
+        session.createdAt,
+        now,
+        session.finishedAt ?? null,
+      ]
+    );
+  } catch (_) {
+    // Best-effort persistence (e.g. if DB was closed during test teardown)
+  }
+}
+
+function persistTurn(simId, turnEntry) {
+  if (!simId || !turnEntry || !hasSimulationTables()) return;
+  try {
+    db.run(
+      `INSERT INTO simulation_turns (
+         sim_id, turn, observation, actions_json, resolution,
+         gm_model_name, gm_tool_events_json, outcome_json, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(sim_id, turn) DO UPDATE SET
+         observation = excluded.observation,
+         actions_json = excluded.actions_json,
+         resolution = excluded.resolution,
+         gm_model_name = excluded.gm_model_name,
+         gm_tool_events_json = excluded.gm_tool_events_json,
+         outcome_json = excluded.outcome_json`,
+      [
+        simId,
+        turnEntry.turn,
+        turnEntry.observation || '',
+        JSON.stringify(turnEntry.actions || []),
+        turnEntry.resolution || '',
+        turnEntry.gmModelName ?? null,
+        JSON.stringify(turnEntry.gmToolEvents || []),
+        turnEntry.outcome !== undefined ? JSON.stringify(turnEntry.outcome) : null,
+        new Date().toISOString(),
+      ]
+    );
+  } catch (_) {
+    // Best-effort persistence
+  }
+}
+
+function loadTurnsFromDb(simId) {
+  if (!hasSimulationTables()) return [];
+  try {
+    const rows = db.all(
+      'SELECT * FROM simulation_turns WHERE sim_id = ? ORDER BY turn ASC',
+      [simId]
+    );
+    return rows.map(row => ({
+      turn: Number(row.turn),
+      observation: row.observation || '',
+      actions: parseJsonSafe(row.actions_json, []),
+      resolution: row.resolution || '',
+      gmModelName: row.gm_model_name ?? undefined,
+      gmToolEvents: parseJsonSafe(row.gm_tool_events_json, []),
+      outcome: parseJsonSafe(row.outcome_json, null),
+    }));
+  } catch (_) {
+    return [];
+  }
+}
+
+function hydrateSessionFromDb(simId) {
+  if (!simId || !hasSimulationTables()) return null;
+  let row;
+  try {
+    row = db.get('SELECT * FROM simulation_sessions WHERE id = ?', [String(simId)]);
+  } catch (_) {
+    return null;
+  }
+  if (!row) return null;
+  const characters = parseJsonSafe(row.characters_json, []);
+  const modelOverrides = parseJsonSafe(row.model_overrides_json, {});
+  const budgets = parseJsonSafe(row.budgets_json, {});
+  const scratchpadState = parseJsonSafe(row.scratchpad_json, null);
+  const events = parseJsonSafe(row.events_json, []);
+  const transcript = loadTurnsFromDb(row.id);
+
+  const session = createSessionObject({
+    simId: row.id,
+    book: { id: Number(row.book_id), title: row.book_title || '' },
+    characters,
+    premise: row.premise || '',
+    turns: Number(row.turns) || DEFAULT_TURNS,
+    chapterId: row.chapter_id != null ? Number(row.chapter_id) : null,
+    branchId: row.branch_id ?? null,
+    modelOverrides,
+    budgets,
+    includeCritic: Boolean(row.include_critic),
+    initialScratchpad: scratchpadState,
+  });
+  session.currentTurn = Number(row.current_turn) || 0;
+  session.status = row.status || 'finished';
+  session.reason = row.reason ?? null;
+  session.error = row.error ?? null;
+  session.criticNotes = row.critic_notes ?? null;
+  session.createdAt = row.created_at;
+  session.finishedAt = row.finished_at ?? null;
+  session.transcript.push(...transcript);
+  session.events.push(...events);
+  session.lastAccessedAt = Date.now();
+  sessions.set(session.id, session);
+  return session;
+}
+
+function sessionRowToJSON(row) {
+  const transcript = loadTurnsFromDb(row.id);
+  const events = parseJsonSafe(row.events_json, []);
+  const scratchpad = parseJsonSafe(row.scratchpad_json, {
+    simId: row.id,
+    bookId: Number(row.book_id),
+    branchId: row.branch_id ?? null,
+    chapterId: row.chapter_id != null ? Number(row.chapter_id) : null,
+    mutations: [],
+    proposals: [],
+    notes: [],
+  });
+  return {
+    id: row.id,
+    bookId: Number(row.book_id),
+    bookTitle: row.book_title || '',
+    premise: row.premise || '',
+    characters: parseJsonSafe(row.characters_json, []),
+    turns: Number(row.turns) || DEFAULT_TURNS,
+    currentTurn: Number(row.current_turn) || 0,
+    chapterId: row.chapter_id != null ? Number(row.chapter_id) : null,
+    branchId: row.branch_id ?? null,
+    status: row.status,
+    reason: row.reason ?? null,
+    error: row.error ?? null,
+    criticNotes: row.critic_notes ?? null,
+    createdAt: row.created_at,
+    finishedAt: row.finished_at ?? null,
+    transcript,
+    scratchpad,
+    eventCount: events.length,
+  };
+}
+
+function evictExpiredSessions(now = Date.now()) {
+  let evicted = 0;
+  for (const [id, session] of sessions.entries()) {
+    if (session.status === 'running' || session.subscribers.size > 0) continue;
+    const anchor = session.lastAccessedAt
+      || Date.parse(session.finishedAt || session.createdAt)
+      || 0;
+    if (now - anchor >= sessionTtlMs) {
+      persistSession(session);
+      sessions.delete(id);
+      evicted += 1;
+    }
+  }
+  return evicted;
+}
+
+function setSessionTtlMs(ms) {
+  const val = Number(ms);
+  sessionTtlMs = Number.isFinite(val) && val >= 0 ? val : DEFAULT_SESSION_TTL_MS;
+}
+
+function hasInMemorySession(simId) {
+  return sessions.has(String(simId || ''));
+}
+
 function createSessionObject({
   simId, book, characters, premise, turns, chapterId, branchId,
-  modelOverrides, budgets, includeCritic,
+  modelOverrides, budgets, includeCritic, initialScratchpad = null,
 }) {
   const controller = new AbortController();
-  const scratchpad = createScratchpad({ simId, bookId: book.id, branchId, chapterId });
+  const scratchpad = createScratchpad({
+    simId,
+    bookId: book.id,
+    branchId,
+    chapterId,
+    initialState: initialScratchpad,
+  });
   const events = [];
   const subscribers = new Set();
   const transcript = [];
@@ -105,6 +339,7 @@ function createSessionObject({
     criticNotes: null,
     createdAt: new Date().toISOString(),
     finishedAt: null,
+    lastAccessedAt: Date.now(),
     transcript,
     events,
     scratchpad,
@@ -183,11 +418,21 @@ function startSimulation(options = {}) {
     throw new DomainError('SIMULATION_BUSY', '推演会话或目标分支正被占用', 409, { busy: acquired.busy });
   }
 
+  evictExpiredSessions();
   const session = createSessionObject({
     simId, book, characters, premise, turns, chapterId, branchId,
     modelOverrides, budgets, includeCritic: options.includeCritic,
   });
   sessions.set(simId, session);
+  persistSession(session);
+
+  const gateConfig = options.disclosureGate && typeof options.disclosureGate === 'object'
+    ? options.disclosureGate
+    : {};
+  const maxDisclosureRetries = Number.isInteger(gateConfig.maxRetries) && gateConfig.maxRetries >= 0
+    ? gateConfig.maxRetries
+    : 1;
+  const chapterScope = chapterId != null ? narrativeScope(book.id, chapterId) : null;
 
   const runner = typeof options.headlessRunner === 'function' ? options.headlessRunner : runAgentHeadless;
   const sessionStartedAt = Date.now();
@@ -297,34 +542,108 @@ function startSimulation(options = {}) {
             `请以「${char.name}」的身份提出你在本回合的行动与台词。`,
           ].filter(Boolean).join('\n\n');
 
-          const charResult = await runner(
-            [{ role: 'user', content: charPrompt }],
-            {
-              role: 'character',
-              systemPrompt: buildCharacterSystemPrompt(char, premise),
-              modelOverride: modelOverrides.character,
-              toolProfile: 'character',
-              autonomyMode: 'sandbox',
-              viewerCharacterId: char.id,
-              scratchpad: session.scratchpad,
-              maxSteps: budgets.maxSteps,
-              maxResultChars: budgets.maxResultChars,
-              watchdogMs: Math.min(budgets.turnMaxDurationMs, remainingMs()),
-              signal: session.controller.signal,
+          const promptMessages = [{ role: 'user', content: charPrompt }];
+          let charResult = null;
+          let candidateAction = '';
+          let verification = null;
+          let attempts = 0;
+          let redacted = false;
+
+          for (let attempt = 0; attempt <= maxDisclosureRetries; attempt += 1) {
+            attempts = attempt + 1;
+            charResult = await runner(
+              promptMessages,
+              {
+                role: 'character',
+                systemPrompt: buildCharacterSystemPrompt(char, premise),
+                modelOverride: modelOverrides.character,
+                toolProfile: 'character',
+                autonomyMode: 'sandbox',
+                viewerCharacterId: char.id,
+                epistemicMode: 'pov',
+                scratchpad: session.scratchpad,
+                maxSteps: budgets.maxSteps,
+                maxResultChars: budgets.maxResultChars,
+                watchdogMs: Math.min(budgets.turnMaxDurationMs, remainingMs()),
+                signal: session.controller.signal,
+                turn,
+                actor: `character:${char.id}`,
+                onEvent: (evt) => session.emit('agent_event', { turn, phase: 'character_action', characterId: char.id, ...evt }),
+              },
+              turnContext
+            );
+
+            candidateAction = charResult.finalContent || charResult.text || '';
+            if (session.controller.signal.aborted) break;
+
+            verification = await disclosureGate.verifyDisclosure(book.id, char.id, candidateAction, {
+              allowedIdSet: chapterScope ? chapterScope.allowedIdSet : undefined,
+              enableLlmCheck: Boolean(gateConfig.enableLlmCheck),
+              llmVerifier: typeof gateConfig.llmVerifier === 'function' ? gateConfig.llmVerifier : undefined,
+            });
+
+            if (verification.passed) {
+              if (attempt > 0) {
+                session.emit('disclosure_gate', {
+                  turn,
+                  characterId: char.id,
+                  characterName: char.name,
+                  attempt: attempts,
+                  blocked: false,
+                  outcome: 'passed_after_retry',
+                  stage: verification.stage,
+                  leakedFactIds: [],
+                  violations: [],
+                });
+              }
+              break;
+            }
+
+            const canRetry = attempt < maxDisclosureRetries && !session.controller.signal.aborted && !isTimedOut();
+            session.emit('disclosure_gate', {
               turn,
-              actor: `character:${char.id}`,
-              onEvent: (evt) => session.emit('agent_event', { turn, phase: 'character_action', characterId: char.id, ...evt }),
-            },
-            turnContext
-          );
+              characterId: char.id,
+              characterName: char.name,
+              attempt: attempts,
+              blocked: true,
+              outcome: canRetry ? 'retry' : 'redacted',
+              stage: verification.stage,
+              leakedFactIds: verification.leakedFactIds,
+              violations: verification.violations,
+            });
+
+            if (canRetry) {
+              const feedback = `上次输出触发了视角保密门禁（违规事实 ID：${verification.leakedFactIds.join(', ')}）。请仅依据「${char.name}」亲历或已知的信息重写本回合的行动与台词，不要提及、暗示或预设未见证的事件与保密关系。`;
+              promptMessages.push(
+                { role: 'assistant', content: candidateAction },
+                { role: 'user', content: feedback }
+              );
+            } else {
+              redacted = true;
+              candidateAction = REDACTED_ACTION_TEXT;
+            }
+          }
+
+          if (session.controller.signal.aborted) {
+            session.status = 'cancelled';
+            session.reason = 'user_cancelled';
+            session.emit('simulation_cancelled', { turn, reason: session.reason });
+            return session.toJSON();
+          }
 
           const actionRecord = {
             characterId: char.id,
             characterName: char.name,
-            action: charResult.finalContent || charResult.text || '',
+            action: candidateAction,
             modelName: charResult.modelName,
             toolEvents: charResult.toolEvents || [],
             outcome: charResult.outcome,
+            disclosure: {
+              passed: Boolean(verification && verification.passed),
+              redacted,
+              attempts,
+              leakedFactIds: verification && verification.blocked ? verification.leakedFactIds : [],
+            },
           };
           actions.push(actionRecord);
           session.emit('character_action', {
@@ -334,6 +653,7 @@ function startSimulation(options = {}) {
             action: actionRecord.action,
             modelName: actionRecord.modelName,
             toolCount: actionRecord.toolEvents.length,
+            redacted,
           });
         }
 
@@ -392,6 +712,8 @@ function startSimulation(options = {}) {
           proposalCount: session.scratchpad.snapshot().proposals.length,
         });
         session.emit('turn_finished', { turn });
+        persistTurn(simId, turnEntry);
+        persistSession(session);
       }
 
       // Optional Critic pass (HoLLMwood / Agents' Room)
@@ -447,6 +769,8 @@ function startSimulation(options = {}) {
       return session.toJSON();
     } finally {
       session.finishedAt = new Date().toISOString();
+      session.lastAccessedAt = Date.now();
+      persistSession(session);
       runSvc.releaseScopes(scopes, ownerId);
     }
   };
@@ -464,8 +788,14 @@ async function runSimulation(options = {}) {
 }
 
 function getSessionRecord(simId) {
-  const session = sessions.get(String(simId || ''));
+  evictExpiredSessions();
+  const key = String(simId || '');
+  let session = sessions.get(key);
+  if (!session) {
+    session = hydrateSessionFromDb(key);
+  }
   if (!session) throw new DomainError('SIMULATION_NOT_FOUND', '推演会话不存在', 404, { simId });
+  session.lastAccessedAt = Date.now();
   return session;
 }
 
@@ -474,13 +804,28 @@ function getSimulation(simId) {
 }
 
 function listSimulations(bookId) {
+  evictExpiredSessions();
   const bid = bookId != null ? parsePositiveInt(bookId) : null;
-  const out = [];
+  const byId = new Map();
   for (const session of sessions.values()) {
     if (bid && session.bookId !== bid) continue;
-    out.push(session.toJSON());
+    byId.set(session.id, session.toJSON());
   }
-  return out.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  if (hasSimulationTables()) {
+    try {
+      const rows = bid
+        ? db.all('SELECT * FROM simulation_sessions WHERE book_id = ? ORDER BY created_at DESC', [bid])
+        : db.all('SELECT * FROM simulation_sessions ORDER BY created_at DESC');
+      for (const row of rows) {
+        if (!byId.has(row.id)) {
+          byId.set(row.id, sessionRowToJSON(row));
+        }
+      }
+    } catch (_) {
+      // Ignore DB read failures if uninitialized
+    }
+  }
+  return [...byId.values()].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
 }
 
 function listSimulationEvents(simId, { afterSeq = 0, limit = 200 } = {}) {
@@ -520,6 +865,7 @@ function promoteSimulationProposals(simId, options = {}) {
     skippedCount: result.skipped.length,
     errorCount: result.errors.length,
   });
+  persistSession(session);
   return result;
 }
 
@@ -543,6 +889,10 @@ module.exports = {
   cancelSimulation,
   promoteSimulationProposals,
   clearSessions,
+  evictExpiredSessions,
+  setSessionTtlMs,
+  hasInMemorySession,
+  REDACTED_ACTION_TEXT,
   GM_SYSTEM_PROMPT,
   CRITIC_SYSTEM_PROMPT,
 };

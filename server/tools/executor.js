@@ -74,6 +74,9 @@ function normalizeContext(context, tool, args, opts = {}) {
     // Headless simulation runtime: sandboxed scratchpad & optional POV viewer
     autonomyMode: context.autonomyMode === 'sandbox' ? 'sandbox' : 'interactive',
     scratchpad: context.scratchpad || null,
+    chapterId: parsePositiveInt(context.chapterId),
+    narrativeScope: context.narrativeScope || null,
+    epistemicMode: context.epistemicMode || null,
     viewerCharacterId: parsePositiveInt(context.viewerCharacterId),
     role: typeof context.role === 'string' && context.role ? context.role : null,
     turn: context.turn ?? null,
