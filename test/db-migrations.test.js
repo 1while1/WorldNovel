@@ -28,6 +28,7 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
       { version: 'chat_actions_lifecycle_v1' },
       { version: 'chat_actions_persistence_v1' },
       { version: 'conversations_v1' },
+      { version: 'core_fk_indexes_v1' },
       { version: 'corpus_tables_v1' },
       { version: 'embedding_runtime_q8_v1' },
       { version: 'entity_event_ontology_v1' },
@@ -123,7 +124,7 @@ test('migration is idempotent and seedBook initializes books created later', asy
   db.close();
   await db.init({ filePath: location.filePath });
 
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 33);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 34);
   assert.equal(
     db.get('SELECT COUNT(*) AS n FROM state_field_definitions WHERE book_id = ?', [location.bookId]).n,
     8
@@ -179,6 +180,11 @@ test('迁移注册表不变量：执行序与文件列表同序、checksum 配�
   assert.ok(
     versions.indexOf('planning_handoffs_v1') > versions.indexOf('conversations_v1'),
     '029-planning-handoffs 依赖 028 建立的 conversations 表'
+  );
+  // 035-core-fk-indexes 必须在 034 重建 story_event_changes/event_proposal_changes 之后执行
+  assert.ok(
+    versions.indexOf('core_fk_indexes_v1') > versions.indexOf('entity_event_ontology_v1'),
+    '035-core-fk-indexes 必须在 034-entity-event-ontology 之后执行'
   );
 });
 
@@ -490,4 +496,180 @@ test('planning_handoffs_v1：笔记/交接两表就位，草稿状态与级联�
   assert.equal(
     db.get("SELECT COUNT(*) AS n FROM schema_versions WHERE version = 'planning_handoffs_v1'").n, 1);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM handoffs').n, 0);
+});
+
+test('core_fk_indexes_v1：7 个核心外键索引生效、消除全表扫描与临时排序，且支持启动自愈（迁移 035）', async t => {
+  const location = await createLegacySeed();
+  t.after(() => cleanup(location));
+  await db.init({ filePath: location.filePath });
+
+  const expectedIndexes = [
+    'idx_chapters_book_sort',
+    'idx_chapters_volume',
+    'idx_volumes_book_sort',
+    'idx_characters_book',
+    'idx_world_entries_book',
+    'idx_story_event_changes_event',
+    'idx_event_proposal_changes_proposal',
+  ];
+
+  assert.equal(
+    db.get("SELECT COUNT(*) AS n FROM schema_versions WHERE version = 'core_fk_indexes_v1'").n,
+    1
+  );
+  for (const name of expectedIndexes) {
+    assert.ok(
+      db.get("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?", [name]),
+      `缺少索引 ${name}`
+    );
+  }
+
+  // 新建库首次初始化与再次健康重启应保持幂等且 dirty === false
+  const freshLocation = createTempLocation();
+  t.after(() => cleanup(freshLocation));
+  db.close();
+  await db.init({ filePath: freshLocation.filePath });
+  for (const name of expectedIndexes) {
+    assert.ok(
+      db.get("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?", [name]),
+      `新建库缺少索引 ${name}`
+    );
+  }
+  db.close();
+  await db.init({ filePath: freshLocation.filePath });
+  assert.equal(db.getPersistenceStatus().dirty, false, '健康库重启不应置脏');
+
+  // 切回旧库，造多本书数据，验证 7 条查询计划均走索引且无全表 SCAN / 临时 B-tree 排序
+  db.close();
+  await db.init({ filePath: location.filePath });
+  let sampleBookId = location.bookId;
+  let sampleVolumeId = null;
+  let sampleEventId = null;
+  let sampleProposalId = null;
+  const now = new Date().toISOString();
+
+  for (let b = 0; b < 3; b++) {
+    const bookId = db.run('INSERT INTO books (title) VALUES (?)', [`测试书${b}`]).lastInsertRowid;
+    const volumeId = db.run(
+      'INSERT INTO volumes (book_id, title, sort_order) VALUES (?, ?, ?)',
+      [bookId, '第一卷', 1]
+    ).lastInsertRowid;
+    const chapterId = db.run(
+      'INSERT INTO chapters (book_id, volume_id, title, content, sort_order) VALUES (?, ?, ?, ?, ?)',
+      [bookId, volumeId, '第一章', '正文', 1]
+    ).lastInsertRowid;
+    const charId = db.run(
+      'INSERT INTO characters (book_id, name, role) VALUES (?, ?, ?)',
+      [bookId, `角色${b}`, '主角']
+    ).lastInsertRowid;
+    db.run(
+      'INSERT INTO world_entries (book_id, title, content) VALUES (?, ?, ?)',
+      [bookId, `设定${b}`, '内容']
+    );
+    const eventId = db.run(
+      `INSERT INTO story_events (book_id, title, summary, chapter_id, narrative_sequence, created_at)
+       VALUES (?, ?, '', ?, 1, ?)`,
+      [bookId, `事件${b}`, chapterId, now]
+    ).lastInsertRowid;
+    db.run(
+      `INSERT INTO story_event_changes
+       (event_id, book_id, change_kind, subject_ref, field_key, old_value_json, new_value_json, metadata_json, sort_order)
+       VALUES (?, ?, 'character_state', ?, 'realm', 'null', '"筑基"', '{}', 0)`,
+      [eventId, bookId, String(charId)]
+    );
+    const proposalId = db.run(
+      `INSERT INTO event_proposals (book_id, title, summary, chapter_id, narrative_sequence, source_type, dedupe_key, status, created_at)
+       VALUES (?, ?, '', ?, 1, 'manual', ?, 'pending', ?)`,
+      [bookId, `提案${b}`, chapterId, `dedupe-${b}`, now]
+    ).lastInsertRowid;
+    db.run(
+      `INSERT INTO event_proposal_changes
+       (proposal_id, book_id, change_kind, subject_ref, field_key, old_value_json, new_value_json, metadata_json, sort_order)
+       VALUES (?, ?, 'character_state', ?, 'realm', 'null', '"金丹"', '{}', 0)`,
+      [proposalId, bookId, String(charId)]
+    );
+
+    if (b === 1) {
+      sampleBookId = bookId;
+      sampleVolumeId = volumeId;
+      sampleEventId = eventId;
+      sampleProposalId = proposalId;
+    }
+  }
+
+  const queries = [
+    {
+      index: 'idx_chapters_book_sort',
+      sql: 'SELECT id, title, sort_order FROM chapters WHERE book_id = ? ORDER BY sort_order, id',
+      params: [sampleBookId],
+    },
+    {
+      index: 'idx_chapters_volume',
+      sql: 'SELECT COUNT(*) AS n FROM chapters WHERE volume_id = ?',
+      params: [sampleVolumeId],
+    },
+    {
+      index: 'idx_volumes_book_sort',
+      sql: 'SELECT id, title, sort_order FROM volumes WHERE book_id = ? ORDER BY sort_order, id',
+      params: [sampleBookId],
+    },
+    {
+      index: 'idx_characters_book',
+      sql: 'SELECT id, name FROM characters WHERE book_id = ?',
+      params: [sampleBookId],
+    },
+    {
+      index: 'idx_world_entries_book',
+      sql: 'SELECT id, title FROM world_entries WHERE book_id = ?',
+      params: [sampleBookId],
+    },
+    {
+      index: 'idx_story_event_changes_event',
+      sql: 'SELECT * FROM story_event_changes WHERE event_id = ? ORDER BY sort_order, id',
+      params: [sampleEventId],
+    },
+    {
+      index: 'idx_event_proposal_changes_proposal',
+      sql: 'SELECT * FROM event_proposal_changes WHERE proposal_id = ? ORDER BY sort_order, id',
+      params: [sampleProposalId],
+    },
+  ];
+
+  for (const { index, sql, params } of queries) {
+    const planRows = db.all(`EXPLAIN QUERY PLAN ${sql}`, params);
+    const details = planRows.map(r => r.detail).join(' | ');
+    assert.ok(
+      details.includes(`USING INDEX ${index}`) || details.includes(`USING COVERING INDEX ${index}`),
+      `查询应使用索引 ${index}，实际计划: ${details}`
+    );
+    assert.equal(/\bSCAN\b/.test(details), false, `查询不应全表 SCAN，实际计划: ${details}`);
+    assert.equal(
+      details.includes('USE TEMP B-TREE FOR ORDER BY'),
+      false,
+      `查询不应使用临时 B-tree 排序，实际计划: ${details}`
+    );
+  }
+
+  // 自愈验证：手动删掉全部 7 个索引后重启，ensureCriticalIndexes 应自动补建
+  for (const name of expectedIndexes) {
+    db.exec(`DROP INDEX ${name}`);
+    assert.equal(
+      db.get("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?", [name]),
+      null,
+      `${name} 应已被删除`
+    );
+  }
+  db.close();
+
+  await db.init({ filePath: location.filePath });
+  for (const name of expectedIndexes) {
+    assert.ok(
+      db.get("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?", [name]),
+      `重启后 ${name} 应被 ensureCriticalIndexes 自愈补建`
+    );
+  }
+
+  // 自愈后的下一次重启：不再触发补建（healedIndexes 为空）
+  const { ensureCriticalIndexes } = require('../server/migrations');
+  assert.deepEqual(ensureCriticalIndexes(db), [], '自愈完成后再次检查不应有缺失索引');
 });
