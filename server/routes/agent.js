@@ -8,7 +8,7 @@
 // 客户端 messages 数组不再是权威（C10：跨轮工具证据来自服务端记录，不靠前端重发）。
 const express = require('express');
 const db = require('../db');
-const { runAgent, buildActionResumeMessages, buildActionResumeContent } = require('../agent/agent');
+const { runAgent, buildActionResumeContent } = require('../agent/agent');
 const { listTools } = require('../tools/registry');
 const { executeTool, auditRejection } = require('../tools/executor');
 const { serializeToolError } = require('../tools/loop-helpers');
@@ -16,8 +16,16 @@ const actionStore = require('../actionStore');
 const runSvc = require('../runtime/run-service');
 const conversationSvc = require('../conversations/service');
 const { historyFacts } = require('../chat/tool-history');
-const { toModelHistory, extractHistorySummaries } = require('../agent/history-messages');
-const { systemPromptTokenBudget } = require('../llm');
+const { toModelHistory, extractHistorySummaries, formatSystemEventEnvelope } = require('../agent/history-messages');
+const { estimateTokens, estimateMessagesTokens } = require('../contextBudget');
+const {
+  allocateAgentTokenBudget,
+  estimateRequiredReadsReserve,
+  SNAPSHOT_BUDGET_ENV,
+} = require('../agent/token-budget');
+const { compressConversation, getCompressionRatio } = require('../conversations/compression');
+
+const compactingConversations = new Set();
 
 const router = express.Router();
 
@@ -49,53 +57,160 @@ function agentSessionKey(raw) {
 // 上次请求的选中章节不持久化——每次请求显式指定，不沿用旧边界。
 // S4-01b：快照头带上本站 book_id（受控资源工具的书内类型要求显式 bookId——模型不该猜 id，
 // 页面「范围」选中的就是这一本）；并改用 Agent 侧可独立收窄的快照预算（见下）。
-const SNAPSHOT_BUDGET_ENV = 'NOVEL_AGENT_SNAPSHOT_TOKEN_BUDGET';
-
-// S4-01b / G3 已知边界 8（Agent 书资料快照 token 占用，属 S4-01 预算细分）：
-// 给 Agent 台资料快照一个独立预算入口。默认与写作侧 systemPromptTokenBudget() 同值——
-// 「两个空间共享正式资料」的语义与请求体逐位不变（不擅自改默认值：比例是产品决策）；
-// 需要单独收窄 Agent 侧时用 NOVEL_AGENT_SNAPSHOT_TOKEN_BUDGET 显式指定，且只允许收窄
-// （不越过写作侧预算，也就不越过模型窗口）。不改上下文架构，章节边界语义与 provider 管道不动。
-function agentSnapshotTokenBudget() {
-  const writing = systemPromptTokenBudget();
-  const raw = Number(process.env[SNAPSHOT_BUDGET_ENV]);
-  if (!Number.isFinite(raw) || raw <= 0) return writing;
-  return Math.max(1000, Math.min(Math.floor(raw), writing));
+// Unified Agent snapshot budget: deducts serialized tool schemas, AGENT_SYSTEM,
+// maxOutputTokens, and reserves conversation history space before sizing the book
+// snapshot. NOVEL_AGENT_SNAPSHOT_TOKEN_BUDGET remains an optional upper cap.
+function agentSnapshotTokenBudget(options = {}) {
+  return allocateAgentTokenBudget({
+    mode: options.mode || 'execute',
+    model: options.model || null,
+    contextWindow: options.contextWindow || null,
+    hasBookSnapshot: true,
+  }).snapshotBudget;
 }
 
-async function buildBookSnapshotText(bookId, query, { chapterId } = {}) {
+async function buildBookSnapshotText(bookId, query, { chapterId, snapshotTokenBudget, maxSnapshotTokens } = {}) {
   const numericBookId = Number(bookId);
   if (!Number.isInteger(numericBookId) || numericBookId <= 0) return null;
+  const effectiveBudget = snapshotTokenBudget !== undefined ? Math.floor(Number(snapshotTokenBudget)) : agentSnapshotTokenBudget();
+  if (!Number.isFinite(effectiveBudget) || effectiveBudget <= 0) return null;
   const book = db.get('SELECT * FROM books WHERE id = ?', [numericBookId]);
   if (!book) return null;
-  const context = require('../context');
-  const assembled = await context.assembleDetailed({
-    book, chapterId: Number(chapterId) > 0 ? Number(chapterId) : null, db,
-    query: query || '', systemTokenBudget: agentSnapshotTokenBudget(),
-  });
   const boundary = Number(chapterId) > 0
     ? `截至 chapterId=${Number(chapterId)}（含该章及更早的资料；更晚章节的事件与前文不注入）`
     : '全书范围（无时序边界）';
-  return `【本书资料快照】（book_id=${book.id}；${boundary}；资料为本次组装时刻的版本，期间的资料变更将在下一次请求生效）
-${assembled.text}`;
+  const header = `【本书资料快照】（book_id=${book.id}；${boundary}；资料为本次组装时刻的版本，期间的资料变更将在下一次请求生效）\n`;
+  const headerTokens = estimateTokens(header);
+  if (effectiveBudget <= headerTokens) return null;
+  const context = require('../context');
+  const assembled = await context.assembleDetailed({
+    book, chapterId: Number(chapterId) > 0 ? Number(chapterId) : null, db,
+    query: query || '', systemTokenBudget: Math.max(1, effectiveBudget - headerTokens),
+  });
+  let snapshot = `${header}${assembled.text}`;
+  const hardCap = maxSnapshotTokens !== undefined ? Math.floor(Number(maxSnapshotTokens)) : effectiveBudget;
+  if (Number.isFinite(hardCap) && hardCap > 0 && estimateTokens(snapshot) > hardCap) {
+    snapshot = context.truncateToTokens(snapshot, hardCap);
+  }
+  return snapshot;
 }
 
-async function assembleAgentModelMessages(ctx, newContent, { chapterId } = {}) {
-  const systemBlocks = [];
-  if (ctx.conversation.scope === 'book' && ctx.conversation.book_id) {
-    const snapshot = await buildBookSnapshotText(ctx.conversation.book_id, newContent, { chapterId });
-    if (snapshot) systemBlocks.push(snapshot);
-  }
+async function assembleAgentModelMessages(ctx, newContent, {
+  chapterId,
+  mode = 'discuss',
+  bookId = null,
+  isResumeEvent = false,
+  snapshotQuery = null,
+  model = null,
+  contextWindow = null,
+} = {}) {
+  const snapshotBookId = ctx.conversation.scope === 'book' && Number(ctx.conversation.book_id) > 0
+    ? Number(ctx.conversation.book_id)
+    : (isResumeEvent && Number(bookId) > 0 ? Number(bookId) : 0);
+
   const factRows = ctx.messages.filter(m => m.tools_json);
+  let factText = '';
   if (factRows.length) {
-    const bookId = ctx.conversation.scope === 'book' ? Number(ctx.conversation.book_id) : 0;
-    const factText = historyFacts(factRows, bookId, null);
-    if (factText) systemBlocks.push(factText);
+    const factBookId = ctx.conversation.scope === 'book' ? Number(ctx.conversation.book_id) : 0;
+    factText = historyFacts(factRows, factBookId, null) || '';
   }
   const summaries = extractHistorySummaries(ctx.messages);
+
+  const readBookId = snapshotBookId || parsePositiveInt(bookId);
+  const requiredReadsReserve = estimateRequiredReadsReserve({
+    bookId: readBookId,
+    chapterId,
+    userText: newContent,
+    isResumeEvent,
+  });
+
+  const budget = allocateAgentTokenBudget({
+    mode,
+    model,
+    contextWindow,
+    hasBookSnapshot: snapshotBookId > 0,
+    historyFactsText: factText,
+    summaries,
+    currentMessage: newContent,
+    requiredReadsReserve,
+  });
+
+  const systemBlocks = [];
+  let actualSnapshotTokens = 0;
+  if (snapshotBookId > 0 && budget.snapshotBudget > 0) {
+    const queryText = snapshotQuery !== null ? snapshotQuery : newContent;
+    const snapshot = await buildBookSnapshotText(snapshotBookId, queryText, {
+      chapterId,
+      snapshotTokenBudget: budget.snapshotBudget,
+      maxSnapshotTokens: budget.remainingBudget,
+    });
+    if (snapshot) {
+      systemBlocks.push(snapshot);
+      actualSnapshotTokens = estimateTokens(snapshot);
+    }
+  }
+  if (factText) systemBlocks.push(factText);
   if (summaries.length) systemBlocks.push(...summaries);
-  const messages = [...toModelHistory(ctx.messages), { role: 'user', content: newContent }];
-  return { systemBlocks, messages };
+
+  const effectiveHistoryBudget = Math.max(0, budget.remainingBudget - actualSnapshotTokens);
+  const historyPairs = toModelHistory(ctx.messages, { maxTokens: effectiveHistoryBudget });
+  const messages = [...historyPairs, { role: 'user', content: newContent }];
+  return {
+    systemBlocks,
+    messages,
+    budget: {
+      ...budget,
+      actualSnapshotTokens,
+      effectiveHistoryBudget,
+    },
+  };
+}
+
+// Non-blocking post-run auto-compaction for Agent conversations:
+// Only triggers after a clean 'finished' run when active uncompressed history
+// exceeds compression_ratio * historyBudget and no other active run holds the
+// conversation. Errors are logged and never interrupt the completed stream.
+function maybeScheduleAgentAutoCompact({ conversationId, runId, historyBudget, status, clientGone = false } = {}) {
+  if (clientGone || !conversationId || status !== 'finished') return null;
+  const budget = Math.floor(Number(historyBudget));
+  if (!Number.isFinite(budget) || budget <= 0) return null;
+  if (compactingConversations.has(conversationId)) return null;
+  if (runSvc.findActiveRun(conversationId, { excludeRunId: runId })) return null;
+
+  const activeRows = db.all(
+    'SELECT id, role, content FROM messages WHERE conversation_id = ? AND COALESCE(compressed, 0) = 0 ORDER BY id ASC',
+    [conversationId]
+  );
+  if (activeRows.length < 3) return null;
+
+  const ratio = getCompressionRatio();
+  const threshold = Math.floor(budget * ratio);
+  const activeTokens = estimateMessagesTokens(activeRows);
+  if (activeTokens < threshold) return null;
+
+  const targetTokens = Math.max(1, Math.floor(budget * ratio * 0.8));
+  const expectedLastMessageId = activeRows[activeRows.length - 1].id;
+  compactingConversations.add(conversationId);
+
+  return new Promise(resolve => {
+    setImmediate(() => {
+      Promise.resolve()
+        .then(() => compressConversation({
+          conversationId,
+          expectedLastMessageId,
+          targetTokens,
+          excludeRunId: runId,
+        }))
+        .catch(err => {
+          console.error('[agent][auto_compact] 失败:', (err && err.message) || err);
+          return null;
+        })
+        .finally(() => {
+          compactingConversations.delete(conversationId);
+        })
+        .then(resolve);
+    });
+  });
 }
 
 // 会话归属与状态校验：/chat 与 /resume 共用。错误码与 S3-01 路由同口径。
@@ -137,7 +252,7 @@ function rejectClientHistory(body) {
 // agent_run_events（运行行+终态已可追溯；事件表先服务写作入口，见台账口径说明）。
 // S3-02：conversationId 落 agent_runs.conversation_id；onRunStart 在占位成功后回调
 // （幂等/忙时不回调——用户消息与系统事件只在真实新运行时落会话，重放不重复写入）。
-async function runAgentCoordinated(messages, res, { conversationId, sessionKey, mode, bookId, resumeActionId, requestId, settledAction, verifiedWrite, onRunStart, readBookId, readChapterId, systemBlocks }) {
+async function runAgentCoordinated(messages, res, { conversationId, sessionKey, mode, bookId, resumeActionId, requestId, settledAction, verifiedWrite, onRunStart, readBookId, readChapterId, systemBlocks, historyBudget }) {
   const existing = runSvc.findRunByRequest(sessionKey, requestId);
   if (existing) {
     return res.status(runSvc.ACTIVE_STATUSES.includes(existing.status) ? 202 : 200)
@@ -244,6 +359,14 @@ async function runAgentCoordinated(messages, res, { conversationId, sessionKey, 
       const fin = finalStatus();
       finalizeRunOnce(fin.status, fin.reason);
       runSvc.releaseScopes(scopes, runId);
+      // Fire-and-forget post-run auto-compaction when finished cleanly above threshold
+      maybeScheduleAgentAutoCompact({
+        conversationId,
+        runId,
+        historyBudget,
+        status: fin.status,
+        clientGone,
+      });
     }
   } catch (err) {
     // 抛错路径（含 watchdog abort 传播）：优先用已定格的裁决 reason，兜底才用错误消息
@@ -278,16 +401,21 @@ router.post('/chat', async (req, res, next) => {
     if (mode === 'execute' && !db.get('SELECT id FROM books WHERE id = ?', [bookId])) {
       return res.status(404).json({ error: { code: 'BOOK_NOT_FOUND', message: 'execute 模式绑定的书籍不存在；请先用工具定位真实 id，不要猜测' } });
     }
-    // 服务端历史组装：会话文本 + 书资料快照（时序边界）+ 可信工具证据（tools_json，非客户端重发）
+    // 服务端历史组装：统一预算分配 + 书资料快照（时序边界）+ 可信工具证据 + 预算裁剪历史
     const ctx = conversationSvc.getConversationContext({ conversationId: conv.id });
-    const { systemBlocks, messages } = await assembleAgentModelMessages(ctx, content, { chapterId: req.body.chapterId });
     const convBookId = conv.scope === 'book' ? parsePositiveInt(conv.book_id) : null;
+    const { systemBlocks, messages, budget } = await assembleAgentModelMessages(ctx, content, {
+      chapterId: req.body.chapterId,
+      mode,
+      bookId: convBookId || bookId,
+    });
     await runAgentCoordinated(messages, res, {
       conversationId: conv.id,
       sessionKey: agentSessionKey(conv.id),
       mode,
       bookId,
       systemBlocks,
+      historyBudget: budget.effectiveHistoryBudget,
       // S5-02 / R01：重读要求的解析范围＝会话书归属（book 会话）或本轮执行绑定书 + 时序边界章
       readBookId: convBookId || bookId,
       readChapterId: req.body.chapterId,
@@ -469,37 +597,29 @@ router.post('/actions/:confirmationId/resume', async (req, res, next) => {
       });
     }
     const conv = requireAgentConversation(conversationId);
-    // 服务端历史组装 + 书籍资料快照 + 压缩摘要（合并进顶层 system）+ user 角色系统事件信封
+    // 服务端历史组装 + 统一预算分配 + 书籍资料快照 + 压缩摘要（合并进顶层 system）+ user 角色系统事件信封
     const ctx = conversationSvc.getConversationContext({ conversationId: conv.id });
-    const historyPairs = toModelHistory(ctx.messages);
-    const systemBlocks = [];
-    const snapshotBookId = conv.scope === 'book' && Number(conv.book_id) > 0
-      ? Number(conv.book_id)
-      : (Number(action.bookId) > 0 ? Number(action.bookId) : 0);
-    if (snapshotBookId > 0) {
-      const lastUserMsg = [...ctx.messages].reverse().find(m => m.role === 'user');
-      const snapshotQuery = (lastUserMsg && typeof lastUserMsg.content === 'string' && lastUserMsg.content) || action.name || '';
-      const snapshot = await buildBookSnapshotText(snapshotBookId, snapshotQuery, { chapterId: req.body.chapterId });
-      if (snapshot) systemBlocks.push(snapshot);
-    }
-    const factRows = ctx.messages.filter(m => m.tools_json);
-    if (factRows.length) {
-      const factText = historyFacts(factRows, Number(conv.book_id) || 0, null);
-      if (factText) systemBlocks.push(factText);
-    }
-    const summaries = extractHistorySummaries(ctx.messages);
-    if (summaries.length) systemBlocks.push(...summaries);
     const resumeEventContent = buildActionResumeContent(action);
-    const resumeMessages = buildActionResumeMessages(historyPairs, action);
-    // 续跑可再发起写工具（走确认），按执行类运行绑定该书写锁
+    const resumeEnvelope = formatSystemEventEnvelope(resumeEventContent);
+    const lastUserMsg = [...ctx.messages].reverse().find(m => m.role === 'user');
+    const snapshotQuery = (lastUserMsg && typeof lastUserMsg.content === 'string' && lastUserMsg.content) || action.name || '';
     const resumeActionBookId = parsePositiveInt(action.bookId);
     const resumeConvBookId = conv.scope === 'book' ? parsePositiveInt(conv.book_id) : null;
+    const { systemBlocks, messages: resumeMessages, budget } = await assembleAgentModelMessages(ctx, resumeEnvelope, {
+      chapterId: req.body.chapterId,
+      mode: 'execute',
+      bookId: resumeActionBookId || resumeConvBookId,
+      isResumeEvent: true,
+      snapshotQuery,
+    });
+    // 续跑可再发起写工具（走确认），按执行类运行绑定该书写锁
     await runAgentCoordinated(resumeMessages, res, {
       conversationId: conv.id,
       sessionKey: agentSessionKey(conv.id),
       mode: 'execute',
       bookId: resumeActionBookId,
       systemBlocks,
+      historyBudget: budget.effectiveHistoryBudget,
       // S5-02 / R01：续跑同口径提供解析范围（续跑输入是系统事件信封，不会生成重读要求）
       readBookId: resumeActionBookId || resumeConvBookId,
       resumeActionId: action.id,
@@ -518,7 +638,9 @@ router.post('/actions/:confirmationId/resume', async (req, res, next) => {
 });
 
 module.exports = router;
-// S4-01b：供测试直接核对 Agent 快照预算与写作侧同源/可独立收窄（不影响路由挂载）
+// S4-01b + 统一预算分配：供测试核对 Agent 快照预算、组装与自动压缩（不影响路由挂载）
 module.exports.agentSnapshotTokenBudget = agentSnapshotTokenBudget;
 module.exports.SNAPSHOT_BUDGET_ENV = SNAPSHOT_BUDGET_ENV;
 module.exports.parsePositiveInt = parsePositiveInt;
+module.exports.assembleAgentModelMessages = assembleAgentModelMessages;
+module.exports.maybeScheduleAgentAutoCompact = maybeScheduleAgentAutoCompact;

@@ -338,7 +338,7 @@ async function readChatSSEStream(res, onEvent, { stallMs = STREAM_STALL_TIMEOUT_
       const json = JSON.parse(payload);
       if (json.usage) usage = json.usage;
       const choice = (json.choices && json.choices[0]) || {};
-      if (choice.finish_reason) finishReason = choice.finish_reason;
+      if (choice.finish_reason) finishReason = llmCallLog.sanitizeFinishReason(choice.finish_reason);
       if (onEvent) onEvent(json, choice);
     } catch { /* 半包/非 JSON 行忽略（与 chat.js readSseStream 口径一致） */ }
   };
@@ -392,7 +392,7 @@ function collectOutputEvidence({ content, reasoning, finishReason, usage }) {
   const u = usage || {};
   const details = u.completion_tokens_details || {};
   return {
-    finishReason: finishReason || '',
+    finishReason: llmCallLog.sanitizeFinishReason(finishReason),
     promptTokens: Number(u.prompt_tokens) || 0,
     completionTokens: Number(u.completion_tokens) || 0,
     reasoningTokens: Number(details.reasoning_tokens) || 0,
@@ -447,9 +447,10 @@ async function callLLMFull(messages, { maxTokens = 4000, temperature = 0.7, sign
     const choice = (data.choices && data.choices[0]) || {};
     const msg = choice.message || {};
     const usage = data.usage || {};
+    const finishReason = llmCallLog.sanitizeFinishReason(choice.finish_reason);
     if (isEmptyModelOutput(msg.content)) {
       throw emptyOutputError(collectOutputEvidence({
-        content: msg.content, reasoning: msg.reasoning_content, finishReason: choice.finish_reason, usage,
+        content: msg.content, reasoning: msg.reasoning_content, finishReason, usage,
       }));
     }
     llmCallLog.record({
@@ -457,7 +458,7 @@ async function callLLMFull(messages, { maxTokens = 4000, temperature = 0.7, sign
       promptTokens: usage.prompt_tokens, completionTokens: usage.completion_tokens,
       cacheHitTokens: usage.prompt_cache_hit_tokens, cacheMissTokens: usage.prompt_cache_miss_tokens,
       reasoningTokens: usage.completion_tokens_details && usage.completion_tokens_details.reasoning_tokens,
-      finishReason: choice.finish_reason, status: 'ok', durationMs: Date.now() - t0,
+      finishReason, status: 'ok', durationMs: Date.now() - t0,
     });
     return { content: msg.content, reasoning: msg.reasoning_content || '' };
   } catch (e) {
@@ -466,7 +467,7 @@ async function callLLMFull(messages, { maxTokens = 4000, temperature = 0.7, sign
     llmCallLog.record({
       ...logBase,
       promptTokens: ev && ev.promptTokens, completionTokens: ev && ev.completionTokens,
-      reasoningTokens: ev && ev.reasoningTokens, finishReason: ev && ev.finishReason,
+      reasoningTokens: ev && ev.reasoningTokens, finishReason: llmCallLog.sanitizeFinishReason(ev && ev.finishReason),
       status: 'error', error: String((e && e.message) || e).slice(0, 300), durationMs: Date.now() - t0,
     });
     throw e;
@@ -849,4 +850,7 @@ module.exports = {
   clampContextWindow, CONTEXT_WINDOW_MIN, CONTEXT_WINDOW_MAX,
   // 深度思考开关（默认关闭；单测与设置页共用同一实现）
   applyThinkingMode, thinkingDisabledModel, THINKING_OFF_FIELD, THINKING_OFF_SETTING,
+  // finish_reason 清洗（CWE-79 防护）
+  sanitizeFinishReason: llmCallLog.sanitizeFinishReason,
+  FINISH_REASON_MAX_LEN: llmCallLog.FINISH_REASON_MAX_LEN,
 };

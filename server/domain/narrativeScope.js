@@ -1,6 +1,7 @@
 const db = require('../db');
 const { listChapterPositions } = require('./chapterNavigation');
 const { DomainError } = require('./errors');
+const { queryInChunks } = require('./batchQuery');
 
 function narrativeScope(bookId, chapterId, positions) {
   if (chapterId == null) return null;
@@ -37,10 +38,30 @@ function historicalStateText(bookId, scope) {
     + ' AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id' + chapterClause(scope, 's.chapter_id') + ')', [bookId]);
   const ranks = new Map(scope.allowedIds.map((id, index) => [id, index]));
   events.sort((left, right) => ranks.get(left.chapter_id) - ranks.get(right.chapter_id) || left.narrative_sequence - right.narrative_sequence || left.id - right.id);
+  const changesByEventId = new Map();
+  if (events.length > 0) {
+    const eventIds = events.map(event => event.id);
+    const changeRows = queryInChunks(eventIds, (chunk, placeholders) => db.all(
+      `SELECT ec.*, c.name
+       FROM story_event_changes ec
+       LEFT JOIN characters c ON c.id = CAST(ec.subject_ref AS INTEGER) AND c.book_id = ?
+       WHERE ec.event_id IN (${placeholders})
+       ORDER BY ec.event_id, ec.sort_order, ec.id`,
+      [bookId, ...chunk]
+    ));
+    for (const change of changeRows) {
+      let list = changesByEventId.get(change.event_id);
+      if (!list) {
+        list = [];
+        changesByEventId.set(change.event_id, list);
+      }
+      list.push(change);
+    }
+  }
   const states = new Map();
   const relations = [];
   for (const event of events) {
-    for (const change of db.all('SELECT ec.*, c.name FROM story_event_changes ec LEFT JOIN characters c ON c.id = CAST(ec.subject_ref AS INTEGER) AND c.book_id = ? WHERE ec.event_id = ? ORDER BY ec.sort_order, ec.id', [bookId, event.id])) {
+    for (const change of (changesByEventId.get(event.id) || [])) {
       let value;
       try { value = JSON.parse(change.new_value_json); } catch { value = change.new_value_json; }
       const label = (change.name || change.subject_ref) + '·' + change.field_key;

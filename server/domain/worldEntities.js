@@ -463,6 +463,7 @@ function entityStateChecksum(bookId) {
 }
 
 function updateEntityStateWatermark(bookId, lastEventId, rebuiltAt = null) {
+  const checksum = entityStateChecksum(bookId);
   db.run(
     `INSERT INTO projection_watermarks
      (book_id, projection_name, last_event_id, rebuilt_at, checksum)
@@ -471,57 +472,78 @@ function updateEntityStateWatermark(bookId, lastEventId, rebuiltAt = null) {
        last_event_id = excluded.last_event_id,
        rebuilt_at = excluded.rebuilt_at,
        checksum = excluded.checksum`,
-    [bookId, lastEventId || 0, rebuiltAt, entityStateChecksum(bookId)]
+    [bookId, lastEventId || 0, rebuiltAt, checksum]
   );
+  return checksum;
 }
 
 function rebuildEntityStateProjectionInternal(bookId) {
-  const ledger = require('./storyLedger');
   db.run('DELETE FROM entity_state_values WHERE book_id = ?', [bookId]);
+  const rows = db.all(
+    `SELECT e.id AS event_id, ec.subject_ref, ec.field_key, ec.new_value_json
+     FROM story_events e
+     LEFT JOIN chapters c ON c.id = e.chapter_id
+     LEFT JOIN volumes v ON v.id = c.volume_id
+     JOIN story_event_changes ec
+       ON ec.event_id = e.id AND ec.change_kind = 'world_entity_state'
+     WHERE e.book_id = ?
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+     ORDER BY
+       CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
+       COALESCE(v.sort_order, 2147483647),
+       COALESCE(c.sort_order, 2147483647),
+       e.narrative_sequence,
+       e.id,
+       ec.sort_order,
+       ec.id`,
+    [bookId]
+  );
   let lastEventId = 0;
-  for (const item of ledger.effectiveEvents(bookId)) {
-    const changes = db.all(
-      `SELECT * FROM story_event_changes
-       WHERE event_id = ? AND change_kind = 'world_entity_state'
-       ORDER BY sort_order, id`,
-      [item.id]
-    );
-    for (const row of changes) {
-      applyEntityStateProjection(bookId, item.id, {
-        subject_ref: row.subject_ref,
-        field_key: row.field_key,
-        new_value: parseJson(row.new_value_json),
-      });
-    }
-    if (changes.length) lastEventId = Math.max(lastEventId, item.id);
+  for (const row of rows) {
+    applyEntityStateProjection(bookId, row.event_id, {
+      subject_ref: row.subject_ref,
+      field_key: row.field_key,
+      new_value: parseJson(row.new_value_json),
+    });
+    lastEventId = Math.max(lastEventId, row.event_id);
   }
   const rebuiltAt = new Date().toISOString();
-  updateEntityStateWatermark(bookId, lastEventId, rebuiltAt);
+  const checksum = updateEntityStateWatermark(bookId, lastEventId, rebuiltAt);
   return {
     projection: 'world_entities',
     last_event_id: lastEventId,
-    checksum: entityStateChecksum(bookId),
+    checksum,
     rebuilt_at: rebuiltAt,
   };
 }
 
 function computeExpectedEntityStates(bookId) {
   const bid = ensureBook(bookId);
-  const ledger = require('./storyLedger');
   const expected = new Map();
-  for (const item of ledger.effectiveEvents(bid)) {
-    const changes = db.all(
-      `SELECT subject_ref, field_key, new_value_json FROM story_event_changes
-       WHERE event_id = ? AND change_kind = 'world_entity_state'
-       ORDER BY sort_order, id`,
-      [item.id]
-    );
-    for (const row of changes) {
-      const value = parseJson(row.new_value_json);
-      const key = `${Number(row.subject_ref)}:${row.field_key}`;
-      if (value === null) expected.delete(key);
-      else expected.set(key, { entity_id: Number(row.subject_ref), field_key: row.field_key, value, last_event_id: item.id });
-    }
+  const rows = db.all(
+    `SELECT e.id AS event_id, ec.subject_ref, ec.field_key, ec.new_value_json
+     FROM story_events e
+     LEFT JOIN chapters c ON c.id = e.chapter_id
+     LEFT JOIN volumes v ON v.id = c.volume_id
+     JOIN story_event_changes ec
+       ON ec.event_id = e.id AND ec.change_kind = 'world_entity_state'
+     WHERE e.book_id = ?
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+     ORDER BY
+       CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
+       COALESCE(v.sort_order, 2147483647),
+       COALESCE(c.sort_order, 2147483647),
+       e.narrative_sequence,
+       e.id,
+       ec.sort_order,
+       ec.id`,
+    [bid]
+  );
+  for (const row of rows) {
+    const value = parseJson(row.new_value_json);
+    const key = `${Number(row.subject_ref)}:${row.field_key}`;
+    if (value === null) expected.delete(key);
+    else expected.set(key, { entity_id: Number(row.subject_ref), field_key: row.field_key, value, last_event_id: row.event_id });
   }
   return expected;
 }
