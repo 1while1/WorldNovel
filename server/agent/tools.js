@@ -1,5 +1,7 @@
 // 兼容入口：Agent 工具由统一 registry + AI SDK adapter 生成，不再维护第二套业务实现。
 const { toAISDKTools } = require('../tools/adapters/ai-sdk');
+const { profiles } = require('../tools/registry');
+const { DomainError } = require('../domain/errors');
 
 function parsePositiveInt(value) {
   if (typeof value === 'number') return Number.isInteger(value) && value > 0 ? value : null;
@@ -12,13 +14,26 @@ function parsePositiveInt(value) {
   return null;
 }
 
-async function buildTools(context = {}) {
+function resolveToolProfile(context = {}) {
+  const requested = typeof context.toolProfile === 'string' && context.toolProfile.trim()
+    ? context.toolProfile.trim()
+    : (typeof context.profile === 'string' && context.profile.trim() ? context.profile.trim() : '');
+  if (requested) {
+    if (!profiles[requested]) {
+      throw new DomainError('INVALID_TOOL_PROFILE', `未知的工具配置集：${requested}`, 400, { profile: requested });
+    }
+    return requested;
+  }
   // S3-05：discuss=只读工具面（agent-discuss）；execute=完整 agent 面（写操作仍走确认）
-  const profile = context.mode === 'discuss' ? 'agent-discuss' : 'agent';
+  return context.mode === 'discuss' ? 'agent-discuss' : 'agent';
+}
+
+async function buildTools(context = {}) {
+  const profile = resolveToolProfile(context);
   return toAISDKTools(profile, {
     sessionId: context.sessionId || 'agent:anonymous',
     model: context.model || '',
-    source: 'agent',
+    source: context.source || 'agent',
     actor: context.actor || 'author',
     bookId: parsePositiveInt(context.bookId),
     runGate: context.runGate,
@@ -33,9 +48,15 @@ async function buildTools(context = {}) {
     onToolResult: context.onToolResult || null,
     readReceipts: context.readReceipts || null,
     readAttempts: context.readAttempts || null,
-    // S3-05：discuss 只读约束传给执行器（executeForModel 内 ensureAllowed 二次校验）
+    // Headless simulation runtime: sandboxed autonomy, isolated scratchpad, and optional POV viewer
+    autonomyMode: context.autonomyMode || 'interactive',
+    scratchpad: context.scratchpad || null,
+    viewerCharacterId: parsePositiveInt(context.viewerCharacterId),
+    role: context.role || null,
+    turn: context.turn ?? null,
+    // S3-05：discuss / character 只读约束传给执行器（executeForModel 内 ensureAllowed 二次校验）
     profile,
   });
 }
 
-module.exports = { buildTools };
+module.exports = { buildTools, resolveToolProfile };

@@ -1,0 +1,180 @@
+// Isolated in-memory scratchpad for headless multi-agent simulations.
+// Captures sandboxed write tool calls and GM state deltas without mutating canonical tables,
+// then promotes selected/all deltas into standard pending event_proposals for author review.
+const proposals = require('../domain/proposals');
+const relations = require('../domain/relations');
+
+function createScratchpad({ simId, bookId, branchId = null, chapterId = null } = {}) {
+  const mutations = [];
+  const proposalDeltas = [];
+  const notes = [];
+  let seq = 0;
+
+  function nextId(prefix) {
+    seq += 1;
+    return `${prefix}_${seq}`;
+  }
+
+  function addProposalDelta(delta = {}) {
+    const entry = {
+      id: nextId('prop'),
+      mutationId: delta.mutationId || null,
+      turn: delta.turn ?? null,
+      tool: delta.tool || 'propose_story_event',
+      title: String(delta.title || '').trim(),
+      summary: String(delta.summary || '').trim(),
+      chapter_id: delta.chapter_id ?? chapterId ?? null,
+      importance: delta.importance || 'normal',
+      source_quote: String(delta.source_quote || '').trim(),
+      changes: Array.isArray(delta.changes) ? delta.changes : [],
+      relation: delta.relation || null,
+      model: delta.model || '',
+      createdAt: new Date().toISOString(),
+      promotedProposalId: null,
+    };
+    proposalDeltas.push(entry);
+    return entry;
+  }
+
+  function recordMutation(record = {}) {
+    const entry = {
+      id: nextId('mut'),
+      tool: record.tool || '',
+      title: record.title || record.tool || '',
+      capability: record.capability || '',
+      mutation: record.mutation || 'write',
+      args: record.args && typeof record.args === 'object' ? JSON.parse(JSON.stringify(record.args)) : {},
+      bookId: Number(record.bookId || bookId) || null,
+      actor: record.actor || 'agent',
+      source: record.source || 'simulation',
+      sessionId: record.sessionId || (simId ? `sim:${simId}` : 'sim:anonymous'),
+      role: record.role || null,
+      turn: record.turn ?? null,
+      model: record.model || '',
+      createdAt: new Date().toISOString(),
+    };
+    mutations.push(entry);
+
+    if (entry.tool === 'propose_story_event') {
+      addProposalDelta({
+        mutationId: entry.id,
+        turn: entry.turn,
+        tool: entry.tool,
+        title: entry.args.title,
+        summary: entry.args.summary,
+        chapter_id: entry.args.chapter_id,
+        importance: entry.args.importance,
+        source_quote: entry.args.source_quote,
+        changes: entry.args.changes,
+        model: entry.model,
+      });
+    } else if (entry.tool === 'propose_relation_change' && entry.args.relation) {
+      addProposalDelta({
+        mutationId: entry.id,
+        turn: entry.turn,
+        tool: entry.tool,
+        title: entry.args.title,
+        summary: entry.args.summary,
+        relation: entry.args.relation,
+        model: entry.model,
+      });
+    }
+
+    return entry;
+  }
+
+  function addNote({ turn = null, role = 'game_master', text = '' } = {}) {
+    const note = {
+      id: nextId('note'),
+      turn,
+      role,
+      text: String(text || ''),
+      createdAt: new Date().toISOString(),
+    };
+    notes.push(note);
+    return note;
+  }
+
+  function promoteToEventProposals(options = {}) {
+    const targetBookId = Number(options.bookId || bookId);
+    const filterIds = Array.isArray(options.proposalIds) && options.proposalIds.length
+      ? new Set(options.proposalIds.map(String))
+      : null;
+    const sessionId = options.sessionId || (simId ? `sim:${simId}` : 'sim:anonymous');
+    const promoted = [];
+    const skipped = [];
+    const errors = [];
+
+    for (const delta of proposalDeltas) {
+      if (filterIds && !filterIds.has(delta.id)) continue;
+      if (delta.promotedProposalId) {
+        try {
+          const existing = proposals.getProposal(targetBookId, delta.promotedProposalId);
+          skipped.push({ scratchpadId: delta.id, proposalId: existing.id, proposal: existing });
+          continue;
+        } catch (_) {
+          delta.promotedProposalId = null;
+        }
+      }
+      try {
+        let changes = delta.changes;
+        if (delta.tool === 'propose_relation_change' && delta.relation) {
+          const publicId = delta.relation.public_id || relations.generatePublicId();
+          changes = [relations.normalizeRelationChange(targetBookId, {
+            change_kind: 'relation',
+            subject_ref: publicId,
+            field_key: 'snapshot',
+            old_value: null,
+            new_value: delta.relation,
+          }, { checkOld: false })];
+        }
+        const created = proposals.createProposal(targetBookId, {
+          title: delta.title,
+          summary: delta.summary,
+          chapter_id: delta.chapter_id,
+          importance: delta.importance || 'normal',
+          source_type: 'advisor',
+          source_quote: delta.source_quote || `simulation:${simId || 'headless'}:turn:${delta.turn ?? 0}`,
+          source_branch_id: branchId || null,
+          changes,
+          created_by: 'agent',
+          created_via: 'simulation_promote',
+          created_session_id: sessionId,
+          created_model: options.model || delta.model || '',
+        });
+        delta.promotedProposalId = created.id;
+        promoted.push({ scratchpadId: delta.id, proposalId: created.id, proposal: created });
+      } catch (err) {
+        errors.push({
+          scratchpadId: delta.id,
+          code: err && err.code ? err.code : 'PROMOTE_FAILED',
+          message: err && err.message ? err.message : String(err),
+        });
+      }
+    }
+
+    return { promoted, skipped, errors };
+  }
+
+  function snapshot() {
+    return {
+      simId: simId || null,
+      bookId: Number(bookId) || null,
+      branchId: branchId ?? null,
+      chapterId: chapterId ?? null,
+      mutations: mutations.map(m => ({ ...m })),
+      proposals: proposalDeltas.map(p => ({ ...p })),
+      notes: notes.map(n => ({ ...n })),
+    };
+  }
+
+  return {
+    recordMutation,
+    addProposalDelta,
+    addNote,
+    promoteToEventProposals,
+    snapshot,
+  };
+}
+
+module.exports = { createScratchpad };
