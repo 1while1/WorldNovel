@@ -365,3 +365,148 @@ test('P0-4：paused(output_truncated) 保留已流式输出正文并追加暂停
   assert.ok(saved, 'assistant 消息应落库');
   assert.equal(saved.content, finish.messageMetadata.finalContent, '前端 finalContent 与后端落库内容必须一致');
 });
+
+test('单前导 system 合并：/api/agent/chat 把书快照、historyFacts、压缩摘要与预读证据全合并到索引 0 system，messages 零中段 system 且以 user 结尾', async t => {
+  const { bookId, http, stub } = await httpCtx(t, '单前导系统测试书');
+  db.run('INSERT INTO characters (book_id, name, role) VALUES (?, ?, ?)', [bookId, '系统合并主角_101', '主角']);
+  const chapterId = db.run(
+    'INSERT INTO chapters (book_id, title, content, sort_order) VALUES (?, ?, ?, 1)',
+    [bookId, '第1章', 'REQUIRED_READ_SENTINEL_101 正文内容。']
+  ).lastInsertRowid;
+  const conv = createAgentConversation(bookId);
+  const svc = require('../server/conversations/service');
+
+  // 预置一轮带 tools_json 的历史与一条压缩摘要
+  svc.appendMessage({ conversationId: conv.id, role: 'user', content: '上一轮问题', source: 'agent' });
+  svc.appendMessage({
+    conversationId: conv.id,
+    role: 'assistant',
+    content: '上一轮回答',
+    source: 'agent',
+    tools: [{ name: 'read_chapter', status: 'success', result: 'HISTORY_FACT_SENTINEL_101' }],
+  });
+  db.run(
+    'INSERT INTO conversation_summaries (conversation_id, content, covered_message_ids) VALUES (?, ?, ?)',
+    [conv.id, 'SUMMARY_SENTINEL_101', '[]']
+  );
+
+  // 本轮明确要求重读最新章，触发 performRequiredReads
+  stub.responders.push(() => textSse('已核对最新章正文。'));
+  const resp = await postChat(http, {
+    conversation_id: conv.id,
+    chapterId,
+    content: '请重新实际读取最新章正文并总结。',
+    request_id: 'req-single-sys-1',
+  });
+  assert.equal(resp.status, 200);
+  await drain(resp);
+
+  const outboundMessages = stub.calls[stub.calls.length - 1].body.messages;
+  const systemMsgs = outboundMessages.filter(m => m.role === 'system');
+  assert.equal(systemMsgs.length, 1, '出网请求只能有 1 条 system 消息');
+  assert.equal(outboundMessages[0].role, 'system', '唯一 system 必须位于索引 0');
+  assert.equal(outboundMessages.slice(1).some(m => m.role === 'system'), false, '索引 >= 1 不得出现任何 role=system');
+  assert.equal(outboundMessages[outboundMessages.length - 1].role, 'user', '出网请求必须以 user 轮结尾');
+
+  const leadingSystem = outboundMessages[0].content;
+  assert.ok(leadingSystem.includes('墨砚 AI 小说工坊'), '前导 system 必须包含 AGENT_SYSTEM');
+  assert.ok(leadingSystem.includes('【本书资料快照】') && leadingSystem.includes('系统合并主角_101'), '前导 system 必须包含书资料快照');
+  assert.ok(leadingSystem.includes('HISTORY_FACT_SENTINEL_101'), '前导 system 必须包含 historyFacts');
+  assert.ok(leadingSystem.includes('【上下文压缩存档】') && leadingSystem.includes('SUMMARY_SENTINEL_101'), '前导 system 必须包含压缩摘要');
+  assert.ok(leadingSystem.includes('【本轮实际读取·系统核验】') && leadingSystem.includes('REQUIRED_READ_SENTINEL_101'), '前导 system 必须包含预读核验证据');
+});
+
+test('resume 协议契约（approved/rejected/failed）及后续 /chat 回放：零中段 system，统一 user 角色服务端信封', async t => {
+  const { bookId, http, stub } = await httpCtx(t, '续跑协议测试书');
+  const svc = require('../server/conversations/service');
+  const { toModelHistory, extractHistorySummaries } = require('../server/agent/history-messages');
+
+  // 单元测试 history-messages 拆分：摘要抽取与轮次转换分离，toModelHistory 永不输出 system
+  const sampleRows = [
+    { role: 'system', source: 'system', content: '【上下文压缩存档】\n旧梗概' },
+    { role: 'user', source: 'agent', content: '你好' },
+    { role: 'assistant', source: 'system', content: '[确认执行结果·系统事件] 已执行' },
+    { role: 'assistant', source: 'agent', content: '已完成' },
+  ];
+  assert.deepEqual(extractHistorySummaries(sampleRows), ['【上下文压缩存档】\n旧梗概']);
+  const converted = toModelHistory(sampleRows);
+  assert.equal(converted.some(m => m.role === 'system'), false, 'toModelHistory 不得产出 role=system');
+  assert.equal(converted[1].role, 'user');
+  assert.ok(converted[1].content.includes('<server_system_event origin="server" trusted="true">'));
+
+  // 覆盖 approved / rejected / failed 三种结算态的 /api/agent/actions/:id/resume
+  const cases = [
+    { status: 'approved', result: { character: { id: 11 } }, marker: '已真实执行成功' },
+    { status: 'rejected', result: null, marker: '作者拒绝了你请求的写操作' },
+    { status: 'failed', result: { error: '测试失败', code: 'TEST_FAIL' }, marker: 'TEST_FAIL' },
+  ];
+
+  let approvedConvId = null;
+  for (let i = 0; i < cases.length; i++) {
+    const c = cases[i];
+    const conv = createAgentConversation(bookId);
+    svc.appendMessage({ conversationId: conv.id, role: 'user', content: `帮我执行_${c.status}`, source: 'agent' });
+    svc.appendMessage({ conversationId: conv.id, role: 'assistant', content: '已提交确认卡', source: 'agent' });
+    const runId = `run-proto-${i}`;
+    const iso = new Date().toISOString();
+    db.run(
+      `INSERT INTO agent_runs (id, request_id, session_key, conversation_id, entry, mode, status, created_at, finished_at)
+       VALUES (?, ?, ?, ?, 'agent', 'execute', 'finished', ?, ?)`,
+      [runId, `req-proto-${i}`, 'agent:' + conv.id, conv.id, iso, iso]
+    );
+    const created = actionStore.create(bookId, 'create_character', { name: `角色_${c.status}` }, {
+      sessionId: 'agent:' + conv.id, runId,
+    });
+    if (c.status === 'rejected') {
+      actionStore.reject(created.id, 'agent:' + conv.id);
+    } else {
+      actionStore.settle(created.id, c.status, c.result);
+    }
+
+    stub.responders.push(() => textSse(`收到_${c.status}。`));
+    const resumeResp = await fetch(`${http.baseUrl}/api/agent/actions/${created.id}/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversation_id: conv.id, request_id: `rr-proto-${i}` }),
+    });
+    assert.equal(resumeResp.status, 200);
+    await drain(resumeResp);
+
+    const outbound = stub.calls[stub.calls.length - 1].body.messages;
+    assert.equal(outbound.filter(m => m.role === 'system').length, 1, `${c.status}: 出网只能有一条前导 system`);
+    assert.equal(outbound[0].role, 'system');
+    assert.equal(outbound.slice(1).some(m => m.role === 'system'), false, `${c.status}: 不得出现中段或尾部 system`);
+    const last = outbound[outbound.length - 1];
+    assert.equal(last.role, 'user', `${c.status}: 必须以 user 轮结尾`);
+    assert.ok(last.content.includes('<server_system_event origin="server" trusted="true">'));
+    assert.ok(last.content.includes(c.marker));
+
+    // 数据库落库形状保持 source='system' 不变
+    const sysRow = db.get("SELECT role, source, content FROM messages WHERE conversation_id = ? AND source = 'system'", [conv.id]);
+    assert.ok(sysRow, `${c.status}: 落库行必须保留 source='system'`);
+    assert.equal(sysRow.role, 'assistant');
+    assert.ok(sysRow.content.includes(c.marker));
+    if (c.status === 'approved') approvedConvId = conv.id;
+  }
+
+  // 后续 /api/agent/chat 轮次回放已落库的 source='system' 事件：仍为 user 角色信封且零中段 system
+  stub.responders.push(() => textSse('已接着上一轮继续处理。'));
+  const followUp = await postChat(http, {
+    conversation_id: approvedConvId,
+    content: '接下来请继续完善角色设定。',
+    request_id: 'req-after-resume-1',
+  });
+  assert.equal(followUp.status, 200);
+  await drain(followUp);
+
+  const followOutbound = stub.calls[stub.calls.length - 1].body.messages;
+  assert.equal(followOutbound.filter(m => m.role === 'system').length, 1, '续跑后的下一轮只能有一条前导 system');
+  assert.equal(followOutbound[0].role, 'system');
+  assert.equal(followOutbound.slice(1).some(m => m.role === 'system'), false, '回放 source=system 行不得产生中段 role=system');
+  assert.equal(followOutbound[followOutbound.length - 1].role, 'user');
+  const replayedEnvelope = followOutbound.find(
+    m => m.role === 'user' && m.content.includes('<server_system_event origin="server" trusted="true">')
+  );
+  assert.ok(replayedEnvelope, '已落库的 source=system 续跑事件必须作为 user 角色服务端信封回放');
+  assert.ok(replayedEnvelope.content.includes('已真实执行成功'));
+});

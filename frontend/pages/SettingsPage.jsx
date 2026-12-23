@@ -23,6 +23,7 @@
 import { useCallback, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import ModelProfilesPanel from "../components/ModelProfilesPanel.jsx";
+import { Label } from "../components/ui/field.jsx";
 import { getApp } from "../lib/app-runtime.js";
 
 let visit = 0;
@@ -446,7 +447,9 @@ export default function SettingsPage() {
 				</section>
 
 				<section className="settings-card">
-					<h3>全局系统提示词</h3>
+					<h3>
+						<Label htmlFor="set-system-prompt">全局系统提示词</Label>
+					</h3>
 					<p className="field-hint">
 						所有书籍默认使用；单本书可在工作台「本书提示词」中覆盖。
 					</p>

@@ -1414,4 +1414,18 @@ describe("ReadPage 组件（路由页范式 P）", () => {
 		});
 		expect(document.activeElement.id).toBe("read-chapter-title-input");
 	});
+
+	it("R18 表单标签关联：#read-chapter-title-input 与 #read-editor 绑定视觉隐藏 Label", async () => {
+		await mountAndLoad("B1", 101);
+		const titleLabel = document.querySelector(
+			'label[for="read-chapter-title-input"]',
+		);
+		const editorLabel = document.querySelector('label[for="read-editor"]');
+		expect(titleLabel).toBeTruthy();
+		expect(titleLabel.className).toContain("sr-only");
+		expect(titleLabel.textContent).toBe("章节标题");
+		expect(editorLabel).toBeTruthy();
+		expect(editorLabel.className).toContain("sr-only");
+		expect(editorLabel.textContent).toBe("章节正文");
+	});
 });
