@@ -18,7 +18,7 @@ function createBook(title) {
 test('registry invariant: every registered tool is reachable from at least one profile', () => {
   const union = new Set();
   for (const profile of Object.keys(profiles)) {
-    listTools(profile).forEach(tool => union.add(tool.name));
+    for (const tool of listTools(profile)) union.add(tool.name);
   }
   const dead = listAllTools().map(tool => tool.name).filter(name => !union.has(name));
   assert.deepEqual(dead, [], `不可达死工具：${dead.join(', ')}——删除它们或加入 profile 白名单`);
