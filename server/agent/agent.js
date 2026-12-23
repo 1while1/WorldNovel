@@ -379,4 +379,4 @@ function buildActionResumeMessages(history, action) {
   return [...(Array.isArray(history) ? history : []), { role: 'user', content }];
 }
 
-module.exports = { runAgent, buildActionResumeMessages, buildActionResumeContent };
+module.exports = { runAgent, buildActionResumeMessages, buildActionResumeContent, AGENT_SYSTEM };

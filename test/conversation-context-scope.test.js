@@ -213,8 +213,9 @@ test('S4-01b 快照头带当前 book_id；Agent 快照预算可独立收窄且�
     else process.env[agentRoute.SNAPSHOT_BUDGET_ENV] = prevEnv;
   });
 
-  // 默认：与写作侧同源（本任务不擅自改默认值），资料完整进快照，且头里带 book_id
-  assert.equal(agentRoute.agentSnapshotTokenBudget(), systemPromptTokenBudget(), '默认预算必须与写作侧同值（不改语义）');
+  // 默认：扣除工具 schema、AGENT_SYSTEM、输出预留并保留历史预算后分配快照预算（不再直接等于写作侧 win - 4096）
+  const defaultAgentBudget = agentRoute.agentSnapshotTokenBudget();
+  assert.ok(defaultAgentBudget > 0 && defaultAgentBudget < systemPromptTokenBudget(), '默认 Agent 快照预算须扣除工具与输出开销，严格低于写作侧预算');
   const conv = conversationSvc.createConversation({ kind: 'agent', scope: 'book', bookId, title: '预算' });
   stub.responders.push(() => textSse('默认预算回复。'));
   await agentChat(http, conv.id, { content: '这本书的总纲是什么' });
@@ -222,9 +223,9 @@ test('S4-01b 快照头带当前 book_id；Agent 快照预算可独立收窄且�
   assert.ok(defBody.includes('book_id=' + bookId), '快照头必须带当前 book_id（模型不该猜书 id）');
   assert.ok(defBody.includes(marker), '默认预算下资料完整（含总纲尾部）');
 
-  // 收窄 Agent 侧：快照变小（低优先级资料被裁），book_id 仍在
+  // 收窄 Agent 侧：NOVEL_AGENT_SNAPSHOT_TOKEN_BUDGET 作为可选上限独立生效，快照变小且 book_id 仍在
   process.env[agentRoute.SNAPSHOT_BUDGET_ENV] = '1000';
-  assert.ok(agentRoute.agentSnapshotTokenBudget() < systemPromptTokenBudget(), '收窄入口必须独立生效');
+  assert.ok(agentRoute.agentSnapshotTokenBudget() < defaultAgentBudget, '收窄入口必须独立生效并低于默认预算');
   stub.responders.push(() => textSse('收窄预算回复。'));
   await agentChat(http, conv.id, { content: '再看一次总纲' });
   const narrowBody = JSON.stringify(stub.calls[stub.calls.length - 1].body);
