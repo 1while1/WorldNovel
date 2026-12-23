@@ -4,11 +4,23 @@
 const proposals = require('../domain/proposals');
 const relations = require('../domain/relations');
 
-function createScratchpad({ simId, bookId, branchId = null, chapterId = null } = {}) {
-  const mutations = [];
-  const proposalDeltas = [];
-  const notes = [];
+function createScratchpad({ simId, bookId, branchId = null, chapterId = null, initialState = null } = {}) {
+  const mutations = Array.isArray(initialState?.mutations)
+    ? initialState.mutations.map(m => ({ ...m }))
+    : [];
+  const proposalDeltas = Array.isArray(initialState?.proposals)
+    ? initialState.proposals.map(p => ({ ...p }))
+    : [];
+  const notes = Array.isArray(initialState?.notes)
+    ? initialState.notes.map(n => ({ ...n }))
+    : [];
   let seq = 0;
+  for (const list of [mutations, proposalDeltas, notes]) {
+    for (const item of list) {
+      const m = typeof item?.id === 'string' ? /_(\d+)$/.exec(item.id) : null;
+      if (m) seq = Math.max(seq, Number(m[1]) || 0);
+    }
+  }
 
   function nextId(prefix) {
     seq += 1;

@@ -497,3 +497,152 @@ test('bookBackup exports and restores event_witnesses and character_beliefs', as
   assert.ok(db.get('SELECT COUNT(*) AS n FROM event_witnesses WHERE book_id = ?', [env.bookId]).n >= 4);
   assert.ok(db.get('SELECT COUNT(*) AS n FROM character_beliefs WHERE book_id = ?', [env.bookId]).n >= 2);
 });
+
+test('all 6 character-profile tools enforce viewerCharacterId epistemic filtering even when chapterId is null', async t => {
+  const env = await setupScenario(t);
+  const { executeTool } = require('../server/tools/executor');
+  const ledger = require('../server/domain/storyLedger');
+  const threads = require('../server/domain/threads');
+
+  // Seed an unwitnessed state change on charB (only witnessed by charB)
+  const secretStateEvt = ledger.commitEvent(env.bookId, {
+    title: '林墨潜往黑帆暗礁',
+    summary: '林墨独自前往黑帆暗礁接头',
+    chapter_id: env.ch1,
+    witnesses: [{ character_id: env.charB.id, witness_role: 'direct' }],
+    changes: [{
+      change_kind: 'character_state',
+      subject_ref: String(env.charB.id),
+      field_key: 'location',
+      old_value: null,
+      new_value: '黑帆暗礁',
+    }],
+  });
+
+  // Seed a witnessed state change on charA
+  const publicStateEvt = ledger.commitEvent(env.bookId, {
+    title: '角辰登船巡视',
+    summary: '角辰在甲板巡视商船',
+    chapter_id: env.ch1,
+    witnesses: [{ character_id: env.charA.id, witness_role: 'direct' }],
+    changes: [{
+      change_kind: 'character_state',
+      subject_ref: String(env.charA.id),
+      field_key: 'location',
+      old_value: null,
+      new_value: '商船甲板',
+    }],
+  });
+
+  // Seed two threads: one public involving A, one secret involving B & C
+  const publicThread = threads.createThread(env.bookId, {
+    type: 'plan',
+    title: '商船补给计划',
+    summary: '角辰安排港口补给清单',
+    character_ids: [env.charA.id],
+  });
+  const secretThread = threads.createThread(env.bookId, {
+    type: 'plan',
+    title: '黑帆密约接头计划',
+    summary: '林墨与苏晴暗中联络海盗',
+    character_ids: [env.charB.id, env.charC.id],
+  });
+  const bookWideSecretThread = threads.createThread(env.bookId, {
+    type: 'mystery',
+    title: '黄金航线泄密之谜',
+    summary: '有人签了黑帆密约并暗中勾结海盗',
+    character_ids: [],
+  });
+
+  // Context with viewerCharacterId set and chapterId OMITTED (null)
+  const povToolCtx = {
+    profile: 'character',
+    bookId: env.bookId,
+    viewerCharacterId: env.charA.id,
+  };
+
+  // 1. search_evidence preserves viewerCharacterId when chapterId == null
+  const searchOut = await executeTool(povToolCtx, 'search_evidence', { query: '暗中勾结海盗' });
+  const searchJson = JSON.stringify(searchOut);
+  assert.ok(!searchJson.includes('黑帆密约'), 'search_evidence must hide secret relation when chapterId is null');
+  assert.ok(!searchJson.includes('暗中勾结海盗'), 'search_evidence must hide unwitnessed event when chapterId is null');
+
+  // 2. get_character_relations filters out secret relations not known to viewer
+  const relsOut = await executeTool(povToolCtx, 'get_character_relations', { character_id: env.charB.id });
+  assert.ok(!relsOut.some(r => r.public_id === env.secretRelId), 'get_character_relations must exclude unknown secret relation');
+  assert.ok(relsOut.some(r => r.public_id === env.publicRelId), 'get_character_relations must preserve public relation');
+
+  // 3. get_character_context filters current_states, relation_summary, timeline_summary, thread_summary
+  const ctxB = await executeTool(povToolCtx, 'get_character_context', { character_id: env.charB.id });
+  assert.ok(!ctxB.current_states.some(s => s.field_key === 'location' && s.value === '黑帆暗礁'), 'get_character_context must hide state from unwitnessed event');
+  assert.equal(ctxB.relation_summary.secret, 0, 'get_character_context must not leak unknown secret relation count');
+  assert.equal(ctxB.timeline_summary.events, 0, 'get_character_context must not count unwitnessed events');
+  assert.equal(ctxB.thread_summary.total, 0, 'get_character_context must not count hidden threads');
+
+  const ctxA = await executeTool(povToolCtx, 'get_character_context', { character_id: env.charA.id });
+  assert.ok(ctxA.current_states.some(s => s.field_key === 'location' && s.value === '商船甲板'), 'get_character_context must keep witnessed state');
+  assert.equal(ctxA.timeline_summary.events, 1);
+
+  // 4. get_character_timeline excludes unwitnessed events and reports accurate total
+  const timelineB = await executeTool(povToolCtx, 'get_character_timeline', { character_id: env.charB.id });
+  assert.equal(timelineB.total, 0);
+  assert.equal(timelineB.items.length, 0);
+
+  const timelineA = await executeTool(povToolCtx, 'get_character_timeline', { character_id: env.charA.id });
+  assert.equal(timelineA.total, 1);
+  assert.equal(timelineA.items[0].id, publicStateEvt.event.id);
+
+  // 5. get_story_event hides unwitnessed event with 404 EVENT_NOT_FOUND, allows witnessed event
+  await assert.rejects(
+    () => executeTool(povToolCtx, 'get_story_event', { event_id: secretStateEvt.event.id }),
+    err => err && err.code === 'EVENT_NOT_FOUND' && err.status === 404
+  );
+  const visibleEvt = await executeTool(povToolCtx, 'get_story_event', { event_id: publicStateEvt.event.id });
+  assert.equal(visibleEvt.id, publicStateEvt.event.id);
+
+  // 6. get_story_threads hides threads for other characters and threads mentioning gated secrets
+  const threadsOut = await executeTool(povToolCtx, 'get_story_threads', {});
+  assert.ok(threadsOut.some(th => th.id === publicThread.id), 'public thread involving viewer should be visible');
+  assert.ok(!threadsOut.some(th => th.id === secretThread.id), 'thread involving only other characters must be hidden');
+  assert.ok(!threadsOut.some(th => th.id === bookWideSecretThread.id), 'thread leaking gated secret must be hidden');
+});
+
+test('changeSchema in server/tools/registry.js accepts world_entity and propose_story_event creates valid ontology proposal', async t => {
+  const env = await setupScenario(t);
+  const { descriptor } = require('../server/tools/registry');
+  const { executeTool } = require('../server/tools/executor');
+  const worldEntities = require('../server/domain/worldEntities');
+
+  // Verify schema explicitly includes 'world_entity'
+  const proposeTool = descriptor('propose_story_event');
+  const kindEnum = proposeTool.inputSchema.properties.changes.items.properties.change_kind.enum;
+  assert.ok(kindEnum.includes('world_entity'), "changeSchema must include 'world_entity'");
+
+  // Create a world entity and submit a proposal using change_kind: 'world_entity'
+  const compass = worldEntities.createEntity(env.bookId, {
+    entity_type: 'item',
+    name: '星象罗盘',
+    summary: '指引黄金航线的古董罗盘',
+  });
+  const ctx = { profile: 'agent', bookId: env.bookId, actor: 'agent', sessionId: 'test:ontology' };
+  const args = {
+    title: '角辰获得星象罗盘',
+    summary: '角辰在港口旧货铺购得星象罗盘。',
+    chapter_id: env.ch1,
+    changes: [{
+      change_kind: 'world_entity',
+      subject_ref: String(compass.id),
+      field_key: 'holder',
+      old_value: null,
+      new_value: env.charA.id,
+    }],
+  };
+  const pendingConfirm = await executeTool(ctx, 'propose_story_event', args);
+  assert.equal(pendingConfirm.status, 'confirmation_required');
+  const proposal = await executeTool(ctx, 'propose_story_event', args, pendingConfirm.confirmation.id);
+  assert.ok(proposal && proposal.id > 0);
+  assert.equal(proposal.status, 'pending');
+  assert.equal(proposal.changes.length, 1);
+  assert.equal(proposal.changes[0].change_kind, 'world_entity_state');
+  assert.equal(proposal.changes[0].subject_ref, String(compass.id));
+});

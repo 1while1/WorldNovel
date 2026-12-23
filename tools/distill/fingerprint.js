@@ -35,7 +35,7 @@ const SPEECH_VERBS = '道|说|问|喊|叫|笑|答|叹|骂';
 function splitSentences(t) {
   const out = []; let last = 0;
   const re = /[。！？…]+[”』」]*|[；]/g;
-  for (let m; (m = re.exec(t)); ) {
+  for (const m of t.matchAll(re)) {
     const seg = t.slice(last, m.index + m[0].length).trim();
     if (seg) out.push(seg);
     last = m.index + m[0].length;

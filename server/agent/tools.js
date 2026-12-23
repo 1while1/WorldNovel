@@ -51,6 +51,9 @@ async function buildTools(context = {}) {
     // Headless simulation runtime: sandboxed autonomy, isolated scratchpad, and optional POV viewer
     autonomyMode: context.autonomyMode || 'interactive',
     scratchpad: context.scratchpad || null,
+    chapterId: parsePositiveInt(context.chapterId),
+    narrativeScope: context.narrativeScope || null,
+    epistemicMode: context.epistemicMode || null,
     viewerCharacterId: parsePositiveInt(context.viewerCharacterId),
     role: context.role || null,
     turn: context.turn ?? null,

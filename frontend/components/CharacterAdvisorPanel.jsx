@@ -160,7 +160,11 @@ export default function CharacterAdvisorPanel({ route, character }) {
 		});
 		const citations = (item.citations || []).map(citationCard);
 		return (
-			<article className="advisor-suggestion" data-suggestion-id={item.id}>
+			<article
+				key={item.id}
+				className="advisor-suggestion"
+				data-suggestion-id={item.id}
+			>
 				<header>
 					<span
 						className={`advisor-type type-${item.type || item.suggestion_type}`}

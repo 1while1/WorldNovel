@@ -83,7 +83,7 @@ router.get('/:bookId/simulations/:simId/stream', (req, res, next) => {
     const missed = sim.listSimulationEvents(req.params.simId, { afterSeq });
     for (const evt of missed) writeEvent(evt);
 
-    const terminalTypes = new Set(['simulation_finished', 'simulation_error', 'simulation_cancelled']);
+    const terminalTypes = new Set(['simulation_finished', 'simulation_error', 'simulation_cancelled', 'simulation_paused']);
     if (simulation.status !== 'running' || missed.some(e => terminalTypes.has(e.type))) {
       res.end();
       return;
