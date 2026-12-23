@@ -41,6 +41,7 @@ import {
 	renderStyleHealth,
 } from "../components/StyleHealthPanel.jsx";
 import { FormField } from "../components/ui/field.jsx";
+import { ScrollRegion } from "../components/ui/scroll-region.jsx";
 import { getApp } from "../lib/app-runtime.js";
 import {
 	consumeBookStream,
@@ -1124,7 +1125,11 @@ export default function ReadPage({ bookId, chapterId }) {
 							下一章 →
 						</button>
 					</div>
-					<div id="read-article-wrap" className="read-article-wrap">
+					<ScrollRegion
+						id="read-article-wrap"
+						className="read-article-wrap"
+						aria-label="章节正文"
+					>
 						<article
 							id="read-article"
 							className={`read-article${isEdit ? " hidden" : ""}`}
@@ -1152,7 +1157,7 @@ export default function ReadPage({ bookId, chapterId }) {
 								onKeyUp={checkSelection}
 							/>
 						</FormField>
-					</div>
+					</ScrollRegion>
 					<div className="read-foot">
 						<button
 							id="read-save"

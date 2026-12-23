@@ -8,6 +8,7 @@
 import { useEffect, useRef } from "react";
 import { RES_EMPTY_HINT } from "../lib/agent-resources.js";
 import { agentToolLabel } from "../lib/agent-tool-labels.js";
+import { ScrollRegion } from "./ui/scroll-region.jsx";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs.jsx";
 
 function call(fn, ...args) {
@@ -88,128 +89,138 @@ export default function AgentSidePanel({
 					value="conversations"
 					aria-labelledby="btn-agent-tab-conversations"
 					forceMount
-					className={convOn ? "tab-pane" : "tab-pane hidden"}
+					asChild
 				>
-					<div className="pane-head">
-						<span className="pane-title">本范围会话</span>
-					</div>
-					<ul
-						id="agent-conversation-list"
-						className="item-list agent-conversation-list"
+					<ScrollRegion
+						aria-label="会话列表"
+						className={convOn ? "tab-pane" : "tab-pane hidden"}
 					>
-						{conversationsList.length ? (
-							conversationsList.map((c) => (
-								<li key={c.id} className="agent-list-li">
-									<button
-										type="button"
-										className={
-											c.active
-												? "item-row agent-conversation-item active"
-												: "item-row agent-conversation-item"
-										}
-										data-conversation-id={c.id}
-										aria-current={c.active ? "true" : undefined}
-										onClick={() => call(onSelectConversation, c.id)}
-									>
-										<span className="agent-conv-title">
-											{c.title}
-											{c.archived ? "（已归档）" : ""}
-										</span>
-										<span className="agent-conv-meta">
-											{c.scope === "book" ? "书籍" : "全局"}
-										</span>
-									</button>
+						<div className="pane-head">
+							<span className="pane-title">本范围会话</span>
+						</div>
+						<ul
+							id="agent-conversation-list"
+							className="item-list agent-conversation-list"
+						>
+							{conversationsList.length ? (
+								conversationsList.map((c) => (
+									<li key={c.id} className="agent-list-li">
+										<button
+											type="button"
+											className={
+												c.active
+													? "item-row agent-conversation-item active"
+													: "item-row agent-conversation-item"
+											}
+											data-conversation-id={c.id}
+											aria-current={c.active ? "true" : undefined}
+											onClick={() => call(onSelectConversation, c.id)}
+										>
+											<span className="agent-conv-title">
+												{c.title}
+												{c.archived ? "（已归档）" : ""}
+											</span>
+											<span className="agent-conv-meta">
+												{c.scope === "book" ? "书籍" : "全局"}
+											</span>
+										</button>
+									</li>
+								))
+							) : (
+								<li className="agent-tools-hint">{emptyHint}</li>
+							)}
+						</ul>
+						<div className="pane-head" style={{ marginTop: 14 }}>
+							<span className="pane-title">助手能力</span>
+						</div>
+						<p className="agent-tools-hint">助手会按需自动调用以下工具</p>
+						<ul id="agent-tool-list" className="agent-tool-list">
+							{(tools || []).map((t) => (
+								<li key={t.name} className="agent-tool-item">
+									<span className="agent-tool-name">
+										{agentToolLabel(t.name)}
+									</span>
+									<span className="agent-tool-desc">{t.description}</span>
 								</li>
-							))
-						) : (
-							<li className="agent-tools-hint">{emptyHint}</li>
-						)}
-					</ul>
-					<div className="pane-head" style={{ marginTop: 14 }}>
-						<span className="pane-title">助手能力</span>
-					</div>
-					<p className="agent-tools-hint">助手会按需自动调用以下工具</p>
-					<ul id="agent-tool-list" className="agent-tool-list">
-						{(tools || []).map((t) => (
-							<li key={t.name} className="agent-tool-item">
-								<span className="agent-tool-name">
-									{agentToolLabel(t.name)}
-								</span>
-								<span className="agent-tool-desc">{t.description}</span>
-							</li>
-						))}
-					</ul>
+							))}
+						</ul>
+					</ScrollRegion>
 				</TabsContent>
 				<TabsContent
 					id="agent-pane-resources"
 					value="resources"
 					aria-labelledby="btn-agent-tab-resources"
 					forceMount
-					className={convOn ? "tab-pane hidden" : "tab-pane"}
+					asChild
 				>
-					<div className="pane-head">
-						<span className="pane-title">资源</span>
-						<span className="pane-head-btns">
-							<select
-								id="agent-res-type"
-								className="agent-res-type"
-								title="资源类型（与助手只读工具的同一份受控目录）"
-								ref={typeSelRef}
-								value={r.typeValue || ""}
-								onChange={(e) => call(r.onTypeChange, e.target.value)}
-							>
-								{(r.typeOptions || []).map((o) => (
-									<option key={o.value} value={o.value}>
-										{o.label}
-									</option>
-								))}
-							</select>
-							<button
-								id="btn-agent-res-refresh"
-								className="btn btn-ghost btn-small"
-								type="button"
-								title="重新读取当前类型的资源列表"
-								onClick={() => call(r.onRefresh)}
-							>
-								刷新
-							</button>
-						</span>
-					</div>
-					<p id="agent-res-hint" className="agent-tools-hint">
-						{r.hint}
-					</p>
-					<ul id="agent-res-list" className="item-list agent-res-list">
-						{(r.items || []).length ? (
-							(r.items || []).map((it) => (
-								<li key={`${it.type}:${it.id}`} className="agent-list-li">
-									<button
-										type="button"
-										className="item-row agent-res-item"
-										data-resource-type={it.type}
-										data-resource-id={String(it.id)}
-										onClick={() => call(r.onOpen, it)}
-									>
-										<span className="agent-res-title">{it.title}</span>
-										<span className="agent-res-meta">{it.metaText}</span>
-									</button>
-								</li>
-							))
-						) : (
-							<li className="agent-tools-hint">{RES_EMPTY_HINT}</li>
-						)}
-					</ul>
-					<button
-						id="btn-agent-res-more"
-						className={
-							r.hasMore
-								? "btn btn-ghost btn-small"
-								: "btn btn-ghost btn-small hidden"
-						}
-						type="button"
-						onClick={() => call(r.onMore)}
+					<ScrollRegion
+						aria-label="资源列表"
+						className={convOn ? "tab-pane hidden" : "tab-pane"}
 					>
-						加载更多
-					</button>
+						<div className="pane-head">
+							<span className="pane-title">资源</span>
+							<span className="pane-head-btns">
+								<select
+									id="agent-res-type"
+									className="agent-res-type"
+									title="资源类型（与助手只读工具的同一份受控目录）"
+									ref={typeSelRef}
+									value={r.typeValue || ""}
+									onChange={(e) => call(r.onTypeChange, e.target.value)}
+								>
+									{(r.typeOptions || []).map((o) => (
+										<option key={o.value} value={o.value}>
+											{o.label}
+										</option>
+									))}
+								</select>
+								<button
+									id="btn-agent-res-refresh"
+									className="btn btn-ghost btn-small"
+									type="button"
+									title="重新读取当前类型的资源列表"
+									onClick={() => call(r.onRefresh)}
+								>
+									刷新
+								</button>
+							</span>
+						</div>
+						<p id="agent-res-hint" className="agent-tools-hint">
+							{r.hint}
+						</p>
+						<ul id="agent-res-list" className="item-list agent-res-list">
+							{(r.items || []).length ? (
+								(r.items || []).map((it) => (
+									<li key={`${it.type}:${it.id}`} className="agent-list-li">
+										<button
+											type="button"
+											className="item-row agent-res-item"
+											data-resource-type={it.type}
+											data-resource-id={String(it.id)}
+											onClick={() => call(r.onOpen, it)}
+										>
+											<span className="agent-res-title">{it.title}</span>
+											<span className="agent-res-meta">{it.metaText}</span>
+										</button>
+									</li>
+								))
+							) : (
+								<li className="agent-tools-hint">{RES_EMPTY_HINT}</li>
+							)}
+						</ul>
+						<button
+							id="btn-agent-res-more"
+							className={
+								r.hasMore
+									? "btn btn-ghost btn-small"
+									: "btn btn-ghost btn-small hidden"
+							}
+							type="button"
+							onClick={() => call(r.onMore)}
+						>
+							加载更多
+						</button>
+					</ScrollRegion>
 				</TabsContent>
 			</Tabs>
 		</aside>
