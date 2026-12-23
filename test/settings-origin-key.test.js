@@ -12,6 +12,9 @@ const OLD_KEY = 'sk-old-secret-0123456789abcdef';
 const NEW_KEY = 'sk-new-secret-fedcba9876543210';
 
 async function apiSetup(t) {
+  // 读取上下文上限会在缓存未命中时隐式刷新。隔离这条路径，避免跨用例占用刷新锁，
+  // 让下面的请求头断言只观察设置路由显式触发的 scheduleRefresh。
+  t.mock.method(modelInfo, 'getOfficialContextWindow', () => null);
   const location = createTempLocation();
   await db.init({ filePath: location.filePath });
   const http = await listen(createApp());
@@ -128,7 +131,7 @@ test('PUT /api/settings：切换 base_url origin 且未给新 key 时，先清�
   assert.equal(llmConfig().apiKey, '');
 
   // 等待 scheduleRefresh 异步 fetch 完成
-  await new Promise(resolve => setTimeout(resolve, 50));
+  await t.waitFor(() => capturedRequests.length > 0, { timeout: 2000 });
   assert.equal(capturedRequests.length, 1);
   assert.equal(capturedRequests[0].url, 'https://new-host.example.com/v1/models');
   assert.equal(capturedRequests[0].headers.Authorization, undefined);
