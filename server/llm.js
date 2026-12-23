@@ -744,7 +744,7 @@ async function checkDrift(book, chapter, opts = {}) {
 只判断当前章节是否与大纲已有约束冲突；尚未发生的后续卷内事件不等于偏离。
 第一行必须精确输出以下三个词之一：符合 / 轻度偏离 / 严重偏离，不要使用“不符合”或其他说法。
 第二行起输出100字以内说明：偏离点+修正建议；若符合则简述与大纲的对应关系。` },
-    { role: 'user', content: `${outlines.join('\n\n')}\n\n【待检章节】\n《${chapter.title}》\n总结：${chapter.summary}\n\n内容节选：\n${truncate(chapter.content, 2000)}` },
+    { role: 'user', content: `${outlines.join('\n\n')}\n\n【待检章节】\n《${chapter.title}》\n总结：${chapter.summary}\n\n章节正文：\n${String(chapter.content || '')}` },
   ];
 
   const t0 = Date.now();
