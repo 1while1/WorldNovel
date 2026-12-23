@@ -9,6 +9,8 @@ const backfill = require('../domain/backfill');
 const stateAudit = require('../domain/stateAudit');
 const { searchEvidence } = require('../evidence/search');
 const { narrativeScope } = require('../domain/narrativeScope');
+const { isEventVisibleToViewer, isRelationVisibleToViewer } = require('../domain/epistemic');
+const disclosureGate = require('../domain/disclosureGate');
 const llm = require('../llm');
 const versions = require('../versions');
 const vectorStore = require('../vector/store');
@@ -31,16 +33,119 @@ const integer = { type: 'integer', minimum: 1 };
 const string = { type: 'string' };
 const anyValue = {}; // 任意 JSON 值：old_value/new_value/metadata 可为 字符串/数组/对象/null，不收窄类型
 const importanceEnum = { type: 'string', enum: ['low', 'normal', 'high', 'critical'] };
-// 事件变化项：character_state（人物状态字段）或 relation（关系快照）。显式声明字段，
-// 避免 AI SDK 把 changes 转成 z.object({}) 时把内容整体剥离（strict 形状才能保住 change 内容）
+// 事件变化项：character_state（人物状态字段）、relation（关系快照）或 world_entity / world_entity_state（本体实体状态）等。
+// 显式声明字段，避免 AI SDK 把 changes 转成 z.object({}) 时把内容整体剥离（strict 形状才能保住 change 内容）
 const changeSchema = () => objectSchema({
-  change_kind: { type: 'string', enum: ['character_state', 'relation'] },
+  change_kind: {
+    type: 'string',
+    enum: ['character_state', 'relation', 'world_entity', 'world_entity_state', 'thread_transition', 'plot_event'],
+  },
   subject_ref: string,
   field_key: string,
   old_value: anyValue,
   new_value: anyValue,
   metadata: anyValue,
 }, ['change_kind', 'subject_ref', 'field_key']);
+
+function normalizeToolChanges(changes) {
+  if (!Array.isArray(changes)) return changes;
+  return changes.map(item => (
+    item && typeof item === 'object' && item.change_kind === 'world_entity'
+      ? { ...item, change_kind: 'world_entity_state' }
+      : item
+  ));
+}
+
+function resolveToolScope(context, overrideChapterId = undefined) {
+  if (context.narrativeScope) return context.narrativeScope;
+  const chapterId = overrideChapterId !== undefined
+    ? overrideChapterId
+    : (context.chapterId ?? null);
+  const viewerCharacterId = context.viewerCharacterId ?? null;
+  const epistemicMode = context.epistemicMode || (viewerCharacterId != null ? 'pov' : undefined);
+  if (chapterId == null && viewerCharacterId == null) return null;
+  return narrativeScope(context.bookId, chapterId, null, {
+    viewerCharacterId,
+    epistemicMode,
+  });
+}
+
+function isEventInScope(event, scope) {
+  if (!scope) return true;
+  if (scope.allowedIdSet && event.chapter_id != null && !scope.allowedIdSet.has(Number(event.chapter_id))) {
+    return false;
+  }
+  if (scope.epistemicMode === 'pov' && scope.epistemic) {
+    return isEventVisibleToViewer(event.id, scope.epistemic);
+  }
+  return true;
+}
+
+function filterEventChangesForScope(changes, scope) {
+  if (!Array.isArray(changes) || !scope || scope.epistemicMode !== 'pov' || !scope.epistemic) {
+    return changes;
+  }
+  return changes.filter(change => {
+    if (change.change_kind === 'character_state') {
+      const key = `${change.subject_ref}:${change.field_key}`;
+      return !scope.epistemic.hiddenStateKeys.has(key);
+    }
+    if (change.change_kind === 'relation') {
+      const val = change.new_value && typeof change.new_value === 'object' ? change.new_value : null;
+      const secrecy = val && val.secrecy ? val.secrecy : 'public';
+      return isRelationVisibleToViewer({ public_id: change.subject_ref, secrecy }, scope.epistemic);
+    }
+    return true;
+  });
+}
+
+function getScopedRelations(bookId, characterId, args = {}, scope = null) {
+  const effectiveArgs = { ...args };
+  if (scope && scope.chapterId != null) {
+    if (effectiveArgs.as_of_chapter == null) {
+      effectiveArgs.as_of_chapter = scope.chapterId;
+    } else if (scope.allowedIdSet && !scope.allowedIdSet.has(Number(effectiveArgs.as_of_chapter))) {
+      effectiveArgs.as_of_chapter = scope.chapterId;
+    }
+  }
+  const list = relations.getRelations(bookId, characterId, effectiveArgs);
+  if (scope && scope.epistemicMode === 'pov' && scope.epistemic) {
+    return list.filter(rel => isRelationVisibleToViewer(rel, scope.epistemic));
+  }
+  return list;
+}
+
+function filterThreadsForScope(bookId, list, scope) {
+  if (!scope) return list;
+  const isPov = scope.epistemicMode === 'pov' && Boolean(scope.epistemic);
+  const gatedSecrets = isPov
+    ? disclosureGate.collectGatedSecrets(bookId, scope.viewerCharacterId, {
+      viewerState: scope.epistemic,
+      allowedIdSet: scope.allowedIdSet,
+    })
+    : null;
+  return list.filter(thread => {
+    if (scope.allowedIdSet && thread.opened_chapter_id != null && !scope.allowedIdSet.has(Number(thread.opened_chapter_id))) {
+      return false;
+    }
+    if (isPov) {
+      const linkedIds = Array.isArray(thread.character_ids) ? thread.character_ids.map(Number) : [];
+      if (linkedIds.length > 0 && !linkedIds.includes(Number(scope.viewerCharacterId))) {
+        return false;
+      }
+      if (thread.resolved_event_id != null && !isEventVisibleToViewer(thread.resolved_event_id, scope.epistemic)) {
+        return false;
+      }
+      if (gatedSecrets && gatedSecrets.length) {
+        const textToCheck = `${thread.title || ''}\n${thread.summary || ''}`;
+        if (disclosureGate.checkDeterministic(textToCheck, gatedSecrets).blocked) {
+          return false;
+        }
+      }
+    }
+    return true;
+  });
+}
 const mutationForLegacy = new Set(bookTools.WRITE_TOOLS);
 
 const registry = new Map();
@@ -143,22 +248,32 @@ native({
     exclude_chapter_id: integer,
     chapter_id: integer,
   }, ['query']),
-  execute: context => {
+  execute: async context => {
     const chapterId = context.args.chapter_id !== undefined
       ? context.args.chapter_id
       : (context.chapterId ?? null);
-    const scope = context.narrativeScope || (chapterId != null
-      ? narrativeScope(context.bookId, chapterId, null, {
-        viewerCharacterId: context.viewerCharacterId,
-        epistemicMode: context.epistemicMode,
-      })
-      : null);
-    return searchEvidence(context.bookId, context.args.query, {
+    const scope = resolveToolScope(context, chapterId);
+    const result = await searchEvidence(context.bookId, context.args.query, {
       topK: context.args.top_k,
       excludeChapterId: context.args.exclude_chapter_id,
       chapterId,
+      viewerCharacterId: context.viewerCharacterId,
+      epistemicMode: context.epistemicMode,
       narrativeScope: scope,
     });
+    if (scope && scope.epistemicMode === 'pov' && scope.epistemic && result && Array.isArray(result.hits)) {
+      const gatedSecrets = disclosureGate.collectGatedSecrets(context.bookId, scope.viewerCharacterId, {
+        viewerState: scope.epistemic,
+        allowedIdSet: scope.allowedIdSet,
+      });
+      if (gatedSecrets.length) {
+        result.hits = result.hits.filter(hit => {
+          const textToCheck = `${hit.title || ''}\n${hit.quote || ''}\n${hit.context || ''}`;
+          return !disclosureGate.checkDeterministic(textToCheck, gatedSecrets).blocked;
+        });
+      }
+    }
+    return result;
   },
 });
 
@@ -177,7 +292,59 @@ native({
   description: '读取一个人物的档案、别名、当前状态以及关系、时间线和线索摘要。',
   capability: 'characters.read',
   inputSchema: objectSchema({ character_id: integer }, ['character_id']),
-  execute: context => characters.getCharacterContext(context.bookId, context.args.character_id),
+  execute: context => {
+    const scope = resolveToolScope(context);
+    const base = characters.getCharacterContext(context.bookId, context.args.character_id);
+    if (!scope) return base;
+    const targetId = Number(context.args.character_id);
+    const isPov = scope.epistemicMode === 'pov' && Boolean(scope.epistemic);
+    const eventChapterCache = new Map();
+    const isStateEventAllowed = (eventId) => {
+      if (!eventId) return true;
+      if (isPov && !isEventVisibleToViewer(eventId, scope.epistemic)) return false;
+      if (scope.allowedIdSet) {
+        let chId = eventChapterCache.get(eventId);
+        if (chId === undefined) {
+          const row = db.get('SELECT chapter_id FROM story_events WHERE id = ? AND book_id = ?', [eventId, context.bookId]);
+          chId = row ? row.chapter_id : null;
+          eventChapterCache.set(eventId, chId);
+        }
+        if (chId != null && !scope.allowedIdSet.has(Number(chId))) return false;
+      }
+      return true;
+    };
+    const currentStates = (base.current_states || []).filter(state => {
+      if (isPov && scope.epistemic.hiddenStateKeys.has(`${targetId}:${state.field_key}`)) return false;
+      if (state.last_event_id && !isStateEventAllowed(state.last_event_id)) return false;
+      return true;
+    });
+    const visibleRelations = getScopedRelations(context.bookId, targetId, {}, scope);
+    const visibleEvents = ledger.getTimeline(context.bookId, { character_id: targetId, limit: 200, offset: 0 })
+      .filter(evt => isEventInScope(evt, scope));
+    const visibleThreads = filterThreadsForScope(
+      context.bookId,
+      threads.listThreads(context.bookId, { character_id: targetId }),
+      scope
+    );
+    return {
+      ...base,
+      current_states: currentStates,
+      relation_summary: {
+        total: visibleRelations.length,
+        active: visibleRelations.filter(r => r.lifecycle === 'active').length,
+        secret: visibleRelations.filter(r => r.secrecy === 'secret').length,
+        ended: visibleRelations.filter(r => r.lifecycle === 'ended').length,
+      },
+      timeline_summary: {
+        events: visibleEvents.length,
+        last_event_id: visibleEvents.length ? Math.max(...visibleEvents.map(e => Number(e.id))) : null,
+      },
+      thread_summary: {
+        total: visibleThreads.length,
+        open: visibleThreads.filter(t => t.status === 'open' || t.status === 'progressing').length,
+      },
+    };
+  },
 });
 
 native({
@@ -189,7 +356,10 @@ native({
     character_id: integer, as_of_chapter: integer, lifecycle: string,
     secrecy: string, type: string, polarity: string,
   }, ['character_id']),
-  execute: context => relations.getRelations(context.bookId, context.args.character_id, context.args),
+  execute: context => {
+    const scope = resolveToolScope(context);
+    return getScopedRelations(context.bookId, context.args.character_id, context.args, scope);
+  },
 });
 
 native({
@@ -199,7 +369,24 @@ native({
   snippet: '人物事件时间线，truncated 时 offset 翻页',
   capability: 'ledger.read',
   inputSchema: objectSchema({ character_id: integer, chapter_id: integer, limit: integer, offset: integer }, ['character_id']),
-  execute: context => ledger.getTimelinePage(context.bookId, context.args),
+  execute: context => {
+    const scope = resolveToolScope(context);
+    if (!scope) return ledger.getTimelinePage(context.bookId, context.args);
+    const limit = Math.max(1, Math.min(200, Number(context.args.limit) || 50));
+    const offset = Math.max(0, Math.floor(Number(context.args.offset) || 0));
+    const all = ledger.getTimeline(context.bookId, { ...context.args, limit: 200, offset: 0 });
+    const visible = all
+      .filter(evt => isEventInScope(evt, scope))
+      .map(evt => ({ ...evt, changes: filterEventChangesForScope(evt.changes, scope) }));
+    const items = visible.slice(offset, offset + limit);
+    const consumed = offset + items.length;
+    return {
+      items,
+      total: visible.length,
+      truncated: consumed < visible.length,
+      next_cursor: consumed < visible.length ? consumed : null,
+    };
+  },
 });
 
 native({
@@ -208,7 +395,18 @@ native({
   description: '读取正式事件、变化项、证据和修正链。',
   capability: 'ledger.read',
   inputSchema: objectSchema({ event_id: integer }, ['event_id']),
-  execute: context => ledger.getEvent(context.bookId, context.args.event_id),
+  execute: context => {
+    const scope = resolveToolScope(context);
+    const event = ledger.getEvent(context.bookId, context.args.event_id);
+    if (!scope) return event;
+    if (!isEventInScope(event, scope)) {
+      throw new DomainError('EVENT_NOT_FOUND', '故事事件不存在', 404);
+    }
+    return {
+      ...event,
+      changes: filterEventChangesForScope(event.changes, scope),
+    };
+  },
 });
 
 native({
@@ -217,7 +415,11 @@ native({
   description: '读取伏笔、谜团、承诺、债务和计划。',
   capability: 'threads.read',
   inputSchema: objectSchema({ type: string, status: string, character_id: integer }),
-  execute: context => threads.listThreads(context.bookId, context.args),
+  execute: context => {
+    const scope = resolveToolScope(context);
+    const list = threads.listThreads(context.bookId, context.args);
+    return filterThreadsForScope(context.bookId, list, scope);
+  },
 });
 
 native({
@@ -833,7 +1035,9 @@ writeNative({
     changes: { type: 'array', items: changeSchema() },
   }, ['title', 'changes']),
   execute: context => proposals.createProposal(context.bookId, {
-    ...context.args, source_type: 'manual',
+    ...context.args,
+    changes: normalizeToolChanges(context.args.changes),
+    source_type: 'manual',
     created_by: 'agent', created_via: 'propose_story_event',
     created_session_id: context.sessionId, created_model: context.model,
   }),
@@ -854,6 +1058,7 @@ writeNative({
   }, ['event_id', 'replacement']),
   execute: context => proposals.createProposal(context.bookId, {
     ...context.args.replacement,
+    changes: normalizeToolChanges(context.args.replacement.changes),
     source_type: 'manual',
     supersedes_event_id: context.args.event_id,
     created_by: 'agent', created_via: 'correct_story_event',
@@ -947,7 +1152,7 @@ agentWrite({
     importance: context.args.importance,
     source_quote: context.args.source_quote,
     review_note: context.args.review_note,
-    changes: context.args.changes,
+    changes: normalizeToolChanges(context.args.changes),
   }, {
     expected_revision: context.args.expected_revision,
     edited_by: 'agent',

@@ -527,3 +527,268 @@ test('runAgentHeadless enforces watchdog timeout without an Express res object',
   assert.equal(out.outcome.status, 'failed');
   assert.equal(out.outcome.reason, 'watchdog_timeout');
 });
+
+test('character simulation enforces disclosureGate with bounded retry, redaction, and structured disclosure_gate events', async t => {
+  const location = createTempLocation();
+  await db.init({ filePath: location.filePath });
+  t.after(() => cleanup(location));
+
+  const { bookId, chapterId, alice, bob } = seedBookWithCharacters();
+  const epistemic = require('../server/domain/epistemic');
+  const sim = require('../server/simulation/orchestrator');
+  t.after(() => sim.clearSessions());
+
+  // Seed an unknown secret for Alice (林雾)
+  const secretBelief = epistemic.upsertBelief(bookId, {
+    character_id: alice.id,
+    subject_kind: 'fact',
+    subject_ref: 'cellar_key',
+    fact_key: 'fact:cellar_key',
+    status: 'unknown',
+    belief_claim: '管家把密室钥匙藏在壁炉暗格里',
+    secret_keywords: ['壁炉暗格', '密室钥匙'],
+  });
+
+  // Case 1: First character output leaks secret -> bounded retry receives feedback -> clean output passes
+  let aliceCalls = 0;
+  let retryPromptSawFeedback = false;
+  const resRetry = await sim.runSimulation({
+    bookId,
+    chapterId,
+    premise: '古宅大厅对峙',
+    characterIds: [alice.id],
+    turns: 1,
+    headlessRunner: async (messages, spec) => {
+      if (spec.role === 'character') {
+        aliceCalls += 1;
+        if (aliceCalls === 1) {
+          return {
+            text: '林雾冷笑：“我知道你把密室钥匙藏在壁炉暗格里了！”',
+            finalContent: '林雾冷笑：“我知道你把密室钥匙藏在壁炉暗格里了！”',
+            outcome: { status: 'finished', reason: null },
+            toolEvents: [],
+            modelName: 'actor-stub',
+          };
+        }
+        const lastMsg = messages[messages.length - 1]?.content || '';
+        retryPromptSawFeedback = lastMsg.includes(`belief:${secretBelief.id}`) && !lastMsg.includes('壁炉暗格');
+        return {
+          text: '林雾打量着大厅壁炉，试探性地询问管家昨晚的去向。',
+          finalContent: '林雾打量着大厅壁炉，试探性地询问管家昨晚的去向。',
+          outcome: { status: 'finished', reason: null },
+          toolEvents: [],
+          modelName: 'actor-stub',
+        };
+      }
+      return {
+        text: `${spec.role} 正常输出`,
+        finalContent: `${spec.role} 正常输出`,
+        outcome: { status: 'finished', reason: null },
+        toolEvents: [],
+        modelName: 'gm-stub',
+      };
+    },
+  });
+
+  assert.equal(resRetry.status, 'finished');
+  assert.equal(aliceCalls, 2, 'should retry once after initial disclosure leak');
+  assert.equal(retryPromptSawFeedback, true, 'retry feedback should include leakedFactId without leaking secret text');
+  const retryAction = resRetry.transcript[0].actions[0];
+  assert.ok(!retryAction.action.includes('壁炉暗格'), 'persisted transcript must not contain leaked secret');
+  assert.equal(retryAction.disclosure.passed, true);
+  assert.equal(retryAction.disclosure.redacted, false);
+  assert.equal(retryAction.disclosure.attempts, 2);
+  const retryEvents = sim.listSimulationEvents(resRetry.id);
+  const gateEvents1 = retryEvents.filter(e => e.type === 'disclosure_gate');
+  assert.equal(gateEvents1.length, 2);
+  assert.equal(gateEvents1[0].payload.outcome, 'retry');
+  assert.ok(gateEvents1[0].payload.leakedFactIds.includes(`belief:${secretBelief.id}`));
+  assert.equal(gateEvents1[1].payload.outcome, 'passed_after_retry');
+
+  // Case 2: Persistent leak across all retries -> redacted before persisting or emitting character_action
+  const resRedact = await sim.runSimulation({
+    bookId,
+    chapterId,
+    premise: '古宅大厅二次对峙',
+    characterIds: [alice.id, bob.id],
+    turns: 1,
+    disclosureGate: { maxRetries: 1 },
+    headlessRunner: async (_messages, spec) => {
+      if (spec.role === 'character' && spec.viewerCharacterId === alice.id) {
+        return {
+          text: '林雾直接点破：“壁炉暗格里藏着密室钥匙！”',
+          finalContent: '林雾直接点破：“壁炉暗格里藏着密室钥匙！”',
+          outcome: { status: 'finished', reason: null },
+          toolEvents: [],
+          modelName: 'actor-stub',
+        };
+      }
+      return {
+        text: `${spec.role} 正常回应`,
+        finalContent: `${spec.role} 正常回应`,
+        outcome: { status: 'finished', reason: null },
+        toolEvents: [],
+        modelName: 'stub',
+      };
+    },
+  });
+
+  assert.equal(resRedact.status, 'finished');
+  const redactedAction = resRedact.transcript[0].actions[0];
+  assert.equal(redactedAction.action, sim.REDACTED_ACTION_TEXT);
+  assert.equal(redactedAction.disclosure.passed, false);
+  assert.equal(redactedAction.disclosure.redacted, true);
+  assert.ok(redactedAction.disclosure.leakedFactIds.includes(`belief:${secretBelief.id}`));
+
+  const redactEvents = sim.listSimulationEvents(resRedact.id);
+  const charActionEvts = redactEvents.filter(e => e.type === 'character_action' && e.payload.characterId === alice.id);
+  assert.equal(charActionEvts.length, 1);
+  assert.equal(charActionEvts[0].payload.action, sim.REDACTED_ACTION_TEXT);
+  assert.equal(charActionEvts[0].payload.redacted, true);
+  assert.ok(!JSON.stringify(charActionEvts).includes('壁炉暗格'), 'SSE character_action must never leak secret');
+  assert.ok(redactEvents.some(e => e.type === 'disclosure_gate' && e.payload.outcome === 'redacted'));
+});
+
+test('SSE /stream closes cleanly when simulation_paused is emitted on time budget exhaustion', async t => {
+  const location = createTempLocation();
+  await db.init({ filePath: location.filePath });
+  t.after(() => cleanup(location));
+
+  const { bookId, alice } = seedBookWithCharacters();
+  const sim = require('../server/simulation/orchestrator');
+  t.after(() => sim.clearSessions());
+
+  const { createApp } = require('../server/app');
+  const http = await listen(createApp());
+  t.after(() => http.close());
+
+  let releaseFirst;
+  const gate = new Promise(resolve => { releaseFirst = resolve; });
+  let entered = false;
+
+  const { session, promise } = sim.startSimulation({
+    bookId,
+    premise: '时间预算暂停测试',
+    characterIds: [alice.id],
+    turns: 3,
+    budgets: { maxDurationMs: 60 },
+    headlessRunner: async () => {
+      if (!entered) {
+        entered = true;
+        await gate;
+      }
+      await new Promise(r => setTimeout(r, 80));
+      return {
+        text: 'ok',
+        finalContent: 'ok',
+        outcome: { status: 'finished', reason: null },
+        toolEvents: [],
+        modelName: 'stub',
+      };
+    },
+  });
+
+  await waitUntil(() => entered);
+
+  const ssePromise = fetch(`${http.baseUrl}/api/books/${bookId}/simulations/${session.id}/stream`)
+    .then(async res => ({ status: res.status, body: await res.text() }));
+
+  // Give SSE listener a moment to subscribe while running, then let simulation hit time budget
+  await new Promise(r => setTimeout(r, 30));
+  releaseFirst();
+
+  const sseResult = await Promise.race([
+    ssePromise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('SSE stream hung after simulation_paused')), 4000)),
+  ]);
+
+  const done = await promise;
+  assert.equal(done.status, 'paused');
+  assert.equal(done.reason, 'time_budget');
+  assert.equal(sseResult.status, 200);
+  assert.ok(sseResult.body.includes('event: simulation_paused'), 'SSE stream must deliver simulation_paused and close');
+});
+
+test('simulation sessions and turns persist to SQLite, evict after TTL, and hydrate cleanly on reload', async t => {
+  const location = createTempLocation();
+  await db.init({ filePath: location.filePath });
+  t.after(() => cleanup(location));
+
+  const { bookId, chapterId, alice } = seedBookWithCharacters();
+  const sim = require('../server/simulation/orchestrator');
+  t.after(() => {
+    sim.setSessionTtlMs(30 * 60 * 1000);
+    sim.clearSessions();
+  });
+
+  const finished = await sim.runSimulation({
+    bookId,
+    chapterId,
+    premise: '持久化与淘汰重载测试',
+    characterIds: [alice.id],
+    turns: 2,
+    headlessRunner: async (messages, spec) => {
+      if (spec.role === 'game_master' && spec.scratchpad && spec.turn === 1 && messages[0].content.includes('裁决')) {
+        spec.scratchpad.addProposalDelta({
+          turn: 1,
+          tool: 'propose_story_event',
+          title: '持久化提案',
+          summary: '推演中生成的暂存提案',
+          chapter_id: chapterId,
+          changes: [{
+            change_kind: 'character_state',
+            subject_ref: String(alice.id),
+            field_key: 'location',
+            old_value: null,
+            new_value: '二楼书房',
+          }],
+        });
+      }
+      return {
+        text: `${spec.role}-t${spec.turn}`,
+        finalContent: `${spec.role}-t${spec.turn}`,
+        outcome: { status: 'finished', reason: null },
+        toolEvents: [],
+        modelName: 'stub',
+      };
+    },
+  });
+
+  assert.equal(finished.status, 'finished');
+  assert.equal(finished.transcript.length, 2);
+  assert.equal(finished.scratchpad.proposals.length, 1);
+
+  // Verify SQLite rows exist
+  const sessionRow = db.get('SELECT * FROM simulation_sessions WHERE id = ?', [finished.id]);
+  assert.ok(sessionRow, 'simulation_sessions row must be persisted');
+  assert.equal(sessionRow.status, 'finished');
+  const turnRows = db.all('SELECT * FROM simulation_turns WHERE sim_id = ? ORDER BY turn', [finished.id]);
+  assert.equal(turnRows.length, 2, 'both turns must be persisted in simulation_turns');
+
+  // Trigger TTL eviction from in-memory Map
+  sim.setSessionTtlMs(0);
+  const evictedCount = sim.evictExpiredSessions(Date.now() + 1000);
+  assert.ok(evictedCount >= 1);
+  assert.equal(sim.hasInMemorySession(finished.id), false, 'finished session must be evicted from in-memory Map');
+
+  // Restore normal TTL and verify hydration from SQLite
+  sim.setSessionTtlMs(30 * 60 * 1000);
+  const listed = sim.listSimulations(bookId);
+  assert.ok(listed.some(s => s.id === finished.id && s.transcript.length === 2), 'listSimulations must include persisted DB sessions');
+
+  const reloaded = sim.getSimulation(finished.id);
+  assert.equal(reloaded.id, finished.id);
+  assert.equal(reloaded.status, 'finished');
+  assert.equal(reloaded.transcript.length, 2);
+  assert.equal(reloaded.transcript[0].observation, 'game_master-t1');
+  assert.equal(reloaded.scratchpad.proposals.length, 1);
+  assert.equal(sim.hasInMemorySession(finished.id), true, 'getSimulation should hydrate back into in-memory Map');
+
+  const reloadedEvents = sim.listSimulationEvents(finished.id);
+  assert.ok(reloadedEvents.some(e => e.type === 'simulation_finished'), 'persisted events must survive eviction');
+
+  // Promote scratchpad proposals after SQLite hydration
+  const promoted = sim.promoteSimulationProposals(finished.id);
+  assert.equal(promoted.promoted.length, 1);
+  assert.equal(db.all("SELECT id FROM event_proposals WHERE book_id = ? AND status = 'pending'", [bookId]).length, 1);
+});

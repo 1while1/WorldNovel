@@ -49,6 +49,7 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
       { version: 'proposal_governance_v1' },
       { version: 'read_evidence_v1' },
       { version: 'relock_pending_v1' },
+      { version: 'simulation_sessions_v1' },
       { version: 'style_packs_v1' },
       { version: 'style_rules_general_v1' },
       { version: 'volume_summary_propagation_v1' },
@@ -82,6 +83,8 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
     'event_causal_edges',
     'event_witnesses',
     'character_beliefs',
+    'simulation_sessions',
+    'simulation_turns',
   ]) {
     assert.equal(tables.has(name), true, `missing table ${name}`);
   }
@@ -133,7 +136,7 @@ test('migration is idempotent and seedBook initializes books created later', asy
   db.close();
   await db.init({ filePath: location.filePath });
 
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 37);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 38);
   assert.equal(
     db.get('SELECT COUNT(*) AS n FROM state_field_definitions WHERE book_id = ?', [location.bookId]).n,
     8
@@ -801,6 +804,46 @@ test('hybrid_rag_fts5_v1：embeddings 扩展列与 evidence_fts 虚表就位且�
 
   const m038 = require('../server/migrations/038-hybrid-rag-fts5');
   assert.doesNotThrow(() => m038.up(db));
+});
+
+test('simulation_sessions_v1：推演会话与回合持久化表、CHECK 约束、级联外键与幂等性（迁移 039）', async t => {
+  const location = await createLegacySeed();
+  t.after(() => cleanup(location));
+  await db.init({ filePath: location.filePath });
+
+  const tables = new Set(db.all("SELECT name FROM sqlite_master WHERE type = 'table'").map(row => row.name));
+  assert.equal(tables.has('simulation_sessions'), true, '缺少 simulation_sessions 表');
+  assert.equal(tables.has('simulation_turns'), true, '缺少 simulation_turns 表');
+
+  const now = new Date().toISOString();
+  assert.throws(
+    () => db.run(
+      `INSERT INTO simulation_sessions (id, book_id, premise, status, created_at, updated_at)
+       VALUES ('sim_bad', ?, '测试', 'invalid_status', ?, ?)`,
+      [location.bookId, now, now]
+    ),
+    /CHECK|constraint/i
+  );
+
+  db.run(
+    `INSERT INTO simulation_sessions (id, book_id, premise, status, created_at, updated_at)
+     VALUES ('sim_ok', ?, '测试前提', 'finished', ?, ?)`,
+    [location.bookId, now, now]
+  );
+  db.run(
+    `INSERT INTO simulation_turns (sim_id, turn, observation, actions_json, resolution, created_at)
+     VALUES ('sim_ok', 1, '观察', '[]', '裁决', ?)`,
+    [now]
+  );
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM simulation_turns WHERE sim_id = 'sim_ok'").n, 1);
+
+  // 删除书籍应级联删除推演会话与回合
+  db.run('DELETE FROM books WHERE id = ?', [location.bookId]);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM simulation_sessions').n, 0);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM simulation_turns').n, 0);
+
+  const m039 = require('../server/migrations/039-simulation-sessions');
+  assert.doesNotThrow(() => m039.up(db));
 });
 
 
