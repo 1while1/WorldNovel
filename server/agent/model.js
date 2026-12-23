@@ -3,13 +3,252 @@
 const llm = require('../llm');
 const urlGuard = require('../urlGuard');
 const { loadSDK } = require('./sdk');
+const { detectModelCapabilities, applyModelCapabilitiesToBody } = require('../runtime/model-options');
 
 // provider 名即 AI SDK 的 providerOptions 命名空间键（SDK 读 providerOptions[name] 与
 // 驼峰 providerOptions[toCamelCase(name)]）；写成别的名字（如 openaiCompatible）会被静默
 // 丢弃——渠道字段从未出网（G2 独立审查 P1 实证：构造器测试全绿而出网体无字段）。
 const PROVIDER_NAME = 'novel-agent';
 
-async function getModel() {
+function resolveCapabilitiesForRequest(explicitModel, body) {
+  if (explicitModel) return detectModelCapabilities(explicitModel);
+  if (typeof body === 'string') {
+    try {
+      const parsed = JSON.parse(body);
+      if (parsed && typeof parsed === 'object' && parsed.model) {
+        return detectModelCapabilities(parsed.model);
+      }
+    } catch { /* 非 JSON 请求体保持原样 */ }
+  }
+  return detectModelCapabilities('');
+}
+
+function buildSafeUpstreamStatusError(res, bodyText) {
+  const isLimit = llm.isNonRetryableLimitError({ message: String(bodyText || '') });
+  const msg = isLimit
+    ? `LLM 请求失败 ${res.status}（上游配额或余额不足 / quota exceeded）`
+    : `LLM 请求失败 ${res.status}`;
+  const err = new Error(msg);
+  err.status = res.status;
+  if (isLimit) err.__nonRetryableLimit = true;
+  const retryAfter = llm.parseRetryAfterHeader(res.headers);
+  if (retryAfter != null) err.retryAfter = retryAfter;
+  return err;
+}
+
+function isWatchdogError(err) {
+  return Boolean(err && typeof err === 'object' && (err.__watchdog === true || err.code === 'WATCHDOG_TIMEOUT'));
+}
+
+// 包裹流式响应体：每次等待下一块数据超过 stallTimeoutMs（默认 90s）即主动中止底层连接并报错。
+function wrapStallGuardedResponse(res, { stallTimeoutMs, attemptAc, externalSignal, onExternalAbort }) {
+  const reader = res.body.getReader();
+  let stallTimer = null;
+  let settled = false;
+
+  const cleanup = () => {
+    if (stallTimer) {
+      clearTimeout(stallTimer);
+      stallTimer = null;
+    }
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  };
+
+  let streamController = null;
+  const onStreamExternalAbort = () => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    const reason = (externalSignal && externalSignal.reason) || Object.assign(new Error('aborted by caller'), { name: 'AbortError' });
+    if (reason && typeof reason === 'object') reason.__userAbort = true;
+    try { attemptAc.abort(reason); } catch { /* 已中止 */ }
+    try { reader.cancel(reason).catch(() => {}); } catch { /* 流已关闭 */ }
+    if (streamController) {
+      try { streamController.error(reason); } catch { /* 流已终结 */ }
+    }
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      onStreamExternalAbort();
+    } else {
+      externalSignal.addEventListener('abort', onStreamExternalAbort, { once: true });
+    }
+  }
+
+  const guardedBody = new ReadableStream({
+    start(controller) {
+      streamController = controller;
+    },
+    pull(controller) {
+      if (settled) return;
+      return new Promise((resolve) => {
+        stallTimer = setTimeout(() => {
+          if (settled) return resolve();
+          settled = true;
+          cleanup();
+          if (externalSignal) externalSignal.removeEventListener('abort', onStreamExternalAbort);
+          const stallErr = new Error(`stream stalled: ${stallTimeoutMs}ms 内无数据`);
+          stallErr.code = 'STREAM_STALL_TIMEOUT';
+          stallErr.__stallTimeout = true;
+          try { attemptAc.abort(stallErr); } catch { /* 已中止 */ }
+          try { reader.cancel(stallErr).catch(() => {}); } catch { /* 流已关闭 */ }
+          try { controller.error(stallErr); } catch { /* 流已终结 */ }
+          resolve();
+        }, stallTimeoutMs);
+
+        reader.read().then(
+          ({ done, value }) => {
+            if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+            if (settled) return resolve();
+            if (done) {
+              settled = true;
+              cleanup();
+              if (externalSignal) externalSignal.removeEventListener('abort', onStreamExternalAbort);
+              try { controller.close(); } catch { /* 流已终结 */ }
+              return resolve();
+            }
+            try { controller.enqueue(value); } catch { /* 流已终结 */ }
+            resolve();
+          },
+          (err) => {
+            if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+            if (settled) return resolve();
+            settled = true;
+            cleanup();
+            if (externalSignal) externalSignal.removeEventListener('abort', onStreamExternalAbort);
+            try { controller.error(err); } catch { /* 流已终结 */ }
+            resolve();
+          },
+        );
+      });
+    },
+    cancel(reason) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (externalSignal) externalSignal.removeEventListener('abort', onStreamExternalAbort);
+      try { attemptAc.abort(reason); } catch { /* 已中止 */ }
+      try { return reader.cancel(reason).catch(() => {}); } catch { /* 流已关闭 */ }
+    },
+  });
+
+  // 兼容标准 Response / Headers 以及单测中的轻量响应对象（如自定义 { get() } headers）
+  const hasCustomHeadersObject = res.headers
+    && !(res.headers instanceof Headers)
+    && typeof res.headers.get === 'function';
+  if (hasCustomHeadersObject) {
+    return {
+      ok: res.ok,
+      status: res.status,
+      statusText: res.statusText || '',
+      headers: res.headers,
+      url: res.url || '',
+      body: guardedBody,
+    };
+  }
+  return new Response(guardedBody, {
+    status: res.status || 200,
+    statusText: res.statusText || '',
+    headers: res.headers,
+  });
+}
+
+// Agent 共享传输守护 fetch：
+//   1. 按模型能力改写即将出网的 JSON 请求体（非推理模型逐字节不变）；
+//   2. 复用 server/llm.js 的 withRetry / isRetryableError / isNonRetryableLimitError /
+//      parseRetryAfterHeader / RETRY_MAX_ATTEMPTS / RETRY_AFTER_CEILING_MS；
+//   3. 首字节超时 STREAM_FIRST_BYTE_TIMEOUT_MS（360s），拿到响应头即清除；
+//   4. 流式响应体包裹 STREAM_STALL_TIMEOUT_MS（90s）静默看门狗；
+//   5. 始终经 urlGuard.guardedFetch 保留 SSRF 与重定向防护。
+function createAgentFetch({
+  model,
+  firstByteTimeoutMs = llm.STREAM_FIRST_BYTE_TIMEOUT_MS,
+  stallTimeoutMs = llm.STREAM_STALL_TIMEOUT_MS,
+  maxAttempts = llm.RETRY_MAX_ATTEMPTS,
+  baseDelay,
+  maxDelay,
+  sleep,
+  fetchImpl,
+  onRetry,
+} = {}) {
+  const baseFetch = fetchImpl || ((url, init) => urlGuard.guardedFetch(url, init, { label: 'base_url' }));
+  const retries = Math.max(0, Number(maxAttempts) - 1);
+
+  return async function agentFetch(url, init = {}) {
+    const externalSignal = init && init.signal ? init.signal : undefined;
+    const caps = resolveCapabilitiesForRequest(model, init && init.body);
+    const rewrittenBody = (caps.omitTemperature || caps.useMaxCompletionTokens) && init && init.body !== undefined
+      ? applyModelCapabilitiesToBody(init.body, caps)
+      : (init ? init.body : undefined);
+    const baseInit = init ? { ...init } : {};
+    if (rewrittenBody !== undefined) baseInit.body = rewrittenBody;
+
+    const retryOpts = {
+      retries,
+      signal: externalSignal,
+      ...(baseDelay !== undefined ? { baseDelay } : {}),
+      ...(maxDelay !== undefined ? { maxDelay } : {}),
+      ...(sleep ? { sleep } : {}),
+      ...(onRetry ? { onRetry } : {}),
+    };
+
+    return llm.withRetry(async () => {
+      if (externalSignal && externalSignal.aborted) {
+        const abortReason = externalSignal.reason || Object.assign(new Error('aborted by caller'), { name: 'AbortError' });
+        if (abortReason && typeof abortReason === 'object') abortReason.__userAbort = true;
+        throw abortReason;
+      }
+
+      const attemptAc = new AbortController();
+      let timedOut = false;
+      const firstByteTimer = firstByteTimeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            const e = new Error(`request timeout (${firstByteTimeoutMs}ms)`);
+            e.__timeout = true;
+            attemptAc.abort(e);
+          }, firstByteTimeoutMs)
+        : null;
+
+      const onExternalAbort = () => attemptAc.abort(externalSignal && externalSignal.reason);
+      if (externalSignal) externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+
+      try {
+        const res = await baseFetch(url, { ...baseInit, signal: attemptAc.signal });
+        if (firstByteTimer) clearTimeout(firstByteTimer);
+        if (!res.ok) {
+          if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+          const bodyText = typeof res.text === 'function' ? await res.text().catch(() => '') : '';
+          throw buildSafeUpstreamStatusError(res, bodyText);
+        }
+        if (res.body && typeof res.body.getReader === 'function' && stallTimeoutMs > 0) {
+          return wrapStallGuardedResponse(res, {
+            stallTimeoutMs,
+            attemptAc,
+            externalSignal,
+            onExternalAbort,
+          });
+        }
+        if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+        return res;
+      } catch (err) {
+        if (firstByteTimer) clearTimeout(firstByteTimer);
+        if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+        if (timedOut && err && typeof err === 'object') {
+          err.__timeout = true;
+        } else if ((externalSignal && externalSignal.aborted) || isWatchdogError(err)) {
+          if (err && typeof err === 'object') err.__userAbort = true;
+        }
+        throw err;
+      }
+    }, retryOpts);
+  };
+}
+
+async function getModel(options = {}) {
   const { baseUrl, apiKey, model } = llm.llmConfig();
   urlGuard.assertPublicBaseUrl(baseUrl, { label: 'base_url' });
   const { createOpenAICompatible } = await loadSDK();
@@ -17,9 +256,10 @@ async function getModel() {
     name: PROVIDER_NAME,
     baseURL: baseUrl,
     apiKey: apiKey || undefined,
-    fetch: (url, init) => urlGuard.guardedFetch(url, init, { label: 'base_url' }),
+    includeUsage: true,
+    fetch: createAgentFetch({ model, ...options }),
   });
   return { model: provider(model), modelName: model, baseUrl };
 }
 
-module.exports = { getModel, PROVIDER_NAME };
+module.exports = { getModel, createAgentFetch, PROVIDER_NAME };
