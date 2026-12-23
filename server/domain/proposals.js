@@ -3,6 +3,7 @@ const db = require('../db');
 const ledger = require('./storyLedger');
 const relations = require('./relations');
 const { DomainError } = require('./errors');
+const { queryInChunks } = require('./batchQuery');
 const { makeDedupeKey } = require('../migrations/001-character-hub');
 // 正文修订哈希与抽取端（server/domain/chapterSummaryProposals.js）**同源同函数**：
 // 两处若各写一份 SHA-256，采纳侧的比对就变成「两个实现是否恰好一致」的赌注。
@@ -418,20 +419,51 @@ function proposalClauses(bid, filters) {
   return { clauses, params };
 }
 
-function listProposals(bookId, filters = {}) {
-  const bid = ensureBook(bookId);
-  const { clauses, params } = proposalClauses(bid, filters);
-  const limit = Math.max(1, Math.min(200, Number(filters.limit) || 50));
-  const offset = Math.max(0, Math.floor(Number(filters.offset) || 0));
+function attachChangesToProposals(rows) {
+  if (!rows.length) return [];
+  const proposalIds = rows.map(row => row.id);
+  const changeRows = queryInChunks(proposalIds, (chunk, placeholders) => db.all(
+    `SELECT * FROM event_proposal_changes
+     WHERE proposal_id IN (${placeholders})
+     ORDER BY proposal_id, sort_order, id`,
+    chunk
+  ));
+  const changesByProposalId = new Map();
+  for (const row of changeRows) {
+    let list = changesByProposalId.get(row.proposal_id);
+    if (!list) {
+      list = [];
+      changesByProposalId.set(row.proposal_id, list);
+    }
+    list.push({
+      ...row,
+      old_value: parseJson(row.old_value_json),
+      new_value: parseJson(row.new_value_json),
+      metadata: parseJson(row.metadata_json) || {},
+    });
+  }
+  return rows.map(row => ({ ...row, changes: changesByProposalId.get(row.id) || [] }));
+}
+
+function queryProposalRows(clauses, params, limit, offset) {
   const rows = db.all(
-    `SELECT p.id FROM event_proposals p
+    `SELECT p.*, c.title AS chapter_title
+     FROM event_proposals p LEFT JOIN chapters c ON c.id = p.chapter_id
      WHERE ${clauses.join(' AND ')}
      ORDER BY CASE p.status WHEN 'stale' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
        p.chapter_id, p.id
      LIMIT ? OFFSET ?`,
     [...params, limit, offset]
   );
-  return rows.map(row => getProposal(bid, row.id));
+  return attachChangesToProposals(rows);
+}
+
+function listProposals(bookId, filters = {}) {
+  const bid = ensureBook(bookId);
+  const { clauses, params } = proposalClauses(bid, filters);
+  const limit = Math.max(1, Math.min(200, Number(filters.limit) || 50));
+  const offset = Math.max(0, Math.floor(Number(filters.offset) || 0));
+  return queryProposalRows(clauses, params, limit, offset);
 }
 
 // 分页提案列表（方向报告 2.2）：统一 { items, total, next_cursor, truncated }，
@@ -445,7 +477,7 @@ function listProposalPage(bookId, filters = {}) {
     `SELECT COUNT(*) AS n FROM event_proposals p WHERE ${clauses.join(' AND ')}`,
     params
   ).n;
-  const items = listProposals(bookId, { ...filters, limit, offset });
+  const items = queryProposalRows(clauses, params, limit, offset);
   const consumed = offset + items.length;
   return {
     items,
