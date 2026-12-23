@@ -22,6 +22,7 @@ const SEVERITY_OF = {
   broken_entity_ref: 'high',
   unique_item_duplication: 'high',
   world_rule_violation: 'high',
+  causal_review_needed: 'medium',
   invalid_enum_value: 'medium',
   conflicting_proposals: 'medium',
   extraction_gap: 'medium',
@@ -177,7 +178,8 @@ function collectStaleEvidence(bid, issues) {
      FROM story_events e
      JOIN story_event_changes ec ON ec.event_id = e.id AND ec.change_kind = 'character_state'
      WHERE e.book_id = ?
-       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+       AND e.branch_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL)
        AND (e.source_stale = 1 OR (e.chapter_id IS NOT NULL AND e.origin != 'manual' AND TRIM(e.source_quote) = ''))`,
     [bid]
   );
@@ -311,6 +313,21 @@ function auditCharacterStates(bookId, filters = {}) {
     collectStaleEvidence(bid, issues);
     collectFreshnessCandidates(bid, issues);
     require('./worldRules').collectWorldRuleAuditIssues(bid, issues, mk);
+    for (const row of db.all(
+      `SELECT id, title, chapter_id, causal_review_reason
+       FROM story_events
+       WHERE book_id = ? AND branch_id IS NULL AND causal_review_needed = 1
+         AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = story_events.id AND s.branch_id IS NULL)
+       ORDER BY id`,
+      [bid]
+    )) {
+      issues.push(mk('causal_review_needed', {
+        chapter_id: row.chapter_id,
+        event_id: row.id,
+        message: `事件 #${row.id}「${row.title}」因上游因果事件变动需要复核`,
+        details: { reason: row.causal_review_reason || '' },
+      }));
+    }
     entry = { fingerprint, issues, computedAt: Date.now() };
     auditCache.set(bid, entry);
   }
@@ -325,7 +342,7 @@ const auditCache = new Map(); // bookId -> { fingerprint, issues, computedAt }
 
 function auditFingerprint(bid) {
   return [
-    db.get('SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m FROM story_events WHERE book_id = ?', [bid]),
+    db.get('SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m, COALESCE(SUM(causal_review_needed),0) AS cr FROM story_events WHERE book_id = ?', [bid]),
     db.get("SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m, COALESCE(MAX(updated_at),'') AS u FROM chapters WHERE book_id = ?", [bid]),
     db.get('SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m FROM event_proposals WHERE book_id = ?', [bid]),
     db.get("SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m FROM characters WHERE book_id = ?", [bid]),

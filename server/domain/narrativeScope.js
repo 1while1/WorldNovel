@@ -29,15 +29,34 @@ function allowsHit(scope, hit) {
     const chapterId = Number(hit.location.chapterId);
     return scope.allowedIdSet ? scope.allowedIdSet.has(chapterId) : scope.allowedIds.includes(chapterId);
   }
+  if (scope.storyTimeOrder !== undefined && scope.storyTimeOrder !== null && hit.location?.storyTimeOrder !== undefined && hit.location?.storyTimeOrder !== null) {
+    return Number(hit.location.storyTimeOrder) <= Number(scope.storyTimeOrder);
+  }
   if (['chapter_final', 'chapter_draft', 'event'].includes(hit.sourceType)) return false;
   return !scope.historical || !['relation', 'thread'].includes(hit.sourceType);
 }
 
 function historicalStateText(bookId, scope) {
-  const events = db.all('SELECT e.* FROM story_events e WHERE e.book_id = ?' + chapterClause(scope, 'e.chapter_id')
-    + ' AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id' + chapterClause(scope, 's.chapter_id') + ')', [bookId]);
+  const events = db.all(
+    'SELECT e.*, sc.scene_order, COALESCE(e.story_time_order, sc.story_time_order) AS effective_story_time_order'
+    + ' FROM story_events e LEFT JOIN scenes sc ON sc.id = e.scene_id'
+    + ' WHERE e.book_id = ? AND e.branch_id IS NULL' + chapterClause(scope, 'e.chapter_id')
+    + ' AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL' + chapterClause(scope, 's.chapter_id') + ')',
+    [bookId]
+  );
   const ranks = new Map(scope.allowedIds.map((id, index) => [id, index]));
-  events.sort((left, right) => ranks.get(left.chapter_id) - ranks.get(right.chapter_id) || left.narrative_sequence - right.narrative_sequence || left.id - right.id);
+  events.sort((left, right) => {
+    const lt = left.effective_story_time_order;
+    const rt = right.effective_story_time_order;
+    const lNull = lt === null || lt === undefined ? 1 : 0;
+    const rNull = rt === null || rt === undefined ? 1 : 0;
+    if (lNull !== rNull) return lNull - rNull;
+    if (lNull === 0 && Number(lt) !== Number(rt)) return Number(lt) - Number(rt);
+    return ranks.get(left.chapter_id) - ranks.get(right.chapter_id)
+      || (Number(left.scene_order) || 0) - (Number(right.scene_order) || 0)
+      || left.narrative_sequence - right.narrative_sequence
+      || left.id - right.id;
+  });
   const changesByEventId = new Map();
   if (events.length > 0) {
     const eventIds = events.map(event => event.id);
@@ -59,23 +78,35 @@ function historicalStateText(bookId, scope) {
     }
   }
   const states = new Map();
-  const relations = [];
+  const relations = new Map();
+  const threadChanges = new Map();
   for (const event of events) {
     for (const change of (changesByEventId.get(event.id) || [])) {
       let value;
       try { value = JSON.parse(change.new_value_json); } catch { value = change.new_value_json; }
       const label = (change.name || change.subject_ref) + '·' + change.field_key;
-      const text = label + '=' + JSON.stringify(value) + ' [chapterId=' + event.chapter_id + ', eventId=' + event.id + ']';
+      const meta = `[chapterId=${event.chapter_id}, eventId=${event.id}`
+        + (event.effective_story_time_order != null ? `, storyTime=${event.effective_story_time_order}` : '')
+        + ']';
+      const text = label + '=' + JSON.stringify(value) + ' ' + meta;
       if (change.change_kind === 'character_state') {
         const key = change.subject_ref + ':' + change.field_key;
         if (value === null) states.delete(key);
         else states.set(key, text);
-      } else relations.push(text);
+      } else if (change.change_kind === 'relation') {
+        relations.set(change.subject_ref, text);
+      } else if (change.change_kind === 'thread_transition') {
+        threadChanges.set(change.subject_ref, text);
+      }
     }
   }
-  const lines = [...states.values(), ...relations.slice(-4)];
-  return '【历史正典】截至chapterId=' + scope.chapterId + '的事件状态与关系记录；未注入全书最新投影。\n'
-    + (lines.length ? lines.map(line => Array.from(line).slice(0, 240).join('')).join('\n') : '暂无可追溯的历史状态；不得用全书最新状态补猜。');
+  const lines = [...states.values(), ...relations.values(), ...threadChanges.values()];
+  return '【历史正典】截至chapterId=' + scope.chapterId + '的事件状态、关系与线索记录；未注入全书最新投影。\n'
+    + (lines.length ? lines.join('\n') : '暂无可追溯的历史状态；不得用全书最新状态补猜。');
 }
 
-module.exports = { narrativeScope, chapterClause, allowsHit, historicalStateText };
+function getAsOfState(bookId, query) {
+  return require('./temporalState').getAsOfState(bookId, query);
+}
+
+module.exports = { narrativeScope, chapterClause, allowsHit, historicalStateText, getAsOfState };

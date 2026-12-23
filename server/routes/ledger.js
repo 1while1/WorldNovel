@@ -4,6 +4,8 @@ const ledger = require('../domain/storyLedger');
 const proposals = require('../domain/proposals');
 const threads = require('../domain/threads');
 const backfill = require('../domain/backfill');
+const causalGraph = require('../domain/causalGraph');
+const temporalState = require('../domain/temporalState');
 const { DomainError, sendDomainError } = require('../domain/errors');
 
 const router = express.Router({ mergeParams: true });
@@ -84,6 +86,41 @@ router.post('/:bookId/ledger/events/:eventId/retraction', (req, res, next) => {
 // rebuildProjections 此前无外部调用方）。当投影与事件账本不一致时，作者可手动触发重建对齐。
 router.post('/:bookId/ledger/rebuild-projections', (req, res, next) => {
   handle(res, next, () => ({ projection: ledger.rebuildProjections(req.params.bookId) }));
+});
+
+router.get('/:bookId/ledger/as-of', (req, res, next) => {
+  handle(res, next, () => ({
+    state: temporalState.getAsOfState(req.params.bookId, req.query),
+  }));
+});
+
+router.get('/:bookId/ledger/causal-edges', (req, res, next) => {
+  handle(res, next, () => ({
+    items: causalGraph.listCausalEdges(req.params.bookId, req.query),
+  }));
+});
+
+router.post('/:bookId/ledger/causal-edges', (req, res, next) => {
+  handle(
+    res,
+    next,
+    () => ({ edge: causalGraph.createCausalEdge(req.params.bookId, req.body || {}) }),
+    201
+  );
+});
+
+router.delete('/:bookId/ledger/causal-edges/:edgeId', (req, res, next) => {
+  handle(res, next, () => causalGraph.deleteCausalEdge(req.params.bookId, req.params.edgeId));
+});
+
+router.get('/:bookId/ledger/events/:eventId/impact', (req, res, next) => {
+  handle(res, next, () => ({
+    impact: causalGraph.getDownstreamImpact(req.params.bookId, req.params.eventId),
+  }));
+});
+
+router.post('/:bookId/ledger/events/:eventId/clear-causal-review', (req, res, next) => {
+  handle(res, next, () => causalGraph.clearCausalReviewFlag(req.params.bookId, req.params.eventId));
 });
 
 router.get('/:bookId/characters/:characterId/states', (req, res, next) => {
@@ -268,10 +305,18 @@ router.get('/:bookId/ledger/issues', (req, res, next) => {
     );
     const staleEvents = db.all(
       `SELECT id, title, chapter_id, 'event_evidence_stale' AS type
-       FROM story_events WHERE book_id = ? AND source_stale = 1 ORDER BY id DESC`,
+       FROM story_events WHERE book_id = ? AND branch_id IS NULL AND source_stale = 1 ORDER BY id DESC`,
       [bookId]
     );
-    return { items: [...staleProposals, ...staleEvents, ...orphanEvents] };
+    const causalReviewEvents = db.all(
+      `SELECT id, title, chapter_id, causal_review_reason AS reason, 'event_causal_review_needed' AS type
+       FROM story_events
+       WHERE book_id = ? AND branch_id IS NULL AND causal_review_needed = 1
+         AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = story_events.id AND s.branch_id IS NULL)
+       ORDER BY id DESC`,
+      [bookId]
+    );
+    return { items: [...staleProposals, ...staleEvents, ...orphanEvents, ...causalReviewEvents] };
   });
 });
 

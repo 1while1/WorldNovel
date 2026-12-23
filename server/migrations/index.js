@@ -35,6 +35,7 @@ const readEvidenceV1 = require('./032-read-evidence');
 const embeddingRuntimeQ8V1 = require('./033-embedding-runtime-q8');
 const entityEventOntologyV1 = require('./034-entity-event-ontology');
 const coreFkIndexesV1 = require('./035-core-fk-indexes');
+const bitemporalScenesBranchesV1 = require('./036-bitemporal-scenes-branches');
 
 const MIGRATION_FILES = [
   './001-character-hub.js',
@@ -71,6 +72,7 @@ const MIGRATION_FILES = [
   './033-embedding-runtime-q8.js',
   './034-entity-event-ontology.js',
   './035-core-fk-indexes.js',
+  './036-bitemporal-scenes-branches.js',
 ];
 // 执行序（applyPending 按本数组顺序跑，已应用的跳过）。数组顺序必须与 MIGRATION_FILES
 // 按 version 字母序严格一致：本文件末尾按位置给 MIGRATIONS[i] 配 MIGRATION_FILES[i]
@@ -80,7 +82,7 @@ const MIGRATION_FILES = [
 // 满足，不得前移）；026-agent-runs 只依赖 001 建立的 books，位置无约束；029-planning-
 // handoffs 的 planning_notes/handoffs 引用 028 建立的 conversations，必须在 028 之后；
 // 030-proposal-discard-ledger 是全局台账（有意不挂任何外键），只依赖库已建，位置无约束。
-const MIGRATIONS = [characterHubV1, relockPendingV1, proposalGovernanceV1, ledgerRepairV1, llmObservabilityV1, llmCallPartsV1, llmCallSchemaV1, messagesBookIndexV1, chapterVersionsFkV1, polishHistoryFkV1, chatActionsPersistenceV1, volumeSummaryPropagationV1, backfillJobsPersistenceV1, bookSummaryPropagationV1, messageToolsPersistenceV1, chatActionsLifecycleV1, messageSourceV1, aiStyleSamplesV1, stylePacksV1, styleRulesGeneralV1, writerCardsV1, corpusTablesV1, chapterRevisionV1, chapterRecycleV1, agentRunsV1, actionRecoveryV1, conversationsV1, planningHandoffsV1, proposalDiscardLedgerV1, llmCallConversationsV1, readEvidenceV1, embeddingRuntimeQ8V1, entityEventOntologyV1, coreFkIndexesV1];
+const MIGRATIONS = [characterHubV1, relockPendingV1, proposalGovernanceV1, ledgerRepairV1, llmObservabilityV1, llmCallPartsV1, llmCallSchemaV1, messagesBookIndexV1, chapterVersionsFkV1, polishHistoryFkV1, chatActionsPersistenceV1, volumeSummaryPropagationV1, backfillJobsPersistenceV1, bookSummaryPropagationV1, messageToolsPersistenceV1, chatActionsLifecycleV1, messageSourceV1, aiStyleSamplesV1, stylePacksV1, styleRulesGeneralV1, writerCardsV1, corpusTablesV1, chapterRevisionV1, chapterRecycleV1, agentRunsV1, actionRecoveryV1, conversationsV1, planningHandoffsV1, proposalDiscardLedgerV1, llmCallConversationsV1, readEvidenceV1, embeddingRuntimeQ8V1, entityEventOntologyV1, coreFkIndexesV1, bitemporalScenesBranchesV1];
 
 // A9（第二轮重审查）：checksum 改为迁移源码文件内容哈希。
 // 此前是手写版本串（与文件内容无关），一旦手串变更 → 存量库 init 直接抛“校验和不一致”

@@ -20,6 +20,7 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
       { version: 'agent_runs_v1' },
       { version: 'ai_style_samples_v1' },
       { version: 'backfill_jobs_persistence_v1' },
+      { version: 'bitemporal_scenes_branches_v1' },
       { version: 'book_summary_propagation_v1' },
       { version: 'chapter_recycle_v1' },
       { version: 'chapter_revision_v1' },
@@ -73,6 +74,10 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
     'entity_field_definitions',
     'entity_state_values',
     'world_rules',
+    'scenes',
+    'timeline_branches',
+    'branch_event_tombstones',
+    'event_causal_edges',
   ]) {
     assert.equal(tables.has(name), true, `missing table ${name}`);
   }
@@ -124,7 +129,7 @@ test('migration is idempotent and seedBook initializes books created later', asy
   db.close();
   await db.init({ filePath: location.filePath });
 
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 34);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 35);
   assert.equal(
     db.get('SELECT COUNT(*) AS n FROM state_field_definitions WHERE book_id = ?', [location.bookId]).n,
     8
@@ -185,6 +190,11 @@ test('迁移注册表不变量：执行序与文件列表同序、checksum 配�
   assert.ok(
     versions.indexOf('core_fk_indexes_v1') > versions.indexOf('entity_event_ontology_v1'),
     '035-core-fk-indexes 必须在 034-entity-event-ontology 之后执行'
+  );
+  // 036-bitemporal-scenes-branches 依赖 034 的 world_entities 且排在 035 之后
+  assert.ok(
+    versions.indexOf('bitemporal_scenes_branches_v1') > versions.indexOf('core_fk_indexes_v1'),
+    '036-bitemporal-scenes-branches 必须在 035-core-fk-indexes 之后执行'
   );
 });
 
@@ -673,3 +683,27 @@ test('core_fk_indexes_v1：7 个核心外键索引生效、消除全表扫描与
   const { ensureCriticalIndexes } = require('../server/migrations');
   assert.deepEqual(ensureCriticalIndexes(db), [], '自愈完成后再次检查不应有缺失索引');
 });
+
+test('bitemporal_scenes_branches_v1：场景/因果边/分支表与双时态列就位且幂等（迁移 036）', async t => {
+  const location = await createLegacySeed();
+  t.after(() => cleanup(location));
+  await db.init({ filePath: location.filePath });
+
+  const eventCols = new Set(db.all('PRAGMA table_info(story_events)').map(c => c.name));
+  for (const col of [
+    'scene_id', 'story_time_order', 'story_time_label', 'branch_id',
+    'replaces_canonical_event_id', 'causal_review_needed', 'causal_review_reason',
+  ]) {
+    assert.equal(eventCols.has(col), true, `story_events 缺列 ${col}`);
+  }
+  const proposalCols = new Set(db.all('PRAGMA table_info(event_proposals)').map(c => c.name));
+  for (const col of ['scene_id', 'story_time_order', 'story_time_label', 'source_branch_id', 'source_branch_event_id']) {
+    assert.equal(proposalCols.has(col), true, `event_proposals 缺列 ${col}`);
+  }
+  assert.equal(db.get('PRAGMA foreign_keys').foreign_keys, 1, '迁移后 PRAGMA foreign_keys 必须保持开启');
+
+  // 幂等性：再次执行 migration.up 不报错
+  const m036 = require('../server/migrations/036-bitemporal-scenes-branches');
+  assert.doesNotThrow(() => m036.up(db));
+});
+
