@@ -461,8 +461,14 @@ test('HTTP API endpoints for scenes, as-of state, causal edges, and branches wor
 });
 
 test('bookBackup exports and restores scenes, causal edges, timeline_branches, and tombstones', async t => {
-  const { bookId, ch1, charA } = await setupBook(t);
-  const sc = scenes.createScene(bookId, { chapter_id: ch1, title: '备份场景', pov_character_id: charA, story_time_order: 15 });
+  const { bookId, ch1, charA, loc1 } = await setupBook(t);
+  const sc = scenes.createScene(bookId, {
+    chapter_id: ch1,
+    title: '备份场景',
+    pov_character_id: charA,
+    location_entity_id: loc1,
+    story_time_order: 15,
+  });
   const e1 = ledger.commitEvent(bookId, { title: '主干事件1', scene_id: sc.id, changes: [] }).event;
   const e2 = ledger.commitEvent(bookId, {
     title: '主干事件2',
@@ -470,19 +476,101 @@ test('bookBackup exports and restores scenes, causal edges, timeline_branches, a
     causal_edges: [{ source_event_id: e1.id, edge_type: 'caused_by' }],
     changes: [],
   }).event;
-  const br = branches.createBranch(bookId, { name: 'backup-branch', fork_scene_id: sc.id });
-  branches.commitBranchEvent(bookId, br.id, { title: '分支事件', scene_id: sc.id, changes: [] });
+  const e1Corrected = ledger.correctEvent(bookId, e1.id, {
+    title: '主干事件1·修正',
+    scene_id: sc.id,
+    changes: [],
+  }).event;
+  const br = branches.createBranch(bookId, {
+    name: 'backup-branch',
+    fork_scene_id: sc.id,
+    fork_event_id: e1.id,
+  });
+  const brEvent = branches.commitBranchEvent(bookId, br.id, {
+    title: '分支事件',
+    scene_id: sc.id,
+    replaces_canonical_event_id: e2.id,
+    changes: [],
+  }).event;
   branches.tombstoneCanonicalEvent(bookId, br.id, e2.id, '备份墓碑');
+
+  const nowIso = new Date().toISOString();
+  db.run(
+    `INSERT INTO simulation_sessions (id, book_id, book_title, premise, chapter_id, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'finished', ?, ?)`,
+    ['sim-backup-1', bookId, '双时态测试书', '推演备份测试', ch1, nowIso, nowIso]
+  );
+  db.run(
+    `INSERT INTO simulation_turns (sim_id, turn, observation, actions_json, resolution, created_at)
+     VALUES (?, 1, '观察', '[]', '结算', ?)`,
+    ['sim-backup-1', nowIso]
+  );
 
   const exported = backup.exportBookBackup(bookId);
   db.run('DELETE FROM books WHERE id = ?', [bookId]);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM scenes').n, 0);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM timeline_branches').n, 0);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM event_causal_edges').n, 0);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM simulation_sessions').n, 0);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM simulation_turns').n, 0);
 
   backup.restoreBookBackup(exported.file);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM scenes WHERE book_id = ?', [bookId]).n, 1);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM timeline_branches WHERE book_id = ?', [bookId]).n, 1);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM event_causal_edges WHERE book_id = ?', [bookId]).n, 1);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM branch_event_tombstones WHERE book_id = ?', [bookId]).n, 1);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM simulation_sessions WHERE book_id = ?', [bookId]).n, 1);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM simulation_turns WHERE sim_id = ?', ['sim-backup-1']).n, 1);
+
+  const restoredScene = db.get('SELECT * FROM scenes WHERE id = ?', [sc.id]);
+  assert.equal(restoredScene.location_entity_id, loc1);
+  const restoredBranch = db.get('SELECT * FROM timeline_branches WHERE id = ?', [br.id]);
+  assert.equal(restoredBranch.fork_event_id, e1.id);
+  const restoredCorrected = db.get('SELECT * FROM story_events WHERE id = ?', [e1Corrected.id]);
+  assert.equal(restoredCorrected.supersedes_event_id, e1.id);
+  const restoredBranchEvent = db.get('SELECT * FROM story_events WHERE id = ?', [brEvent.id]);
+  assert.equal(restoredBranchEvent.branch_id, br.id);
+  assert.equal(restoredBranchEvent.replaces_canonical_event_id, e2.id);
+});
+
+test('bookBackup invalidates columnCache when db.init() or db.close() changes connection generation', async t => {
+  const loc1 = createTempLocation();
+  const loc2 = createTempLocation();
+  t.after(() => {
+    cleanup(loc1);
+    cleanup(loc2);
+  });
+
+  await db.init({ filePath: loc1.filePath });
+  const genAfterFirstInit = db.getConnectionGeneration();
+  assert.ok(genAfterFirstInit > 0);
+  const book1 = db.run('INSERT INTO books (title) VALUES (?)', ['旧连接书籍']).lastInsertRowid;
+  // Populate columnCache for `books` on DB 1 (without temp_cache_probe).
+  const firstExport = backup.exportBookBackup(book1);
+  assert.ok(firstExport?.file);
+
+  db.close();
+  const genAfterClose = db.getConnectionGeneration();
+  assert.ok(genAfterClose > genAfterFirstInit);
+
+  // Initialize DB 2, extend its `books` schema, and reopen via db.init() so columnCache must refresh.
+  await db.init({ filePath: loc2.filePath });
+  const genAfterSecondInit = db.getConnectionGeneration();
+  assert.ok(genAfterSecondInit > genAfterClose);
+  db.exec("ALTER TABLE books ADD COLUMN temp_cache_probe TEXT NOT NULL DEFAULT ''");
+  await db.init({ filePath: loc2.filePath });
+  const genAfterThirdInit = db.getConnectionGeneration();
+  assert.ok(genAfterThirdInit > genAfterSecondInit);
+
+  const book2 = db.run(
+    'INSERT INTO books (title, temp_cache_probe) VALUES (?, ?)',
+    ['新连接书籍', 'fresh-schema']
+  ).lastInsertRowid;
+  const secondExport = backup.exportBookBackup(book2);
+  db.run('DELETE FROM books WHERE id = ?', [book2]);
+  backup.restoreBookBackup(secondExport.file);
+
+  const restoredBook = db.get('SELECT title, temp_cache_probe FROM books WHERE id = ?', [book2]);
+  assert.equal(restoredBook.title, '新连接书籍');
+  assert.equal(restoredBook.temp_cache_probe, 'fresh-schema');
 });
