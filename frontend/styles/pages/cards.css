@@ -128,12 +128,16 @@
 /* 卡编辑器（宽模态，内部元素比通用模态密） */
 .modal.modal-wide {
 	width: 760px;
+	max-width: calc(100vw - 48px);
 	max-height: 86vh;
 	display: flex;
 	flex-direction: column;
+	gap: 0;
 }
-.modal-head {
+.modal-head,
+.modal.modal-wide .modal-head {
 	display: flex;
+	flex-direction: row;
 	align-items: center;
 	justify-content: space-between;
 	margin-bottom: 12px;
@@ -146,9 +150,11 @@
 	overflow-y: auto;
 	padding-right: 4px;
 }
-.modal-foot {
+.modal-foot,
+.modal.modal-wide .modal-foot {
 	display: flex;
 	align-items: center;
+	justify-content: flex-start;
 	gap: 10px;
 	padding-top: 14px;
 	margin-top: 14px;

@@ -728,18 +728,9 @@
 </div>
 
 <!-- ============ 通用弹窗 ============ -->
-<div id="modal-mask" class="modal-mask hidden">
-  <div class="modal">
-    <h3 id="modal-title"></h3>
-    <div id="modal-body"></div>
-    <div class="modal-actions">
-      <button id="modal-cancel" class="btn btn-ghost">取消</button>
-      <button id="modal-ok" class="btn btn-primary">确定</button>
-    </div>
-  </div>
-</div>
+<div id="modal-mask" class="hidden"></div>
 
-<div id="toast" class="toast hidden"></div>
+<div id="toast" class="toast hidden" role="status" aria-live="polite" aria-atomic="true"></div>
 
 <!-- P6-2（⑨ 切换笔）：此处原为三段 classic 内联承接桩——App 供给段（S5-3）、编辑器
      bootstrap 段（S5-2，8 名委托 window.MozhenChapterEditor）、聊天 11 名委托桩段（S5-7，

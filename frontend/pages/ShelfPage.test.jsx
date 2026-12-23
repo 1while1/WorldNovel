@@ -93,7 +93,13 @@ function installApp() {
 		openModal(opts) {
 			modalCalls.push(opts);
 			lastModal = opts;
-			byId("modal-body").innerHTML = opts.bodyHTML || "";
+			let body = byId("modal-body");
+			if (!body) {
+				body = document.createElement("div");
+				body.id = "modal-body";
+				(byId("modal-mask") || document.body).appendChild(body);
+			}
+			body.innerHTML = opts.bodyHTML || "";
 			byId("modal-mask").classList.remove("hidden");
 		},
 		closeModal() {

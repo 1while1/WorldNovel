@@ -39,4 +39,18 @@ describe("toast 基础件（命令式 showToast）", () => {
 		vi.advanceTimersByTime(500);
 		expect(el.classList.contains("hidden")).toBe(true);
 	});
+
+	it("T8 无障碍状态区：补齐 role=status 与 aria-live=polite，且不移动当前键盘焦点", () => {
+		const input = document.createElement("input");
+		document.body.appendChild(input);
+		input.focus();
+		expect(document.activeElement).toBe(input);
+
+		const el = document.getElementById("toast");
+		showToast("已自动保存");
+		expect(el.getAttribute("role")).toBe("status");
+		expect(el.getAttribute("aria-live")).toBe("polite");
+		expect(el.textContent).toBe("已自动保存");
+		expect(document.activeElement).toBe(input);
+	});
 });

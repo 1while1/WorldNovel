@@ -134,10 +134,10 @@ describe("T1 HTML 源契约（静态壳单一事实源＝frontend/index.html）"
 		expect(INDEX_HTML.match(/\/app\/entry\.js/g) || []).toHaveLength(1);
 	});
 
-	it("T1-2 壳 DOM 不变量：242 id 各恰一份／187 class 词元／12 段注释锚；无静态 #app-root", () => {
+	it("T1-2 壳 DOM 不变量：238 id 各恰一份（移除静态弹窗内壳后由 Radix 宿主承接）／186 class 词元／12 段注释锚；无静态 #app-root；#toast 具备 live region", () => {
 		const ids = [...INDEX_HTML.matchAll(/id="([^"]+)"/g)].map((m) => m[1]);
-		expect(ids).toHaveLength(242);
-		expect(new Set(ids).size).toBe(242);
+		expect(ids).toHaveLength(238);
+		expect(new Set(ids).size).toBe(238);
 		for (const id of ids) {
 			expect(
 				INDEX_HTML.match(new RegExp(`id="${id}"`, "g")) || [],
@@ -148,7 +148,7 @@ describe("T1 HTML 源契约（静态壳单一事实源＝frontend/index.html）"
 		for (const m of INDEX_HTML.matchAll(/class="([^"]*)"/g)) {
 			for (const token of m[1].split(/\s+/)) if (token) classTokens.add(token);
 		}
-		expect(classTokens.size).toBe(187);
+		expect(classTokens.size).toBe(186);
 		for (const anchor of SHELL_ANCHORS) {
 			expect(INDEX_HTML, `段注释锚必须在位：${anchor}`).toContain(anchor);
 		}
@@ -157,6 +157,15 @@ describe("T1 HTML 源契约（静态壳单一事实源＝frontend/index.html）"
 		}
 		// 挂载点由 entry.jsx 动态创建（新壳无静态 #app-root；Plan §2.5-D2-3）
 		expect(ids).not.toContain("app-root");
+		// 通用弹窗内壳已迁入共享 Radix Dialog，静态 HTML 中不再有重复 ID
+		expect(ids).not.toContain("modal-body");
+		expect(ids).not.toContain("modal-title");
+		expect(ids).not.toContain("modal-ok");
+		expect(ids).not.toContain("modal-cancel");
+		// #toast 具备无障碍状态播报语义（WCAG 2.2 SC 4.1.3）
+		expect(INDEX_HTML).toMatch(
+			/<div id="toast"[^>]*role="status"[^>]*aria-live="polite"/,
+		);
 	});
 
 	it("T1-3 退役面零残留＋样式表全部走构建（源 HTML 零手工 link）", () => {

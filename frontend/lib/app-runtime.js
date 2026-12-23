@@ -16,6 +16,11 @@ import { parseErrorBody } from "./chat-event-hub.js";
 // 消费方一律**调用期**读取（`getApp().api(...)`），禁在模块顶层或构造期缓存 api 引用——
 // 否则 runStatus.observeApi() 的猴补（lib/run-status.js:159-186）会落空。
 let appSingleton = null;
+let modalHost = null;
+
+export function registerModalHost(host) {
+	modalHost = host || null;
+}
 
 export function getApp() {
 	if (!appSingleton) appSingleton = createAppRuntime();
@@ -80,6 +85,8 @@ export function createAppRuntime({ state } = {}) {
 
 	function toast(msg) {
 		const el = document.getElementById("toast");
+		if (!el.hasAttribute("role")) el.setAttribute("role", "status");
+		if (!el.hasAttribute("aria-live")) el.setAttribute("aria-live", "polite");
 		el.textContent = msg;
 		el.classList.remove("hidden");
 		clearTimeout(toastTimer);
@@ -104,14 +111,20 @@ export function createAppRuntime({ state } = {}) {
 	}
 
 	function openModal(opts) {
+		if (modalHost && typeof modalHost.open === "function") {
+			modalHost.open(opts || {});
+			return;
+		}
 		const mask = document.getElementById("modal-mask");
-		document.getElementById("modal-title").textContent = opts.title;
-		document.getElementById("modal-body").innerHTML = opts.bodyHTML;
-		document.getElementById("modal-ok").textContent = opts.okText || "确定";
-		mask.classList.remove("hidden");
-
+		const titleEl = document.getElementById("modal-title");
+		const bodyEl = document.getElementById("modal-body");
 		const okBtn = document.getElementById("modal-ok");
 		const cancelBtn = document.getElementById("modal-cancel");
+		if (!mask || !titleEl || !bodyEl || !okBtn || !cancelBtn) return;
+		titleEl.textContent = opts.title;
+		bodyEl.innerHTML = opts.bodyHTML;
+		okBtn.textContent = opts.okText || "确定";
+		mask.classList.remove("hidden");
 
 		// 危险操作确认：红色按钮；每次打开都重置，避免状态残留
 		if (opts.danger) {
@@ -146,7 +159,12 @@ export function createAppRuntime({ state } = {}) {
 	}
 
 	function closeModal() {
-		document.getElementById("modal-mask").classList.add("hidden");
+		if (modalHost && typeof modalHost.close === "function") {
+			modalHost.close();
+			return;
+		}
+		const mask = document.getElementById("modal-mask");
+		if (mask) mask.classList.add("hidden");
 	}
 
 	return { state: appState, api, toast, escapeHtml, openModal, closeModal };
