@@ -72,6 +72,21 @@ function buildModel(d) {
 	return { win, lb, sys, free, pct, cal, calib, calTag, segs, segVal, segTag };
 }
 
+function escapeHtml(s) {
+	if (s == null) return "";
+	return String(s).replace(
+		/[&<>"']/g,
+		(c) =>
+			({
+				"&": "&amp;",
+				"<": "&lt;",
+				">": "&gt;",
+				'"': "&quot;",
+				"'": "&#39;",
+			})[c],
+	);
+}
+
 // :743-788 明细弹窗正文（bar → rows → 逐层明细 → 调用台账 → 来源行）
 export function breakdownHTML(d) {
 	const m = buildModel(d);
@@ -109,28 +124,25 @@ export function breakdownHTML(d) {
 		: "当前组装估算";
 	let sub = `<div class="ctx-bd-subtitle">系统提示逐层明细（${partsSrc}，合计 ≈${fmtK(m.calib(m.sys))}${m.calTag} / 预算 ${fmtK(d.system.budget)}）</div>`;
 	for (const p of parts) {
-		sub += `<div class="ctx-bd-row ctx-bd-sub"><span class="ctx-bd-name">${p.name}${p.truncated ? "（被预算截断）" : ""}</span><span class="ctx-bd-val">≈${fmtK(m.calib(p.tokens))}${m.calTag} · ${m.pct(m.calib(p.tokens))}%</span></div>`;
+		sub += `<div class="ctx-bd-row ctx-bd-sub"><span class="ctx-bd-name">${escapeHtml(p.name)}${p.truncated ? "（被预算截断）" : ""}</span><span class="ctx-bd-val">≈${fmtK(m.calib(p.tokens))}${m.calTag} · ${m.pct(m.calib(p.tokens))}%</span></div>`;
 	}
 	if (!parts.length)
 		sub +=
 			'<div class="ctx-bd-row ctx-bd-sub"><span class="ctx-bd-name">（暂无内容）</span><span class="ctx-bd-val">0</span></div>';
 	const src = m.lb
-		? `数据来源：调用台账 llm_calls 最近一次真实请求（${m.lb.scope || "chat"} · ${String(
-				m.lb.at || "",
-			)
-				.replace("T", " ")
-				.slice(
-					0,
-					19,
-				)}${m.lb.promptTokens ? `，上游 usage ${fmtK(m.lb.promptTokens)} tokens` : ""}）`
+		? `数据来源：调用台账 llm_calls 最近一次真实请求（${escapeHtml(m.lb.scope || "chat")} · ${escapeHtml(
+				String(m.lb.at || "")
+					.replace("T", " ")
+					.slice(0, 19),
+			)}${m.lb.promptTokens ? `，上游 usage ${fmtK(m.lb.promptTokens)} tokens` : ""}）`
 		: "数据来源：当前估算（本书暂无调用台账记录）";
 	const offSrc =
 		d.officialSource === "channel_reported"
-			? `官方源：渠道 /models 报告 ${fmtK(d.windowOfficial)}（拉取于 ${String(
-					d.officialFetchedAt || "",
-				)
-					.replace("T", " ")
-					.slice(0, 19)}）`
+			? `官方源：渠道 /models 报告 ${fmtK(d.windowOfficial)}（拉取于 ${escapeHtml(
+					String(d.officialFetchedAt || "")
+						.replace("T", " ")
+						.slice(0, 19),
+				)}）`
 			: d.officialSource === "channel_not_reported"
 				? "官方源：渠道 /models 未报告上下文上限（官方缺失，不猜测）"
 				: "官方源：尚未拉取（后台自动拉取中）";
@@ -142,19 +154,30 @@ export function breakdownHTML(d) {
 			'<div class="ctx-bd-subtitle">最近调用台账（llm_calls 落库，重启不丢）</div>' +
 			'<table class="ctx-bd-table"><thead><tr><th>时间</th><th>场景</th><th>输入</th><th>输出</th><th>缓存命中</th><th>耗时</th><th>结束/状态</th></tr></thead><tbody>';
 		for (const c of callList) {
-			calls += `<tr><td>${String(c.at || "")
-				.replace("T", " ")
-				.slice(
-					5,
-					16,
-				)}</td><td>${c.scope || ""}</td><td>${c.prompt_tokens ? fmtK(c.prompt_tokens) : "—"}</td><td>${c.completion_tokens ? fmtK(c.completion_tokens) : "—"}</td><td>${c.cache_hit_tokens ? fmtK(c.cache_hit_tokens) : "—"}</td><td>${((c.duration_ms || 0) / 1000).toFixed(1)}s</td><td>${c.status === "ok" ? c.finish_reason || "ok" : `✗ ${c.status || "error"}`}</td></tr>`;
+			const finishText =
+				c.status === "ok"
+					? escapeHtml(
+							typeof c.finish_reason === "string" && c.finish_reason
+								? c.finish_reason
+								: "ok",
+						)
+					: `✗ ${escapeHtml(
+							typeof c.status === "string" && c.status ? c.status : "error",
+						)}`;
+			calls += `<tr><td>${escapeHtml(
+				String(c.at || "")
+					.replace("T", " ")
+					.slice(5, 16),
+			)}</td><td>${escapeHtml(c.scope || "")}</td><td>${c.prompt_tokens ? fmtK(c.prompt_tokens) : "—"}</td><td>${c.completion_tokens ? fmtK(c.completion_tokens) : "—"}</td><td>${c.cache_hit_tokens ? fmtK(c.cache_hit_tokens) : "—"}</td><td>${((c.duration_ms || 0) / 1000).toFixed(1)}s</td><td>${finishText}</td></tr>`;
 		}
 		calls += "</tbody></table>";
 	}
 	const calNote = m.cal
 		? ` · 校准 = 官方 usage ${fmtK(m.cal.promptTokens)} ÷ 本地估算 ${fmtK(m.cal.localTotal)} = ×${m.cal.factor.toFixed(3)}`
 		: "";
-	const note = d.clamped ? `<div class="ctx-bd-note">⚠ ${d.note}</div>` : "";
+	const note = d.clamped
+		? `<div class="ctx-bd-note">⚠ ${escapeHtml(d.note)}</div>`
+		: "";
 	const bodyHTML =
 		note +
 		bar +

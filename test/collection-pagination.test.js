@@ -20,7 +20,7 @@ test('timeline, chapter list and tool-result truncation carry pagination/truncat
     db.run('INSERT INTO chapters (book_id, title, content, sort_order) VALUES (?, ?, ?, ?)', [bookId, `第${i}章`, '正文' + i, i]);
     ledger.commitEvent(bookId, {
       title: `事件${i}`,
-      changes: [{ change_kind: 'character_state', subject_ref: charId, field_key: 'health', old_value: i === 1 ? null : `状态${i - 1}`, new_value: `状态${i}` }],
+      changes: [{ change_kind: 'character_state', subject_ref: charId, field_key: 'goal', old_value: i === 1 ? null : `状态${i - 1}`, new_value: `状态${i}` }],
     });
   }
 
