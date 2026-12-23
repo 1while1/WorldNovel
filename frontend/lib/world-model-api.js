@@ -1,0 +1,333 @@
+// World-Model Studio 统一后端 API 客户端（覆盖 5 组世界模型接口）：
+// 1) 多角色导演推演（/simulations + SSE stream）
+// 2) 世界本体与规则（/world/entities, /world/rules）
+// 3) 场景、时间线分支与双时态台账（/scenes, /branches, /ledger/as-of）
+// 4) 视角认知隔离（/epistemic/*）
+// 5) 双层一致性核验与规范证据锚点（/verify-consistency, /evidence/anchors/:anchor）
+import { getApp } from "./app-runtime.js";
+import {
+	createAbort,
+	isAbortError,
+	parseResponseError,
+	readSSE,
+} from "./chat-event-hub.js";
+
+function encodeBook(bookId) {
+	return encodeURIComponent(String(bookId));
+}
+
+function buildQuery(params) {
+	if (!params || typeof params !== "object") return "";
+	const qs = new URLSearchParams();
+	for (const [k, v] of Object.entries(params)) {
+		if (v === undefined || v === null || v === "") continue;
+		qs.set(k, String(v));
+	}
+	const str = qs.toString();
+	return str ? `?${str}` : "";
+}
+
+function api(method, path, body) {
+	return getApp().api(method, path, body);
+}
+
+// ---- 1. Director Simulations ----
+
+export function listSimulations(bookId) {
+	return api("GET", `/api/books/${encodeBook(bookId)}/simulations`);
+}
+
+export function startSimulation(bookId, payload) {
+	return api("POST", `/api/books/${encodeBook(bookId)}/simulations`, payload);
+}
+
+export function getSimulation(bookId, simId, afterSeq = 0) {
+	const qs = buildQuery(afterSeq ? { afterSeq } : undefined);
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}${qs}`,
+	);
+}
+
+export function cancelSimulation(bookId, simId) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/cancel`,
+		{},
+	);
+}
+
+export function promoteSimulationProposals(bookId, simId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/promote`,
+		payload,
+	);
+}
+
+/**
+ * 订阅推演 SSE 流（复用 chat-event-hub 的 readSSE 与 createAbort）。
+ * 返回 { abort(), done }；调用 abort() 仅断开前端监听，不会中止后端无头推演。
+ */
+export function streamSimulation(
+	bookId,
+	simId,
+	{ afterSeq = 0, onEvent, onError, onClose } = {},
+) {
+	const abortHandle = createAbort();
+	const qs = buildQuery(afterSeq ? { afterSeq } : undefined);
+	const url = `/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/stream${qs}`;
+
+	const done = (async () => {
+		try {
+			const res = await fetch(url, {
+				method: "GET",
+				headers: { Accept: "text/event-stream" },
+				signal: abortHandle.signal,
+			});
+			if (!res.ok) {
+				throw await parseResponseError(res, "推演事件流连接失败");
+			}
+			if (res.body && typeof res.body.getReader === "function") {
+				await readSSE(res, (evt) => {
+					if (!abortHandle.stopped()) {
+						onEvent?.(evt);
+					}
+				});
+			}
+		} catch (err) {
+			if (!abortHandle.stopped() && !isAbortError(err)) {
+				onError?.(err);
+			}
+		} finally {
+			onClose?.({ aborted: abortHandle.stopped() });
+		}
+	})();
+
+	return {
+		abort: (reason = "unmount") => abortHandle.stop(reason),
+		stopped: () => abortHandle.stopped(),
+		done,
+	};
+}
+
+// ---- 2. World Ontology & Rules ----
+
+export function listWorldEntities(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/world/entities${buildQuery(params)}`,
+	);
+}
+
+export function createWorldEntity(bookId, payload) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/world/entities`,
+		payload,
+	);
+}
+
+export function getWorldEntity(bookId, entityId) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/world/entities/${encodeURIComponent(entityId)}`,
+	);
+}
+
+export function updateWorldEntity(bookId, entityId, payload) {
+	return api(
+		"PATCH",
+		`/api/books/${encodeBook(bookId)}/world/entities/${encodeURIComponent(entityId)}`,
+		payload,
+	);
+}
+
+export function archiveWorldEntity(bookId, entityId) {
+	return api(
+		"DELETE",
+		`/api/books/${encodeBook(bookId)}/world/entities/${encodeURIComponent(entityId)}`,
+	);
+}
+
+export function listWorldRules(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/world/rules${buildQuery(params)}`,
+	);
+}
+
+export function createWorldRule(bookId, payload) {
+	return api("POST", `/api/books/${encodeBook(bookId)}/world/rules`, payload);
+}
+
+export function updateWorldRule(bookId, ruleId, payload) {
+	return api(
+		"PATCH",
+		`/api/books/${encodeBook(bookId)}/world/rules/${encodeURIComponent(ruleId)}`,
+		payload,
+	);
+}
+
+export function deleteWorldRule(bookId, ruleId) {
+	return api(
+		"DELETE",
+		`/api/books/${encodeBook(bookId)}/world/rules/${encodeURIComponent(ruleId)}`,
+	);
+}
+
+// ---- 3. Scenes, Branches & Bi-Temporal Ledger ----
+
+export function listScenes(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/scenes${buildQuery(params)}`,
+	);
+}
+
+export function createScene(bookId, payload) {
+	return api("POST", `/api/books/${encodeBook(bookId)}/scenes`, payload);
+}
+
+export function updateScene(bookId, sceneId, payload) {
+	return api(
+		"PATCH",
+		`/api/books/${encodeBook(bookId)}/scenes/${encodeURIComponent(sceneId)}`,
+		payload,
+	);
+}
+
+export function deleteScene(bookId, sceneId) {
+	return api(
+		"DELETE",
+		`/api/books/${encodeBook(bookId)}/scenes/${encodeURIComponent(sceneId)}`,
+	);
+}
+
+export function listBranches(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/branches${buildQuery(params)}`,
+	);
+}
+
+export function createBranch(bookId, payload) {
+	return api("POST", `/api/books/${encodeBook(bookId)}/branches`, payload);
+}
+
+export function archiveBranch(bookId, branchId) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/branches/${encodeURIComponent(branchId)}/archive`,
+		{},
+	);
+}
+
+export function getBranchDiff(bookId, branchId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/branches/${encodeURIComponent(branchId)}/diff${buildQuery(params)}`,
+	);
+}
+
+export function promoteBranchEvents(bookId, branchId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/branches/${encodeURIComponent(branchId)}/promote`,
+		payload,
+	);
+}
+
+export function getAsOfState(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/ledger/as-of${buildQuery(params)}`,
+	);
+}
+
+// ---- 4. Epistemic Partitioning ----
+
+export function getEpistemicMatrix(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/epistemic/matrix${buildQuery(params)}`,
+	);
+}
+
+export function listWitnesses(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/epistemic/witnesses${buildQuery(params)}`,
+	);
+}
+
+export function recordWitness(bookId, payload) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/epistemic/witnesses`,
+		payload,
+	);
+}
+
+export function listBeliefs(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/epistemic/beliefs${buildQuery(params)}`,
+	);
+}
+
+export function upsertBelief(bookId, payload) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/epistemic/beliefs`,
+		payload,
+	);
+}
+
+export function deleteBelief(bookId, beliefId) {
+	return api(
+		"DELETE",
+		`/api/books/${encodeBook(bookId)}/epistemic/beliefs/${encodeURIComponent(beliefId)}`,
+	);
+}
+
+export function revealFact(bookId, payload) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/epistemic/reveal`,
+		payload,
+	);
+}
+
+export function checkDisclosure(bookId, payload) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/epistemic/disclosure-check`,
+		payload,
+	);
+}
+
+// ---- 5. Consistency Verification & Canonical Evidence Anchors ----
+
+export function verifyConsistency(bookId, payload) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/verify-consistency`,
+		payload,
+	);
+}
+
+export function verifyChapterConsistency(bookId, chapterId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/chapters/${encodeURIComponent(chapterId)}/verify-consistency`,
+		payload,
+	);
+}
+
+export function resolveEvidenceAnchor(bookId, anchor) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/evidence/anchors/${encodeURIComponent(String(anchor))}`,
+	);
+}
