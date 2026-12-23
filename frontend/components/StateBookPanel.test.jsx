@@ -147,4 +147,18 @@ describe("StateBookPanel（book-state 迁移）", () => {
 		// 连字符契约：不存在下划线 id 形态
 		expect(document.getElementById("state_book_summary")).toBeNull();
 	});
+
+	it("T13 表单标签关联：三栏 pane-title 以 Label htmlFor 绑定各自状态簿 textarea", async () => {
+		await mountPanel();
+		for (const [id, title] of [
+			["state-characters", "人物当前状态"],
+			["state-foreshadowing", "未回收伏笔"],
+			["state-book-summary", "全书进展摘要"],
+		]) {
+			const label = document.querySelector(`label[for="${id}"]`);
+			expect(label).toBeTruthy();
+			expect(label.textContent).toBe(title);
+			expect(label.className).toContain("pane-title");
+		}
+	});
 });

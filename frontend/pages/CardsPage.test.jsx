@@ -833,4 +833,38 @@ describe("CardsPage 组件（路由页范式 P）", () => {
 			"编辑：主卡·冷峻",
 		);
 	});
+
+	it("A14 表单标签关联：#cards-main-select 带可见 Label；#card-editor 动态规则行每行生成唯一 id 与 sr-only Label", async () => {
+		await mountAndLoad();
+		const mainLabel = document.querySelector('label[for="cards-main-select"]');
+		expect(mainLabel).toBeTruthy();
+		expect(mainLabel.textContent).toBe("主卡");
+		expect(mainLabel.className).toContain("binding-role");
+
+		await act(async () => {
+			document.querySelector('#cards-list .card-item[data-id="1"]').click();
+		});
+		await act(async () => {
+			document.getElementById("card-add-rule").click();
+		});
+		const rows = document.querySelectorAll("#card-rules .rule-row");
+		expect(rows.length).toBe(2);
+
+		const seenIds = new Set();
+		for (const row of rows) {
+			const controls = row.querySelectorAll("input, textarea, select");
+			expect(controls.length).toBe(8);
+			for (const ctrl of controls) {
+				expect(ctrl.id).toBeTruthy();
+				expect(seenIds.has(ctrl.id)).toBe(false);
+				seenIds.add(ctrl.id);
+				const lbl = [...row.querySelectorAll("label")].find(
+					(l) => l.htmlFor === ctrl.id,
+				);
+				expect(lbl).toBeTruthy();
+				expect(lbl.className).toContain("sr-only");
+				expect(lbl.textContent.trim().length).toBeGreaterThan(0);
+			}
+		}
+	});
 });
