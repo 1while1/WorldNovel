@@ -42,9 +42,11 @@ function onBookPage() {
 	return !!page && !page.classList.contains("hidden");
 }
 
-// 旧式弹窗（#modal-mask 等）开着时不抢键：作者可能正在弹窗里输入
+// 弹窗开着时不抢键：作者可能正在弹窗里输入
 function legacyModalOpen() {
-	return !!document.querySelector(".modal-mask:not(.hidden)");
+	return !!document.querySelector(
+		'[role="dialog"][data-state="open"], .modal-mask:not(.hidden)',
+	);
 }
 
 function click(id) {

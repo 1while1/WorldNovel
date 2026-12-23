@@ -6,6 +6,8 @@ let toastTimer = null;
 
 export function showToast(msg) {
 	const el = document.getElementById("toast");
+	if (!el.hasAttribute("role")) el.setAttribute("role", "status");
+	if (!el.hasAttribute("aria-live")) el.setAttribute("aria-live", "polite");
 	el.textContent = msg;
 	el.classList.remove("hidden");
 	clearTimeout(toastTimer);

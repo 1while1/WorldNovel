@@ -73,7 +73,19 @@ test('返回体只含允许字段：signal 透传、无内部字段泄漏', () =
   const opts = buildModelOptions({ model: 'm', settings: {}, operation: 'chat', signal: ac.signal });
   assert.equal(opts.signal, ac.signal);
   assert.equal(typeof opts.timeoutMs, 'number');
-  assert.deepEqual(Object.keys(opts).sort(), ['maxOutputTokens', 'requestOverrides', 'signal', 'timeoutMs']);
+  assert.equal(typeof opts.watchdogMs, 'number');
+  assert.equal(typeof opts.omitTemperature, 'boolean');
+  assert.equal(typeof opts.useMaxCompletionTokens, 'boolean');
+  assert.deepEqual(Object.keys(opts).sort(), [
+    'capabilities',
+    'maxOutputTokens',
+    'omitTemperature',
+    'requestOverrides',
+    'signal',
+    'timeoutMs',
+    'useMaxCompletionTokens',
+    'watchdogMs',
+  ]);
   // requestOverrides 只会有 enable_thinking 一个可能键
   for (const k of Object.keys(opts.requestOverrides)) {
     assert.equal(k, 'enable_thinking');

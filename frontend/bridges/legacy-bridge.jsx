@@ -19,7 +19,8 @@
 //     ④`mountFocusMode()` 沉浸写作自挂载（返回值不再挂 window.FocusMode；消费方
 //       ChapterEditorPanel 经 `focusModeBridge()` 读模块态，`null` ⇒ no-op 语义保留）。
 
-import { getApp } from "../lib/app-runtime.js";
+import { imperativeModalHost } from "../components/Modal.jsx";
+import { getApp, registerModalHost } from "../lib/app-runtime.js";
 import { runStatus } from "../lib/run-status.js";
 
 let bookRuntimePromise = null;
@@ -27,7 +28,8 @@ let bookRuntimePromise = null;
 export function initFrontendRuntime() {
 	if (typeof document === "undefined") return;
 
-	// ①取得 App 单例（懒建，state 单例；消费方调用期读取）
+	// ①取得 App 单例（懒建，state 单例；消费方调用期读取）与共享 Radix 弹窗宿主
+	registerModalHost(imperativeModalHost);
 	getApp();
 	// ②落盘观察猴补（幂等；等值原装载期一次猴补）
 	runStatus.observeApi();

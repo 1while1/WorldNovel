@@ -90,6 +90,7 @@ function isNonRetryableLimitError(err) {
 function isRetryableError(err) {
   if (!err) return false;
   if (err.__userAbort) return false;                 // 用户主动取消：永不重试
+  if (err.__watchdog || err.code === 'WATCHDOG_TIMEOUT') return false; // 系统看门狗硬超时：永不重试
   if (err.__urlGuardBlocked || err.code === 'URL_GUARD_BLOCKED' || err.code === 'URL_GUARD_REDIRECT') return false; // SSRF/重定向拦截：永不重试
   if (err.__nonRetryableLimit || isNonRetryableLimitError(err)) return false;   // 配额/账单类（含 429 quota）：永不重试
   if (err.__prematureStream) return true;            // 本模块标注的「过早断流」：传输类，可重试

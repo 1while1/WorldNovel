@@ -880,4 +880,64 @@ describe("CardsPage 组件（路由页范式 P）", () => {
 		preview.focus();
 		expect(document.activeElement).toBe(preview);
 	});
+
+	it("A16 #card-editor 共享 Radix Dialog：具备 role=dialog/aria-modal/aria-labelledby/aria-describedby、Tab 焦点陷阱与 Escape/关闭还原焦点", async () => {
+		await mountAndLoad();
+		const cardBtn = document.querySelector(
+			'#cards-list .card-item[data-id="1"]',
+		);
+		cardBtn.focus();
+		expect(document.activeElement).toBe(cardBtn);
+
+		await act(async () => {
+			cardBtn.click();
+		});
+
+		const dialog = document
+			.getElementById("card-editor")
+			.querySelector('[role="dialog"]');
+		expect(dialog).not.toBeNull();
+		expect(dialog.getAttribute("aria-modal")).toBe("true");
+		expect(dialog.getAttribute("aria-labelledby")).toBe("card-editor-title");
+		expect(dialog.getAttribute("aria-describedby")).toBe("card-editor-desc");
+		expect(dialog.contains(document.activeElement)).toBe(true);
+
+		// Tab 焦点陷阱：从末个可聚焦按钮按 Tab 回环至弹窗内首个可聚焦控件
+		const deleteBtn = document.getElementById("card-delete");
+		const closeBtn = document.getElementById("card-editor-close");
+		deleteBtn.focus();
+		act(() => {
+			deleteBtn.dispatchEvent(
+				new KeyboardEvent("keydown", { key: "Tab", bubbles: true }),
+			);
+		});
+		expect(dialog.contains(document.activeElement)).toBe(true);
+		expect(document.activeElement).toBe(closeBtn);
+
+		// Escape 关闭并把焦点还原至触发卡片按钮
+		await act(async () => {
+			document.dispatchEvent(
+				new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+			);
+		});
+		expect(document.getElementById("card-editor").className).toContain(
+			"hidden",
+		);
+		expect(
+			document.getElementById("card-editor").querySelector('[role="dialog"]'),
+		).toBeNull();
+		expect(document.activeElement).toBe(cardBtn);
+
+		// 再次打开后点击关闭按钮，同样还原焦点至触发按钮
+		await act(async () => {
+			cardBtn.click();
+		});
+		await act(async () => {
+			document.getElementById("card-editor-close").click();
+		});
+		expect(document.getElementById("card-editor").className).toContain(
+			"hidden",
+		);
+		expect(document.activeElement).toBe(cardBtn);
+	});
 });
