@@ -23,7 +23,7 @@ module.exports = {
     const parts = [];
     const positions = chapterPositions || listChapterPositions(book.id);
     const current = positions.find(chapter => chapter.id === Number(chapterId)) || positions.at(-1);
-    const volumes = db.all('SELECT id, title, sort_order, summary FROM volumes WHERE book_id = ? ORDER BY sort_order, id', [book.id]);
+    const volumes = db.all('SELECT id, title, sort_order, summary, summary_stale FROM volumes WHERE book_id = ? ORDER BY sort_order, id', [book.id]);
     const currentVolume = volumes.find(volume => volume.id === current?.volume_id) || volumes.at(-1);
     const bookState = db.get("SELECT content, updated_at, stale FROM story_state WHERE book_id = ? AND kind = 'book_summary'", [book.id]);
     if (!narrativeScope?.historical && bookState?.content?.trim()) {
@@ -32,7 +32,9 @@ module.exports = {
     if (current) parts.push('◇ 当前进度（任务锚点，不代表全书最新）：第' + (current.volume_ordinal || '?') + '卷' + (current.volume ? '《' + current.volume + '》' : '') + '·第' + current.chapter_ordinal + '章《' + current.title + '》 chapterId=' + current.id);
     if (currentVolume) {
       const previousVolumes = volumes.slice(0, volumes.findIndex(volume => volume.id === currentVolume.id)).filter(volume => volume.summary?.trim());
-      const rendered = recent(previousVolumes, 1300, volume => '《' + volume.title + '》：' + bounded(volume.summary, 600));
+      const rendered = recent(previousVolumes, 1300, volume =>
+        '《' + volume.title + '》' + (volume.summary_stale ? '（底料已变化，分卷概要可能过期，请以正文为准）' : '') + '：' + bounded(volume.summary, 600)
+      );
       if (rendered) parts.push('◇ 已完结分卷概要\n' + rendered);
     }
     const previous = positions.filter(chapter => !current || chapter.global_ordinal < current.global_ordinal);
