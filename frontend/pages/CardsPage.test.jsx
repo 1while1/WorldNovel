@@ -867,4 +867,17 @@ describe("CardsPage 组件（路由页范式 P）", () => {
 			}
 		}
 	});
+
+	it("A15 注入预览滚动区可键盘聚焦：#cards-preview 渲染为具名 region 且带 tabIndex=0", async () => {
+		await mountAndLoad();
+		const preview = document.getElementById("cards-preview");
+		expect(preview.tagName).toBe("PRE");
+		expect(preview.dataset.slot).toBe("scroll-region");
+		expect(preview.className).toContain("cards-preview");
+		expect(preview.getAttribute("tabindex")).toBe("0");
+		expect(preview.getAttribute("role")).toBe("region");
+		expect(preview.getAttribute("aria-label")).toBe("注入预览");
+		preview.focus();
+		expect(document.activeElement).toBe(preview);
+	});
 });

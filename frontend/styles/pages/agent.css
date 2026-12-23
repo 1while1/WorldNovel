@@ -27,6 +27,10 @@
 	max-height: calc(100vh - 168px);
 	overflow: hidden;
 }
+.agent-side-tabs-root {
+	flex: 1;
+	min-height: 0;
+}
 .agent-tools-hint {
 	font-size: 12px;
 	color: var(--muted);

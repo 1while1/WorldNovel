@@ -1428,4 +1428,17 @@ describe("ReadPage 组件（路由页范式 P）", () => {
 		expect(editorLabel.className).toContain("sr-only");
 		expect(editorLabel.textContent).toBe("章节正文");
 	});
+
+	it("R19 章节正文滚动区可键盘聚焦：#read-article-wrap 渲染为具名 region 且带 tabIndex=0", async () => {
+		await mountAndLoad("B1", 101);
+		const wrap = document.getElementById("read-article-wrap");
+		expect(wrap.tagName).toBe("DIV");
+		expect(wrap.dataset.slot).toBe("scroll-region");
+		expect(wrap.className).toContain("read-article-wrap");
+		expect(wrap.getAttribute("tabindex")).toBe("0");
+		expect(wrap.getAttribute("role")).toBe("region");
+		expect(wrap.getAttribute("aria-label")).toBe("章节正文");
+		wrap.focus();
+		expect(document.activeElement).toBe(wrap);
+	});
 });
