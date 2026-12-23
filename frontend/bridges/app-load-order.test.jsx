@@ -12,9 +12,26 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { JSDOM } from "jsdom";
+import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getApp, setAppForTests } from "../lib/app-runtime.js";
 import { runStatus } from "../lib/run-status.js";
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+// 模块装载测试也创建真实 React root；在 jsdom 关闭前刷新并释放全部 root。
+const { mountedRoots } = vi.hoisted(() => ({ mountedRoots: [] }));
+vi.mock("react-dom/client", async (importOriginal) => {
+	const original = await importOriginal();
+	return {
+		...original,
+		createRoot(...args) {
+			const root = original.createRoot(...args);
+			mountedRoots.push(root);
+			return root;
+		},
+	};
+});
 
 const REPO_ROOT = path.resolve(
 	path.dirname(fileURLToPath(import.meta.url)),
@@ -67,6 +84,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	act(() => {
+		for (const root of mountedRoots.splice(0)) root.unmount();
+	});
 	setAppForTests(null);
 	vi.restoreAllMocks();
 	document.body.innerHTML = "";
@@ -143,34 +163,51 @@ describe("app-load-order（R5 装载序与 App 供给契约；P6-2 ⑨ 转写）
 		expect(scripts.filter((s) => s.getAttribute("type") !== "module")).toEqual(
 			[],
 		);
-		const [runtime, editor, chat, entry] = await Promise.all([
-			import("../lib/app-runtime.js"),
-			import("../components/ChapterEditorPanel.jsx"),
-			import("../components/ChatWorkspace.jsx"),
-			import("../entry.jsx"),
-		]);
-		expect(entry).toBeTruthy();
-		const app = runtime.getApp();
-		for (const n of APP_METHODS)
-			expect(typeof app[n], `App.${n}`).toBe("function");
-		expect(app.state).toEqual({
-			currentBook: null,
-			currentChapterId: null,
-			currentVolumeId: null,
+		const originalFetch = globalThis.fetch;
+		globalThis.fetch = async () => ({
+			ok: true,
+			status: 200,
+			headers: { get: () => "application/json" },
+			json: async () => ({}),
+			body: null,
 		});
-		for (const n of EDITOR_METHODS)
-			expect(typeof editor.chapterEditorApi()[n], `editor.${n}`).toBe(
-				"function",
-			);
-		expect(typeof chat.chatApi()).toBe("object");
-		for (const n of CHAT_API_NAMES)
-			expect(typeof chat.chatApi()[n], `chat.${n}`).toBe("function");
-		expect(typeof chat.bindChatEvents).toBe("function");
-		// 旧名面零命中（原「BookPage 8 名＋聊天 11 名经桩段供给」的退役见证）
-		expect(window.App).toBe(undefined);
-		expect(window.BookPage).toBe(undefined);
-		expect(window.MozhenChapterEditor).toBe(undefined);
-		expect(window.MozhenBookChat).toBe(undefined);
+		try {
+			window.location.hash = "#/start";
+			const [runtime, editor, chat] = await Promise.all([
+				import("../lib/app-runtime.js"),
+				import("../components/ChapterEditorPanel.jsx"),
+				import("../components/ChatWorkspace.jsx"),
+			]);
+			let entry;
+			await act(async () => {
+				entry = await import("../entry.jsx");
+			});
+			expect(mountedRoots.length).toBeGreaterThan(0);
+			expect(entry).toBeTruthy();
+			const app = runtime.getApp();
+			for (const n of APP_METHODS)
+				expect(typeof app[n], `App.${n}`).toBe("function");
+			expect(app.state).toEqual({
+				currentBook: null,
+				currentChapterId: null,
+				currentVolumeId: null,
+			});
+			for (const n of EDITOR_METHODS)
+				expect(typeof editor.chapterEditorApi()[n], `editor.${n}`).toBe(
+					"function",
+				);
+			expect(typeof chat.chatApi()).toBe("object");
+			for (const n of CHAT_API_NAMES)
+				expect(typeof chat.chatApi()[n], `chat.${n}`).toBe("function");
+			expect(typeof chat.bindChatEvents).toBe("function");
+			// 旧名面零命中（原「BookPage 8 名＋聊天 11 名经桩段供给」的退役见证）
+			expect(window.App).toBe(undefined);
+			expect(window.BookPage).toBe(undefined);
+			expect(window.MozhenChapterEditor).toBe(undefined);
+			expect(window.MozhenBookChat).toBe(undefined);
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
 	});
 
 	describe("R5-5 运行时单例与 observeApi 猴补（模拟 entry：initFrontendRuntime 单例链）", () => {
