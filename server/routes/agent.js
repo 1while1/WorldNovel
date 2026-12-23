@@ -8,7 +8,7 @@
 // 客户端 messages 数组不再是权威（C10：跨轮工具证据来自服务端记录，不靠前端重发）。
 const express = require('express');
 const db = require('../db');
-const { runAgent, buildActionResumeMessages } = require('../agent/agent');
+const { runAgent, buildActionResumeMessages, buildActionResumeContent } = require('../agent/agent');
 const { listTools } = require('../tools/registry');
 const { executeTool, auditRejection } = require('../tools/executor');
 const { serializeToolError } = require('../tools/loop-helpers');
@@ -16,7 +16,7 @@ const actionStore = require('../actionStore');
 const runSvc = require('../runtime/run-service');
 const conversationSvc = require('../conversations/service');
 const { historyFacts } = require('../chat/tool-history');
-const { toModelHistory } = require('../agent/history-messages');
+const { toModelHistory, extractHistorySummaries } = require('../agent/history-messages');
 const { systemPromptTokenBudget } = require('../llm');
 
 const router = express.Router();
@@ -63,7 +63,7 @@ function agentSnapshotTokenBudget() {
   return Math.max(1000, Math.min(Math.floor(raw), writing));
 }
 
-async function buildBookSnapshotMessage(bookId, query, { chapterId } = {}) {
+async function buildBookSnapshotText(bookId, query, { chapterId } = {}) {
   const numericBookId = Number(bookId);
   if (!Number.isInteger(numericBookId) || numericBookId <= 0) return null;
   const book = db.get('SELECT * FROM books WHERE id = ?', [numericBookId]);
@@ -76,28 +76,26 @@ async function buildBookSnapshotMessage(bookId, query, { chapterId } = {}) {
   const boundary = Number(chapterId) > 0
     ? `截至 chapterId=${Number(chapterId)}（含该章及更早的资料；更晚章节的事件与前文不注入）`
     : '全书范围（无时序边界）';
-  return {
-    role: 'system',
-    content: `【本书资料快照】（book_id=${book.id}；${boundary}；资料为本次组装时刻的版本，期间的资料变更将在下一次请求生效）
-${assembled.text}`,
-  };
+  return `【本书资料快照】（book_id=${book.id}；${boundary}；资料为本次组装时刻的版本，期间的资料变更将在下一次请求生效）
+${assembled.text}`;
 }
 
 async function assembleAgentModelMessages(ctx, newContent, { chapterId } = {}) {
-  const msgs = [];
+  const systemBlocks = [];
   if (ctx.conversation.scope === 'book' && ctx.conversation.book_id) {
-    const snapshot = await buildBookSnapshotMessage(ctx.conversation.book_id, newContent, { chapterId });
-    if (snapshot) msgs.push(snapshot);
+    const snapshot = await buildBookSnapshotText(ctx.conversation.book_id, newContent, { chapterId });
+    if (snapshot) systemBlocks.push(snapshot);
   }
   const factRows = ctx.messages.filter(m => m.tools_json);
   if (factRows.length) {
     const bookId = ctx.conversation.scope === 'book' ? Number(ctx.conversation.book_id) : 0;
     const factText = historyFacts(factRows, bookId, null);
-    if (factText) msgs.push({ role: 'system', content: factText });
+    if (factText) systemBlocks.push(factText);
   }
-  msgs.push(...toModelHistory(ctx.messages));
-  msgs.push({ role: 'user', content: newContent });
-  return msgs;
+  const summaries = extractHistorySummaries(ctx.messages);
+  if (summaries.length) systemBlocks.push(...summaries);
+  const messages = [...toModelHistory(ctx.messages), { role: 'user', content: newContent }];
+  return { systemBlocks, messages };
 }
 
 // 会话归属与状态校验：/chat 与 /resume 共用。错误码与 S3-01 路由同口径。
@@ -139,7 +137,7 @@ function rejectClientHistory(body) {
 // agent_run_events（运行行+终态已可追溯；事件表先服务写作入口，见台账口径说明）。
 // S3-02：conversationId 落 agent_runs.conversation_id；onRunStart 在占位成功后回调
 // （幂等/忙时不回调——用户消息与系统事件只在真实新运行时落会话，重放不重复写入）。
-async function runAgentCoordinated(messages, res, { conversationId, sessionKey, mode, bookId, resumeActionId, requestId, settledAction, verifiedWrite, onRunStart, readBookId, readChapterId }) {
+async function runAgentCoordinated(messages, res, { conversationId, sessionKey, mode, bookId, resumeActionId, requestId, settledAction, verifiedWrite, onRunStart, readBookId, readChapterId, systemBlocks }) {
   const existing = runSvc.findRunByRequest(sessionKey, requestId);
   if (existing) {
     return res.status(runSvc.ACTIVE_STATUSES.includes(existing.status) ? 202 : 200)
@@ -226,6 +224,7 @@ async function runAgentCoordinated(messages, res, { conversationId, sessionKey, 
       // 只在作者明确要求本轮实际重读时用得上；global 会话无书归属 → 由核验给出范围歧义状态。
       bookId: effectiveBookId,
       chapterId: parsePositiveInt(readChapterId),
+      systemBlocks,
       // 控制态裁决（watchdog 到期/截断/失败）即刻落 run 行——不依赖 pipe 返回（abort 后
       // SDK 的 pipe 可能整体悬挂，HTTP 实测）也不依赖连接关闭（G2 审查 P2-2）；
       // finished/awaiting_confirmation 留给收尾路径统一白名单落行。
@@ -281,13 +280,14 @@ router.post('/chat', async (req, res, next) => {
     }
     // 服务端历史组装：会话文本 + 书资料快照（时序边界）+ 可信工具证据（tools_json，非客户端重发）
     const ctx = conversationSvc.getConversationContext({ conversationId: conv.id });
-    const messages = await assembleAgentModelMessages(ctx, content, { chapterId: req.body.chapterId });
+    const { systemBlocks, messages } = await assembleAgentModelMessages(ctx, content, { chapterId: req.body.chapterId });
     const convBookId = conv.scope === 'book' ? parsePositiveInt(conv.book_id) : null;
     await runAgentCoordinated(messages, res, {
       conversationId: conv.id,
       sessionKey: agentSessionKey(conv.id),
       mode,
       bookId,
+      systemBlocks,
       // S5-02 / R01：重读要求的解析范围＝会话书归属（book 会话）或本轮执行绑定书 + 时序边界章
       readBookId: convBookId || bookId,
       readChapterId: req.body.chapterId,
@@ -469,26 +469,28 @@ router.post('/actions/:confirmationId/resume', async (req, res, next) => {
       });
     }
     const conv = requireAgentConversation(conversationId);
-    // 服务端历史组装 + 书籍资料快照 + 系统事件（可信执行结果，非用户消息）
+    // 服务端历史组装 + 书籍资料快照 + 压缩摘要（合并进顶层 system）+ user 角色系统事件信封
     const ctx = conversationSvc.getConversationContext({ conversationId: conv.id });
     const historyPairs = toModelHistory(ctx.messages);
-    const prefixMsgs = [];
+    const systemBlocks = [];
     const snapshotBookId = conv.scope === 'book' && Number(conv.book_id) > 0
       ? Number(conv.book_id)
       : (Number(action.bookId) > 0 ? Number(action.bookId) : 0);
     if (snapshotBookId > 0) {
       const lastUserMsg = [...ctx.messages].reverse().find(m => m.role === 'user');
       const snapshotQuery = (lastUserMsg && typeof lastUserMsg.content === 'string' && lastUserMsg.content) || action.name || '';
-      const snapshot = await buildBookSnapshotMessage(snapshotBookId, snapshotQuery, { chapterId: req.body.chapterId });
-      if (snapshot) prefixMsgs.push(snapshot);
+      const snapshot = await buildBookSnapshotText(snapshotBookId, snapshotQuery, { chapterId: req.body.chapterId });
+      if (snapshot) systemBlocks.push(snapshot);
     }
     const factRows = ctx.messages.filter(m => m.tools_json);
     if (factRows.length) {
       const factText = historyFacts(factRows, Number(conv.book_id) || 0, null);
-      if (factText) prefixMsgs.push({ role: 'system', content: factText });
+      if (factText) systemBlocks.push(factText);
     }
-    const resumeMessages = buildActionResumeMessages([...prefixMsgs, ...historyPairs], action);
-    const systemEvent = resumeMessages[resumeMessages.length - 1];
+    const summaries = extractHistorySummaries(ctx.messages);
+    if (summaries.length) systemBlocks.push(...summaries);
+    const resumeEventContent = buildActionResumeContent(action);
+    const resumeMessages = buildActionResumeMessages(historyPairs, action);
     // 续跑可再发起写工具（走确认），按执行类运行绑定该书写锁
     const resumeActionBookId = parsePositiveInt(action.bookId);
     const resumeConvBookId = conv.scope === 'book' ? parsePositiveInt(conv.book_id) : null;
@@ -497,7 +499,8 @@ router.post('/actions/:confirmationId/resume', async (req, res, next) => {
       sessionKey: agentSessionKey(conv.id),
       mode: 'execute',
       bookId: resumeActionBookId,
-      // S5-02 / R01：续跑同口径提供解析范围（续跑输入是系统事件，不会生成重读要求）
+      systemBlocks,
+      // S5-02 / R01：续跑同口径提供解析范围（续跑输入是系统事件信封，不会生成重读要求）
       readBookId: resumeActionBookId || resumeConvBookId,
       resumeActionId: action.id,
       requestId: req.body.request_id ? String(req.body.request_id).slice(0, 128) : runSvc.newRunId(),
@@ -505,7 +508,7 @@ router.post('/actions/:confirmationId/resume', async (req, res, next) => {
       verifiedWrite: action.status === 'approved' && ['append_chapter', 'replace_chapter'].includes(action.name),
       onRunStart: (runId) => {
         conversationSvc.appendMessage({
-          conversationId: conv.id, role: 'assistant', content: systemEvent.content, source: 'system', runId,
+          conversationId: conv.id, role: 'assistant', content: resumeEventContent, source: 'system', runId,
         });
       },
     });
