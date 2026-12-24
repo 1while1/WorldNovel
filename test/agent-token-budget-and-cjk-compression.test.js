@@ -91,7 +91,7 @@ function setCompressionRatio(ratio) {
   );
 }
 
-test('unified Agent token budget keeps 32K and 64K requests within window for execute (69 tools) and discuss (41 tools)', async t => {
+test('unified Agent token budget keeps 32K and 64K requests within window for execute (72 tools) and discuss (43 tools)', async t => {
   const { bookId, http, stub } = await httpCtx(t, '32K与64K预算验证');
   const conv = conversationSvc.createConversation({ kind: 'agent', scope: 'book', bookId, title: '长中文对话' });
 
@@ -116,9 +116,9 @@ test('unified Agent token budget keeps 32K and 64K requests within window for ex
     [conv.id, 'ARCHIVE_SUMMARY_MARKER_32K：已确认主角身份与前情脉络。', '[]']
   );
 
-  // Verify tool profile counts are preserved (41 discuss, 69 execute — includes verify_chapter_consistency)
-  assert.equal(toOpenAITools('agent-discuss').length, 41, 'agent-discuss must preserve all 41 read-only tools');
-  assert.equal(toOpenAITools('agent').length, 69, 'agent execute must preserve all 69 tools');
+  // Verify tool profile counts are preserved (43 discuss, 72 execute — includes epistemic ToM tools)
+  assert.equal(toOpenAITools('agent-discuss').length, 43, 'agent-discuss must preserve all 43 read-only tools');
+  assert.equal(toOpenAITools('agent').length, 72, 'agent execute must preserve all 72 tools');
 
   for (const win of [32768, 65536]) {
     setContextWindow(win);

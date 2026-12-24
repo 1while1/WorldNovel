@@ -27,6 +27,17 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, in
     return `${prefix}_${seq}`;
   }
 
+  function toBeliefUpdateChange(item) {
+    if (!item || typeof item !== 'object') return null;
+    if (item.change_kind === 'belief_update') return item;
+    return {
+      change_kind: 'belief_update',
+      subject_ref: item.character_id != null ? String(item.character_id) : String(item.subject_ref || ''),
+      field_key: String(item.fact_key || item.field_key || ''),
+      new_value: { ...item },
+    };
+  }
+
   function addProposalDelta(delta = {}) {
     const entry = {
       id: nextId('prop'),
@@ -39,6 +50,7 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, in
       importance: delta.importance || 'normal',
       source_quote: String(delta.source_quote || '').trim(),
       changes: Array.isArray(delta.changes) ? delta.changes : [],
+      belief_updates: Array.isArray(delta.belief_updates) ? delta.belief_updates : [],
       witnesses: Array.isArray(delta.witnesses) ? delta.witnesses : [],
       relation: delta.relation || null,
       model: delta.model || '',
@@ -79,6 +91,7 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, in
         importance: entry.args.importance,
         source_quote: entry.args.source_quote,
         changes: entry.args.changes,
+        belief_updates: entry.args.belief_updates,
         witnesses: entry.args.witnesses,
         model: entry.model,
       });
@@ -90,6 +103,27 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, in
         title: entry.args.title,
         summary: entry.args.summary,
         relation: entry.args.relation,
+        model: entry.model,
+      });
+    } else if (entry.tool === 'propose_belief_update') {
+      const rawUpdates = Array.isArray(entry.args.belief_updates)
+        ? entry.args.belief_updates
+        : (entry.args.character_id != null ? [entry.args] : []);
+      const stagedChanges = Array.isArray(entry.args.changes) && entry.args.changes.length
+        ? entry.args.changes
+        : rawUpdates.map(toBeliefUpdateChange).filter(Boolean);
+      addProposalDelta({
+        mutationId: entry.id,
+        turn: entry.turn,
+        tool: entry.tool,
+        title: entry.args.title || '模拟回合认知更新提案',
+        summary: entry.args.summary || '',
+        chapter_id: entry.args.chapter_id,
+        importance: entry.args.importance,
+        source_quote: entry.args.source_quote,
+        changes: stagedChanges,
+        belief_updates: rawUpdates,
+        witnesses: entry.args.witnesses,
         model: entry.model,
       });
     }
@@ -131,7 +165,7 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, in
         }
       }
       try {
-        let changes = delta.changes;
+        let changes = Array.isArray(delta.changes) ? [...delta.changes] : [];
         if (delta.tool === 'propose_relation_change' && delta.relation) {
           const publicId = delta.relation.public_id || relations.generatePublicId();
           changes = [relations.normalizeRelationChange(targetBookId, {
@@ -141,6 +175,8 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, in
             old_value: null,
             new_value: delta.relation,
           }, { checkOld: false })];
+        } else if (Array.isArray(delta.belief_updates) && delta.belief_updates.length > 0 && changes.length === 0) {
+          changes = delta.belief_updates.map(toBeliefUpdateChange).filter(Boolean);
         }
         const created = proposals.createProposal(targetBookId, {
           title: delta.title,

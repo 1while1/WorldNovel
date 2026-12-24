@@ -19,4 +19,6 @@ module.exports = new Set([
   'list_resources', 'get_resource_summary',
   // A-4：规划笔记只读查询（草稿非事实；范围限本会话/本书）
   'list_planning_notes', 'get_planning_note',
+  // 二阶心智理论（ToM）只读查询工具
+  'get_character_beliefs', 'get_epistemic_matrix',
 ]);

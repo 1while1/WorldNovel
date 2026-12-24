@@ -115,7 +115,35 @@ function cardHits(character) {
   ];
 }
 
+const ATTRIBUTED_STATUS_LABELS = {
+  known: '已知晓',
+  suspected: '怀疑',
+  false_belief: '误信',
+  unknown: '不知情',
+};
+
 function beliefHit(belief) {
+  const isSecondOrder = Number(belief.belief_order || 1) === 2;
+  if (isSecondOrder) {
+    const aboutName = belief.about_character_name || `角色#${belief.about_character_id}`;
+    const attrLabel = ATTRIBUTED_STATUS_LABELS[belief.attributed_status] || belief.attributed_status || '认知';
+    const claim = text(belief.belief_claim) || belief.fact_key;
+    const quote = `认为${aboutName}${attrLabel}：${claim}`;
+    return {
+      anchor: `belief:${belief.id}`,
+      sourceType: 'belief',
+      sourceId: String(belief.id),
+      title: `二阶视角认知 · ${aboutName}（${attrLabel}）`,
+      quote,
+      context: belief.note || `${belief.attributed_status || ''}:${belief.fact_key || ''}`,
+      trustClass: 'epistemic_belief',
+      canonicalStatus: 'subjective',
+      relevance: 1,
+      matchReason: '视角人物对他者认知的判断',
+      location: belief.updated_chapter_id ? { chapterId: belief.updated_chapter_id } : {},
+      stale: false,
+    };
+  }
   const statusLabel = belief.status === 'false_belief'
     ? '当前确信'
     : (belief.status === 'suspected' ? '怀疑' : '已知');
@@ -157,6 +185,7 @@ async function buildContext(bookId, characterId, input = {}) {
     events = events.filter(event => !event.chapter_id || scope.allowedIdSet.has(Number(event.chapter_id)));
   }
   let beliefs = [];
+  let secondOrderBeliefs = [];
   if (isPov && scope?.epistemic) {
     relationRows = relationRows.filter(row => isRelationVisibleToViewer(row, scope.epistemic)).slice(0, 24);
     events = events.filter(event => isEventVisibleToViewer(event.id, scope.epistemic)).slice(0, 16);
@@ -165,6 +194,7 @@ async function buildContext(bookId, characterId, input = {}) {
       ...scope.epistemic.suspectedBeliefs,
       ...scope.epistemic.knownBeliefs,
     ];
+    secondOrderBeliefs = (scope.epistemic.secondOrderBeliefs || []).slice(0, 20);
   } else {
     relationRows = relationRows.slice(0, 24);
   }
@@ -180,6 +210,7 @@ async function buildContext(bookId, characterId, input = {}) {
     ...relationRows.map(relationHit),
     ...events.map(eventHit),
     ...beliefs.map(beliefHit),
+    ...secondOrderBeliefs.map(beliefHit),
     ...cardHits(profile.character),
   ];
   const revision = hash({
@@ -189,6 +220,7 @@ async function buildContext(bookId, characterId, input = {}) {
     relationRows,
     events,
     beliefs,
+    secondOrderBeliefs,
     threadRows,
     evidence: evidence.map(hit => [hit.anchor, hit.location && hit.location.revisionHash]),
   });
@@ -201,6 +233,7 @@ async function buildContext(bookId, characterId, input = {}) {
     relations: relationRows,
     events,
     beliefs,
+    secondOrderBeliefs,
     threads: threadRows,
     evidence,
     anchorList: evidence.map(hit => hit.anchor),
@@ -236,11 +269,21 @@ function promptFor(context, input, correction = '') {
       claim: text(b.belief_claim) || b.fact_key,
     }))
     : undefined;
+  const secondOrderBeliefs = isPov
+    ? (context.secondOrderBeliefs || []).map(b => ({
+      anchor: `belief:${b.id}`,
+      aboutCharacterId: b.about_character_id,
+      aboutCharacterName: b.about_character_name || `角色#${b.about_character_id}`,
+      attributedStatus: b.attributed_status,
+      stance: `认为${b.about_character_name || `角色#${b.about_character_id}`}${ATTRIBUTED_STATUS_LABELS[b.attributed_status] || b.attributed_status || '认知'}`,
+      claim: text(b.belief_claim) || b.fact_key,
+    }))
+    : undefined;
   const povInstruction = isPov
-    ? `\n当前为视角隔离（POV）推演模式：仅基于视角人物「${character.name}」亲历事件、可见关系与 beliefs 中其当前确信/怀疑的认知进行判断，不得引入视角人物未知的秘密信息。`
+    ? `\n当前为视角隔离（POV）推演模式：仅基于视角人物「${character.name}」亲历事件、可见关系、beliefs（自身一阶认知）与 secondOrderBeliefs（其认为他人知晓/误信/不知情的二阶认知）进行判断，不得引入视角人物未知的秘密信息，并遵守对在场听众的隐瞒边界。`
     : '';
   const payload = isPov
-    ? { focus: text(input.focus), question: text(input.question), epistemicMode: 'pov', character, beliefs, relations, events, evidence, anchors: context.anchorList }
+    ? { focus: text(input.focus), question: text(input.question), epistemicMode: 'pov', character, beliefs, secondOrderBeliefs, relations, events, evidence, anchors: context.anchorList }
     : { focus: text(input.focus), question: text(input.question), character, relations, events, threads: context.threads, evidence, anchors: context.anchorList };
   return [
     { role: 'system', content: `你是长篇小说的专用人物顾问。你没有自由工具，只能使用本消息提供的固定上下文。${povInstruction}\n输出严格 JSON：{"suggestions":[{"type":"A|B|C|D","title":"","conclusion":"明确建议","inference":"由事实推导出的判断","assumptions":["尚未证实的前提"],"impacts":["可能影响"],"anchors":["证据锚点"]}]}。\nanchors 数组列出了全部合法锚点（char:人物卡、rel_关系、event:事件、belief:认知、ch:正文段落），引用必须逐字取自该数组，不得编造或改写。\n必须区分事实、推断与假设；每条建议必须引用至少一个给定锚点。类型仅可为 ${allowedTypes.join(',')}。返回 3–5 条建议。${correction}` },
@@ -315,9 +358,9 @@ async function generate(bookId, context, input, modelClient) {
             storyTimeOrder: context.scope?.storyTimeOrder,
             branchId: context.scope?.branchId,
             allowedIdSet: context.scope?.allowedIdSet,
-            listenerCharacterIds: input.listenerCharacterIds || input.audienceCharacterIds,
-            targetCharacterId: input.targetCharacterId,
-            concealedFactIds: input.concealedFactIds,
+            listenerCharacterIds: input.listenerCharacterIds || input.listener_character_ids || input.audienceCharacterIds || input.audience_character_ids,
+            targetCharacterId: input.targetCharacterId !== undefined ? input.targetCharacterId : input.target_character_id,
+            concealedFactIds: input.concealedFactIds || input.concealed_fact_ids,
             enableLlmCheck: Boolean(input.enableLlmDisclosureCheck),
             llmVerifier: input.disclosureLlmVerifier,
           }
