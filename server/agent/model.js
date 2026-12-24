@@ -329,12 +329,21 @@ function resolveModelConfig(options = {}) {
   };
   for (const layer of [roleCfg, explicitCfg]) {
     if (!layer) continue;
-    if (layer.baseUrl) merged.baseUrl = layer.baseUrl;
+    if (layer.baseUrl) {
+      if (urlGuard.hasBaseUrlOriginChanged(merged.baseUrl, layer.baseUrl) && layer.apiKey === undefined) {
+        merged.apiKey = '';
+      }
+      merged.baseUrl = layer.baseUrl;
+    }
     if (layer.apiKey !== undefined) merged.apiKey = layer.apiKey;
     if (layer.model) merged.model = layer.model;
   }
   if (typeof options.baseUrlOverride === 'string' && options.baseUrlOverride.trim()) {
-    merged.baseUrl = options.baseUrlOverride.trim().replace(/\/+$/, '');
+    const nextBaseUrl = options.baseUrlOverride.trim().replace(/\/+$/, '');
+    if (urlGuard.hasBaseUrlOriginChanged(merged.baseUrl, nextBaseUrl) && options.apiKeyOverride === undefined) {
+      merged.apiKey = '';
+    }
+    merged.baseUrl = nextBaseUrl;
   }
   if (options.apiKeyOverride !== undefined) {
     merged.apiKey = String(options.apiKeyOverride || '');
