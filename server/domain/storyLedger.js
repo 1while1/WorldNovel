@@ -5,8 +5,9 @@ const { queryInChunks } = require('./batchQuery');
 const graphIndex = require('../evidence/graphIndex');
 
 const IMPORTANCE = new Set(['low', 'normal', 'high', 'critical']);
-const ORIGINS = new Set(['manual', 'proposal', 'advisor', 'import']);
-const VALUE_TYPES = new Set(['text', 'enum', 'list', 'level', 'entity_ref']);
+const ORIGINS = new Set(['manual', 'proposal', 'advisor', 'import', 'cascade']);
+const VALUE_TYPES = new Set(['text', 'enum', 'list', 'level', 'entity_ref', 'number', 'resource']);
+const EVENT_AGENCIES = new Set(['intentional_action', 'natural_event', 'accidental_event', 'system_consequence']);
 
 const CHRONOLOGICAL_ORDER_SQL = `CASE WHEN COALESCE(e.story_time_order, sc.story_time_order) IS NULL THEN 1 ELSE 0 END,
        COALESCE(e.story_time_order, sc.story_time_order),
@@ -97,6 +98,39 @@ function normalizeStateValue(definition, value, options = {}) {
       );
     }
   }
+  if (type === 'number' || type === 'resource') {
+    if (value === null) return null;
+    const num = typeof value === 'number'
+      ? value
+      : (typeof value === 'string' && value.trim() !== '' ? Number(value.trim()) : NaN);
+    if (!Number.isFinite(num)) {
+      throw new DomainError(
+        'VALIDATION_ERROR',
+        `字段「${definition.field_key || definition.label || type}」的值必须是有限数字`,
+        400,
+        {
+          field: 'new_value',
+          field_key: definition.field_key || null,
+          value,
+          rule_key: type === 'resource' ? 'resource_non_negative' : 'numeric_value',
+        }
+      );
+    }
+    if (type === 'resource' && num < 0 && options.strictResource !== false) {
+      throw new DomainError(
+        'VALIDATION_ERROR',
+        `资源字段「${definition.field_key || definition.label || type}」的值不能为负数（${num}）`,
+        400,
+        {
+          field: 'new_value',
+          field_key: definition.field_key || null,
+          value: num,
+          rule_key: 'resource_non_negative',
+        }
+      );
+    }
+    return num;
+  }
   return value;
 }
 
@@ -177,9 +211,19 @@ function validateStateChange(bookId, raw, options = {}) {
     : require('./worldRules').isRuleBlocking(bookId, 'enum_membership');
   const newValue = normalizeStateValue(definition, raw.new_value, { strictEnum });
   const hasOld = Object.hasOwn(raw, 'old_value');
-  const oldValue = hasOld ? normalizeStateValue(definition, raw.old_value, { strictEnum: false }) : null;
-  const current = stateProjection(bookId, characterId, fieldKey);
-  const currentValue = current ? current.value : null;
+  const oldValue = hasOld ? normalizeStateValue(definition, raw.old_value, { strictEnum: false, strictResource: false }) : null;
+  let current = null;
+  let currentValue = null;
+  if (options.branchId != null && options.checkOld === true) {
+    const asOf = require('./temporalState').getAsOfState(bookId, { branch_id: options.branchId });
+    const charEntry = asOf?.characters?.[String(characterId)] || asOf?.characters?.[characterId];
+    const stateObj = charEntry?.states?.[fieldKey];
+    currentValue = stateObj !== undefined ? stateObj.value : null;
+    current = stateObj ? { value: stateObj.value, last_event_id: stateObj.event_id ?? null } : null;
+  } else {
+    current = stateProjection(bookId, characterId, fieldKey);
+    currentValue = current ? current.value : null;
+  }
   if (options.checkOld !== false && hasOld && !sameJson(oldValue, currentValue)) {
     throw new DomainError(
       'STALE_OLD_VALUE',
@@ -298,7 +342,21 @@ function normalizeEvent(bookId, input = {}, options = {}) {
   if (!rawChanges.length && !isPlotEvent) {
     throw new DomainError('VALIDATION_ERROR', '故事事件至少需要一项变化', 400, { field: 'changes' });
   }
-  const effectiveCheckOld = branchId !== null ? false : options.checkOld;
+  const eventAgency = text(input.event_agency) || 'intentional_action';
+  if (!EVENT_AGENCIES.has(eventAgency)) {
+    throw new DomainError('VALIDATION_ERROR', 'event_agency 无效', 400, { field: 'event_agency' });
+  }
+  const rawPreconditions = input.preconditions !== undefined
+    ? input.preconditions
+    : (input.preconditions_json !== undefined
+      ? (typeof input.preconditions_json === 'string' ? parseJson(input.preconditions_json) : input.preconditions_json)
+      : null);
+  const rawActorIntentions = input.actor_intentions !== undefined
+    ? input.actor_intentions
+    : (input.actor_intentions_json !== undefined
+      ? (typeof input.actor_intentions_json === 'string' ? parseJson(input.actor_intentions_json) : input.actor_intentions_json)
+      : null);
+  const effectiveCheckOld = branchId !== null ? (options.checkOld === true) : options.checkOld;
   return {
     book_id: bid,
     title,
@@ -317,11 +375,15 @@ function normalizeEvent(bookId, input = {}, options = {}) {
     narrative_sequence: Math.max(0, Number(input.narrative_sequence) || 0),
     importance,
     origin,
+    event_agency: eventAgency,
+    preconditions_json: rawPreconditions === null || rawPreconditions === undefined ? null : json(rawPreconditions),
+    actor_intentions_json: rawActorIntentions === null || rawActorIntentions === undefined ? null : json(rawActorIntentions),
     supersedes_event_id: options.supersedesEventId || null,
     source_revision_hash: text(input.source_revision_hash),
     source_quote: text(input.source_quote),
     changes: rawChanges.map(change => normalizeChange(bid, change, {
       checkOld: effectiveCheckOld,
+      branchId,
     })),
   };
 }
@@ -406,8 +468,9 @@ function insertEventRows(event, actor, applyProjection) {
      (book_id, title, summary, chapter_id, scene_id, story_time_order, story_time_label,
       branch_id, replaces_canonical_event_id, paragraph_index, narrative_sequence,
       importance, origin, supersedes_event_id, source_revision_hash, source_quote,
-      source_stale, created_by, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+      source_stale, created_by, created_at,
+      event_agency, preconditions_json, actor_intentions_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
     [
       event.book_id,
       event.title,
@@ -427,6 +490,9 @@ function insertEventRows(event, actor, applyProjection) {
       event.source_quote,
       text(actor) || 'author',
       createdAt,
+      event.event_agency || 'intentional_action',
+      event.preconditions_json ?? null,
+      event.actor_intentions_json ?? null,
     ]
   );
   const eventId = result.lastInsertRowid;
@@ -465,6 +531,12 @@ function insertEventRows(event, actor, applyProjection) {
         edge_type: edge.edge_type,
         note: edge.note,
         branch_id: event.branch_id === undefined ? null : event.branch_id,
+        trigger_rule_id: edge.trigger_rule_id ?? null,
+        consequence_kind: edge.consequence_kind ?? null,
+        actor_character_id: edge.actor_character_id ?? null,
+        choice_ref: edge.choice_ref ?? null,
+        support_group: edge.support_group ?? null,
+        precondition_key: edge.precondition_key ?? null,
       });
     }
   }
@@ -539,7 +611,12 @@ function getEvent(bookId, eventId) {
     new_value: parseJson(change.new_value_json),
     metadata: parseJson(change.metadata_json) || {},
   }));
-  return { ...event, changes };
+  return {
+    ...event,
+    preconditions: event.preconditions_json ? parseJson(event.preconditions_json) : null,
+    actor_intentions: event.actor_intentions_json ? parseJson(event.actor_intentions_json) : null,
+    changes,
+  };
 }
 
 // 故事时序最末判定（双时态）：在所有正典（branch_id IS NULL）且未被取代的有效事件里，
@@ -660,20 +737,27 @@ function latestMentalStateEventId(bookId, characterId, fieldKey) {
 function commitEventInTransaction(bookId, input, actor = 'author', options = {}) {
   const checkOld = options.checkOld !== false;
   const allowRetcon = Boolean(options.allow_retcon || options.allowRetcon);
-  const event = normalizeEvent(bookId, input, { checkOld, branchId: options.branchId });
+  const event = normalizeEvent(bookId, input, {
+    checkOld: options.checkOld,
+    branchId: options.branchId,
+  });
   const isBranch = event.branch_id !== null && event.branch_id !== undefined;
-  const effectiveCheckOld = isBranch ? false : checkOld;
+  const effectiveCheckOld = isBranch ? (options.checkOld === true) : checkOld;
   event.changes = event.changes.map(change => normalizeChange(event.book_id, change, {
     checkOld: effectiveCheckOld,
+    branchId: event.branch_id,
     ...(allowRetcon ? { strictEnum: false } : {}),
   }));
   const shouldValidateWorldRules = options.skipWorldRules === false
+    || options.validateWorldRules === true
     || (options.skipWorldRules !== true && !isBranch);
   let ruleWarnings = [];
   if (shouldValidateWorldRules) {
     ruleWarnings = require('./worldRules').validateEventRules(event.book_id, event, event.changes, {
       allow_retcon: allowRetcon,
       skipBlocking: Boolean(options.skipBlocking),
+      branchId: event.branch_id,
+      enforceTravelRules: Boolean(options.enforceTravelRules),
     }) || [];
   }
   const eventId = insertEventRows(event, actor, !isBranch);
@@ -720,6 +804,18 @@ function commitEventInTransaction(bookId, input, actor = 'author', options = {})
     }
   }
   graphIndex.syncStoryEvent(event.book_id, eventId);
+  let propagation = null;
+  if (options.triggerPropagation !== false && event.origin !== 'cascade') {
+    const hasConsequenceRules = db.get(
+      "SELECT 1 AS ok FROM world_rules WHERE book_id = ? AND rule_type = 'consequence_rule' AND enabled = 1 LIMIT 1",
+      [event.book_id]
+    );
+    if (hasConsequenceRules) {
+      propagation = require('./causalPropagation').propagateFromEvent(db, event.book_id, eventId, {
+        branchId: event.branch_id,
+      });
+    }
+  }
   return {
     event: getEvent(event.book_id, eventId),
     projections: isBranch
@@ -733,6 +829,7 @@ function commitEventInTransaction(bookId, input, actor = 'author', options = {})
           .map(change => require('./worldEntities').entityStateProjection(event.book_id, Number(change.subject_ref), change.field_key)),
       },
     rule_warnings: ruleWarnings,
+    ...(propagation ? { propagation } : {}),
   };
 }
 
@@ -1135,7 +1232,12 @@ function attachChangesToEvents(rows) {
       metadata: parseJson(change.metadata_json) || {},
     });
   }
-  return rows.map(row => ({ ...row, changes: changesByEventId.get(row.id) || [] }));
+  return rows.map(row => ({
+    ...row,
+    preconditions: row.preconditions_json ? parseJson(row.preconditions_json) : null,
+    actor_intentions: row.actor_intentions_json ? parseJson(row.actor_intentions_json) : null,
+    changes: changesByEventId.get(row.id) || [],
+  }));
 }
 
 function queryTimelineRows(clauses, params, limit, offset, orderBy = 'narrative') {
@@ -1324,6 +1426,9 @@ function updateStateField(bookId, fieldKey, patch = {}) {
 }
 
 module.exports = {
+  EVENT_AGENCIES,
+  ORIGINS,
+  VALUE_TYPES,
   commitEvent,
   commitEventInTransaction,
   correctEvent,

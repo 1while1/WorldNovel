@@ -269,12 +269,70 @@ function saveNow() {
   }
 }
 
-function transaction(work) {
+let savepointSeq = 0;
+
+function sanitizeSavepointName(name) {
+  savepointSeq += 1;
+  const raw = typeof name === 'string' ? name.trim().replace(/[^A-Za-z0-9_]/g, '_') : '';
+  const base = raw && /^[A-Za-z_]/.test(raw) ? raw : `sp_${raw || 'nested'}`;
+  return `${base}_${savepointSeq}`;
+}
+
+function savepoint(nameOrWork, maybeWork) {
   assertOpen();
-  if (transactionDepth !== 0) throw new Error('不支持嵌套数据库事务');
+  let rawName = 'sp';
+  let work = nameOrWork;
+  if (typeof nameOrWork === 'string') {
+    rawName = nameOrWork;
+    work = maybeWork;
+  }
+  if (typeof work !== 'function') throw new TypeError('savepoint 需要函数');
+  if (work.constructor && work.constructor.name === 'AsyncFunction') {
+    throw new Error('数据库 savepoint 回调必须是同步函数');
+  }
+  const spName = sanitizeSavepointName(rawName);
+  const dirtyBefore = dirty;
+  const isOutermost = transactionDepth === 0;
+  if (isOutermost && saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  db.exec(`SAVEPOINT ${spName}`);
+  transactionDepth += 1;
+  try {
+    const result = work();
+    if (result && typeof result.then === 'function') {
+      throw new Error('数据库 savepoint 回调必须是同步函数');
+    }
+    db.exec(`RELEASE SAVEPOINT ${spName}`);
+    transactionDepth -= 1;
+    if (transactionDepth === 0) markDirty();
+    return result;
+  } catch (err) {
+    try {
+      db.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
+      db.exec(`RELEASE SAVEPOINT ${spName}`);
+    } catch (_) { /* 保留原始错误 */ }
+    transactionDepth = Math.max(0, transactionDepth - 1);
+    if (isOutermost) {
+      dirty = dirtyBefore;
+      if (dirty) scheduleSave();
+    }
+    throw err;
+  }
+}
+
+function transaction(work, options = null) {
+  assertOpen();
   if (typeof work !== 'function') throw new TypeError('transaction 需要函数');
   if (work.constructor && work.constructor.name === 'AsyncFunction') {
     throw new Error('数据库事务回调必须是同步函数');
+  }
+  if (transactionDepth !== 0) {
+    if (options && (options.savepoint === true || options.allowNested === true)) {
+      return savepoint(options.name || 'tx_nested', work);
+    }
+    throw new Error('不支持嵌套数据库事务');
   }
   const dirtyBefore = dirty;
   if (saveTimer) {
@@ -468,4 +526,4 @@ function inTransaction() {
   return transactionDepth > 0;
 }
 
-module.exports = { init, close, all, get, run, exec, transaction, inTransaction, save, saveNow, getFilePath, getConnectionGeneration, getPersistenceStatus };
+module.exports = { init, close, all, get, run, exec, transaction, savepoint, inTransaction, save, saveNow, getFilePath, getConnectionGeneration, getPersistenceStatus };

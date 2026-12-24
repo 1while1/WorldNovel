@@ -349,6 +349,8 @@ function seedBook(db, bookId) {
   seedBookOntology(db, bookId);
   const { seedBookSetup } = require('./046-character-setup-mental-state-proactive');
   seedBookSetup(db, bookId);
+  const { seedBookResources } = require('./047-world-clock-adjudication-causality');
+  seedBookResources(db, bookId);
 }
 
 function seedExistingData(db) {

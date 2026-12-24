@@ -4,7 +4,7 @@ const { DomainError } = require('./errors');
 const graphIndex = require('../evidence/graphIndex');
 
 const ENTITY_TYPES = new Set(['location', 'faction', 'item', 'rule', 'lore']);
-const VALUE_TYPES = new Set(['text', 'enum', 'list', 'level', 'entity_ref']);
+const VALUE_TYPES = new Set(['text', 'enum', 'list', 'level', 'entity_ref', 'number', 'resource']);
 const REF_TARGET_TYPES = new Set(['', 'any', 'character', 'location', 'faction', 'item', 'rule', 'lore']);
 
 function text(value) {
@@ -433,9 +433,19 @@ function normalizeEntityStateChange(bookId, raw, options = {}) {
     : worldRules.isRuleBlocking(bid, 'enum_membership');
   const newValue = ledger.normalizeStateValue(definition, raw.new_value, { strictEnum });
   const hasOld = Object.hasOwn(raw, 'old_value');
-  const oldValue = hasOld ? ledger.normalizeStateValue(definition, raw.old_value, { strictEnum: false }) : null;
-  const current = entityStateProjection(bid, entityId, fieldKey);
-  const currentValue = current ? current.value : null;
+  const oldValue = hasOld ? ledger.normalizeStateValue(definition, raw.old_value, { strictEnum: false, strictResource: false }) : null;
+  let current = null;
+  let currentValue = null;
+  if (options.branchId != null && options.checkOld === true) {
+    const asOf = require('./temporalState').getAsOfState(bid, { branch_id: options.branchId });
+    const entityEntry = asOf?.entities?.[String(entityId)] || asOf?.entities?.[entityId];
+    const stateObj = entityEntry?.states?.[fieldKey];
+    currentValue = stateObj !== undefined ? stateObj.value : null;
+    current = stateObj ? { value: stateObj.value, last_event_id: stateObj.event_id ?? null } : null;
+  } else {
+    current = entityStateProjection(bid, entityId, fieldKey);
+    currentValue = current ? current.value : null;
+  }
   if (options.checkOld !== false && hasOld && !sameJson(oldValue, currentValue)) {
     throw new DomainError('STALE_OLD_VALUE', `“${definition.label}”的当前值已经变化`, 409, {
       entity_id: entityId,
@@ -713,6 +723,12 @@ function listEntityLinks(bookId, filters = {}) {
       clauses.push('l.branch_id = ?');
       params.push(positiveId(filters.branch_id, 'branch_id'));
     }
+  }
+  if (filters.as_of_event_id !== undefined && filters.as_of_event_id !== null && filters.as_of_event_id !== '') {
+    const asOfEid = positiveId(filters.as_of_event_id, 'as_of_event_id');
+    clauses.push('(l.valid_from_event_id IS NULL OR l.valid_from_event_id <= ?)');
+    clauses.push('(l.valid_to_event_id IS NULL OR l.valid_to_event_id >= ?)');
+    params.push(asOfEid, asOfEid);
   }
   if (filters.include_archived !== true && filters.include_archived !== 'true') {
     clauses.push('se.archived_at IS NULL AND te.archived_at IS NULL');

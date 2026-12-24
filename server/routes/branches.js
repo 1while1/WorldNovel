@@ -1,5 +1,6 @@
 const express = require('express');
 const branches = require('../domain/branches');
+const worldClock = require('../domain/worldClock');
 const { sendDomainError } = require('../domain/errors');
 
 const router = express.Router({ mergeParams: true });
@@ -105,6 +106,30 @@ router.post('/:bookId/branches/:branchId/promote', (req, res, next) => {
     () => branches.promoteBranchEvents(req.params.bookId, req.params.branchId, req.body || {}, 'author'),
     201
   );
+});
+
+router.get('/:bookId/branches/:branchId/causal-invalidations', (req, res, next) => {
+  handle(res, next, () => ({
+    items: branches.listBranchCausalInvalidations(req.params.bookId, req.params.branchId, req.query || {}),
+  }));
+});
+
+router.post('/:bookId/branches/:branchId/causal-invalidations/:eventId/resolve', (req, res, next) => {
+  handle(res, next, () => ({
+    invalidation: branches.resolveBranchCausalInvalidation(
+      req.params.bookId,
+      req.params.branchId,
+      req.params.eventId,
+      req.body || {}
+    ),
+  }));
+});
+
+router.post('/:bookId/branches/:branchId/preview-skip', (req, res, next) => {
+  handle(res, next, () => worldClock.previewTimeSkip(req.params.bookId, {
+    ...(req.body || {}),
+    branch_id: Number(req.params.branchId),
+  }));
 });
 
 module.exports = router;

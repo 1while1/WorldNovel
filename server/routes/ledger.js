@@ -6,6 +6,9 @@ const threads = require('../domain/threads');
 const backfill = require('../domain/backfill');
 const causalGraph = require('../domain/causalGraph');
 const temporalState = require('../domain/temporalState');
+const worldClock = require('../domain/worldClock');
+const actionAdjudicator = require('../domain/actionAdjudicator');
+const causalPropagation = require('../domain/causalPropagation');
 const { DomainError, sendDomainError } = require('../domain/errors');
 
 const router = express.Router({ mergeParams: true });
@@ -425,6 +428,116 @@ router.get('/:bookId/ledger/issues', (req, res, next) => {
     );
     return { items: [...staleProposals, ...staleEvents, ...orphanEvents, ...causalReviewEvents] };
   });
+});
+
+// ---- World Clock & Scheduled Event Queue (#69) ----
+
+router.get('/:bookId/clock', (req, res, next) => {
+  handle(res, next, () => ({
+    clock: worldClock.getWorldClock(req.params.bookId, req.query.branch_id ?? null),
+  }));
+});
+
+router.put('/:bookId/clock', (req, res, next) => {
+  handle(res, next, () => ({
+    clock: worldClock.setWorldClock(req.params.bookId, req.body || {}),
+  }));
+});
+
+router.post('/:bookId/clock/pause', (req, res, next) => {
+  handle(res, next, () => ({
+    clock: worldClock.pauseWorldClock(req.params.bookId, req.body?.branch_id ?? req.query.branch_id ?? null),
+  }));
+});
+
+router.post('/:bookId/clock/resume', (req, res, next) => {
+  handle(res, next, () => ({
+    clock: worldClock.resumeWorldClock(req.params.bookId, req.body?.branch_id ?? req.query.branch_id ?? null),
+  }));
+});
+
+router.post('/:bookId/clock/advance', (req, res, next) => {
+  handle(res, next, () => worldClock.advanceClockTo(req.params.bookId, req.body || {}));
+});
+
+router.post('/:bookId/clock/preview-skip', (req, res, next) => {
+  handle(res, next, () => worldClock.previewTimeSkip(req.params.bookId, req.body || {}));
+});
+
+router.get('/:bookId/scheduled-events', (req, res, next) => {
+  handle(res, next, () => ({
+    items: worldClock.listScheduledEvents(req.params.bookId, req.query || {}),
+  }));
+});
+
+router.post('/:bookId/scheduled-events', (req, res, next) => {
+  handle(
+    res,
+    next,
+    () => ({ scheduled_event: worldClock.scheduleEvent(req.params.bookId, req.body || {}) }),
+    201
+  );
+});
+
+router.post('/:bookId/scheduled-events/:eventId/cancel', (req, res, next) => {
+  handle(res, next, () => ({
+    scheduled_event: worldClock.cancelScheduledEvent(req.params.bookId, req.params.eventId, req.body || {}),
+  }));
+});
+
+router.post('/:bookId/scheduled-events/:eventId/reschedule', (req, res, next) => {
+  handle(res, next, () => ({
+    scheduled_event: worldClock.rescheduleEvent(req.params.bookId, req.params.eventId, req.body || {}),
+  }));
+});
+
+// ---- Action Adjudication & Deterministic Replay (#72) ----
+
+router.post('/:bookId/adjudicate', (req, res, next) => {
+  handle(res, next, () => actionAdjudicator.adjudicateTurnActions(req.params.bookId, req.body || {}));
+});
+
+router.post('/:bookId/adjudicate/replay', (req, res, next) => {
+  handle(res, next, () => {
+    const body = req.body || {};
+    const snapshotRef = body.snapshot_id ?? body.snapshot;
+    return actionAdjudicator.replayConfirmedActions(
+      req.params.bookId,
+      snapshotRef,
+      body.confirmed_actions ?? null,
+      body
+    );
+  });
+});
+
+// ---- Cascading Causality Propagation Runs (#73) ----
+
+router.get('/:bookId/causal-propagation/runs', (req, res, next) => {
+  handle(res, next, () => ({
+    items: causalPropagation.listPropagationRuns(req.params.bookId, req.query || {}),
+  }));
+});
+
+router.get('/:bookId/causal-propagation/runs/:runId', (req, res, next) => {
+  handle(res, next, () => ({
+    run: causalPropagation.getPropagationRun(req.params.bookId, req.params.runId),
+  }));
+});
+
+router.post('/:bookId/causal-propagation/runs/:runId/pause', (req, res, next) => {
+  handle(res, next, () => ({
+    run: causalPropagation.pausePropagationRun(req.params.bookId, req.params.runId),
+  }));
+});
+
+router.post('/:bookId/causal-propagation/runs/:runId/resume', (req, res, next) => {
+  handle(res, next, () => causalPropagation.resumePropagationRun(req.params.bookId, req.params.runId, req.body || {}));
+});
+
+router.post('/:bookId/causal-propagation/runs/:runId/cancel', (req, res, next) => {
+  handle(res, next, () => ({
+    run: causalPropagation.cancelPropagationRun(req.params.bookId, req.params.runId),
+  }));
 });
 
 module.exports = router;
