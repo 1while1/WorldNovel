@@ -1,6 +1,6 @@
 # Phased World-Model Architecture & Migration Blueprint
 
-> **Status**: Shipped (Phases 1–4 implemented on `dev`, migrations `034-entity-event-ontology.js` through `040-temporal-belief-versioning.js`).  
+> **Status**: Shipped (Phases 1–7 implemented on `dev`, migrations `034-entity-event-ontology.js` through `045-persistent-graph-cache.js`).  
 > **Scope**: Author-directed story world model and bounded multi-agent simulation built on WorldNovel's local-first React 19 + Express 5 + built-in `node:sqlite` (`DatabaseSync` with `PRAGMA journal_mode = WAL`) stack.  
 > **Current baseline**: See [Architecture](architecture.md) and [Project history](project-history.md) for system overview and governance boundaries. All canonical story mutations continue to flow exclusively through author-confirmed `event_proposals`.
 
@@ -270,9 +270,9 @@ Every subsystem preserves the behavioral and governance contracts established in
    - **多对多实体关系图与声明式规则求值（缺口 3）**：新增 `world_entity_links` M2M 关系表/API/UI 并接入 GraphRAG，同时在 `server/domain/worldRules.js` 实现安全的声明式 `custom_guard` 运行时求值器。
    - **事件溯源化认知与二阶心智理论（缺口 4）**：将 `character_beliefs` 纳入 `story_event_changes` / `proposals.js` 投影重建与分支隔离闭环，并引入二阶心智（Second-Order ToM，建模「A 认为 B 知道/误以为 X」）。
    - **BDI 心智、节拍导演控制与散文渲染器（缺口 5）**：在 `server/simulation/orchestrator.js` 中增加持久化 BDI 状态与私密内心通道、支持 Beat Sheet 与运行中导演干预（`/director-note`、`/resume`），并新增文风对齐的散文渲染器（`/render-prose`）打通从沙盒推演到章节草稿的最后一公里。
-3. **Phase 7 — GraphRAG 持久化增量扩展与长篇黄金评测基准**：
-   - **GraphRAG 持久化增量图谱（缺口 6）**：突破 `server/evidence/graphRag.js` 的 `DEFAULT_MAX_NODES = 600` 进程内窗口限制，在本地 `node:sqlite` 中落地持久化增量图谱缓存与动态子图扩展，支撑 1,000+ 实体与 50+ 章规模的低延迟多跳召回。
-   - **长篇黄金评测集（缺口 6）**：建立 `test/eval/` 20–50 章合成长篇基准套件，持续量化回归 Extraction F1、Consistency Recall/Precision、0% POV Leakage 与 1,000+ 实体检索延迟。
+3. **Phase 7 — GraphRAG 持久化增量扩展与长篇黄金评测基准（已交付）**：
+   - **GraphRAG 持久化增量图谱（缺口 6，已交付）**：通过 `server/migrations/045-persistent-graph-cache.js`、`server/evidence/graphIndex.js` 与 `server/evidence/graphRag.js` 突破 `DEFAULT_MAX_NODES = 600` 进程内窗口限制，在本地 `node:sqlite` 中落地持久化增量图谱缓存与动态子图扩展，支撑 1,000+ 实体与 50+ 章规模的低延迟多跳召回。
+   - **长篇黄金评测集（缺口 6，已交付）**：建立 `test/eval/` 30–50 章独立合成长篇基准套件与 `npm run eval` 入口，持续量化回归 Extraction F1、Consistency Recall/Precision、0% POV Leakage 与 1,000+ 实体检索延迟。
 
 ---
 
@@ -302,7 +302,7 @@ Phase 1: Baseline Fixes + World Ontology + Declarative Rules + Core FK Indexes (
 | `server/domain/` | `worldEntities.js`, `worldRules.js`, `proposals.js`, `chapterSummaryProposals.js`, `relations.js` | `scenes.js`, `branches.js`, `temporalState.js`, `epistemic.js`, `narrativeScope.js` | `causalGraph.js`, `consistencyInvariants.js`, `consistencyVerifier.js`, `stateAudit.js` | `disclosureGate.js` |
 | `server/routes/` | `world.js`, `relations.js`, `evidence.js` | `scenes.js`, `branches.js`, `epistemic.js`, `ledger.js` (`/ledger/as-of`) | `ledger.js` (`/ledger/causal-edges`), `chapters.js` (`/verify-consistency`) | `simulation.js` |
 | `server/context/` | `providers/memory.js` (`volumes.summary_stale`) | `index.js` (`PROVIDER_FLOORS`), `providers/scene.js`, `providers/threads.js`, `providers/hub.js` (POV filter) | `providers/retrieval.js` (Hybrid Graph RAG) | POV-scoped context assembly for character agents |
-| `server/evidence/` & `server/vector/` | `anchors.js` (12 prefixes), `structured.js` | POV-filtered evidence queries & anchor authorization | `ftsIndex.js`, `graphRag.js`, `fusion.js`, `search.js` | Evidence-backed verification citations |
+| `server/evidence/` & `server/vector/` | `anchors.js` (12 prefixes), `structured.js` | POV-filtered evidence queries & anchor authorization | `ftsIndex.js`, `graphIndex.js`, `graphRag.js`, `fusion.js`, `search.js` | Evidence-backed verification citations; Phase 7 persistent graph index & `test/eval/` benchmark |
 | `server/simulation/`, `server/agent/` & `server/runtime/` | Tool registry scope propagation | `narrativeScope` in tool execution | Verifier LLM calls | `simulation/orchestrator.js`, `simulation/scratchpad.js`, `agent/agent.js` (`runAgentHeadless`), `tools/profiles/character.js`, `runtime/run-service.js` (`sim:session:<simId>`, `branch:write:<bookId>:<branchId>`) |
 | `frontend/` | `WorldOntologyPanel.jsx` inside `WorldWorkbenchPanel.jsx` | `ScenesBranchesPanel.jsx`, `EpistemicInspectorPanel.jsx` | `CausalTimelinePanel.jsx`, `ConsistencyVerifierPanel.jsx`, `RelationMap.jsx` | `world-model-api.js`, `chat-event-hub.js`, `DirectorSimulationPanel.jsx`, `ModelProfilesPanel.jsx` |
 
@@ -327,6 +327,7 @@ Aligned with [`docs/project-history.md`](project-history.md) ("Code rollback and
 - **Code rollback**: Revert the PR on `dev` (or check out a prior reviewed commit). Because schema additions are additive and preserve legacy tables, code rollback does not corrupt legacy tables; full database downgrade restores from the pre-migration backup on an isolated `NOVEL_DB_FILE`.
 - **Verification gates**:
   - `NOVEL_DB_FILE="$(mktemp -d)/qa.db" npm test`
+  - `npm run eval -- --fail-on-regression`
   - `npm run test:db`
   - `npm run test:fe -- --no-file-parallelism`
   - `npx biome check frontend`
@@ -339,9 +340,10 @@ Aligned with [`docs/project-history.md`](project-history.md) ("Code rollback and
 ### 7.1 Codebase Evidence
 
 - `server/db.js` — Built-in `node:sqlite` (`DatabaseSync` + WAL), synchronous transactions, and persistence health telemetry.
-- `server/migrations/index.js`, `034-entity-event-ontology.js` through `040-temporal-belief-versioning.js` — Shipped ontology, FK indexes, bi-temporal scenes/branches/causal edges, epistemic beliefs, FTS5 hybrid RAG, simulation sessions, and temporal belief versioning schemas.
+- `server/migrations/index.js`, `034-entity-event-ontology.js` through `045-persistent-graph-cache.js` — Shipped ontology, FK indexes, bi-temporal scenes/branches/causal edges, epistemic beliefs, FTS5 hybrid RAG, simulation sessions, temporal belief versioning, proposal ontology staging, M2M entity links, epistemic ledger & 2nd-order ToM, BDI/beats/prose renderer, and persistent SQLite graph cache schemas.
 - `server/domain/worldEntities.js`, `server/domain/worldRules.js`, `server/domain/temporalState.js`, `server/domain/scenes.js`, `server/domain/branches.js`, `server/domain/causalGraph.js`, `server/domain/epistemic.js`, `server/domain/disclosureGate.js`, `server/domain/consistencyInvariants.js`, `server/domain/consistencyVerifier.js` — Shipped world-model domain services.
-- `server/evidence/ftsIndex.js`, `server/evidence/graphRag.js`, `server/evidence/anchors.js`, `server/routes/evidence.js` — Shipped FTS5 lexical index, in-process PPR GraphRAG, and 12-prefix POV-scoped anchor resolvers.
+- `server/evidence/ftsIndex.js`, `server/evidence/graphIndex.js`, `server/evidence/graphRag.js`, `server/evidence/anchors.js`, `server/routes/evidence.js` — Shipped FTS5 lexical index, persistent incremental SQLite graph index & PPR GraphRAG, and 12-prefix POV-scoped anchor resolvers.
+- `test/eval/`, `package.json` (`npm run eval`), `docs/world-model-gaps.md` — Shipped 30–50 chapter synthetic golden evaluation harness (Extraction F1, Tier 1/2 Consistency, 0% POV Leakage, 1,000+ entity GraphRAG latency) and Phase 5–7 gap closure ledger.
 - `server/context/index.js`, `server/context/providers/scene.js`, `server/context/providers/threads.js`, `server/context/providers/hub.js`, `server/context/providers/memory.js` — Reserved-floor context allocator and scene/thread/epistemic providers.
 - `server/simulation/orchestrator.js`, `server/simulation/scratchpad.js`, `server/routes/simulation.js`, `server/runtime/run-service.js`, `server/tools/profiles/character.js` — Headless simulation runtime, isolated session/branch locks, and read-only character tool profile.
 - `frontend/lib/world-model-api.js`, `frontend/lib/chat-event-hub.js`, `frontend/components/DirectorSimulationPanel.jsx`, `frontend/components/WorldOntologyPanel.jsx`, `frontend/components/ScenesBranchesPanel.jsx`, `frontend/components/EpistemicInspectorPanel.jsx`, `frontend/components/CausalTimelinePanel.jsx`, `frontend/components/ConsistencyVerifierPanel.jsx`, `frontend/components/RelationMap.jsx`, `frontend/components/ModelProfilesPanel.jsx` — Shipped World Studio frontend integration.
