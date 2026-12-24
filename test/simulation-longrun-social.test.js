@@ -751,3 +751,172 @@ test('Scenario 5 (#71): In-simulation offscreen evolution A/B comparison (offscr
   });
   assert.equal(reRun.skipped_by_watermark, true, 'watermark must prevent re-executing completed offscreen day window');
 });
+
+test('Issue #106: HTTP POST /simulations offscreenEnabled (false vs true vs omitted) persists in SQLite across reload, resume, replay, and legacy NULL rows default to true', async (t) => {
+  const location = createTempLocation();
+  await db.init({ filePath: location.filePath });
+  const { createApp } = require('../server/app');
+  const orchestrator = require('../server/simulation/orchestrator');
+  const worldEntities = require('../server/domain/worldEntities');
+  const offscreenEngine = require('../server/domain/offscreenEngine');
+
+  const app = createApp({ db });
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => {
+      resolve({
+        baseUrl: `http://127.0.0.1:${s.address().port}`,
+        close: () => new Promise((r) => s.close(r)),
+      });
+    });
+  });
+
+  // Spy on offscreenEngine.runOffscreenEvolution
+  const origRunOffscreen = offscreenEngine.runOffscreenEvolution;
+  const offscreenCalls = [];
+  offscreenEngine.runOffscreenEvolution = function spyRunOffscreen(...args) {
+    offscreenCalls.push(args[1] || {});
+    return origRunOffscreen.apply(this, args);
+  };
+
+  t.after(async () => {
+    offscreenEngine.runOffscreenEvolution = origRunOffscreen;
+    await server.close();
+    orchestrator.clearSessions();
+    cleanup(location);
+  });
+
+  function setupBookWithOffscreenActors(title) {
+    const seeded = seedLongRunBook(title);
+    const port = worldEntities.createEntity(seeded.bookId, {
+      entity_type: 'location',
+      name: '青石渡',
+      summary: '河运码头',
+    });
+    const guild = worldEntities.createEntity(seeded.bookId, {
+      entity_type: 'faction',
+      name: '河运总帮',
+      summary: '地方商帮',
+    });
+    offscreenEngine.upsertActorEvolutionProfile(seeded.bookId, {
+      actor_type: 'faction',
+      actor_id: guild.id,
+      importance_tier: 'primary',
+      goals: ['扩张河运航线'],
+      plans: [{ step: '收买码头管事', location_id: port.id }],
+      resources: { silver: 1000 },
+      offscreen_enabled: 1,
+    });
+    return { ...seeded, port };
+  }
+
+  // 1. Verify HTTP POST /simulations stores offscreen_enabled = 0 for explicit false, 1 for true, 1 for omitted
+  const bookHttp = setupBookWithOffscreenActors('HTTP离场开关测试');
+  const postSim = async (extraBody) => {
+    const res = await fetch(`${server.baseUrl}/api/books/${bookHttp.bookId}/simulations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        premise: '三日河运推演',
+        characterIds: [bookHttp.alice.id],
+        turns: 1,
+        horizonDays: 3,
+        daysPerTurn: 3,
+        ...extraBody,
+      }),
+    });
+    assert.equal(res.status, 202);
+    return res.json();
+  };
+
+  const resFalse = await postSim({ offscreenEnabled: false });
+  const resTrue = await postSim({ offscreenEnabled: true });
+  const resOmitted = await postSim({});
+
+  assert.equal(resFalse.simulation.offscreenEnabled, false);
+  assert.equal(resTrue.simulation.offscreenEnabled, true);
+  assert.equal(resOmitted.simulation.offscreenEnabled, true);
+
+  // Wait briefly for in-flight HTTP background runs to settle or abort them cleanly before checking DB rows
+  orchestrator.clearSessions();
+
+  const rowFalse = db.get('SELECT offscreen_enabled FROM simulation_sessions WHERE id = ?', [resFalse.simulation.id]);
+  const rowTrue = db.get('SELECT offscreen_enabled FROM simulation_sessions WHERE id = ?', [resTrue.simulation.id]);
+  const rowOmitted = db.get('SELECT offscreen_enabled FROM simulation_sessions WHERE id = ?', [resOmitted.simulation.id]);
+  assert.equal(Number(rowFalse.offscreen_enabled), 0);
+  assert.equal(Number(rowTrue.offscreen_enabled), 1);
+  assert.equal(Number(rowOmitted.offscreen_enabled), 1);
+
+  // GET /simulations/:simId after clearSessions() hydrates offscreenEnabled accurately from SQLite
+  const reloadedFalse = await fetch(`${server.baseUrl}/api/books/${bookHttp.bookId}/simulations/${resFalse.simulation.id}`).then((r) => r.json());
+  assert.equal(reloadedFalse.simulation.offscreenEnabled, false);
+
+  // Legacy pre-051 NULL row must hydrate as true (never false)
+  db.run('UPDATE simulation_sessions SET offscreen_enabled = NULL WHERE id = ?', [resOmitted.simulation.id]);
+  orchestrator.clearSessions();
+  const reloadedLegacyNull = await fetch(`${server.baseUrl}/api/books/${bookHttp.bookId}/simulations/${resOmitted.simulation.id}`).then((r) => r.json());
+  assert.equal(reloadedLegacyNull.simulation.offscreenEnabled, true);
+
+  // 2. Deterministic execution: offscreenEnabled=false -> reload from SQLite -> resume (omitting offscreenEnabled) -> replay (omitting offscreenEnabled)
+  // Must make 0 calls to offscreenEngine.runOffscreenEvolution, produce 0 offscreen events, and incur 0 offscreen LLM cost.
+  const bookDet = setupBookWithOffscreenActors('离场持久化全链路');
+  offscreenCalls.length = 0;
+  const llmCallsBefore = db.get('SELECT COUNT(*) AS n, COALESCE(SUM(cost_usd), 0) AS cost FROM llm_calls WHERE book_id = ?', [bookDet.bookId]);
+
+  const simFalse = await orchestrator.runSimulation({
+    bookId: bookDet.bookId,
+    chapterId: bookDet.chapterId,
+    branchId: bookDet.branchId,
+    premise: '关闭离场演化的六日推演',
+    characterIds: [bookDet.alice.id],
+    turns: 2,
+    horizonDays: 6,
+    daysPerTurn: 3,
+    maxLlmCalls: 3,
+    offscreenEnabled: false,
+    replayMode: 'record',
+    protagonistId: bookDet.alice.id,
+    protagonistLocationId: bookDet.port.id,
+    headlessRunner: makeSimpleDeterministicRunner({ alice: bookDet.alice }),
+  });
+  assert.equal(simFalse.status, 'paused');
+  assert.equal(simFalse.offscreenEnabled, false);
+  assert.equal(simFalse.offscreenEvents.length, 0);
+  assert.equal(offscreenCalls.length, 0);
+
+  // Evict from memory and reload from SQLite, then resume WITHOUT passing offscreenEnabled
+  orchestrator.clearSessions();
+  const hydratedBeforeResume = orchestrator.getSimulation(simFalse.id);
+  assert.equal(hydratedBeforeResume.offscreenEnabled, false);
+
+  const resumed = orchestrator.resumeSimulation(simFalse.id, {
+    maxLlmCalls: 30,
+    headlessRunner: makeSimpleDeterministicRunner({ alice: bookDet.alice }),
+  });
+  const resumedDone = await resumed.promise;
+  assert.equal(resumedDone.status, 'finished');
+  assert.equal(resumedDone.offscreenEnabled, false);
+  assert.equal(resumedDone.offscreenEvents.length, 0);
+  assert.equal(offscreenCalls.length, 0, 'Resume omitting offscreenEnabled must preserve false and never call runOffscreenEvolution');
+
+  // Evict again and replay from cassette WITHOUT passing offscreenEnabled
+  orchestrator.clearSessions();
+  const replayed = await orchestrator.replaySimulationFromCassette(simFalse.id, {
+    maxLlmCalls: 30,
+    headlessRunner: makeSimpleDeterministicRunner({ alice: bookDet.alice }),
+  });
+  assert.equal(replayed.simulation.status, 'finished');
+  assert.equal(replayed.simulation.offscreenEnabled, false);
+  assert.equal(replayed.simulation.offscreenEvents.length, 0);
+  assert.equal(offscreenCalls.length, 0, 'Replay omitting offscreenEnabled must preserve false and never call runOffscreenEvolution');
+
+  const offscreenEventsInDb = db.get('SELECT COUNT(*) AS n FROM offscreen_events WHERE book_id = ?', [bookDet.bookId]).n;
+  assert.equal(offscreenEventsInDb, 0, '0 offscreen_events rows must be written when offscreenEnabled=false');
+  const offscreenLlmCalls = db.get(
+    "SELECT COUNT(*) AS n, COALESCE(SUM(cost_usd), 0) AS cost FROM llm_calls WHERE book_id = ? AND LOWER(COALESCE(scope, '')) LIKE '%offscreen%'",
+    [bookDet.bookId]
+  );
+  assert.equal(Number(offscreenLlmCalls.n), 0, '0 offscreen LLM calls when offscreenEnabled=false');
+  assert.equal(Number(offscreenLlmCalls.cost), 0, '0 offscreen LLM cost when offscreenEnabled=false');
+  assert.ok(Number(llmCallsBefore.n) >= 0);
+});
+

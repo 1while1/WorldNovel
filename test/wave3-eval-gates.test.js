@@ -20,7 +20,21 @@ function makePassingReport(btOverrides = {}) {
         },
       },
       simulation: { goalCompletionRate: 1, povLeakage: { rate: 0 } },
-      proseSupport: { claimSupportRate: 1, keyEventCoverageRate: 1 },
+      proseSupport: {
+        claimSupportRate: 1,
+        keyEventCoverageRate: 1,
+        povIsolation: {
+          promptChecks: 4,
+          promptLeaks: [],
+          outputChecks: 4,
+          outputLeaks: [],
+          emptyOutputs: 0,
+          leakageRate: 0,
+          verified: true,
+          checks: 8,
+          leaks: 0,
+        },
+      },
       sensitivity: { povLeakRecall: 1, causalBreakRecall: 1, falseFactRecall: 1 },
       budgetAndTelemetry: {
         tiers: [...DEFAULT_TIERS],

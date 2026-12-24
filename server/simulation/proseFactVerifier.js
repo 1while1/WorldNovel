@@ -1174,7 +1174,15 @@ async function verifySimulationRenderProse(bookId, simId, renderId, options = {}
     const verificationId = newVerificationId();
     const now = new Date().toISOString();
 
-    // Zero-Auto-Canon: persist ONLY to simulation_render_verifications.
+    // Zero-Auto-Canon: persist ONLY to simulation_renders (draft prose) and
+    // simulation_render_verifications; never touch chapters or scenes.
+    const normalizedProseToPersist = String(proseContent).replace(/\r\n/g, '\n');
+    if (normalizedProseToPersist !== String(render.rendered_prose || '')) {
+      db.run(
+        'UPDATE simulation_renders SET rendered_prose = ? WHERE id = ? AND book_id = ?',
+        [normalizedProseToPersist, render.id, bid]
+      );
+    }
     db.run(
       `INSERT INTO simulation_render_verifications (
          id, render_id, sim_id, book_id, content_hash,

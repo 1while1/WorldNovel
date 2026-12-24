@@ -953,11 +953,15 @@ describe("DirectorSimulationPanel（真实后端推演与 SSE 流）", () => {
 						renders: [
 							{
 								id: "rnd_1",
+								simId: "sim_done_1",
+								bookId: 7,
 								povCharacterId: null,
 								turnStart: 1,
 								turnEnd: 2,
-								prose: "全知视角初始散文草稿。",
-								stylePackNames: ["冷峻武侠风"],
+								renderedProse: "全知视角初始散文草稿。\n第二行夜雨连绵。",
+								stylePacks: [{ id: "sp_1", name: "冷峻武侠风" }],
+								modelName: "mock-prose-v1",
+								exportTarget: null,
 								sceneMetadata: {
 									title: "渡口夜雨",
 									abstract_act: "双方试探底牌",
@@ -975,11 +979,19 @@ describe("DirectorSimulationPanel（真实后端推演与 SSE 流）", () => {
 					return {
 						render: {
 							id: "rnd_2",
+							simId: "sim_done_1",
+							bookId: 7,
 							povCharacterId: 1,
 							turnStart: 1,
 							turnEnd: 2,
-							prose: "沈砚按住袖中密信，听着雨声逼近。",
-							stylePackNames: ["冷峻武侠风", "悬疑潜行"],
+							renderedProse:
+								"沈砚按住袖中密信，听着雨声逼近。\n灯火在江面摇晃。",
+							stylePacks: [
+								{ id: "sp_1", name: "冷峻武侠风" },
+								{ id: "sp_2", name: "悬疑潜行" },
+							],
+							modelName: "mock-prose-v1",
+							exportTarget: null,
 							sceneMetadata: {
 								title: "袖中密信",
 								abstract_act: "沈砚暗藏密信与林岚周旋",
@@ -1005,6 +1017,23 @@ describe("DirectorSimulationPanel（真实后端推演与 SSE 流）", () => {
 							disputes: [],
 							exemptions: [],
 						},
+						render: {
+							id: "rnd_2",
+							simId: "sim_done_1",
+							bookId: 7,
+							povCharacterId: 1,
+							turnStart: 1,
+							turnEnd: 2,
+							renderedProse:
+								body?.content ??
+								"沈砚按住袖中密信，听着雨声逼近。\n灯火在江面摇晃。",
+							stylePacks: [
+								{ id: "sp_1", name: "冷峻武侠风" },
+								{ id: "sp_2", name: "悬疑潜行" },
+							],
+							modelName: "mock-prose-v1",
+							exportTarget: null,
+						},
 					};
 				}
 				if (
@@ -1017,7 +1046,31 @@ describe("DirectorSimulationPanel（真实后端推演与 SSE 流）", () => {
 						conflictErr.code = "CHAPTER_CONFLICT";
 						throw conflictErr;
 					}
-					return { chapter: { id: 102 }, scene: { id: 88 } };
+					return {
+						render: {
+							id: "rnd_2",
+							simId: "sim_done_1",
+							bookId: 7,
+							povCharacterId: 1,
+							turnStart: 1,
+							turnEnd: 2,
+							renderedProse:
+								body?.content ??
+								"沈砚按住袖中密信，听着雨声逼近。\n灯火在江面摇晃。",
+							stylePacks: [
+								{ id: "sp_1", name: "冷峻武侠风" },
+								{ id: "sp_2", name: "悬疑潜行" },
+							],
+							modelName: "mock-prose-v1",
+							exportTarget: {
+								mode: "append_chapter",
+								chapterId: 102,
+								sceneId: 88,
+							},
+						},
+						chapter: { id: 102 },
+						scene: { id: 88 },
+					};
 				}
 				return {};
 			}),
@@ -1045,7 +1098,7 @@ describe("DirectorSimulationPanel（真实后端推演与 SSE 流）", () => {
 		const modal = host.querySelector('[data-prose-modal="1"]');
 		expect(modal).not.toBeNull();
 		expect(modal.querySelector('[data-prose-content="1"]').value).toBe(
-			"全知视角初始散文草稿。",
+			"全知视角初始散文草稿。\n第二行夜雨连绵。",
 		);
 		expect(modal.textContent).toContain("冷峻武侠风");
 
@@ -1065,7 +1118,7 @@ describe("DirectorSimulationPanel（真实后端推演与 SSE 流）", () => {
 		await flush(8);
 
 		expect(modal.querySelector('[data-prose-content="1"]').value).toBe(
-			"沈砚按住袖中密信，听着雨声逼近。",
+			"沈砚按住袖中密信，听着雨声逼近。\n灯火在江面摇晃。",
 		);
 		expect(modal.textContent).toContain("悬疑潜行");
 
@@ -1109,7 +1162,7 @@ describe("DirectorSimulationPanel（真实后端推演与 SSE 流）", () => {
 			modal.querySelector('[data-prose-error="1"]')?.textContent,
 		).toContain("CHAPTER_CONFLICT");
 		expect(modal.querySelector('[data-prose-content="1"]').value).toBe(
-			"沈砚按住袖中密信，听着雨声逼近。",
+			"沈砚按住袖中密信，听着雨声逼近。\n灯火在江面摇晃。",
 		);
 
 		// 第二次导出成功，校验携带 expectedRevision: 3 与 createScene: true
@@ -1920,5 +1973,279 @@ describe("DirectorSimulationPanel（真实后端推演与 SSE 流）", () => {
 		expect(
 			host.querySelector('[data-sim-replay-result="1"]')?.textContent,
 		).toContain("轨迹完全等价（0 差异）");
+	});
+
+	it("Issue #104: 支持 renderedProse/exportTarget 契约、旧字段兜底，并在校验/导出后同步 proseRenders 状态", async () => {
+		const localCalls = [];
+
+		setAppForTests({
+			api: vi.fn(async (method, path, body) => {
+				localCalls.push({ method, path, body });
+				if (method === "GET" && path === "/api/books/7/characters") {
+					return { characters: [{ id: 1, name: "沈砚", role: "主角" }] };
+				}
+				if (method === "GET" && path === "/api/books/7/branches") {
+					return { branches: [] };
+				}
+				if (method === "GET" && path === "/api/books/7/scenes") {
+					return { scenes: [] };
+				}
+				if (method === "GET" && path === "/api/books/7/chapters") {
+					return {
+						chapters: [
+							{ id: 201, title: "第二章 草稿", locked: 0, revision: 1 },
+						],
+					};
+				}
+				if (method === "GET" && path === "/api/books/7/simulations") {
+					return {
+						simulations: [
+							{
+								id: "sim_c104",
+								status: "finished",
+								premise: "渡口密会",
+								turns: 2,
+								currentTurn: 2,
+								characters: [{ id: 1, name: "沈砚", role: "主角" }],
+							},
+						],
+					};
+				}
+				if (method === "GET" && path === "/api/books/7/simulations/sim_c104") {
+					return {
+						simulation: {
+							id: "sim_c104",
+							status: "finished",
+							premise: "渡口密会",
+							turns: 2,
+							currentTurn: 2,
+							characters: [{ id: 1, name: "沈砚", role: "主角" }],
+							transcript: [{ turn: 1, resolution: "渡口密会" }],
+							scratchpad: { proposals: [] },
+						},
+						events: [],
+					};
+				}
+				if (
+					method === "GET" &&
+					path === "/api/books/7/simulations/sim_c104/renders"
+				) {
+					return {
+						renders: [
+							{
+								id: "rnd_real",
+								simId: "sim_c104",
+								povCharacterId: 1,
+								turnStart: 1,
+								turnEnd: 2,
+								renderedProse: "第一段真实正文。\n第二段保留换行。",
+								stylePacks: [{ name: "古风悬疑" }],
+								modelName: "real-model-v1",
+								exportTarget: { chapterId: 201, sceneId: 301 },
+							},
+							{
+								id: "rnd_legacy",
+								simId: "sim_c104",
+								povCharacterId: null,
+								turnStart: 1,
+								turnEnd: 2,
+								renderedProse: "",
+								prose: "旧格式兜底正文。\n第二行。",
+								exportedChapterId: 202,
+								exportedSceneId: 302,
+							},
+						],
+					};
+				}
+				if (method === "GET" && path.includes("/verifications")) {
+					return { verifications: [] };
+				}
+				if (
+					method === "POST" &&
+					path === "/api/books/7/simulations/sim_c104/renders/rnd_real/verify"
+				) {
+					return {
+						verification: {
+							id: "ver_c104_1",
+							renderId: "rnd_real",
+							contentHash: "hash_c104_1",
+							claimSupportRate: 1,
+							keyEventCoverageRate: 1,
+							claims: [],
+							omissions: [],
+							disputes: [],
+							exemptions: [],
+						},
+						render: {
+							id: "rnd_real",
+							simId: "sim_c104",
+							povCharacterId: 1,
+							turnStart: 1,
+							turnEnd: 2,
+							renderedProse: body.content,
+							exportTarget: { chapterId: 201, sceneId: 301 },
+						},
+					};
+				}
+				if (
+					method === "POST" &&
+					path === "/api/books/7/simulations/sim_c104/renders/rnd_real/export"
+				) {
+					return {
+						render: {
+							id: "rnd_real",
+							simId: "sim_c104",
+							povCharacterId: 1,
+							turnStart: 1,
+							turnEnd: 2,
+							renderedProse: body.content,
+							exportTarget: {
+								mode: "new_chapter",
+								chapterId: 209,
+								sceneId: 309,
+							},
+						},
+						chapter: { id: 209 },
+						scene: { id: 309 },
+					};
+				}
+				return {};
+			}),
+		});
+
+		await act(async () => {
+			root.render(<DirectorSimulationPanel bookId="7" store={store} />);
+		});
+		await flush();
+
+		await act(async () => {
+			host.querySelector('[data-sim-history="sim_c104"]').click();
+		});
+		await flush(6);
+
+		await act(async () => {
+			host.querySelector('[data-open-prose-modal="1"]').click();
+		});
+		await flush(6);
+
+		const modal = host.querySelector('[data-prose-modal="1"]');
+		const textarea = modal.querySelector('[data-prose-content="1"]');
+		expect(textarea.value).toBe("第一段真实正文。\n第二段保留换行。");
+		// Verify button is enabled because renderedProse is non-empty
+		expect(modal.querySelector('[data-prose-verify-btn="1"]').disabled).toBe(
+			false,
+		);
+
+		// Edit prose, verify, and export
+		const editedText = "作者修订后的第一段。\n作者修订后的第二段。";
+		await act(async () => {
+			const setter = Object.getOwnPropertyDescriptor(
+				window.HTMLTextAreaElement.prototype,
+				"value",
+			).set;
+			setter.call(textarea, editedText);
+			textarea.dispatchEvent(new Event("input", { bubbles: true }));
+			textarea.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		await act(async () => {
+			modal.querySelector('[data-prose-verify-btn="1"]').click();
+		});
+		await flush(6);
+		await act(async () => {
+			modal.querySelector('[data-prose-export-submit="1"]').click();
+		});
+		await flush(6);
+
+		// Switch to legacy render (empty renderedProse must not mask non-empty legacy prose)
+		const renderBtns = modal.querySelectorAll("[data-prose-render-item]");
+		if (renderBtns.length >= 2) {
+			await act(async () => {
+				renderBtns[1].click();
+			});
+			await flush(4);
+			expect(modal.querySelector('[data-prose-content="1"]').value).toBe(
+				"旧格式兜底正文。\n第二行。",
+			);
+			// Switch back to rnd_real -> synced proseRenders state preserves edited text
+			await act(async () => {
+				renderBtns[0].click();
+			});
+			await flush(4);
+			expect(modal.querySelector('[data-prose-content="1"]').value).toBe(
+				editedText,
+			);
+		}
+	});
+
+	it("Issue #106: 离场演化复选框未勾选时显式发送 offscreenEnabled: false", async () => {
+		const localCalls = [];
+
+		setAppForTests({
+			api: vi.fn(async (method, path, body) => {
+				localCalls.push({ method, path, body });
+				if (method === "GET" && path.includes("/characters")) {
+					return {
+						characters: [
+							{ id: 1, name: "沈砚", role: "主角" },
+							{ id: 2, name: "林岚", role: "搭档" },
+						],
+					};
+				}
+				if (method === "GET" && path === "/api/books/7/branches") {
+					return { branches: [] };
+				}
+				if (method === "GET" && path === "/api/books/7/scenes") {
+					return { scenes: [] };
+				}
+				if (method === "GET" && path === "/api/books/7/simulations") {
+					return { simulations: [] };
+				}
+				if (method === "POST" && path.includes("/validate-setup")) {
+					return { valid: true, errors: [], warnings: [] };
+				}
+				if (method === "POST" && path === "/api/books/7/simulations") {
+					return {
+						simulation: {
+							id: "sim_offscreen_false",
+							status: "running",
+							premise: body.premise,
+							turns: body.turns,
+							offscreenEnabled: body.offscreenEnabled,
+							characters: [{ id: 1, name: "沈砚", role: "主角" }],
+						},
+					};
+				}
+				return {};
+			}),
+		});
+
+		await act(async () => {
+			root.render(<DirectorSimulationPanel bookId="7" store={store} />);
+		});
+		await flush(6);
+
+		// Do NOT click data-sim-offscreen-enabled (defaults to unchecked / false)
+		const checkbox = host.querySelector('[data-sim-offscreen-enabled="1"]');
+		expect(checkbox?.checked).toBe(false);
+
+		await act(async () => {
+			const premiseEl = host.querySelector('[data-sim-premise="1"]');
+			Object.getOwnPropertyDescriptor(
+				window.HTMLInputElement.prototype,
+				"value",
+			).set.call(premiseEl, "关闭离场演化的多日推演");
+			premiseEl.dispatchEvent(new Event("input", { bubbles: true }));
+			premiseEl.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		await act(async () => {
+			host.querySelector('[data-sim-start="1"]').click();
+		});
+		await flush(8);
+
+		const startCall = localCalls.find(
+			(c) => c.method === "POST" && c.path === "/api/books/7/simulations",
+		);
+		expect(startCall).toBeTruthy();
+		expect(startCall.body.offscreenEnabled).toBe(false);
 	});
 });

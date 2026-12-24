@@ -1434,6 +1434,27 @@ function hasWave4LongRunColumns() {
   }
 }
 
+function hasOffscreenEnabledColumn() {
+  try {
+    return db.all('PRAGMA table_info(simulation_sessions)').some(col => col.name === 'offscreen_enabled');
+  } catch (_) {
+    return false;
+  }
+}
+
+function persistOffscreenEnabledColumn(session) {
+  if (!session || !hasOffscreenEnabledColumn()) return;
+  try {
+    const val = session.offscreenEnabled === false ? 0 : 1;
+    db.run(
+      'UPDATE simulation_sessions SET offscreen_enabled = ? WHERE id = ?',
+      [val, session.id]
+    );
+  } catch (_) {
+    // Best-effort persistence
+  }
+}
+
 function hasLlmCallsSimulationColumn() {
   try {
     return db.all('PRAGMA table_info(llm_calls)').some(col => col.name === 'simulation_id');
@@ -1495,6 +1516,7 @@ function persistWave4LongRunColumns(session, now) {
   } catch (_) {
     // Best-effort persistence
   }
+  persistOffscreenEnabledColumn(session);
 }
 
 function formatCharacterStateRow(row) {
@@ -2202,6 +2224,7 @@ function hydrateSessionFromDb(simId) {
     checkpointSeq: Number(row.checkpoint_seq ?? 0),
     currentPhase: row.current_phase || 'idle',
     currentTurnIndex: Number(row.current_turn_index ?? row.current_turn ?? 0),
+    offscreenEnabled: row.offscreen_enabled != null ? Boolean(Number(row.offscreen_enabled)) : true,
   });
   session.currentTurn = Number(row.current_turn) || 0;
   session.status = row.status || 'finished';
@@ -2285,6 +2308,7 @@ function sessionRowToJSON(row) {
     checkpointSeq: Number(row.checkpoint_seq ?? 0),
     currentPhase: row.current_phase || 'idle',
     currentTurnIndex: Number(row.current_turn_index ?? row.current_turn ?? 0),
+    offscreenEnabled: row.offscreen_enabled != null ? Boolean(Number(row.offscreen_enabled)) : true,
     createdAt: row.created_at,
     finishedAt: row.finished_at ?? null,
     transcript,
@@ -4929,9 +4953,13 @@ function startSimulation(options = {}) {
   const rawReplayMode = String(options.replayMode ?? options.replay_mode ?? 'live').trim().toLowerCase();
   const replayMode = VALID_REPLAY_MODES.has(rawReplayMode) ? rawReplayMode : 'live';
   const replaySourceSessionId = String(options.replaySourceSessionId ?? options.replay_source_session_id ?? '').trim() || null;
-  const offscreenEnabled = options.offscreenEnabled !== undefined
-    ? Boolean(options.offscreenEnabled)
-    : (options.offscreen_enabled !== undefined ? Boolean(options.offscreen_enabled) : true);
+  const rawOffscreenEnabled =
+    options.offscreenEnabled !== undefined && options.offscreenEnabled !== null
+      ? options.offscreenEnabled
+      : (options.offscreen_enabled !== undefined && options.offscreen_enabled !== null
+        ? options.offscreen_enabled
+        : undefined);
+  const offscreenEnabled = rawOffscreenEnabled !== undefined ? Boolean(rawOffscreenEnabled) : true;
   const protagonistId = parsePositiveInt(options.protagonistId ?? options.protagonist_id);
   const protagonistLocationId = parsePositiveInt(options.protagonistLocationId ?? options.protagonist_location_id);
   const presentCharacterIds = options.presentCharacterIds ?? options.present_character_ids ?? null;
@@ -5378,8 +5406,14 @@ function resumeSimulation(simId, options = {}) {
   if (optReplaySource !== undefined) {
     session.replaySourceSessionId = String(optReplaySource || '').trim() || null;
   }
-  if (options.offscreenEnabled !== undefined || options.offscreen_enabled !== undefined) {
-    session.offscreenEnabled = Boolean(options.offscreenEnabled ?? options.offscreen_enabled);
+  const optOffscreenEnabled =
+    options.offscreenEnabled !== undefined && options.offscreenEnabled !== null
+      ? options.offscreenEnabled
+      : (options.offscreen_enabled !== undefined && options.offscreen_enabled !== null
+        ? options.offscreen_enabled
+        : undefined);
+  if (optOffscreenEnabled !== undefined) {
+    session.offscreenEnabled = Boolean(optOffscreenEnabled);
   }
   if (options.protagonistId !== undefined || options.protagonist_id !== undefined) {
     session.protagonistId = parsePositiveInt(options.protagonistId ?? options.protagonist_id);
@@ -5689,7 +5723,7 @@ async function replaySimulationFromCassette(simId, options = {}) {
     modelOverrides: source.modelOverrides,
     budgets: options.budgets ?? source.budgets,
     includeCritic: source.includeCritic,
-    offscreenEnabled: options.offscreenEnabled ?? options.offscreen_enabled ?? source.offscreenEnabled,
+    offscreenEnabled: options.offscreenEnabled ?? options.offscreen_enabled ?? (source.offscreenEnabled != null ? source.offscreenEnabled : true),
     protagonistId: source.protagonistId,
     protagonistLocationId: source.protagonistLocationId,
     presentCharacterIds: source.presentCharacterIds,

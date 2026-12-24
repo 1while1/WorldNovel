@@ -409,6 +409,18 @@ function normalizeRenderRecord(raw) {
 			raw.scene_metadata_json,
 		{},
 	);
+	const exportTarget =
+		raw.exportTarget && typeof raw.exportTarget === "object"
+			? raw.exportTarget
+			: safeJsonParse(raw.export_target_json, null);
+	const rawProse =
+		typeof raw.renderedProse === "string" && raw.renderedProse.length > 0
+			? raw.renderedProse
+			: (raw.prose ??
+				raw.content ??
+				raw.rendered_prose ??
+				raw.renderedProse ??
+				"");
 	return {
 		id,
 		simId: raw.simId ?? raw.sim_id,
@@ -416,14 +428,24 @@ function normalizeRenderRecord(raw) {
 		storylineId: raw.storylineId ?? raw.storyline_id ?? null,
 		turnStart: Number(raw.turnStart ?? raw.turn_start ?? 1) || 1,
 		turnEnd: Number(raw.turnEnd ?? raw.turn_end ?? 1) || 1,
-		prose: String(raw.prose ?? raw.content ?? raw.rendered_prose ?? ""),
+		prose: String(rawProse),
 		stylePacks,
 		sceneMetadata:
 			sceneMetaRaw && typeof sceneMetaRaw === "object" ? sceneMetaRaw : {},
 		model: raw.model || raw.modelName || raw.model_name || "",
 		createdAt: raw.createdAt || raw.created_at || "",
-		exportedChapterId: raw.exportedChapterId ?? raw.exported_chapter_id ?? null,
-		exportedSceneId: raw.exportedSceneId ?? raw.exported_scene_id ?? null,
+		exportedChapterId:
+			exportTarget?.chapterId ??
+			exportTarget?.chapter_id ??
+			raw.exportedChapterId ??
+			raw.exported_chapter_id ??
+			null,
+		exportedSceneId:
+			exportTarget?.sceneId ??
+			exportTarget?.scene_id ??
+			raw.exportedSceneId ??
+			raw.exported_scene_id ??
+			null,
 	};
 }
 
@@ -1310,9 +1332,7 @@ export default function DirectorSimulationPanel({
 		if (replayMode && replayMode !== "live") {
 			startPayload.replayMode = replayMode;
 		}
-		if (offscreenEnabled) {
-			startPayload.offscreenEnabled = true;
-		}
+		startPayload.offscreenEnabled = Boolean(offscreenEnabled);
 		if (storyTimeOrder !== "" && Number.isFinite(Number(storyTimeOrder))) {
 			startPayload.storyTimeOrder = Number(storyTimeOrder);
 		}
@@ -2083,9 +2103,21 @@ export default function DirectorSimulationPanel({
 			);
 			if (!mountedRef.current || verificationReqIdRef.current !== reqId) return;
 			const verification = res?.verification || res;
+			const updatedRender = res?.render
+				? normalizeRenderRecord(res.render)
+				: null;
 			setLatestVerification(verification || null);
 			setVerifiedProseText(normalizeProseText(submittedContent));
 			setConfirmedDisputeIds([]);
+			setProseRenders((prev) =>
+				prev.map((r) =>
+					String(r.id) === String(selectedRenderId)
+						? updatedRender
+							? { ...r, ...updatedRender }
+							: { ...r, prose: submittedContent }
+						: r,
+				),
+			);
 			const blockingCount = (
 				Array.isArray(verification?.disputes) ? verification.disputes : []
 			).filter(isBlockingDispute).length;
@@ -2169,8 +2201,38 @@ export default function DirectorSimulationPanel({
 				payload,
 			);
 			if (!mountedRef.current) return;
-			const chapterIdOut = res?.chapter?.id ?? res?.chapterId;
-			const sceneIdOut = res?.scene?.id ?? res?.sceneId;
+			const updatedRender = res?.render
+				? normalizeRenderRecord(res.render)
+				: null;
+			const chapterIdOut =
+				res?.chapter?.id ??
+				res?.chapterId ??
+				updatedRender?.exportedChapterId ??
+				null;
+			const sceneIdOut =
+				res?.scene?.id ??
+				res?.sceneId ??
+				updatedRender?.exportedSceneId ??
+				null;
+			setProseRenders((prev) =>
+				prev.map((r) =>
+					String(r.id) === String(selectedRenderId)
+						? {
+								...r,
+								...(updatedRender || {}),
+								prose: updatedRender?.prose ?? proseDraftContent,
+								exportedChapterId:
+									updatedRender?.exportedChapterId ??
+									chapterIdOut ??
+									r.exportedChapterId,
+								exportedSceneId:
+									updatedRender?.exportedSceneId ??
+									sceneIdOut ??
+									r.exportedSceneId,
+							}
+						: r,
+				),
+			);
 			const parts = [];
 			if (chapterIdOut != null) parts.push(`章节 #${chapterIdOut}`);
 			if (sceneIdOut != null) parts.push(`场景 #${sceneIdOut}`);
