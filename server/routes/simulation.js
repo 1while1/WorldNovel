@@ -7,6 +7,7 @@
 // - POST   /:bookId/simulations/:simId/promote Promote scratchpad deltas into pending event_proposals
 const express = require('express');
 const sim = require('../simulation/orchestrator');
+const proseRenderer = require('../simulation/proseRenderer');
 const { DomainError } = require('../domain/errors');
 
 const router = express.Router({ mergeParams: true });
@@ -30,6 +31,9 @@ router.post('/:bookId/simulations', async (req, res, next) => {
       turns: body.turns,
       chapterId: body.chapterId ?? body.chapter_id,
       branchId: body.branchId ?? body.branch_id,
+      sceneId: body.sceneId ?? body.scene_id,
+      beatSheet: body.beatSheet ?? body.beat_sheet ?? body.beats,
+      maxTurnRetries: body.maxTurnRetries ?? body.max_turn_retries,
       modelOverrides: body.modelOverrides || body.model_overrides,
       budgets: body.budgets,
       includeCritic: Boolean(body.includeCritic ?? body.include_critic),
@@ -90,7 +94,8 @@ router.get('/:bookId/simulations/:simId/stream', (req, res, next) => {
       if (!batch.length) break;
       for (const evt of batch) {
         writeEvent(evt);
-        if (terminalTypes.has(evt.type)) sawTerminal = true;
+        if (evt.type === 'simulation_resumed') sawTerminal = false;
+        else if (terminalTypes.has(evt.type)) sawTerminal = true;
       }
       cursor = batch[batch.length - 1].seq;
       if (batch.length < PAGE_SIZE) break;
@@ -135,6 +140,116 @@ router.post('/:bookId/simulations/:simId/promote', (req, res, next) => {
     const result = sim.promoteSimulationProposals(req.params.simId, {
       proposalIds: body.proposalIds || body.proposal_ids,
       model: body.model,
+    });
+    return res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/:bookId/simulations/:simId/characters/:characterId/states', (req, res, next) => {
+  try {
+    assertSimulationBook(req.params.bookId, req.params.simId);
+    const states = sim.getSimulationCharacterStates(req.params.simId, req.params.characterId);
+    return res.json({ states });
+  } catch (err) {
+    next(err);
+  }
+});
+
+function handleIntervene(req, res, next) {
+  try {
+    assertSimulationBook(req.params.bookId, req.params.simId);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = sim.interveneSimulation(req.params.simId, {
+      note: body.note,
+      directorNote: body.directorNote ?? body.director_note,
+      turn: body.turn,
+    });
+    return res.json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
+router.post('/:bookId/simulations/:simId/intervene', handleIntervene);
+router.post('/:bookId/simulations/:simId/director-note', handleIntervene);
+
+router.post('/:bookId/simulations/:simId/resume', async (req, res, next) => {
+  try {
+    assertSimulationBook(req.params.bookId, req.params.simId);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const { session, promise } = sim.resumeSimulation(req.params.simId, {
+      note: body.note,
+      directorNote: body.directorNote ?? body.director_note,
+      additionalTurns: body.additionalTurns ?? body.additional_turns,
+      turns: body.turns,
+      maxTurnRetries: body.maxTurnRetries ?? body.max_turn_retries,
+      modelOverrides: body.modelOverrides || body.model_overrides,
+      budgets: body.budgets,
+      includeCritic: body.includeCritic !== undefined
+        ? Boolean(body.includeCritic)
+        : (body.include_critic !== undefined ? Boolean(body.include_critic) : undefined),
+    });
+    if (body.wait === true || req.query.wait === 'true') {
+      const completed = await promise;
+      return res.status(200).json({ simulation: completed });
+    }
+    return res.status(202).json({ simulation: session });
+  } catch (err) {
+    next(err);
+  }
+});
+
+async function handleRenderProse(req, res, next) {
+  try {
+    const bookId = Number(req.params.bookId);
+    assertSimulationBook(bookId, req.params.simId);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const render = await proseRenderer.renderSimulationProse(req.params.simId, {
+      bookId,
+      povCharacterId: body.povCharacterId ?? body.pov_character_id,
+      turnStart: body.turnStart ?? body.turn_start,
+      turnEnd: body.turnEnd ?? body.turn_end,
+      modelOverride: body.modelOverride ?? body.model_override,
+      styleEnabled: body.styleEnabled !== undefined ? body.styleEnabled : body.style_enabled,
+    });
+    return res.status(201).json({ render });
+  } catch (err) {
+    next(err);
+  }
+}
+
+router.post('/:bookId/simulations/:simId/render', handleRenderProse);
+router.post('/:bookId/simulations/:simId/render-prose', handleRenderProse);
+
+router.get('/:bookId/simulations/:simId/renders', (req, res, next) => {
+  try {
+    const bookId = Number(req.params.bookId);
+    assertSimulationBook(bookId, req.params.simId);
+    const renders = proseRenderer.listSimulationRenders(bookId, req.params.simId);
+    return res.json({ renders });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:bookId/simulations/:simId/renders/:renderId/export', (req, res, next) => {
+  try {
+    const bookId = Number(req.params.bookId);
+    assertSimulationBook(bookId, req.params.simId);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = proseRenderer.exportSimulationRender(bookId, req.params.simId, req.params.renderId, {
+      mode: body.mode,
+      chapterId: body.chapterId ?? body.chapter_id,
+      volumeId: body.volumeId ?? body.volume_id,
+      expectedRevision: body.expectedRevision !== undefined ? body.expectedRevision : body.expected_revision,
+      title: body.title,
+      content: body.content,
+      createScene: body.createScene ?? body.create_scene,
+      sceneMetadata: body.sceneMetadata ?? body.scene_metadata,
+      allowRetcon: body.allowRetcon ?? body.allow_retcon,
+      retconReason: body.retconReason ?? body.retcon_reason,
     });
     return res.json(result);
   } catch (err) {

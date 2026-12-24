@@ -207,6 +207,40 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, in
     return { promoted, skipped, errors };
   }
 
+  function rollbackTurn(turn) {
+    const targetTurn = Number(turn);
+    if (!Number.isFinite(targetTurn)) {
+      return { mutationsRemoved: 0, proposalsRemoved: 0, notesRemoved: 0 };
+    }
+    const isTargetTurn = (item) => item && item.turn !== null && item.turn !== undefined && Number(item.turn) === targetTurn;
+
+    let mutationsRemoved = 0;
+    for (let i = mutations.length - 1; i >= 0; i -= 1) {
+      if (isTargetTurn(mutations[i])) {
+        mutations.splice(i, 1);
+        mutationsRemoved += 1;
+      }
+    }
+
+    let proposalsRemoved = 0;
+    for (let i = proposalDeltas.length - 1; i >= 0; i -= 1) {
+      if (isTargetTurn(proposalDeltas[i]) && !proposalDeltas[i].promotedProposalId) {
+        proposalDeltas.splice(i, 1);
+        proposalsRemoved += 1;
+      }
+    }
+
+    let notesRemoved = 0;
+    for (let i = notes.length - 1; i >= 0; i -= 1) {
+      if (isTargetTurn(notes[i])) {
+        notes.splice(i, 1);
+        notesRemoved += 1;
+      }
+    }
+
+    return { mutationsRemoved, proposalsRemoved, notesRemoved };
+  }
+
   function snapshot() {
     return {
       simId: simId || null,
@@ -223,6 +257,7 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, in
     recordMutation,
     addProposalDelta,
     addNote,
+    rollbackTurn,
     promoteToEventProposals,
     snapshot,
   };

@@ -41,30 +41,32 @@ function requireVolume(bookId, volumeId) {
   return id;
 }
 
-function createChapter(bookId, input = {}) {
+function createChapterInTransaction(bookId, input = {}) {
   const id = requireBook(bookId);
   if (input.title != null && typeof input.title !== 'string') throw new DomainError('INVALID_TITLE', '章节标题必须是文字', 400);
   const requestedVolume = input.volumeId == null ? null : requireVolume(id, input.volumeId);
-  return db.transaction(() => {
-    let volumeId = requestedVolume;
-    if (!volumeId) {
-      const last = db.get('SELECT id FROM volumes WHERE book_id = ? ORDER BY sort_order DESC, id DESC LIMIT 1', [id]);
-      volumeId = last ? last.id : db.run('INSERT INTO volumes (book_id, title, sort_order) VALUES (?, ?, 1)', [id, '第一卷']).lastInsertRowid;
-    }
-    const chapters = db.all('SELECT title, sort_order FROM chapters WHERE book_id = ? AND volume_id = ?', [id, volumeId]);
-    const sortOrder = chapters.reduce((maximum, chapter) => Math.max(maximum, Number(chapter.sort_order) || 0), 0) + 1;
-    const number = chapters.reduce((maximum, chapter) => {
-      const match = CHAPTER_PREFIX.exec(chapter.title || '');
-      return Math.max(maximum, match ? ordinalNumber(match[1]) || 0 : 0);
-    }, chapters.length) + 1;
-    const requestedTitle = (input.title || '').trim();
-    const title = requestedTitle ? requestedTitle.replace(CHAPTER_PREFIX, '第' + number + '章') : '第' + number + '章';
-    const created = db.run(
-      "INSERT INTO chapters (book_id, volume_id, title, beat, content, summary, sort_order, updated_at) VALUES (?, ?, ?, ?, '', '', ?, datetime('now','localtime'))",
-      [id, volumeId, title, input.beat || '', sortOrder]
-    );
-    return db.get('SELECT * FROM chapters WHERE id = ?', [created.lastInsertRowid]);
-  });
+  let volumeId = requestedVolume;
+  if (!volumeId) {
+    const last = db.get('SELECT id FROM volumes WHERE book_id = ? ORDER BY sort_order DESC, id DESC LIMIT 1', [id]);
+    volumeId = last ? last.id : db.run('INSERT INTO volumes (book_id, title, sort_order) VALUES (?, ?, 1)', [id, '第一卷']).lastInsertRowid;
+  }
+  const chapters = db.all('SELECT title, sort_order FROM chapters WHERE book_id = ? AND volume_id = ?', [id, volumeId]);
+  const sortOrder = chapters.reduce((maximum, chapter) => Math.max(maximum, Number(chapter.sort_order) || 0), 0) + 1;
+  const number = chapters.reduce((maximum, chapter) => {
+    const match = CHAPTER_PREFIX.exec(chapter.title || '');
+    return Math.max(maximum, match ? ordinalNumber(match[1]) || 0 : 0);
+  }, chapters.length) + 1;
+  const requestedTitle = (input.title || '').trim();
+  const title = requestedTitle ? requestedTitle.replace(CHAPTER_PREFIX, '第' + number + '章') : '第' + number + '章';
+  const created = db.run(
+    "INSERT INTO chapters (book_id, volume_id, title, beat, content, summary, sort_order, updated_at) VALUES (?, ?, ?, ?, '', '', ?, datetime('now','localtime'))",
+    [id, volumeId, title, input.beat || '', sortOrder]
+  );
+  return db.get('SELECT * FROM chapters WHERE id = ?', [created.lastInsertRowid]);
+}
+
+function createChapter(bookId, input = {}) {
+  return db.transaction(() => createChapterInTransaction(bookId, input));
 }
 
 function validatePlacement(bookId, patch, chapter) {
@@ -118,4 +120,4 @@ function moveChapter(bookId, chapterId, patch) {
   return { ...applied.chapter, projection_rebuilt: applied.structureChanged, projection: applied.projection };
 }
 
-module.exports = { createChapter, requireBook, requireVolume, ordinalNumber, validatePlacement, commitStructureChange, applyStructureChangeInTransaction, moveChapter };
+module.exports = { createChapter, createChapterInTransaction, requireBook, requireVolume, ordinalNumber, validatePlacement, commitStructureChange, applyStructureChangeInTransaction, moveChapter };
