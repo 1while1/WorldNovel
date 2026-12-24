@@ -10,6 +10,8 @@ const express = require('express');
 const db = require('../db');
 const sim = require('../simulation/orchestrator');
 const proseRenderer = require('../simulation/proseRenderer');
+const storylinePlanner = require('../simulation/storylinePlanner');
+const proseFactVerifier = require('../simulation/proseFactVerifier');
 const { validateWorldbuildingSetup } = require('../domain/worldbuildingValidator');
 const { DomainError } = require('../domain/errors');
 
@@ -461,6 +463,56 @@ router.post('/:bookId/simulations/:simId/resume', async (req, res, next) => {
   }
 });
 
+router.post('/:bookId/simulations/:simId/storylines', async (req, res, next) => {
+  try {
+    const bookId = Number(req.params.bookId);
+    assertSimulationBook(bookId, req.params.simId);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const storyline = await storylinePlanner.planSimulationStoryline(req.params.simId, {
+      bookId,
+      turnStart: body.turnStart ?? body.turn_start,
+      turnEnd: body.turnEnd ?? body.turn_end,
+      modelOverride: sanitizeModelOverride(body.modelOverride ?? body.model_override),
+      useLlm: body.useLlm ?? body.use_llm,
+    });
+    return res.status(201).json({ storyline });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/:bookId/simulations/:simId/storylines', (req, res, next) => {
+  try {
+    const bookId = Number(req.params.bookId);
+    assertSimulationBook(bookId, req.params.simId);
+    const storylines = storylinePlanner.listSimulationStorylines(bookId, req.params.simId);
+    return res.json({ storylines });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/:bookId/simulations/:simId/storylines/:storylineId', (req, res, next) => {
+  try {
+    const bookId = Number(req.params.bookId);
+    assertSimulationBook(bookId, req.params.simId);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const storyline = storylinePlanner.updateSimulationStoryline(
+      bookId,
+      req.params.simId,
+      req.params.storylineId,
+      {
+        selectedCandidateId: body.selectedCandidateId ?? body.selected_candidate_id,
+        beatOrder: body.beatOrder ?? body.beat_order,
+        beats: body.beats,
+      }
+    );
+    return res.json({ storyline });
+  } catch (err) {
+    next(err);
+  }
+});
+
 async function handleRenderProse(req, res, next) {
   try {
     const bookId = Number(req.params.bookId);
@@ -469,6 +521,7 @@ async function handleRenderProse(req, res, next) {
     const render = await proseRenderer.renderSimulationProse(req.params.simId, {
       bookId,
       povCharacterId: body.povCharacterId ?? body.pov_character_id ?? body.viewerCharacterId ?? body.viewer_character_id,
+      storylineId: body.storylineId ?? body.storyline_id,
       turnStart: body.turnStart ?? body.turn_start,
       turnEnd: body.turnEnd ?? body.turn_end,
       modelOverride: sanitizeModelOverride(body.modelOverride ?? body.model_override),
@@ -494,6 +547,42 @@ router.get('/:bookId/simulations/:simId/renders', (req, res, next) => {
   }
 });
 
+router.post('/:bookId/simulations/:simId/renders/:renderId/verify', async (req, res, next) => {
+  try {
+    const bookId = Number(req.params.bookId);
+    assertSimulationBook(bookId, req.params.simId);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const verification = await proseFactVerifier.verifySimulationRenderProse(
+      bookId,
+      req.params.simId,
+      req.params.renderId,
+      {
+        content: body.content ?? body.proseContent ?? body.prose_content,
+        modelOverride: sanitizeModelOverride(body.modelOverride ?? body.model_override),
+        useLlm: body.useLlm ?? body.use_llm,
+      }
+    );
+    return res.status(201).json({ verification });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/:bookId/simulations/:simId/renders/:renderId/verifications', (req, res, next) => {
+  try {
+    const bookId = Number(req.params.bookId);
+    assertSimulationBook(bookId, req.params.simId);
+    const verifications = proseFactVerifier.listRenderVerifications(
+      bookId,
+      req.params.simId,
+      req.params.renderId
+    );
+    return res.json({ verifications });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.post('/:bookId/simulations/:simId/renders/:renderId/export', (req, res, next) => {
   try {
     const bookId = Number(req.params.bookId);
@@ -510,6 +599,7 @@ router.post('/:bookId/simulations/:simId/renders/:renderId/export', (req, res, n
       sceneMetadata: body.sceneMetadata ?? body.scene_metadata,
       allowRetcon: body.allowRetcon ?? body.allow_retcon,
       retconReason: body.retconReason ?? body.retcon_reason,
+      confirmedDisputes: body.confirmedDisputes ?? body.confirmed_disputes,
     });
     return res.json(result);
   } catch (err) {

@@ -570,12 +570,22 @@ test('Prose Renderer enforces style pack injection, strict POV monologue isolati
   assert.equal(listJson.renders.length, 1);
   assert.equal(listJson.renders[0].id, render.id);
 
+  // Verify render prose before testing chapter export guards
+  const verifyRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/simulations/${simRes.id}/renders/${render.id}/verify`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(verifyRes.status, 201);
+  const verifyJson = await verifyRes.json();
+  const confirmedDisputes = (verifyJson.verification.disputes || []).map(d => d.id);
+
   // Export Mode 1: append_chapter guards
   // 1a. Missing expectedRevision -> 428 CHAPTER_REVISION_REQUIRED
   const missingRevRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/simulations/${simRes.id}/renders/${render.id}/export`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ mode: 'append_chapter', chapterId }),
+    body: JSON.stringify({ mode: 'append_chapter', chapterId, confirmedDisputes }),
   });
   assert.equal(missingRevRes.status, 428);
   assert.equal((await missingRevRes.json()).error.code, 'CHAPTER_REVISION_REQUIRED');
@@ -584,7 +594,7 @@ test('Prose Renderer enforces style pack injection, strict POV monologue isolati
   const staleRevRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/simulations/${simRes.id}/renders/${render.id}/export`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ mode: 'append_chapter', chapterId, expectedRevision: 99 }),
+    body: JSON.stringify({ mode: 'append_chapter', chapterId, expectedRevision: 99, confirmedDisputes }),
   });
   assert.equal(staleRevRes.status, 409);
   assert.equal((await staleRevRes.json()).error.code, 'CHAPTER_CONFLICT');
@@ -594,7 +604,7 @@ test('Prose Renderer enforces style pack injection, strict POV monologue isolati
   const lockedRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/simulations/${simRes.id}/renders/${render.id}/export`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ mode: 'append_chapter', chapterId, expectedRevision: 1 }),
+    body: JSON.stringify({ mode: 'append_chapter', chapterId, expectedRevision: 1, confirmedDisputes }),
   });
   assert.equal(lockedRes.status, 409);
   assert.equal((await lockedRes.json()).error.code, 'CHAPTER_LOCKED');
@@ -615,6 +625,15 @@ test('Prose Renderer enforces style pack injection, strict POV monologue isolati
     [bookId, deadChar.id, deathEventId, deathEventId, new Date().toISOString()]
   );
 
+  const deadContent = '周伯推门走了进来，笑着说道：“我回来了。”';
+  const deadVerifyRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/simulations/${simRes.id}/renders/${render.id}/verify`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content: deadContent }),
+  });
+  assert.equal(deadVerifyRes.status, 201);
+  const deadConfirmed = ((await deadVerifyRes.json()).verification.disputes || []).map(d => d.id);
+
   const violationRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/simulations/${simRes.id}/renders/${render.id}/export`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -622,17 +641,27 @@ test('Prose Renderer enforces style pack injection, strict POV monologue isolati
       mode: 'append_chapter',
       chapterId,
       expectedRevision: 1,
-      content: '周伯推门走了进来，笑着说道：“我回来了。”',
+      content: deadContent,
+      confirmedDisputes: deadConfirmed,
     }),
   });
   assert.equal(violationRes.status, 409);
   assert.equal((await violationRes.json()).error.code, 'CONSISTENCY_VIOLATION');
 
+  // Re-verify original render content before valid exports
+  const reVerifyRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/simulations/${simRes.id}/renders/${render.id}/verify`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(reVerifyRes.status, 201);
+  const reConfirmed = ((await reVerifyRes.json()).verification.disputes || []).map(d => d.id);
+
   // Valid append_chapter succeeds
   const appendRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/simulations/${simRes.id}/renders/${render.id}/export`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ mode: 'append_chapter', chapterId, expectedRevision: 1 }),
+    body: JSON.stringify({ mode: 'append_chapter', chapterId, expectedRevision: 1, confirmedDisputes: reConfirmed }),
   });
   assert.equal(appendRes.status, 200);
   const appendJson = await appendRes.json();
@@ -643,7 +672,7 @@ test('Prose Renderer enforces style pack injection, strict POV monologue isolati
   const newChapRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/simulations/${simRes.id}/renders/${render.id}/export`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ mode: 'new_chapter', title: '第二章 暗潮', createScene: true }),
+    body: JSON.stringify({ mode: 'new_chapter', title: '第二章 暗潮', createScene: true, confirmedDisputes: reConfirmed }),
   });
   assert.equal(newChapRes.status, 200);
   const newChapJson = await newChapRes.json();
@@ -657,7 +686,7 @@ test('Prose Renderer enforces style pack injection, strict POV monologue isolati
   const sceneOnlyRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/simulations/${simRes.id}/renders/${render.id}/export`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ mode: 'scene_only', chapterId }),
+    body: JSON.stringify({ mode: 'scene_only', chapterId, confirmedDisputes: reConfirmed }),
   });
   assert.equal(sceneOnlyRes.status, 200);
   const sceneOnlyJson = await sceneOnlyRes.json();

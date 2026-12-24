@@ -8,6 +8,7 @@ const { seedBook } = require('../server/migrations/001-character-hub');
 const characters = require('../server/domain/characters');
 const sim = require('../server/simulation/orchestrator');
 const proseRenderer = require('../server/simulation/proseRenderer');
+const proseFactVerifier = require('../server/simulation/proseFactVerifier');
 
 function seedBookWithCharacters(title, chapterTitle, charAName, charBName) {
   const bookId = db.run('INSERT INTO books (title) VALUES (?)', [title]).lastInsertRowid;
@@ -151,10 +152,12 @@ async function seedBookSimulationAndRenders(bookEnv, tag, { pauseAfterTurn2 = fa
       }),
     }),
   });
+  const exportedVer = await proseFactVerifier.verifySimulationRenderProse(bookId, simRes.id, exportedBaseRender.id, {});
   const exportedResult = proseRenderer.exportSimulationRender(bookId, simRes.id, exportedBaseRender.id, {
     mode: 'new_chapter',
     title: `[${tag}] 导出新章`,
     createScene: true,
+    confirmedDisputes: (exportedVer.disputes || []).map(d => d.id),
   });
 
   return {
@@ -297,11 +300,13 @@ test('bookBackup round-trips simulation_character_states and simulation_renders 
   assert.equal(aliceStatesAfterResume.length, 4);
   assert.ok(aliceStatesAfterResume.find(s => s.turn === 3).innerMonologue.includes('MAIN-RESUMED'));
 
-  // Export previously unexported draft after restore
+  // Export previously unexported draft after restore (verify first per Issue #76 gate)
+  const postRestoreVer = await proseFactVerifier.verifySimulationRenderProse(mainBook.bookId, mainSim.simId, mainSim.draftRender.id, {});
   const postRestoreExport = proseRenderer.exportSimulationRender(mainBook.bookId, mainSim.simId, mainSim.draftRender.id, {
     mode: 'new_chapter',
     title: '恢复后导出章节',
     createScene: true,
+    confirmedDisputes: (postRestoreVer.disputes || []).map(d => d.id),
   });
   assert.ok(postRestoreExport.chapter.id > 0);
   assert.equal(postRestoreExport.render.exportTarget.chapterId, postRestoreExport.chapter.id);
