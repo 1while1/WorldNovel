@@ -830,6 +830,7 @@ function recordWitnessesInTransaction(bookId, eventId, defaultChapterId, witness
        WHERE ew.book_id = ? AND ew.event_id = ? AND ew.character_id = ?`,
       [bookId, eventId, char.id]
     );
+    require('../evidence/graphIndex').syncEventWitness(bookId, eventId, char.id, branchId);
     if (row) recorded.push(row);
   }
   return recorded;
@@ -986,6 +987,7 @@ function deleteWitnessViaLedger(bookId, witnessId, actor = 'author') {
       }],
     }, actor, { checkOld: false, skipWorldRules: true, branchId: existing.branch_id });
     db.run('DELETE FROM event_witnesses WHERE id = ? AND book_id = ?', [wid, bid]);
+    require('../evidence/graphIndex').deleteEventWitness(bid, existing.event_id, existing.character_id);
     if (existing.branch_id == null) {
       updateWitnessWatermark(bid, commitRes.event.id);
     }

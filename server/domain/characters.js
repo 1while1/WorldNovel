@@ -1,6 +1,7 @@
 const db = require('../db');
 const { normalizeAlias } = require('../migrations/001-character-hub');
 const { DomainError } = require('./errors');
+const graphIndex = require('../evidence/graphIndex');
 
 const PROFILE_FIELDS = ['name', 'role', 'intro', 'appearance', 'personality', 'background', 'note'];
 const ALIAS_TYPES = new Set(['primary', 'nickname', 'former_name', 'title', 'pen_name', 'other']);
@@ -159,6 +160,7 @@ function createCharacter(bookId, input = {}) {
       seen.add(alias.alias_normalized);
       insertAlias(bid, characterId, { ...alias, is_primary: false }, createdAt);
     }
+    graphIndex.syncCharacter(bid, characterId);
     return getCharacterContext(bid, characterId);
   });
 }
@@ -227,6 +229,7 @@ function updateCharacterProfile(bookId, characterId, patch = {}) {
        WHERE id = ? AND book_id = ?`,
       params
     );
+    graphIndex.syncCharacter(existing.book_id, existing.id);
     return getCharacterContext(existing.book_id, existing.id);
   });
 }
@@ -258,6 +261,7 @@ function setAliases(bookId, characterId, inputAliases) {
         alias_type: alias.is_primary ? 'primary' : alias.alias_type,
       }, createdAt);
     }
+    graphIndex.syncCharacter(character.book_id, character.id);
   });
   return getCharacterContext(character.book_id, character.id);
 }
@@ -265,19 +269,26 @@ function setAliases(bookId, characterId, inputAliases) {
 function archiveCharacter(bookId, characterId) {
   const character = getCharacterRow(bookId, characterId);
   if (character.archived_at) return getCharacterContext(character.book_id, character.id);
-  db.run(
-    'UPDATE characters SET archived_at = ?, updated_at = ? WHERE id = ? AND book_id = ?',
-    [new Date().toISOString(), new Date().toISOString(), character.id, character.book_id]
-  );
+  db.transaction(() => {
+    const now = new Date().toISOString();
+    db.run(
+      'UPDATE characters SET archived_at = ?, updated_at = ? WHERE id = ? AND book_id = ?',
+      [now, now, character.id, character.book_id]
+    );
+    graphIndex.syncCharacter(character.book_id, character.id);
+  });
   return getCharacterContext(character.book_id, character.id);
 }
 
 function unarchiveCharacter(bookId, characterId) {
   const character = getCharacterRow(bookId, characterId);
-  db.run(
-    'UPDATE characters SET archived_at = NULL, updated_at = ? WHERE id = ? AND book_id = ?',
-    [new Date().toISOString(), character.id, character.book_id]
-  );
+  db.transaction(() => {
+    db.run(
+      'UPDATE characters SET archived_at = NULL, updated_at = ? WHERE id = ? AND book_id = ?',
+      [new Date().toISOString(), character.id, character.book_id]
+    );
+    graphIndex.syncCharacter(character.book_id, character.id);
+  });
   return getCharacterContext(character.book_id, character.id);
 }
 

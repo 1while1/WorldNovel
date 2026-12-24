@@ -3,6 +3,7 @@ const { DomainError } = require('./errors');
 const ledger = require('./storyLedger');
 const proposals = require('./proposals');
 const temporalState = require('./temporalState');
+const graphIndex = require('../evidence/graphIndex');
 
 const BRANCH_STATUSES = new Set(['active', 'archived', 'promoted']);
 
@@ -218,12 +219,17 @@ function tombstoneCanonicalEvent(bookId, branchId, canonicalEventId, reason = ''
     throw new DomainError('EVENT_NOT_FOUND', '只能对本书正典事件添加分支墓碑', 404, { field: 'canonical_event_id' });
   }
   const time = new Date().toISOString();
-  db.run(
-    `INSERT OR REPLACE INTO branch_event_tombstones
-     (book_id, branch_id, canonical_event_id, reason, created_at)
-     VALUES (?, ?, ?, ?, ?)`,
-    [branch.book_id, branch.id, cid, text(reason), time]
-  );
+  const writeTombstone = () => {
+    db.run(
+      `INSERT OR REPLACE INTO branch_event_tombstones
+       (book_id, branch_id, canonical_event_id, reason, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      [branch.book_id, branch.id, cid, text(reason), time]
+    );
+    graphIndex.syncBranchTombstone(branch.book_id);
+  };
+  if (db.inTransaction()) writeTombstone();
+  else db.transaction(writeTombstone);
   return db.get(
     'SELECT * FROM branch_event_tombstones WHERE branch_id = ? AND canonical_event_id = ?',
     [branch.id, cid]

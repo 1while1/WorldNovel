@@ -464,4 +464,8 @@ function gracefulShutdown() {
 process.on('SIGINT', gracefulShutdown);
 process.on('SIGTERM', gracefulShutdown);
 
-module.exports = { init, close, all, get, run, exec, transaction, save, saveNow, getFilePath, getConnectionGeneration, getPersistenceStatus };
+function inTransaction() {
+  return transactionDepth > 0;
+}
+
+module.exports = { init, close, all, get, run, exec, transaction, inTransaction, save, saveNow, getFilePath, getConnectionGeneration, getPersistenceStatus };

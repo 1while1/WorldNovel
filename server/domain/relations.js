@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const db = require('../db');
 const { DomainError } = require('./errors');
+const graphIndex = require('../evidence/graphIndex');
 
 const DIRECTIONS = new Set(['none', 'a_to_b', 'b_to_a', 'both']);
 const POLARITIES = new Set(['positive', 'neutral', 'negative', 'mixed']);
@@ -288,6 +289,7 @@ function applyRelationProjection(bookId, eventId, change) {
       new Date().toISOString(),
     ]
   );
+  graphIndex.syncRelation(bookId, change.subject_ref);
   return relationRow(bookId, change.subject_ref);
 }
 
@@ -439,6 +441,7 @@ function rebuildRelationProjectionInternal(bookId) {
   }
   const rebuiltAt = new Date().toISOString();
   const checksum = updateRelationWatermark(bookId, lastEventId, rebuiltAt);
+  graphIndex.invalidateBookGraph(bookId);
   return {
     projection: 'relations',
     last_event_id: lastEventId,

@@ -1,5 +1,6 @@
 const db = require('../db');
 const anchors = require('../evidence/anchors');
+const graphIndex = require('../evidence/graphIndex');
 const { validateCustomGuardConfig, evaluateCustomGuard } = require('./customGuardEvaluator');
 const { DomainError } = require('./errors');
 
@@ -121,25 +122,30 @@ function createRule(bookId, input = {}) {
   }
   const time = new Date().toISOString();
   try {
-    const res = db.run(
-      `INSERT INTO world_rules
-       (book_id, rule_key, name, description, rule_type, config_json, enforcement, severity, enabled, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        bid,
-        ruleKey,
-        name,
-        text(input.description),
-        ruleType,
-        JSON.stringify(config),
-        enforcement,
-        severity,
-        input.enabled === false ? 0 : 1,
-        time,
-        time,
-      ]
-    );
-    return getRule(bid, res.lastInsertRowid);
+    const createWork = () => {
+      const res = db.run(
+        `INSERT INTO world_rules
+         (book_id, rule_key, name, description, rule_type, config_json, enforcement, severity, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          bid,
+          ruleKey,
+          name,
+          text(input.description),
+          ruleType,
+          JSON.stringify(config),
+          enforcement,
+          severity,
+          input.enabled === false ? 0 : 1,
+          time,
+          time,
+        ]
+      );
+      graphIndex.syncWorldRule(bid, res.lastInsertRowid);
+      return res.lastInsertRowid;
+    };
+    const ruleId = db.inTransaction() ? createWork() : db.transaction(createWork);
+    return getRule(bid, ruleId);
   } catch (err) {
     if (/UNIQUE/.test(err.message)) {
       throw new DomainError('WORLD_RULE_EXISTS', '规则 key 已经存在', 409);
@@ -205,13 +211,23 @@ function updateRule(bookId, ruleId, patch = {}) {
   if (!fields.length) return existing;
   fields.push('updated_at = ?');
   params.push(new Date().toISOString(), existing.id, existing.book_id);
-  db.run(`UPDATE world_rules SET ${fields.join(', ')} WHERE id = ? AND book_id = ?`, params);
+  const updateWork = () => {
+    db.run(`UPDATE world_rules SET ${fields.join(', ')} WHERE id = ? AND book_id = ?`, params);
+    graphIndex.syncWorldRule(existing.book_id, existing.id);
+  };
+  if (db.inTransaction()) updateWork();
+  else db.transaction(updateWork);
   return getRule(existing.book_id, existing.id);
 }
 
 function deleteRule(bookId, ruleId) {
   const existing = getRule(bookId, ruleId);
-  db.run('DELETE FROM world_rules WHERE id = ? AND book_id = ?', [existing.id, existing.book_id]);
+  const deleteWork = () => {
+    db.run('DELETE FROM world_rules WHERE id = ? AND book_id = ?', [existing.id, existing.book_id]);
+    graphIndex.deleteWorldRule(existing.book_id, existing.id);
+  };
+  if (db.inTransaction()) deleteWork();
+  else db.transaction(deleteWork);
   return { ok: true };
 }
 
