@@ -151,6 +151,22 @@ function loadSceneForScope(bookId, sceneId) {
   return row;
 }
 
+function resolvePersistedWorldClockTime(bookId, branchId = null) {
+  try {
+    const scopeKey = branchId == null ? 0 : Number(branchId);
+    const row = db.get(
+      'SELECT current_story_time FROM world_clocks WHERE book_id = ? AND COALESCE(branch_id, 0) = ?',
+      [bookId, scopeKey]
+    );
+    if (row && row.current_story_time !== null && row.current_story_time !== undefined) {
+      return Number(row.current_story_time);
+    }
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
 function resolveChapterStoryTimeOrder(bookId, chapterId, branchId = null) {
   if (chapterId == null) return null;
   try {
@@ -187,6 +203,12 @@ function resolveChapterStoryTimeOrder(bookId, chapterId, branchId = null) {
 }
 
 function resolveTimelineMaxStoryTimeOrder(bookId, allowedIds, branchId = null) {
+  const clockTime = (!Array.isArray(allowedIds) || allowedIds.length === 0)
+    ? resolvePersistedWorldClockTime(bookId, branchId)
+    : null;
+  if (clockTime !== null && Number.isFinite(clockTime)) {
+    return clockTime;
+  }
   try {
     const hasAllowed = Array.isArray(allowedIds) && allowedIds.length > 0;
     const chFilter = hasAllowed ? ` AND chapter_id IN (${allowedIds.map(Number).join(',')})` : '';
@@ -316,6 +338,8 @@ function narrativeScope(bookId, chapterId, positions, options = {}) {
       storyTimeOrder = Number.isFinite(parsed) ? parsed : null;
     } else if (scene && scene.story_time_order !== null && scene.story_time_order !== undefined) {
       storyTimeOrder = Number(scene.story_time_order);
+    } else {
+      storyTimeOrder = resolvePersistedWorldClockTime(bookId, branchId);
     }
     chapterScope.storyTimeOrder = Number.isFinite(storyTimeOrder) ? storyTimeOrder : null;
   }
@@ -730,4 +754,6 @@ module.exports = {
   extractScopeOptions,
   hasScopeOptions,
   parseAndValidateScopeParams,
+  resolveTimelineMaxStoryTimeOrder,
+  resolvePersistedWorldClockTime,
 };

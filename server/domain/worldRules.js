@@ -1,7 +1,12 @@
 const db = require('../db');
 const anchors = require('../evidence/anchors');
 const graphIndex = require('../evidence/graphIndex');
-const { validateCustomGuardConfig, evaluateCustomGuard } = require('./customGuardEvaluator');
+const {
+  validateCustomGuardConfig,
+  validateConsequenceRuleConfig,
+  evaluateCustomGuard,
+  findShortestPassablePath,
+} = require('./customGuardEvaluator');
 const { DomainError } = require('./errors');
 
 const RULE_TYPES = new Set([
@@ -10,6 +15,7 @@ const RULE_TYPES = new Set([
   'entity_ref_exists',
   'life_status_guard',
   'custom_guard',
+  'consequence_rule',
 ]);
 const ENFORCEMENTS = new Set(['block', 'warn']);
 const SEVERITIES = new Set(['high', 'medium', 'low']);
@@ -119,6 +125,17 @@ function createRule(bookId, input = {}) {
       );
     }
     config = check.normalized;
+  } else if (ruleType === 'consequence_rule') {
+    const check = validateConsequenceRuleConfig(input.config);
+    if (!check.valid) {
+      throw new DomainError(
+        'VALIDATION_ERROR',
+        `consequence_rule 配置无效：${check.errors[0]}`,
+        400,
+        { field: 'config', errors: check.errors }
+      );
+    }
+    config = check.normalized;
   }
   const time = new Date().toISOString();
   try {
@@ -179,6 +196,17 @@ function updateRule(bookId, ruleId, patch = {}) {
         throw new DomainError(
           'VALIDATION_ERROR',
           `custom_guard 配置无效：${check.errors[0]}`,
+          400,
+          { field: 'config', errors: check.errors }
+        );
+      }
+      nextConfig = check.normalized;
+    } else if (existing.rule_type === 'consequence_rule') {
+      const check = validateConsequenceRuleConfig(patch.config);
+      if (!check.valid) {
+        throw new DomainError(
+          'VALIDATION_ERROR',
+          `consequence_rule 配置无效：${check.errors[0]}`,
           400,
           { field: 'config', errors: check.errors }
         );
@@ -317,31 +345,34 @@ function hasTable(name) {
   }
 }
 
-function loadActiveBookLinks(bookId, branchId = null) {
+function loadActiveBookLinks(bookId, branchId = null, options = {}) {
   if (!hasTable('world_entity_links') || !hasTable('world_entities')) return [];
-  const rows = branchId != null
-    ? db.all(
-      `SELECT l.id, l.source_entity_id, l.target_entity_id, l.link_type, l.label, l.symmetric, l.note, l.branch_id,
-         se.name AS source_entity_name, se.entity_type AS source_entity_type, se.archived_at AS source_archived_at,
-         te.name AS target_entity_name, te.entity_type AS target_entity_type, te.archived_at AS target_archived_at
-       FROM world_entity_links l
-       LEFT JOIN world_entities se ON se.id = l.source_entity_id AND se.book_id = l.book_id
-       LEFT JOIN world_entities te ON te.id = l.target_entity_id AND te.book_id = l.book_id
-       WHERE l.book_id = ? AND (l.branch_id IS NULL OR l.branch_id = ?)
-       ORDER BY l.id`,
-      [bookId, branchId]
-    )
-    : db.all(
-      `SELECT l.id, l.source_entity_id, l.target_entity_id, l.link_type, l.label, l.symmetric, l.note, l.branch_id,
-         se.name AS source_entity_name, se.entity_type AS source_entity_type, se.archived_at AS source_archived_at,
-         te.name AS target_entity_name, te.entity_type AS target_entity_type, te.archived_at AS target_archived_at
-       FROM world_entity_links l
-       LEFT JOIN world_entities se ON se.id = l.source_entity_id AND se.book_id = l.book_id
-       LEFT JOIN world_entities te ON te.id = l.target_entity_id AND te.book_id = l.book_id
-       WHERE l.book_id = ? AND l.branch_id IS NULL
-       ORDER BY l.id`,
-      [bookId]
-    );
+  const clauses = ['l.book_id = ?'];
+  const params = [bookId];
+  if (branchId != null) {
+    clauses.push('(l.branch_id IS NULL OR l.branch_id = ?)');
+    params.push(branchId);
+  } else {
+    clauses.push('l.branch_id IS NULL');
+  }
+  if (options.asOfEventId != null && Number.isInteger(Number(options.asOfEventId))) {
+    const asOfEid = Number(options.asOfEventId);
+    clauses.push('(l.valid_from_event_id IS NULL OR l.valid_from_event_id <= ?)');
+    clauses.push('(l.valid_to_event_id IS NULL OR l.valid_to_event_id >= ?)');
+    params.push(asOfEid, asOfEid);
+  }
+  const rows = db.all(
+    `SELECT l.id, l.source_entity_id, l.target_entity_id, l.link_type, l.label, l.symmetric, l.note,
+       l.metadata_json, l.valid_from_event_id, l.valid_to_event_id, l.branch_id,
+       se.name AS source_entity_name, se.entity_type AS source_entity_type, se.archived_at AS source_archived_at,
+       te.name AS target_entity_name, te.entity_type AS target_entity_type, te.archived_at AS target_archived_at
+     FROM world_entity_links l
+     LEFT JOIN world_entities se ON se.id = l.source_entity_id AND se.book_id = l.book_id
+     LEFT JOIN world_entities te ON te.id = l.target_entity_id AND te.book_id = l.book_id
+     WHERE ${clauses.join(' AND ')}
+     ORDER BY l.id`,
+    params
+  );
   return rows.map(r => ({
     id: r.id,
     source_entity_id: r.source_entity_id,
@@ -350,6 +381,9 @@ function loadActiveBookLinks(bookId, branchId = null) {
     label: r.label || '',
     symmetric: Boolean(r.symmetric),
     note: r.note || '',
+    metadata: parseJson(r.metadata_json, {}) || {},
+    valid_from_event_id: r.valid_from_event_id ?? null,
+    valid_to_event_id: r.valid_to_event_id ?? null,
     branch_id: r.branch_id ?? null,
     source_entity_name: r.source_entity_name || '',
     source_entity_type: r.source_entity_type || '',
@@ -358,6 +392,101 @@ function loadActiveBookLinks(bookId, branchId = null) {
     target_entity_type: r.target_entity_type || '',
     target_archived: Boolean(r.target_archived_at),
   }));
+}
+
+function validateTravelAction(bookId, params = {}) {
+  const bid = ensureBook(bookId);
+  const fromId = parseRefTargetId(params.fromLocationId ?? params.from_location_id);
+  const toId = parseRefTargetId(params.toLocationId ?? params.to_location_id);
+  if (!Number.isInteger(fromId) || fromId <= 0 || !Number.isInteger(toId) || toId <= 0) {
+    return {
+      valid: false,
+      reachable: false,
+      duration: null,
+      hops: null,
+      path: [],
+      edges: [],
+      violations: [{
+        rule_id: null,
+        rule_key: 'travel_invalid_location',
+        rule_type: 'travel_topology',
+        enforcement: 'block',
+        severity: 'high',
+        message: '移动动作的起点或终点地点 ID 无效',
+        details: { from_location_id: params.fromLocationId ?? params.from_location_id ?? null, to_location_id: params.toLocationId ?? params.to_location_id ?? null },
+      }],
+    };
+  }
+  if (fromId === toId) {
+    return { valid: true, reachable: true, duration: 0, hops: 0, path: [fromId], edges: [], violations: [] };
+  }
+  const links = loadActiveBookLinks(bid, params.branchId ?? params.branch_id ?? null, {
+    asOfEventId: params.asOfEventId ?? params.as_of_event_id ?? null,
+  }).filter(l => !l.source_archived && !l.target_archived);
+
+  const result = findShortestPassablePath(links, fromId, toId, {
+    linkType: params.linkType ?? params.link_type ?? null,
+    maxHops: params.maxHops ?? params.max_hops ?? 64,
+    requirePassable: params.requirePassable !== false,
+  });
+
+  if (!result.reachable) {
+    return {
+      valid: false,
+      reachable: false,
+      duration: null,
+      hops: null,
+      path: [],
+      edges: [],
+      violations: [{
+        rule_id: null,
+        rule_key: 'travel_topology_unreachable',
+        rule_type: 'travel_topology',
+        enforcement: 'block',
+        severity: 'high',
+        message: `地点 #${fromId} 到地点 #${toId} 之间无可达通行路径`,
+        details: { from_location_id: fromId, to_location_id: toId, link_type: params.linkType ?? params.link_type ?? null },
+      }],
+    };
+  }
+
+  const rawBudget = params.availableTimeBudget ?? params.available_time_budget ?? params.maxDuration ?? params.max_duration;
+  const budget = rawBudget !== undefined && rawBudget !== null && rawBudget !== '' ? Number(rawBudget) : null;
+  if (budget !== null && Number.isFinite(budget) && result.duration > budget) {
+    return {
+      valid: false,
+      reachable: true,
+      duration: result.duration,
+      hops: result.hops,
+      path: result.path,
+      edges: result.edges,
+      violations: [{
+        rule_id: null,
+        rule_key: 'travel_time_budget_exceeded',
+        rule_type: 'travel_topology',
+        enforcement: 'block',
+        severity: 'high',
+        message: `从地点 #${fromId} 到地点 #${toId} 需耗时 ${result.duration}，超过可用时间预算 ${budget}`,
+        details: {
+          from_location_id: fromId,
+          to_location_id: toId,
+          required_duration: result.duration,
+          available_time_budget: budget,
+          path: result.path,
+        },
+      }],
+    };
+  }
+
+  return {
+    valid: true,
+    reachable: true,
+    duration: result.duration,
+    hops: result.hops,
+    path: result.path,
+    edges: result.edges,
+    violations: [],
+  };
 }
 
 function loadCharacterStateMap(bookId, characterId) {
@@ -742,6 +871,33 @@ function evaluateEventRules(bookId, event, changes = [], options = {}) {
           }
         }
       }
+    }
+  }
+
+  // 5.5) Optional topology travel validation for character location changes
+  for (const change of safeChanges) {
+    if (change.change_kind !== 'character_state' || change.field_key !== 'location') continue;
+    const meta = (change.metadata && typeof change.metadata === 'object') ? change.metadata : {};
+    const shouldCheckTravel = Boolean(
+      options.enforceTravelRules
+      || meta.enforce_travel_rules
+      || meta.travel_budget !== undefined
+      || meta.available_time_budget !== undefined
+    );
+    if (!shouldCheckTravel) continue;
+    const fromId = parseRefTargetId(meta.from_location_id ?? change.old_value);
+    const toId = parseRefTargetId(meta.to_location_id ?? change.new_value);
+    if (!Number.isInteger(fromId) || fromId <= 0 || !Number.isInteger(toId) || toId <= 0) continue;
+    const travelCheck = validateTravelAction(bookId, {
+      fromLocationId: fromId,
+      toLocationId: toId,
+      branchId,
+      availableTimeBudget: meta.available_time_budget ?? meta.travel_budget,
+      linkType: meta.link_type ?? null,
+      asOfEventId: options.asOfEventId ?? null,
+    });
+    if (!travelCheck.valid) {
+      violations.push(...travelCheck.violations);
     }
   }
 
@@ -1212,6 +1368,9 @@ module.exports = {
   deleteRule,
   isRuleBlocking,
   checkEntityRefTarget,
+  loadActiveBookLinks,
+  findShortestPassablePath,
+  validateTravelAction,
   evaluateEventRules,
   validateEventRules,
   testCustomGuardRule,

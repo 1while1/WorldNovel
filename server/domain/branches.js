@@ -219,6 +219,7 @@ function tombstoneCanonicalEvent(bookId, branchId, canonicalEventId, reason = ''
     throw new DomainError('EVENT_NOT_FOUND', '只能对本书正典事件添加分支墓碑', 404, { field: 'canonical_event_id' });
   }
   const time = new Date().toISOString();
+  let causalInvalidation = null;
   const writeTombstone = () => {
     db.run(
       `INSERT OR REPLACE INTO branch_event_tombstones
@@ -226,14 +227,89 @@ function tombstoneCanonicalEvent(bookId, branchId, canonicalEventId, reason = ''
        VALUES (?, ?, ?, ?, ?)`,
       [branch.book_id, branch.id, cid, text(reason), time]
     );
+    causalInvalidation = require('./causalGraph').evaluateBranchCausalInvalidations(
+      branch.book_id,
+      branch.id,
+      [cid]
+    );
     graphIndex.syncBranchTombstone(branch.book_id);
   };
   if (db.inTransaction()) writeTombstone();
   else db.transaction(writeTombstone);
-  return db.get(
+  const row = db.get(
     'SELECT * FROM branch_event_tombstones WHERE branch_id = ? AND canonical_event_id = ?',
     [branch.id, cid]
   );
+  return {
+    ...row,
+    causal_invalidation: causalInvalidation,
+  };
+}
+
+function listBranchCausalInvalidations(bookId, branchId, filters = {}) {
+  const branch = getBranch(bookId, branchId);
+  const clauses = ['bci.book_id = ?', 'bci.branch_id = ?'];
+  const params = [branch.book_id, branch.id];
+  if (filters.status) {
+    clauses.push('bci.status = ?');
+    params.push(text(filters.status));
+  }
+  return db.all(
+    `SELECT bci.*, e.title AS target_event_title
+     FROM branch_causal_invalidations bci
+     LEFT JOIN story_events e ON e.id = bci.target_event_id
+     WHERE ${clauses.join(' AND ')}
+     ORDER BY bci.target_event_id`,
+    params
+  ).map(row => {
+    const missingIds = (() => {
+      try { return JSON.parse(row.missing_cause_event_ids_json || '[]'); } catch (_) { return []; }
+    })();
+    const altIds = (() => {
+      try { return JSON.parse(row.alternative_cause_event_ids_json || '[]'); } catch (_) { return []; }
+    })();
+    return {
+      ...row,
+      invalidation_status: row.status,
+      missing_cause_event_ids: missingIds,
+      alternative_cause_event_ids: altIds,
+      supporting_event_ids: altIds,
+    };
+  });
+}
+
+function resolveBranchCausalInvalidation(bookId, branchId, targetEventId, options = {}) {
+  const branch = ensureActiveBranch(bookId, branchId);
+  const tid = positiveId(targetEventId, 'target_event_id');
+  const existing = db.get(
+    'SELECT * FROM branch_causal_invalidations WHERE book_id = ? AND branch_id = ? AND target_event_id = ?',
+    [branch.book_id, branch.id, tid]
+  );
+  if (!existing) {
+    throw new DomainError('INVALIDATION_NOT_FOUND', '该分支中不存在对应事件的因果失效记录', 404);
+  }
+  const now = new Date().toISOString();
+  const note = text(options.reason || options.note) || existing.reason;
+  db.run(
+    `UPDATE branch_causal_invalidations
+     SET status = 'resolved', reason = ?, resolved_at = ?, updated_at = ?
+     WHERE id = ?`,
+    [note, now, now, existing.id]
+  );
+  const updated = db.get('SELECT * FROM branch_causal_invalidations WHERE id = ?', [existing.id]);
+  const missingIds = (() => {
+    try { return JSON.parse(updated.missing_cause_event_ids_json || '[]'); } catch (_) { return []; }
+  })();
+  const altIds = (() => {
+    try { return JSON.parse(updated.alternative_cause_event_ids_json || '[]'); } catch (_) { return []; }
+  })();
+  return {
+    ...updated,
+    invalidation_status: updated.status,
+    missing_cause_event_ids: missingIds,
+    alternative_cause_event_ids: altIds,
+    supporting_event_ids: altIds,
+  };
 }
 
 function getBranchState(bookId, branchId, options = {}) {
@@ -496,6 +572,9 @@ function diffBranchAgainstCanon(bookId, branchId, options = {}) {
     'SELECT canonical_event_id FROM branch_event_tombstones WHERE branch_id = ? ORDER BY canonical_event_id',
     [branch.id]
   ).map(r => Number(r.canonical_event_id));
+  const allInvalidationRows = listBranchCausalInvalidations(branch.book_id, branch.id);
+  const causalInvalidations = allInvalidationRows.filter(r => r.invalidation_status === 'invalidated');
+  const alternativeCauseSupports = allInvalidationRows.filter(r => r.invalidation_status === 'supported_by_alternative_cause');
 
   return {
     branch_id: branch.id,
@@ -509,6 +588,8 @@ function diffBranchAgainstCanon(bookId, branchId, options = {}) {
     mental_state_diffs: mentalStateDiffs,
     delta_events: deltaEvents,
     tombstoned_event_ids: tombstonedEventIds,
+    causal_invalidations: causalInvalidations,
+    alternative_cause_supports: alternativeCauseSupports,
   };
 }
 
@@ -669,6 +750,8 @@ module.exports = {
   commitBranchEvent,
   listBranchEvents,
   tombstoneCanonicalEvent,
+  listBranchCausalInvalidations,
+  resolveBranchCausalInvalidation,
   getBranchState,
   diffBranchAgainstCanon,
   promoteBranchEvents,

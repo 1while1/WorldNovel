@@ -46,6 +46,7 @@ const epistemicLedgerAndTomV1 = require('./043-epistemic-ledger-and-tom');
 const simulationBdiBeatsRendersV1 = require('./044-simulation-bdi-beats-renders');
 const persistentGraphCacheV1 = require('./045-persistent-graph-cache');
 const characterSetupMentalStateProactiveV1 = require('./046-character-setup-mental-state-proactive');
+const worldClockAdjudicationCausalityV1 = require('./047-world-clock-adjudication-causality');
 
 const MIGRATION_FILES = [
   './001-character-hub.js',
@@ -93,6 +94,7 @@ const MIGRATION_FILES = [
   './044-simulation-bdi-beats-renders.js',
   './045-persistent-graph-cache.js',
   './046-character-setup-mental-state-proactive.js',
+  './047-world-clock-adjudication-causality.js',
 ];
 // 执行序（applyPending 按本数组顺序跑，已应用的跳过）。数组顺序必须与 MIGRATION_FILES
 // 按 version 字母序严格一致：本文件末尾按位置给 MIGRATIONS[i] 配 MIGRATION_FILES[i]
@@ -102,7 +104,7 @@ const MIGRATION_FILES = [
 // 满足，不得前移）；026-agent-runs 只依赖 001 建立的 books，位置无约束；029-planning-
 // handoffs 的 planning_notes/handoffs 引用 028 建立的 conversations，必须在 028 之后；
 // 030-proposal-discard-ledger 是全局台账（有意不挂任何外键），只依赖库已建，位置无约束。
-const MIGRATIONS = [characterHubV1, relockPendingV1, proposalGovernanceV1, ledgerRepairV1, llmObservabilityV1, llmCallPartsV1, llmCallSchemaV1, messagesBookIndexV1, chapterVersionsFkV1, polishHistoryFkV1, chatActionsPersistenceV1, volumeSummaryPropagationV1, backfillJobsPersistenceV1, bookSummaryPropagationV1, messageToolsPersistenceV1, chatActionsLifecycleV1, messageSourceV1, aiStyleSamplesV1, stylePacksV1, styleRulesGeneralV1, writerCardsV1, corpusTablesV1, chapterRevisionV1, chapterRecycleV1, agentRunsV1, actionRecoveryV1, conversationsV1, planningHandoffsV1, proposalDiscardLedgerV1, llmCallConversationsV1, readEvidenceV1, embeddingRuntimeQ8V1, entityEventOntologyV1, coreFkIndexesV1, bitemporalScenesBranchesV1, epistemicBeliefsV1, hybridRagFts5V1, simulationSessionsV1, temporalBeliefVersioningV1, proposalOntologyStagingV1, worldEntityLinksV1, epistemicLedgerAndTomV1, simulationBdiBeatsRendersV1, persistentGraphCacheV1, characterSetupMentalStateProactiveV1];
+const MIGRATIONS = [characterHubV1, relockPendingV1, proposalGovernanceV1, ledgerRepairV1, llmObservabilityV1, llmCallPartsV1, llmCallSchemaV1, messagesBookIndexV1, chapterVersionsFkV1, polishHistoryFkV1, chatActionsPersistenceV1, volumeSummaryPropagationV1, backfillJobsPersistenceV1, bookSummaryPropagationV1, messageToolsPersistenceV1, chatActionsLifecycleV1, messageSourceV1, aiStyleSamplesV1, stylePacksV1, styleRulesGeneralV1, writerCardsV1, corpusTablesV1, chapterRevisionV1, chapterRecycleV1, agentRunsV1, actionRecoveryV1, conversationsV1, planningHandoffsV1, proposalDiscardLedgerV1, llmCallConversationsV1, readEvidenceV1, embeddingRuntimeQ8V1, entityEventOntologyV1, coreFkIndexesV1, bitemporalScenesBranchesV1, epistemicBeliefsV1, hybridRagFts5V1, simulationSessionsV1, temporalBeliefVersioningV1, proposalOntologyStagingV1, worldEntityLinksV1, epistemicLedgerAndTomV1, simulationBdiBeatsRendersV1, persistentGraphCacheV1, characterSetupMentalStateProactiveV1, worldClockAdjudicationCausalityV1];
 
 // A9（第二轮重审查）：checksum 改为迁移源码文件内容哈希。
 // 此前是手写版本串（与文件内容无关），一旦手串变更 → 存量库 init 直接抛“校验和不一致”
@@ -198,20 +200,31 @@ function applyPending(db, context) {
     }
 
     if (context.fileExisted && !backupPath) backupPath = createBackup(db, context.filePath);
-    db.transaction(() => {
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS schema_versions (
-          version TEXT PRIMARY KEY,
-          applied_at TEXT NOT NULL,
-          checksum TEXT NOT NULL
-        )
-      `);
-      migration.up(db);
-      db.run(
-        'INSERT INTO schema_versions (version, applied_at, checksum) VALUES (?, ?, ?)',
-        [migration.version, new Date().toISOString(), migration.contentChecksum]
-      );
-    });
+    if (migration.disableForeignKeys) db.exec('PRAGMA foreign_keys = OFF');
+    try {
+      db.transaction(() => {
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS schema_versions (
+            version TEXT PRIMARY KEY,
+            applied_at TEXT NOT NULL,
+            checksum TEXT NOT NULL
+          )
+        `);
+        migration.up(db);
+        db.run(
+          'INSERT INTO schema_versions (version, applied_at, checksum) VALUES (?, ?, ?)',
+          [migration.version, new Date().toISOString(), migration.contentChecksum]
+        );
+      });
+    } finally {
+      if (migration.disableForeignKeys) {
+        db.exec('PRAGMA foreign_keys = ON');
+        const fkIssues = db.all('PRAGMA foreign_key_check');
+        if (fkIssues.length > 0) {
+          throw new Error(`迁移 ${migration.version} 后外键一致性校验失败: ${JSON.stringify(fkIssues.slice(0, 5))}`);
+        }
+      }
+    }
   }
   const healedIndexes = ensureCriticalIndexes(db);
   return { backupPath, healedIndexes };

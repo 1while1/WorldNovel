@@ -34,18 +34,35 @@ function ensureEventInBook(bookId, eventId, field) {
   return row;
 }
 
-function loadScopedCausalEdges(bookId, branchId = null) {
+const DEPENDENCY_EDGE_TYPES = new Set(['caused_by', 'enables']);
+
+function loadScopedCausalEdges(bookId, branchId = null, options = {}) {
+  const columns = `id, source_event_id, target_event_id, edge_type, branch_id, note,
+       trigger_rule_id, consequence_kind, actor_character_id, choice_ref, support_group, precondition_key`;
   if (branchId === null || branchId === undefined) {
     return db.all(
-      `SELECT id, source_event_id, target_event_id, edge_type, branch_id, note
+      `SELECT ${columns}
        FROM event_causal_edges
        WHERE book_id = ? AND branch_id IS NULL
        ORDER BY id`,
       [bookId]
     );
   }
+  if (options.includeTombstonedCauses === true) {
+    return db.all(
+      `SELECT ${columns}
+       FROM event_causal_edges
+       WHERE book_id = ?
+         AND (branch_id IS NULL OR branch_id = ?)
+         AND target_event_id NOT IN (
+           SELECT canonical_event_id FROM branch_event_tombstones WHERE book_id = ? AND branch_id = ?
+         )
+       ORDER BY id`,
+      [bookId, branchId, bookId, branchId]
+    );
+  }
   return db.all(
-    `SELECT id, source_event_id, target_event_id, edge_type, branch_id, note
+    `SELECT ${columns}
      FROM event_causal_edges
      WHERE book_id = ?
        AND (branch_id IS NULL OR branch_id = ?)
@@ -121,12 +138,33 @@ function createCausalEdgeInTransaction(bookId, input = {}) {
     });
   }
   const createdAt = new Date().toISOString();
+  const triggerRuleId = positiveId(input.trigger_rule_id, 'trigger_rule_id', true);
+  const consequenceKind = input.consequence_kind ? text(input.consequence_kind) : null;
+  const actorCharacterId = positiveId(input.actor_character_id, 'actor_character_id', true);
+  const choiceRef = input.choice_ref ? text(input.choice_ref) : '';
+  const supportGroup = input.support_group ? text(input.support_group) : '';
+  const preconditionKey = input.precondition_key ? text(input.precondition_key) : '';
   try {
     const res = db.run(
       `INSERT INTO event_causal_edges
-       (book_id, source_event_id, target_event_id, edge_type, branch_id, note, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [bid, source.id, target.id, edgeType, branchId, text(input.note), createdAt]
+       (book_id, source_event_id, target_event_id, edge_type, branch_id, note, created_at,
+        trigger_rule_id, consequence_kind, actor_character_id, choice_ref, support_group, precondition_key)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        bid,
+        source.id,
+        target.id,
+        edgeType,
+        branchId,
+        text(input.note),
+        createdAt,
+        triggerRuleId,
+        consequenceKind,
+        actorCharacterId,
+        choiceRef,
+        supportGroup,
+        preconditionKey,
+      ]
     );
     graphIndex.syncCausalEdge(bid, source.id, target.id, branchId);
     return db.get('SELECT * FROM event_causal_edges WHERE id = ?', [res.lastInsertRowid]);
@@ -206,7 +244,9 @@ function getDownstreamImpact(bookId, eventId, options = {}) {
   const root = ensureEventInBook(bid, eventId, 'event_id');
   const rootId = root.id;
   const branchId = resolveBranchScope(root, options);
-  const allEdges = loadScopedCausalEdges(bid, branchId);
+  const allEdges = loadScopedCausalEdges(bid, branchId, {
+    includeTombstonedCauses: Boolean(options.includeTombstonedCauses),
+  }).filter(edge => !options.dependencyEdgeTypesOnly || DEPENDENCY_EDGE_TYPES.has(edge.edge_type));
   const adj = new Map();
   for (const edge of allEdges) {
     const s = Number(edge.source_event_id);
@@ -315,8 +355,193 @@ function clearCausalReviewFlag(bookId, eventId) {
   return { event_id: ev.id, causal_review_needed: 0 };
 }
 
+function evaluateBranchCausalInvalidations(bookId, branchId, removedCauseEventIds = null) {
+  const bid = ensureBook(bookId);
+  const brId = positiveId(branchId, 'branch_id');
+  if (!db.get('SELECT id FROM timeline_branches WHERE id = ? AND book_id = ?', [brId, bid])) {
+    throw new DomainError('BRANCH_NOT_FOUND', '所属分支不存在', 404, { field: 'branch_id' });
+  }
+
+  const tombstonedIds = new Set(
+    db.all('SELECT canonical_event_id FROM branch_event_tombstones WHERE book_id = ? AND branch_id = ?', [bid, brId])
+      .map(r => Number(r.canonical_event_id))
+  );
+  if (Array.isArray(removedCauseEventIds)) {
+    for (const id of removedCauseEventIds) {
+      const n = Number(id);
+      if (Number.isInteger(n) && n > 0) tombstonedIds.add(n);
+    }
+  }
+
+  if (tombstonedIds.size === 0) {
+    return {
+      branch_id: brId,
+      invalidated_event_ids: [],
+      alternative_supported_event_ids: [],
+      records: [],
+    };
+  }
+
+  const allEdges = loadScopedCausalEdges(bid, brId, { includeTombstonedCauses: true })
+    .filter(edge => DEPENDENCY_EDGE_TYPES.has(edge.edge_type));
+
+  const outgoing = new Map();
+  const incoming = new Map();
+  for (const edge of allEdges) {
+    const s = Number(edge.source_event_id);
+    const t = Number(edge.target_event_id);
+    if (!outgoing.has(s)) outgoing.set(s, []);
+    outgoing.get(s).push(edge);
+    if (!incoming.has(t)) incoming.set(t, []);
+    incoming.get(t).push(edge);
+  }
+
+  // Track broken events (tombstoned + newly invalidated) via fixed-point BFS
+  const broken = new Set(tombstonedIds);
+  const rootCauseFor = new Map();
+  for (const tid of tombstonedIds) rootCauseFor.set(tid, tid);
+
+  const statusByTarget = new Map(); // targetId -> { status, rootCauseId, supportingIds, reason }
+  const queue = [...tombstonedIds];
+  const queued = new Set();
+
+  while (queue.length > 0) {
+    const causeId = queue.shift();
+    for (const edge of (outgoing.get(causeId) || [])) {
+      const targetId = Number(edge.target_event_id);
+      if (tombstonedIds.has(targetId)) continue;
+      if (broken.has(targetId)) continue;
+
+      const incEdges = incoming.get(targetId) || [];
+      // Group incoming dependency edges by precondition_key (AND across keys, OR across support_groups/causes within a key)
+      const byPrecond = new Map();
+      for (const ie of incEdges) {
+        const pKey = ie.precondition_key || '__default__';
+        if (!byPrecond.has(pKey)) byPrecond.set(pKey, []);
+        byPrecond.get(pKey).push(ie);
+      }
+
+      let allPrecondsSatisfied = true;
+      const intactSupporters = new Set();
+      let lostCauseId = null;
+
+      for (const [, pEdges] of byPrecond) {
+        // Within a precondition key, group by support_group (if null, each edge is its own alternative sufficient cause)
+        const groups = new Map();
+        for (const pe of pEdges) {
+          const gKey = pe.support_group ? `group:${pe.support_group}` : `edge:${pe.id}`;
+          if (!groups.has(gKey)) groups.set(gKey, []);
+          groups.get(gKey).push(pe);
+        }
+
+        let anyGroupIntact = false;
+        for (const [, gEdges] of groups) {
+          const groupBroken = gEdges.some(ge => broken.has(Number(ge.source_event_id)));
+          if (!groupBroken) {
+            anyGroupIntact = true;
+            for (const ge of gEdges) intactSupporters.add(Number(ge.source_event_id));
+          } else if (lostCauseId === null) {
+            const firstBroken = gEdges.find(ge => broken.has(Number(ge.source_event_id)));
+            if (firstBroken) lostCauseId = Number(firstBroken.source_event_id);
+          }
+        }
+        if (!anyGroupIntact) {
+          allPrecondsSatisfied = false;
+        }
+      }
+
+      const rootId = rootCauseFor.get(causeId) || causeId;
+      if (!allPrecondsSatisfied) {
+        broken.add(targetId);
+        rootCauseFor.set(targetId, rootId);
+        statusByTarget.set(targetId, {
+          status: 'invalidated',
+          rootCauseId: rootId,
+          supportingIds: [...intactSupporters].sort((a, b) => a - b),
+          reason: `因果前置事件 #${lostCauseId || causeId} 在分支中已失效且无替代充分因果支撑`,
+        });
+        if (!queued.has(targetId)) {
+          queued.add(targetId);
+          queue.push(targetId);
+        }
+      } else {
+        statusByTarget.set(targetId, {
+          status: 'supported_by_alternative_cause',
+          rootCauseId: rootId,
+          supportingIds: [...intactSupporters].sort((a, b) => a - b),
+          reason: `因果前置事件 #${lostCauseId || causeId} 已失效，但仍由替代充分原因 [${[...intactSupporters].join(', ')}] 支撑`,
+        });
+      }
+    }
+  }
+
+  const now = new Date().toISOString();
+  const invalidatedIds = [];
+  const altSupportedIds = [];
+
+  for (const [targetId, info] of statusByTarget) {
+    if (info.status === 'invalidated') invalidatedIds.push(targetId);
+    else if (info.status === 'supported_by_alternative_cause') altSupportedIds.push(targetId);
+
+    // Do not overwrite already manually resolved records unless re-invalidated
+    const missingCauseIds = [info.rootCauseId].filter(id => Number.isInteger(id) && id > 0);
+    db.run(
+      `INSERT INTO branch_causal_invalidations
+       (book_id, branch_id, target_event_id, status, missing_cause_event_ids_json, alternative_cause_event_ids_json, reason, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(book_id, branch_id, target_event_id) DO UPDATE SET
+         status = CASE
+           WHEN branch_causal_invalidations.status = 'resolved' THEN 'resolved'
+           ELSE excluded.status
+         END,
+         missing_cause_event_ids_json = excluded.missing_cause_event_ids_json,
+         alternative_cause_event_ids_json = excluded.alternative_cause_event_ids_json,
+         reason = excluded.reason,
+         updated_at = excluded.updated_at`,
+      [
+        bid,
+        brId,
+        targetId,
+        info.status,
+        JSON.stringify(missingCauseIds),
+        JSON.stringify(info.supportingIds),
+        info.reason,
+        now,
+        now,
+      ]
+    );
+  }
+
+  const records = db.all(
+    `SELECT * FROM branch_causal_invalidations
+     WHERE book_id = ? AND branch_id = ?
+     ORDER BY target_event_id`,
+    [bid, brId]
+  ).map(row => ({
+    ...row,
+    invalidation_status: row.status,
+    missing_cause_event_ids: (() => {
+      try { return JSON.parse(row.missing_cause_event_ids_json || '[]'); } catch (_) { return []; }
+    })(),
+    alternative_cause_event_ids: (() => {
+      try { return JSON.parse(row.alternative_cause_event_ids_json || '[]'); } catch (_) { return []; }
+    })(),
+    supporting_event_ids: (() => {
+      try { return JSON.parse(row.alternative_cause_event_ids_json || '[]'); } catch (_) { return []; }
+    })(),
+  }));
+
+  return {
+    branch_id: brId,
+    invalidated_event_ids: invalidatedIds.sort((a, b) => a - b),
+    alternative_supported_event_ids: altSupportedIds.sort((a, b) => a - b),
+    records,
+  };
+}
+
 module.exports = {
   EDGE_TYPES,
+  DEPENDENCY_EDGE_TYPES,
   createCausalEdge,
   createCausalEdgeInTransaction,
   listCausalEdges,
@@ -324,4 +549,5 @@ module.exports = {
   getDownstreamImpact,
   flagDownstreamEvents,
   clearCausalReviewFlag,
+  evaluateBranchCausalInvalidations,
 };

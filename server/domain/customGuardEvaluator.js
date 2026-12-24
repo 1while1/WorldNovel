@@ -27,10 +27,48 @@ const ALLOWED_OPS = new Set([
   'contains',
   'link_exists',
   'link_count',
+  'add',
+  'sub',
+  'post_delta_gte',
+  'post_delta_lte',
+  'delta_non_negative',
+  'path_exists',
+  'travel_duration_lte',
 ]);
 const ALLOWED_PATH_PREFIXES = new Set(['change', 'event', 'subject', 'state', 'links']);
 const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
 const ALLOWED_DIRECTIONS = new Set(['outgoing', 'incoming', 'any']);
+const ALLOWED_CONSEQUENCE_KINDS = new Set(['deterministic', 'optional_reaction']);
+const ALLOWED_CONSEQUENCE_TOP_KEYS = new Set([
+  'version',
+  'consequence_kind',
+  'target',
+  'when',
+  'traverse',
+  'then',
+  'description',
+]);
+const ALLOWED_TRAVERSE_KEYS = new Set([
+  'link_type',
+  'direction',
+  'max_hops',
+  'target_entity_type',
+  'require_passable',
+  'include_source',
+]);
+const ALLOWED_THEN_KEYS = new Set([
+  'title_template',
+  'summary_template',
+  'delay_story_time',
+  'importance',
+  'event_agency',
+  'change_template',
+  'changes',
+  'support_group',
+  'precondition_key',
+  'causal_edge_type',
+  'dedupe_key_template',
+]);
 
 const NODE_ALLOWED_KEYS = {
   all: new Set(['op', 'conditions']),
@@ -48,6 +86,13 @@ const NODE_ALLOWED_KEYS = {
   exists: new Set(['op', 'path']),
   link_exists: new Set(['op', 'link_type', 'direction', 'source_entity_id', 'source_path', 'target_entity_id', 'target_path', 'target_entity_type']),
   link_count: new Set(['op', 'link_type', 'direction', 'source_entity_id', 'source_path', 'target_entity_id', 'target_path', 'target_entity_type', 'eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'min', 'max']),
+  add: new Set(['op', 'left_path', 'right', 'right_path', 'eq', 'neq', 'gt', 'gte', 'lt', 'lte']),
+  sub: new Set(['op', 'left_path', 'right', 'right_path', 'eq', 'neq', 'gt', 'gte', 'lt', 'lte']),
+  post_delta_gte: new Set(['op', 'path', 'delta', 'delta_path', 'value', 'value_path']),
+  post_delta_lte: new Set(['op', 'path', 'delta', 'delta_path', 'value', 'value_path']),
+  delta_non_negative: new Set(['op', 'path', 'delta', 'delta_path']),
+  path_exists: new Set(['op', 'from_entity_id', 'from_path', 'to_entity_id', 'to_path', 'link_type', 'max_hops', 'require_passable']),
+  travel_duration_lte: new Set(['op', 'from_entity_id', 'from_path', 'to_entity_id', 'to_path', 'link_type', 'max_duration', 'max_duration_path', 'require_passable']),
 };
 
 function isPlainObject(value) {
@@ -286,6 +331,146 @@ function validateNode(node, depth, state, loc, errors) {
     return normalized;
   }
 
+  if (op === 'add' || op === 'sub') {
+    const normalized = { op };
+    normalized.left_path = validatePath(node.left_path, `${loc}.left_path`, errors);
+    const hasRight = hasOwn(node, 'right');
+    const hasRightPath = hasOwn(node, 'right_path') && node.right_path !== undefined;
+    if (!hasRight && !hasRightPath) {
+      errors.push(`${loc}: "${op}" 必须提供 right 或 right_path`);
+      return null;
+    }
+    if (hasRight && hasRightPath) {
+      errors.push(`${loc}: "${op}" 不能同时提供 right 和 right_path`);
+      return null;
+    }
+    if (hasRightPath) {
+      normalized.right_path = validatePath(node.right_path, `${loc}.right_path`, errors);
+    } else if (typeof node.right !== 'number' || !Number.isFinite(node.right)) {
+      errors.push(`${loc}.right: 必须是有限数字`);
+    } else {
+      normalized.right = node.right;
+    }
+    const comparators = ['eq', 'neq', 'gt', 'gte', 'lt', 'lte'];
+    let hasCmp = false;
+    for (const cmp of comparators) {
+      if (node[cmp] !== undefined) {
+        hasCmp = true;
+        if (typeof node[cmp] !== 'number' || !Number.isFinite(node[cmp])) {
+          errors.push(`${loc}.${cmp}: 必须是有限数字`);
+        } else {
+          normalized[cmp] = node[cmp];
+        }
+      }
+    }
+    if (!hasCmp) {
+      errors.push(`${loc}: "${op}" 必须至少提供一个比较字段（eq/neq/gt/gte/lt/lte）`);
+    }
+    return normalized;
+  }
+
+  if (op === 'post_delta_gte' || op === 'post_delta_lte' || op === 'delta_non_negative') {
+    const normalized = { op };
+    normalized.path = validatePath(node.path, `${loc}.path`, errors);
+    const hasDelta = hasOwn(node, 'delta');
+    const hasDeltaPath = hasOwn(node, 'delta_path') && node.delta_path !== undefined;
+    if (hasDelta && hasDeltaPath) {
+      errors.push(`${loc}: 不能同时提供 delta 和 delta_path`);
+      return null;
+    }
+    if (hasDeltaPath) {
+      normalized.delta_path = validatePath(node.delta_path, `${loc}.delta_path`, errors);
+    } else if (hasDelta) {
+      if (typeof node.delta !== 'number' || !Number.isFinite(node.delta)) {
+        errors.push(`${loc}.delta: 必须是有限数字`);
+      } else {
+        normalized.delta = node.delta;
+      }
+    } else {
+      normalized.delta = 0;
+    }
+    if (op === 'post_delta_gte' || op === 'post_delta_lte') {
+      const hasVal = hasOwn(node, 'value');
+      const hasValPath = hasOwn(node, 'value_path') && node.value_path !== undefined;
+      if (!hasVal && !hasValPath) {
+        errors.push(`${loc}: "${op}" 必须提供 value 或 value_path`);
+        return null;
+      }
+      if (hasVal && hasValPath) {
+        errors.push(`${loc}: "${op}" 不能同时提供 value 和 value_path`);
+        return null;
+      }
+      if (hasValPath) {
+        normalized.value_path = validatePath(node.value_path, `${loc}.value_path`, errors);
+      } else if (typeof node.value !== 'number' || !Number.isFinite(node.value)) {
+        errors.push(`${loc}.value: 必须是有限数字`);
+      } else {
+        normalized.value = node.value;
+      }
+    }
+    return normalized;
+  }
+
+  if (op === 'path_exists' || op === 'travel_duration_lte') {
+    const normalized = { op };
+    if (node.from_entity_id !== undefined && node.from_entity_id !== null) {
+      const id = Number(node.from_entity_id);
+      if (!Number.isInteger(id) || id <= 0) errors.push(`${loc}.from_entity_id: 必须是正整数`);
+      else normalized.from_entity_id = id;
+    }
+    if (node.from_path !== undefined) {
+      normalized.from_path = validatePath(node.from_path, `${loc}.from_path`, errors);
+    }
+    if (node.to_entity_id !== undefined && node.to_entity_id !== null) {
+      const id = Number(node.to_entity_id);
+      if (!Number.isInteger(id) || id <= 0) errors.push(`${loc}.to_entity_id: 必须是正整数`);
+      else normalized.to_entity_id = id;
+    }
+    if (node.to_path !== undefined) {
+      normalized.to_path = validatePath(node.to_path, `${loc}.to_path`, errors);
+    }
+    if (node.link_type !== undefined) {
+      if (typeof node.link_type !== 'string' || !node.link_type.trim()) {
+        errors.push(`${loc}.link_type: 必须是非空字符串`);
+      } else {
+        normalized.link_type = node.link_type.trim();
+      }
+    }
+    if (node.require_passable !== undefined) {
+      normalized.require_passable = Boolean(node.require_passable);
+    } else {
+      normalized.require_passable = true;
+    }
+    if (op === 'path_exists' && node.max_hops !== undefined) {
+      const mh = Number(node.max_hops);
+      if (!Number.isInteger(mh) || mh <= 0 || mh > 64) {
+        errors.push(`${loc}.max_hops: 必须是 1..64 的整数`);
+      } else {
+        normalized.max_hops = mh;
+      }
+    }
+    if (op === 'travel_duration_lte') {
+      const hasMax = hasOwn(node, 'max_duration');
+      const hasMaxPath = hasOwn(node, 'max_duration_path') && node.max_duration_path !== undefined;
+      if (!hasMax && !hasMaxPath) {
+        errors.push(`${loc}: "travel_duration_lte" 必须提供 max_duration 或 max_duration_path`);
+        return null;
+      }
+      if (hasMax && hasMaxPath) {
+        errors.push(`${loc}: 不能同时提供 max_duration 和 max_duration_path`);
+        return null;
+      }
+      if (hasMaxPath) {
+        normalized.max_duration_path = validatePath(node.max_duration_path, `${loc}.max_duration_path`, errors);
+      } else if (typeof node.max_duration !== 'number' || !Number.isFinite(node.max_duration) || node.max_duration < 0) {
+        errors.push(`${loc}.max_duration: 必须是非负有限数字`);
+      } else {
+        normalized.max_duration = node.max_duration;
+      }
+    }
+    return normalized;
+  }
+
   return null;
 }
 
@@ -367,6 +552,215 @@ function validateCustomGuardConfig(config) {
   return { valid: true, errors: [], normalized };
 }
 
+function validateConsequenceRuleConfig(config) {
+  const errors = [];
+  if (!isPlainObject(config)) {
+    return { valid: false, errors: ['consequence_rule config 必须是 JSON 对象'], normalized: null };
+  }
+  for (const key of Object.keys(config)) {
+    if (FORBIDDEN_PATH_SEGMENTS.has(key) || !ALLOWED_CONSEQUENCE_TOP_KEYS.has(key)) {
+      errors.push(`consequence_rule config 包含不允许的字段 "${key}"`);
+    }
+  }
+  const version = config.version === undefined ? 1 : config.version;
+  if (version !== 1) {
+    errors.push('config.version 必须为 1');
+  }
+  const consequenceKind = config.consequence_kind === undefined
+    ? 'deterministic'
+    : String(config.consequence_kind).trim();
+  if (!ALLOWED_CONSEQUENCE_KINDS.has(consequenceKind)) {
+    errors.push('config.consequence_kind 必须是 deterministic 或 optional_reaction');
+  }
+
+  const normalizedTarget = {};
+  if (config.target !== undefined) {
+    if (!isPlainObject(config.target)) {
+      errors.push('config.target 必须是对象');
+    } else {
+      for (const key of Object.keys(config.target)) {
+        if (FORBIDDEN_PATH_SEGMENTS.has(key) || !ALLOWED_TARGET_KEYS.has(key)) {
+          errors.push(`config.target 包含不允许的字段 "${key}"`);
+        }
+      }
+      if (config.target.change_kinds !== undefined) {
+        normalizedTarget.change_kinds = validateStringArray(config.target.change_kinds, 'config.target.change_kinds', errors);
+      }
+      if (config.target.entity_types !== undefined) {
+        normalizedTarget.entity_types = validateStringArray(config.target.entity_types, 'config.target.entity_types', errors);
+      }
+      if (config.target.field_keys !== undefined) {
+        normalizedTarget.field_keys = validateStringArray(config.target.field_keys, 'config.target.field_keys', errors);
+      }
+    }
+  }
+
+  const state = { nodeCount: 0 };
+  const normalizedWhen = config.when !== undefined
+    ? validateNode(config.when, 1, state, 'config.when', errors)
+    : undefined;
+
+  let normalizedTraverse;
+  if (config.traverse !== undefined) {
+    if (!isPlainObject(config.traverse)) {
+      errors.push('config.traverse 必须是对象');
+    } else {
+      normalizedTraverse = {};
+      for (const key of Object.keys(config.traverse)) {
+        if (FORBIDDEN_PATH_SEGMENTS.has(key) || !ALLOWED_TRAVERSE_KEYS.has(key)) {
+          errors.push(`config.traverse 包含不允许的字段 "${key}"`);
+        }
+      }
+      if (config.traverse.link_type !== undefined) {
+        if (typeof config.traverse.link_type !== 'string' || !config.traverse.link_type.trim()) {
+          errors.push('config.traverse.link_type 必须是非空字符串');
+        } else {
+          normalizedTraverse.link_type = config.traverse.link_type.trim();
+        }
+      }
+      if (config.traverse.direction !== undefined) {
+        const dir = String(config.traverse.direction).trim();
+        if (!ALLOWED_DIRECTIONS.has(dir)) {
+          errors.push('config.traverse.direction 必须是 outgoing / incoming / any');
+        } else {
+          normalizedTraverse.direction = dir;
+        }
+      } else {
+        normalizedTraverse.direction = 'outgoing';
+      }
+      if (config.traverse.max_hops !== undefined) {
+        const mh = Number(config.traverse.max_hops);
+        if (!Number.isInteger(mh) || mh < 1 || mh > 16) {
+          errors.push('config.traverse.max_hops 必须是 1..16 的整数');
+        } else {
+          normalizedTraverse.max_hops = mh;
+        }
+      } else {
+        normalizedTraverse.max_hops = 1;
+      }
+      if (config.traverse.target_entity_type !== undefined) {
+        if (typeof config.traverse.target_entity_type !== 'string' || !config.traverse.target_entity_type.trim()) {
+          errors.push('config.traverse.target_entity_type 必须是非空字符串');
+        } else {
+          normalizedTraverse.target_entity_type = config.traverse.target_entity_type.trim();
+        }
+      }
+      if (config.traverse.require_passable !== undefined) {
+        normalizedTraverse.require_passable = Boolean(config.traverse.require_passable);
+      }
+      if (config.traverse.include_source !== undefined) {
+        normalizedTraverse.include_source = Boolean(config.traverse.include_source);
+      }
+    }
+  }
+
+  let normalizedThen = null;
+  if (!isPlainObject(config.then)) {
+    errors.push('config.then 必须是对象');
+  } else {
+    normalizedThen = {};
+    for (const key of Object.keys(config.then)) {
+      if (FORBIDDEN_PATH_SEGMENTS.has(key) || !ALLOWED_THEN_KEYS.has(key)) {
+        errors.push(`config.then 包含不允许的字段 "${key}"`);
+      }
+    }
+    if (config.then.title_template !== undefined) {
+      if (typeof config.then.title_template !== 'string' || !config.then.title_template.trim()) {
+        errors.push('config.then.title_template 必须是非空字符串');
+      } else {
+        normalizedThen.title_template = config.then.title_template.trim();
+      }
+    }
+    if (config.then.summary_template !== undefined) {
+      if (typeof config.then.summary_template !== 'string') {
+        errors.push('config.then.summary_template 必须是字符串');
+      } else {
+        normalizedThen.summary_template = config.then.summary_template.trim();
+      }
+    }
+    if (config.then.delay_story_time !== undefined) {
+      const delay = Number(config.then.delay_story_time);
+      if (!Number.isFinite(delay) || delay < 0) {
+        errors.push('config.then.delay_story_time 必须是非负有限数字');
+      } else {
+        normalizedThen.delay_story_time = delay;
+      }
+    }
+    if (config.then.importance !== undefined) {
+      const imp = String(config.then.importance).trim();
+      if (!['low', 'normal', 'high', 'critical'].includes(imp)) {
+        errors.push('config.then.importance 无效');
+      } else {
+        normalizedThen.importance = imp;
+      }
+    }
+    if (config.then.event_agency !== undefined) {
+      const agency = String(config.then.event_agency).trim();
+      if (!['intentional_action', 'natural_event', 'accidental_event', 'system_consequence'].includes(agency)) {
+        errors.push('config.then.event_agency 无效');
+      } else {
+        normalizedThen.event_agency = agency;
+      }
+    }
+    if (config.then.causal_edge_type !== undefined) {
+      const et = String(config.then.causal_edge_type).trim();
+      if (!['caused_by', 'enables', 'prevents', 'resolves'].includes(et)) {
+        errors.push('config.then.causal_edge_type 无效');
+      } else {
+        normalizedThen.causal_edge_type = et;
+      }
+    }
+    if (config.then.support_group !== undefined && config.then.support_group !== null) {
+      normalizedThen.support_group = String(config.then.support_group).trim();
+    }
+    if (config.then.precondition_key !== undefined && config.then.precondition_key !== null) {
+      normalizedThen.precondition_key = String(config.then.precondition_key).trim();
+    }
+    if (config.then.dedupe_key_template !== undefined && config.then.dedupe_key_template !== null) {
+      normalizedThen.dedupe_key_template = String(config.then.dedupe_key_template).trim();
+    }
+    if (config.then.change_template !== undefined) {
+      if (!isPlainObject(config.then.change_template)) {
+        errors.push('config.then.change_template 必须是对象');
+      } else {
+        normalizedThen.change_template = { ...config.then.change_template };
+      }
+    }
+    if (config.then.changes !== undefined) {
+      if (!Array.isArray(config.then.changes) || config.then.changes.length > MAX_ARRAY_LENGTH) {
+        errors.push(`config.then.changes 必须是长度不超过 ${MAX_ARRAY_LENGTH} 的数组`);
+      } else {
+        normalizedThen.changes = config.then.changes.map((c, idx) => {
+          if (!isPlainObject(c)) {
+            errors.push(`config.then.changes[${idx}] 必须是对象`);
+            return null;
+          }
+          return { ...c };
+        });
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    return { valid: false, errors, normalized: null };
+  }
+  return {
+    valid: true,
+    errors: [],
+    normalized: {
+      version: 1,
+      consequence_kind: consequenceKind,
+      ...(Object.keys(normalizedTarget).length ? { target: normalizedTarget } : {}),
+      ...(normalizedWhen ? { when: normalizedWhen } : {}),
+      ...(normalizedTraverse ? { traverse: normalizedTraverse } : {}),
+      then: normalizedThen,
+      ...(typeof config.description === 'string' && config.description.trim()
+        ? { description: config.description.trim() }
+        : {}),
+    },
+  };
+}
+
 function resolvePath(context, pathStr) {
   if (typeof pathStr !== 'string' || !context || typeof context !== 'object') return undefined;
   const segments = pathStr.trim().split('.');
@@ -395,6 +789,103 @@ function parseNumericId(value) {
     if (Number.isInteger(n) && n > 0) return n;
   }
   return null;
+}
+
+function findShortestPassablePath(links, fromEntityId, toEntityId, options = {}) {
+  const fromId = parseNumericId(fromEntityId);
+  const toId = parseNumericId(toEntityId);
+  if (fromId === null || toId === null) {
+    return { reachable: false, duration: null, hops: null, path: [], edges: [] };
+  }
+  if (fromId === toId) {
+    return { reachable: true, duration: 0, hops: 0, path: [fromId], edges: [] };
+  }
+  const allLinks = Array.isArray(links) ? links : [];
+  const requirePassable = options.requirePassable !== false;
+  const linkTypeFilter = options.linkType ? String(options.linkType).trim() : null;
+  const maxHops = Number.isInteger(options.maxHops) && options.maxHops > 0 ? options.maxHops : 64;
+
+  const adjacency = new Map();
+  const addEdge = (u, v, weight, link) => {
+    if (!adjacency.has(u)) adjacency.set(u, []);
+    adjacency.get(u).push({ to: v, weight, link });
+  };
+
+  for (const link of allLinks) {
+    if (!link || typeof link !== 'object') continue;
+    if (linkTypeFilter && link.link_type !== linkTypeFilter) continue;
+    const meta = (link.metadata && typeof link.metadata === 'object') ? link.metadata : {};
+    if (requirePassable && meta.passable === false) continue;
+    const rawDuration = meta.travel_duration !== undefined
+      ? Number(meta.travel_duration)
+      : (meta.travel_days !== undefined ? Number(meta.travel_days) : 1);
+    const weight = Number.isFinite(rawDuration) && rawDuration >= 0 ? rawDuration : 1;
+    const src = Number(link.source_entity_id);
+    const tgt = Number(link.target_entity_id);
+    if (!Number.isInteger(src) || !Number.isInteger(tgt)) continue;
+    addEdge(src, tgt, weight, link);
+    if (link.symmetric) {
+      addEdge(tgt, src, weight, link);
+    }
+  }
+
+  // Dijkstra with hop tracking
+  const bestDist = new Map([[fromId, 0]]);
+  const parent = new Map();
+  const visited = new Set();
+  const queue = [{ id: fromId, dist: 0, hops: 0 }];
+
+  while (queue.length > 0) {
+    queue.sort((a, b) => (a.dist - b.dist) || (a.hops - b.hops) || (a.id - b.id));
+    const curr = queue.shift();
+    if (visited.has(curr.id)) continue;
+    visited.add(curr.id);
+    if (curr.id === toId) {
+      const path = [];
+      const edges = [];
+      let cursor = toId;
+      while (cursor !== undefined) {
+        path.push(cursor);
+        const p = parent.get(cursor);
+        if (!p) break;
+        edges.push(p.link);
+        cursor = p.from;
+      }
+      path.reverse();
+      edges.reverse();
+      return {
+        reachable: true,
+        duration: curr.dist,
+        hops: edges.length,
+        path,
+        edges,
+      };
+    }
+    if (curr.hops >= maxHops) continue;
+    const neighbors = adjacency.get(curr.id) || [];
+    for (const edge of neighbors) {
+      if (visited.has(edge.to)) continue;
+      const nextDist = curr.dist + edge.weight;
+      const prevBest = bestDist.get(edge.to);
+      if (prevBest === undefined || nextDist < prevBest) {
+        bestDist.set(edge.to, nextDist);
+        parent.set(edge.to, { from: curr.id, link: edge.link });
+        queue.push({ id: edge.to, dist: nextDist, hops: curr.hops + 1 });
+      }
+    }
+  }
+  return { reachable: false, duration: null, hops: null, path: [], edges: [] };
+}
+
+function compareNumeric(actual, node) {
+  if (!Number.isFinite(actual)) return false;
+  if (node.eq !== undefined && actual !== node.eq) return false;
+  if (node.neq !== undefined && actual === node.neq) return false;
+  if (node.gt !== undefined && !(actual > node.gt)) return false;
+  if (node.gte !== undefined && !(actual >= node.gte)) return false;
+  if (node.lt !== undefined && !(actual < node.lt)) return false;
+  if (node.lte !== undefined && !(actual <= node.lte)) return false;
+  return true;
 }
 
 function countMatchingLinks(node, context) {
@@ -542,6 +1033,57 @@ function evaluatePredicate(node, context) {
       if (node.max !== undefined && !(count <= node.max)) return false;
       return true;
     }
+    case 'add':
+    case 'sub': {
+      const left = Number(resolvePath(context, node.left_path));
+      const right = Number(hasOwn(node, 'right_path') ? resolvePath(context, node.right_path) : node.right);
+      if (!Number.isFinite(left) || !Number.isFinite(right)) return false;
+      const computed = node.op === 'add' ? left + right : left - right;
+      return compareNumeric(computed, node);
+    }
+    case 'post_delta_gte':
+    case 'post_delta_lte':
+    case 'delta_non_negative': {
+      const base = Number(resolvePath(context, node.path));
+      const delta = Number(hasOwn(node, 'delta_path') ? resolvePath(context, node.delta_path) : (node.delta ?? 0));
+      if (!Number.isFinite(base) || !Number.isFinite(delta)) return false;
+      const post = base + delta;
+      if (node.op === 'delta_non_negative') return post >= 0;
+      const bound = Number(hasOwn(node, 'value_path') ? resolvePath(context, node.value_path) : node.value);
+      if (!Number.isFinite(bound)) return false;
+      return node.op === 'post_delta_gte' ? post >= bound : post <= bound;
+    }
+    case 'path_exists': {
+      const fromId = node.from_entity_id !== undefined
+        ? node.from_entity_id
+        : parseNumericId(node.from_path ? resolvePath(context, node.from_path) : context.change?.old_value);
+      const toId = node.to_entity_id !== undefined
+        ? node.to_entity_id
+        : parseNumericId(node.to_path ? resolvePath(context, node.to_path) : context.change?.new_value);
+      const res = findShortestPassablePath(context.links, fromId, toId, {
+        linkType: node.link_type,
+        maxHops: node.max_hops,
+        requirePassable: node.require_passable !== false,
+      });
+      return res.reachable;
+    }
+    case 'travel_duration_lte': {
+      const fromId = node.from_entity_id !== undefined
+        ? node.from_entity_id
+        : parseNumericId(node.from_path ? resolvePath(context, node.from_path) : context.change?.old_value);
+      const toId = node.to_entity_id !== undefined
+        ? node.to_entity_id
+        : parseNumericId(node.to_path ? resolvePath(context, node.to_path) : context.change?.new_value);
+      const maxDuration = Number(
+        hasOwn(node, 'max_duration_path') ? resolvePath(context, node.max_duration_path) : node.max_duration
+      );
+      if (!Number.isFinite(maxDuration) || maxDuration < 0) return false;
+      const res = findShortestPassablePath(context.links, fromId, toId, {
+        linkType: node.link_type,
+        requirePassable: node.require_passable !== false,
+      });
+      return res.reachable && res.duration <= maxDuration;
+    }
     default:
       return false;
   }
@@ -606,7 +1148,10 @@ module.exports = {
   MAX_ARRAY_LENGTH,
   ALLOWED_OPS,
   ALLOWED_PATH_PREFIXES,
+  ALLOWED_CONSEQUENCE_KINDS,
   validateCustomGuardConfig,
+  validateConsequenceRuleConfig,
+  findShortestPassablePath,
   resolvePath,
   evaluatePredicate,
   evaluateCustomGuard,

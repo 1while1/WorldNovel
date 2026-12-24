@@ -327,6 +327,12 @@ function normalizeCausalEdges(bookId, raw) {
       target_event_id: targetEventId,
       edge_type: edgeType,
       ...(text(item.note) ? { note: text(item.note) } : {}),
+      ...(item.trigger_rule_id != null ? { trigger_rule_id: Number(item.trigger_rule_id) } : {}),
+      ...(item.consequence_kind ? { consequence_kind: text(item.consequence_kind) } : {}),
+      ...(item.actor_character_id != null ? { actor_character_id: Number(item.actor_character_id) } : {}),
+      ...(item.choice_ref ? { choice_ref: text(item.choice_ref) } : {}),
+      ...(item.support_group ? { support_group: text(item.support_group) } : {}),
+      ...(item.precondition_key ? { precondition_key: text(item.precondition_key) } : {}),
     });
   }
   return out;
@@ -546,6 +552,20 @@ function normalizeProposal(bookId, input = {}) {
     JSON.stringify(stable(causalEdges)),
     ...((isAutomatedExtraction && hasStructuredPayload) ? [] : [sourceType, title, text(input.summary)]),
   ]);
+  const eventAgency = text(input.event_agency) || 'intentional_action';
+  if (!ledger.EVENT_AGENCIES.has(eventAgency)) {
+    throw new DomainError('VALIDATION_ERROR', 'event_agency 无效', 400, { field: 'event_agency' });
+  }
+  const rawPreconditions = input.preconditions !== undefined
+    ? input.preconditions
+    : (input.preconditions_json !== undefined
+      ? (typeof input.preconditions_json === 'string' ? parseJson(input.preconditions_json) : input.preconditions_json)
+      : null);
+  const rawActorIntentions = input.actor_intentions !== undefined
+    ? input.actor_intentions
+    : (input.actor_intentions_json !== undefined
+      ? (typeof input.actor_intentions_json === 'string' ? parseJson(input.actor_intentions_json) : input.actor_intentions_json)
+      : null);
   return {
     book_id: bid,
     title,
@@ -562,6 +582,9 @@ function normalizeProposal(bookId, input = {}) {
     narrative_sequence: Math.max(0, Number(input.narrative_sequence) || 0),
     importance,
     source_type: sourceType,
+    event_agency: eventAgency,
+    preconditions_json: rawPreconditions === null || rawPreconditions === undefined ? null : json(rawPreconditions),
+    actor_intentions_json: rawActorIntentions === null || rawActorIntentions === undefined ? null : json(rawActorIntentions),
     source_revision_hash: sourceRevisionHash,
     source_quote: text(input.source_quote),
     evidence_anchor: evidenceAnchor,
@@ -606,6 +629,8 @@ function hydrateProposalRow(row, changes) {
     suggested_scene: suggestedScene && typeof suggestedScene === 'object' ? suggestedScene : null,
     belief_changes: Array.isArray(beliefChanges) ? beliefChanges : [],
     causal_edges: Array.isArray(causalEdges) ? causalEdges : [],
+    preconditions: row.preconditions_json ? parseJson(row.preconditions_json) : null,
+    actor_intentions: row.actor_intentions_json ? parseJson(row.actor_intentions_json) : null,
     changes,
   };
 }
@@ -829,8 +854,9 @@ function createProposalInTransaction(bookId, input = {}) {
       importance, source_type, source_revision_hash, source_quote, evidence_anchor, confidence,
       extraction_model, status, dedupe_key, supersedes_event_id,
       created_by, created_via, created_session_id, created_model, job_id,
-      witnesses_json, suggested_scene_json, belief_changes_json, causal_edges_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      witnesses_json, suggested_scene_json, belief_changes_json, causal_edges_json,
+      event_agency, preconditions_json, actor_intentions_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       proposal.book_id,
       proposal.title,
@@ -861,6 +887,9 @@ function createProposalInTransaction(bookId, input = {}) {
       proposal.suggested_scene ? JSON.stringify(proposal.suggested_scene) : null,
       JSON.stringify(proposal.belief_changes || []),
       JSON.stringify(proposal.causal_edges || []),
+      proposal.event_agency || 'intentional_action',
+      proposal.preconditions_json ?? null,
+      proposal.actor_intentions_json ?? null,
       createdAt,
     ]
   );
@@ -1194,6 +1223,12 @@ function acceptProposal(bookId, proposalId, options = {}) {
         target_event_id: resolveEndpoint(edge.target_event_id, 'target_event_id'),
         edge_type: edge.edge_type,
         note: edge.note || '',
+        trigger_rule_id: edge.trigger_rule_id ?? null,
+        consequence_kind: edge.consequence_kind ?? null,
+        actor_character_id: edge.actor_character_id ?? null,
+        choice_ref: edge.choice_ref ?? null,
+        support_group: edge.support_group ?? null,
+        precondition_key: edge.precondition_key ?? null,
       });
     }
 
@@ -1243,6 +1278,9 @@ function acceptProposal(bookId, proposalId, options = {}) {
       narrative_sequence: proposal.narrative_sequence,
       importance: proposal.importance,
       origin: 'proposal',
+      event_agency: proposal.event_agency || 'intentional_action',
+      preconditions: proposal.preconditions ?? null,
+      actor_intentions: proposal.actor_intentions ?? null,
       source_revision_hash: proposal.source_revision_hash,
       source_quote: proposal.source_quote,
       changes: mergedChanges,

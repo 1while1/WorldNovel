@@ -84,6 +84,12 @@ const TABLES = [
   { table: 'character_commitments' },
   { table: 'character_plan_revisions' },
   { table: 'simulation_counterfactual_diffs' },
+  { table: 'world_clocks' },
+  { table: 'scheduled_events' },
+  { table: 'scheduled_event_runs' },
+  { table: 'action_execution_snapshots' },
+  { table: 'causal_propagation_runs' },
+  { table: 'branch_causal_invalidations' },
   { table: 'projection_watermarks' },
   { table: 'sidebar_preferences' },
 ];
@@ -96,6 +102,7 @@ const DEFERRED_FK_COLUMNS = {
   timeline_branches: ['fork_event_id'],
   story_events: ['supersedes_event_id', 'replaces_canonical_event_id'],
   character_beliefs: ['supersedes_belief_id'],
+  scheduled_events: ['parent_scheduled_event_id'],
 };
 
 const columnCache = new Map();
