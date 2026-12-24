@@ -29,6 +29,7 @@ const TABLES = [
   { table: 'chapters' },
   { table: 'characters' },
   { table: 'character_aliases' },
+  { table: 'character_worldbuilding_profiles' },
   { table: 'state_field_definitions' },
   { table: 'relation_type_definitions' },
   { table: 'chapter_recycle' },
@@ -79,6 +80,10 @@ const TABLES = [
   { table: 'simulation_turns', parent: 'simulation_sessions', fk: 'sim_id' },
   { table: 'simulation_character_states', parent: 'simulation_sessions', fk: 'sim_id' },
   { table: 'simulation_renders' },
+  { table: 'character_mental_states' },
+  { table: 'character_commitments' },
+  { table: 'character_plan_revisions' },
+  { table: 'simulation_counterfactual_diffs' },
   { table: 'projection_watermarks' },
   { table: 'sidebar_preferences' },
 ];

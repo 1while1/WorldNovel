@@ -12,7 +12,7 @@ const { revision } = require('../evidence/draftLexical');
 const STATUSES = new Set(['pending', 'accepted', 'rejected', 'merged', 'stale']);
 const SOURCES = new Set(['chapter_summary', 'advisor', 'history_backfill', 'manual']);
 const IMPORTANCE = new Set(['low', 'normal', 'high', 'critical']);
-const CHANGE_KINDS = new Set(['character_state', 'relation', 'world_entity_state', 'thread_transition', 'plot_event', 'belief_update']);
+const CHANGE_KINDS = new Set(['character_state', 'relation', 'world_entity_state', 'thread_transition', 'plot_event', 'belief_update', 'mental_state_update']);
 // 创建者身份（评审 §3）：区分作者/Agent/抽取器/顾问。003 迁移因 ALTER 不支持 CHECK，枚举在此校验。
 const CREATED_BY = new Set(['author', 'agent', 'extractor', 'advisor']);
 const PROPOSAL_REF_RE = /^proposal:(\d+)$/;
@@ -344,6 +344,13 @@ function normalizeChange(bookId, raw) {
   const fieldKey = text(raw.field_key);
   if (kind === 'belief_update') {
     return require('./epistemic').normalizeBeliefChange(bookId, {
+      ...raw,
+      subject_ref: subjectRef,
+      field_key: fieldKey,
+    }, { checkOld: false });
+  }
+  if (kind === 'mental_state_update') {
+    return require('./mentalState').normalizeMentalStateChange(bookId, {
       ...raw,
       subject_ref: subjectRef,
       field_key: fieldKey,

@@ -347,6 +347,8 @@ function seedBook(db, bookId) {
   }
   const { seedBookOntology } = require('./034-entity-event-ontology');
   seedBookOntology(db, bookId);
+  const { seedBookSetup } = require('./046-character-setup-mental-state-proactive');
+  seedBookSetup(db, bookId);
 }
 
 function seedExistingData(db) {

@@ -16,6 +16,7 @@ const {
 } = require('../domain/narrativeScope');
 const { listChapterPositions } = require('../domain/chapterNavigation');
 const epistemic = require('../domain/epistemic');
+const mentalState = require('../domain/mentalState');
 const { isEventVisibleToViewer, isRelationVisibleToViewer } = epistemic;
 const disclosureGate = require('../domain/disclosureGate');
 const llm = require('../llm');
@@ -45,7 +46,7 @@ const importanceEnum = { type: 'string', enum: ['low', 'normal', 'high', 'critic
 const changeSchema = () => objectSchema({
   change_kind: {
     type: 'string',
-    enum: ['character_state', 'relation', 'world_entity', 'world_entity_state', 'thread_transition', 'plot_event', 'belief_update'],
+    enum: ['character_state', 'relation', 'world_entity', 'world_entity_state', 'thread_transition', 'plot_event', 'belief_update', 'mental_state_update'],
   },
   subject_ref: string,
   field_key: string,
@@ -1320,6 +1321,68 @@ native({
       first_order_beliefs: beliefs.filter(b => Number(b.belief_order || 1) === 1),
       second_order_beliefs: beliefs.filter(b => Number(b.belief_order || 1) === 2),
       total: beliefs.length,
+    };
+  },
+});
+
+native({
+  name: 'get_character_mental_state',
+  title: '读取角色心智账本（目标、承诺、计划与修订）',
+  description: '只读查询角色在当前时间点与分支下生效的长期目标、未完成承诺、计划、情绪及近期计划修订理由；在 character profile / POV 模式下只能查询自身心智，绝不写入规范表，也不泄露未采纳推演、未来时间点或无关分支心智。',
+  capability: 'epistemic.read',
+  inputSchema: objectSchema({
+    character_id: integer,
+    as_of_chapter_id: integer,
+    story_time_order: { type: 'number' },
+  }),
+  execute: context => {
+    const scope = resolveToolScope(context, context.args.as_of_chapter_id ?? undefined);
+    const isCharacterProfile = context.profile === 'character';
+    const isPov = isCharacterProfile || (scope && scope.epistemicMode === 'pov');
+    const viewerId = scope?.viewerCharacterId ?? context.viewerCharacterId ?? null;
+
+    let targetCharId;
+    if (isPov) {
+      if (!viewerId) {
+        throw new DomainError('VALIDATION_ERROR', 'POV / character 模式查询角色心智必须绑定 viewerCharacterId', 400);
+      }
+      const requested = context.args.character_id != null ? Number(context.args.character_id) : Number(viewerId);
+      if (requested !== Number(viewerId)) {
+        return {
+          epistemic_mode: 'pov',
+          redacted: true,
+          viewer_character_id: Number(viewerId),
+          requested_character_id: requested,
+          active_goals: [],
+          active_plans: [],
+          commitments: [],
+          emotions: [],
+          inactive_items: [],
+          transitions: [],
+          recent_revisions: [],
+        };
+      }
+      targetCharId = Number(viewerId);
+    } else {
+      if (context.args.character_id == null) {
+        throw new DomainError('VALIDATION_ERROR', 'character_id 必须是正整数', 400, { field: 'character_id' });
+      }
+      targetCharId = Number(context.args.character_id);
+    }
+
+    const effectiveChapter = context.args.as_of_chapter_id ?? scope?.chapterId ?? undefined;
+    const effectiveStoryTime = context.args.story_time_order ?? scope?.storyTimeOrder ?? undefined;
+    const effectiveBranch = scope?.branchId ?? undefined;
+
+    const replayed = mentalState.replayCharacterMentalState(db, context.bookId, targetCharId, {
+      branchId: effectiveBranch,
+      asOfChapter: effectiveChapter,
+      storyTimeOrder: effectiveStoryTime,
+    });
+    return {
+      epistemic_mode: isPov ? 'pov' : 'omniscient',
+      redacted: false,
+      ...replayed,
     };
   },
 });

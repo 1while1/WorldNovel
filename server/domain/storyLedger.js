@@ -231,6 +231,9 @@ function normalizeChange(bookId, raw, options = {}) {
   if (kind === 'belief_update') {
     return require('./epistemic').normalizeBeliefChange(bookId, raw, options);
   }
+  if (kind === 'mental_state_update') {
+    return require('./mentalState').normalizeMentalStateChange(bookId, raw, options);
+  }
   throw new DomainError('VALIDATION_ERROR', 'change_kind 无效', 400, { field: 'change_kind' });
 }
 
@@ -363,6 +366,9 @@ function applyProjection(bookId, eventId, change, eventContext = {}) {
   }
   if (change.change_kind === 'belief_update') {
     return require('./epistemic').applyBeliefProjectionInTransaction(bookId, eventId, change, eventContext);
+  }
+  if (change.change_kind === 'mental_state_update') {
+    return require('./mentalState').applyMentalStateProjectionInTransaction(bookId, eventId, change, eventContext);
   }
   throw new DomainError('VALIDATION_ERROR', '未知变化类型', 400);
 }
@@ -498,6 +504,9 @@ function insertEventRows(event, actor, applyProjection) {
     if (event.changes.some(change => change.change_kind === 'belief_update')) {
       require('./epistemic').updateBeliefWatermark(event.book_id, eventId);
     }
+    if (event.changes.some(change => change.change_kind === 'mental_state_update')) {
+      require('./mentalState').updateMentalStateWatermark(event.book_id, eventId);
+    }
   }
   return eventId;
 }
@@ -630,6 +639,24 @@ function latestBeliefEventId(bookId, characterId, factKey) {
   return rows[rows.length - 1].event_id;
 }
 
+function latestMentalStateEventId(bookId, characterId, fieldKey) {
+  const rows = db.all(
+    `SELECT e.id FROM story_events e
+     LEFT JOIN chapters c ON c.id = e.chapter_id
+     LEFT JOIN volumes v ON v.id = c.volume_id
+     LEFT JOIN scenes sc ON sc.id = e.scene_id
+     WHERE e.book_id = ?
+       AND e.branch_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL)
+       AND EXISTS (SELECT 1 FROM story_event_changes ec
+         WHERE ec.event_id = e.id AND ec.change_kind = 'mental_state_update'
+           AND ec.subject_ref = ? AND ec.field_key = ?)
+     ORDER BY ${CHRONOLOGICAL_ORDER_SQL}`,
+    [bookId, String(characterId), String(fieldKey)]
+  );
+  return rows.length ? rows[rows.length - 1].id : null;
+}
+
 function commitEventInTransaction(bookId, input, actor = 'author', options = {}) {
   const checkOld = options.checkOld !== false;
   const allowRetcon = Boolean(options.allow_retcon || options.allowRetcon);
@@ -657,6 +684,7 @@ function commitEventInTransaction(bookId, input, actor = 'author', options = {})
     let entityRebuilt = false;
     let threadRebuilt = false;
     let beliefRebuilt = false;
+    let mentalStateRebuilt = false;
     for (const change of event.changes) {
       if (change.change_kind === 'character_state') {
         if (!stateRebuilt && latestStateEventId(event.book_id, Number(change.subject_ref), change.field_key) !== eventId) {
@@ -682,6 +710,11 @@ function commitEventInTransaction(bookId, input, actor = 'author', options = {})
         if (!beliefRebuilt && latestBeliefEventId(event.book_id, Number(change.subject_ref), change.field_key) !== eventId) {
           require('./epistemic').rebuildBeliefProjectionInternal(event.book_id);
           beliefRebuilt = true;
+        }
+      } else if (change.change_kind === 'mental_state_update') {
+        if (!mentalStateRebuilt && latestMentalStateEventId(event.book_id, Number(change.subject_ref), change.field_key) !== eventId) {
+          require('./mentalState').rebuildMentalStateProjectionInternal(event.book_id);
+          mentalStateRebuilt = true;
         }
       }
     }
@@ -723,16 +756,18 @@ function effectiveEvents(bookId, options = {}) {
   );
 }
 
-function rebuildStateProjectionInternal(bookId) {
+function rebuildStateProjectionInternal(bookId, outMentalStateRows = null) {
   db.run('DELETE FROM character_state_values WHERE book_id = ?', [bookId]);
   const rows = db.all(
-    `SELECT e.id AS event_id, ec.id AS change_id, ec.subject_ref, ec.field_key, ec.new_value_json
+    `SELECT e.id AS event_id, e.chapter_id,
+            COALESCE(e.story_time_order, sc.story_time_order) AS effective_story_time_order,
+            ec.id AS change_id, ec.change_kind, ec.subject_ref, ec.field_key, ec.new_value_json
      FROM story_events e
      LEFT JOIN chapters c ON c.id = e.chapter_id
      LEFT JOIN volumes v ON v.id = c.volume_id
      LEFT JOIN scenes sc ON sc.id = e.scene_id
      LEFT JOIN story_event_changes ec
-       ON ec.event_id = e.id AND ec.change_kind = 'character_state'
+       ON ec.event_id = e.id AND ec.change_kind IN ('character_state', 'mental_state_update')
      WHERE e.book_id = ?
        AND e.branch_id IS NULL
        AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL)
@@ -745,12 +780,14 @@ function rebuildStateProjectionInternal(bookId) {
   let lastEventId = 0;
   for (const row of rows) {
     lastEventId = Math.max(lastEventId, row.event_id);
-    if (row.change_id !== null) {
+    if (row.change_id !== null && row.change_kind === 'character_state') {
       applyStateProjection(bookId, row.event_id, {
         subject_ref: row.subject_ref,
         field_key: row.field_key,
         new_value: parseJson(row.new_value_json),
       });
+    } else if (outMentalStateRows && row.change_id !== null && row.change_kind === 'mental_state_update') {
+      outMentalStateRows.push(row);
     }
   }
   const rebuiltAt = new Date().toISOString();
@@ -799,12 +836,17 @@ function computeExpectedStates(bookId) {
 function rebuildProjectionsInTransaction(bookId) {
   const bid = ensureBook(bookId);
   const epistemic = require('./epistemic');
-  const characterState = rebuildStateProjectionInternal(bid);
+  const mentalStateRows = [];
+  const characterState = rebuildStateProjectionInternal(bid, mentalStateRows);
   const relationProjection = require('./relations').rebuildRelationProjectionInternal(bid);
   const worldEntitiesProjection = require('./worldEntities').rebuildEntityStateProjectionInternal(bid);
   const storyThreadsProjection = require('./threads').rebuildThreadProjectionInternal(bid);
   const characterBeliefsProjection = epistemic.rebuildBeliefProjectionInternal(bid);
   const eventWitnessesProjection = epistemic.rebuildWitnessProjectionInternal(bid);
+  const characterMentalStatesProjection = require('./mentalState').rebuildMentalStateProjectionInternal(bid, {
+    rows: mentalStateRows,
+    lastEventId: characterState.last_event_id,
+  });
   graphIndex.invalidateBookGraph(bid);
   return {
     ...characterState,
@@ -814,6 +856,7 @@ function rebuildProjectionsInTransaction(bookId) {
     story_threads: storyThreadsProjection,
     character_beliefs: characterBeliefsProjection,
     event_witnesses: eventWitnessesProjection,
+    character_mental_states: characterMentalStatesProjection,
   };
 }
 

@@ -1,5 +1,8 @@
 const express = require('express');
+const db = require('../db');
 const characters = require('../domain/characters');
+const worldbuildingSetup = require('../domain/worldbuildingSetup');
+const mentalState = require('../domain/mentalState');
 const { sendDomainError } = require('../domain/errors');
 
 const router = express.Router({ mergeParams: true });
@@ -40,6 +43,36 @@ router.get('/:bookId/characters/:characterId/context', (req, res, next) => {
   handle(res, next, () => characters.getCharacterContext(
     req.params.bookId,
     req.params.characterId
+  ));
+});
+
+router.get('/:bookId/characters/:characterId/worldbuilding-setup', (req, res, next) => {
+  handle(res, next, () => worldbuildingSetup.getCharacterWorldbuildingSetup(
+    db,
+    req.params.bookId,
+    req.params.characterId
+  ));
+});
+
+router.put('/:bookId/characters/:characterId/worldbuilding-setup', (req, res, next) => {
+  handle(res, next, () => worldbuildingSetup.upsertCharacterWorldbuildingSetup(
+    db,
+    req.params.bookId,
+    req.params.characterId,
+    req.body || {}
+  ));
+});
+
+router.get('/:bookId/characters/:characterId/mental-state', (req, res, next) => {
+  handle(res, next, () => mentalState.replayCharacterMentalState(
+    db,
+    req.params.bookId,
+    req.params.characterId,
+    {
+      branchId: req.query.branchId ?? req.query.branch_id,
+      asOfChapter: req.query.asOfChapter ?? req.query.as_of_chapter,
+      storyTimeOrder: req.query.storyTimeOrder ?? req.query.story_time_order,
+    }
   ));
 });
 
