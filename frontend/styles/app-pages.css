@@ -14,6 +14,7 @@
 @import "./pages/profile.css";
 
 /* ---------- 统一 React 路由壳：声明式隐藏静态壳占位，零命令式 #page-* 显隐切换 ---------- */
+body > #page-book,
 body[data-active-route] > .page {
 	display: none;
 }

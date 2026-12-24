@@ -123,6 +123,12 @@ const INDEX_HTML = fs.readFileSync(
 	path.join(REPO_ROOT, "frontend", "index.html"),
 	"utf8",
 );
+const APP_PAGES_CSS = fs
+	.readFileSync(
+		path.join(REPO_ROOT, "frontend", "styles", "app-pages.css"),
+		"utf8",
+	)
+	.replace(/^@import\s+[^;]+;\s*$/gm, "");
 const STATIC_DOC = new JSDOM(INDEX_HTML).window.document;
 
 const PAGE_IDS = [
@@ -332,6 +338,7 @@ describe("AppRouter A 组：单根 React 路由树 / 11 条路由 / 重定向", 
 		expect(calls.bookShell.at(-1)).toBe("7");
 		expect(activeRouteKind()).toBe("book");
 		expect(document.body.dataset.activeRoute).toBe("book");
+		expect(byId("page-book").classList.contains("hidden")).toBe(false);
 	});
 
 	it("R2-3 同 hash 重复事件不重复渲染/不重复调守卫", async () => {
@@ -395,6 +402,64 @@ describe("AppRouter A 组：单根 React 路由树 / 11 条路由 / 重定向", 
 			container.querySelector('[data-testid="view-settings"]'),
 		).not.toBeNull();
 		expect(document.body.dataset.activeRoute).toBe("settings");
+	});
+
+	it("R2-8 写作页显隐回归：从书架打开、刷新直达、返回书架隐藏及再次进入", async () => {
+		const style = document.createElement("style");
+		style.textContent = APP_PAGES_CSS;
+		document.head.appendChild(style);
+		try {
+			// 未挂载路由前，#page-book 不带 .hidden，由 app-pages.css 默认隐藏
+			expect(byId("page-book").classList.contains("hidden")).toBe(false);
+			expect(window.getComputedStyle(byId("page-book")).display).toBe("none");
+
+			// 1. 从书架打开作品
+			const container = await mountRouter("#/");
+			expect(document.body.dataset.activeRoute).toBe("shelf");
+			expect(window.getComputedStyle(byId("page-book")).display).toBe("none");
+
+			await navigate("#/book/7");
+			expect(calls.bookShell.at(-1)).toBe("7");
+			expect(activeRouteKind()).toBe("book");
+			expect(document.body.dataset.activeRoute).toBe("book");
+			expect(byId("page-book").classList.contains("hidden")).toBe(false);
+			expect(window.getComputedStyle(byId("page-book")).display).toBe("flex");
+
+			// 2. 返回书架后写作页被 CSS 规则隐藏，再进入作品恢复可见
+			await navigate("#/");
+			expect(activeRouteKind()).toBe("shelf");
+			expect(document.body.dataset.activeRoute).toBe("shelf");
+			expect(
+				container.querySelector('[data-testid="view-shelf"]'),
+			).not.toBeNull();
+			expect(byId("page-book").classList.contains("hidden")).toBe(false);
+			expect(window.getComputedStyle(byId("page-book")).display).toBe("none");
+
+			await navigate("#/book/7");
+			expect(calls.bookShell.filter((id) => id === "7").length).toBe(2);
+			expect(activeRouteKind()).toBe("book");
+			expect(document.body.dataset.activeRoute).toBe("book");
+			expect(byId("page-book").classList.contains("hidden")).toBe(false);
+			expect(window.getComputedStyle(byId("page-book")).display).toBe("flex");
+		} finally {
+			style.remove();
+		}
+	});
+
+	it("R2-9 刷新直达 '#/book/:id'：直接进入 book 路由且 #page-book 可见", async () => {
+		const style = document.createElement("style");
+		style.textContent = APP_PAGES_CSS;
+		document.head.appendChild(style);
+		try {
+			await mountRouter("#/book/9");
+			expect(calls.bookShell).toEqual(["9"]);
+			expect(activeRouteKind()).toBe("book");
+			expect(document.body.dataset.activeRoute).toBe("book");
+			expect(byId("page-book").classList.contains("hidden")).toBe(false);
+			expect(window.getComputedStyle(byId("page-book")).display).toBe("flex");
+		} finally {
+			style.remove();
+		}
 	});
 });
 
