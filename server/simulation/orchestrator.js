@@ -5,6 +5,10 @@
 // never book:write:<bookId>, so writing chat and chapter edits proceed without contention.
 const crypto = require('crypto');
 const db = require('../db');
+const llm = require('../llm');
+const llmCallLog = require('../llmCallLog');
+const contextBudget = require('../contextBudget');
+const { buildModelOptions, OUTPUT_TOKEN_CEIL } = require('../runtime/model-options');
 const { runAgentHeadless } = require('../agent/agent');
 const runSvc = require('../runtime/run-service');
 const runPolicy = require('../chat/run-policy');
@@ -48,6 +52,9 @@ const DEFAULT_MAX_TURN_RETRIES = 1;
 const MAX_TURN_RETRIES_CAP = 3;
 const DEFAULT_MAX_BLOCKED_RETRIES = 2;
 const MAX_BLOCKED_RETRIES_CAP = 5;
+const MAX_CHAR_PARSE_RETRIES = 2;
+const CHAR_HISTORY_RECENT_TURNS = 6;
+const SIM_REPAIR_MIN_OUTPUT_TOKENS = 2048;
 const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_CACHED_SESSIONS = 100;
 const REDACTED_ACTION_TEXT = '[已由视角保密门禁拦截：输出包含该角色未知的受控秘密]';
@@ -822,8 +829,164 @@ function normalizeProvenance(rawProv) {
   };
 }
 
-function parseCharacterDualChannelOutput(rawText, prevBdi = null) {
+function extractFinishReason(result) {
+  const raw = result?.finishReason
+    ?? result?.finish_reason
+    ?? result?.outcome?.finishReason
+    ?? result?.outcome?.finish_reason
+    ?? '';
+  return llmCallLog.sanitizeFinishReason(String(raw || ''));
+}
+
+function safeResolveSimContextWindow(modelName) {
+  try {
+    const win = Number(llm.resolveContextWindow(modelName));
+    if (Number.isFinite(win) && win > 0) return win;
+  } catch (_) {
+    // Fallback when DB settings are unavailable
+  }
+  return 8192;
+}
+
+function resolveEffectiveModelName(modelOverride) {
+  if (typeof modelOverride === 'string' && modelOverride.trim()) return modelOverride.trim();
+  if (modelOverride && typeof modelOverride === 'object' && typeof modelOverride.model === 'string' && modelOverride.model.trim()) {
+    return modelOverride.model.trim();
+  }
+  try {
+    return llm.llmConfig().model || '';
+  } catch (_) {
+    return '';
+  }
+}
+
+function resolveStepOutputBudget(modelOverride, explicitMaxTokens = null) {
+  if (Number(explicitMaxTokens) > 0) {
+    return Math.min(OUTPUT_TOKEN_CEIL, Math.floor(Number(explicitMaxTokens)));
+  }
+  const modelName = resolveEffectiveModelName(modelOverride);
+  try {
+    const opts = buildModelOptions({ model: modelName, operation: 'agent' });
+    if (Number(opts.maxOutputTokens) > 0) {
+      return Math.min(OUTPUT_TOKEN_CEIL, Math.floor(Number(opts.maxOutputTokens)));
+    }
+  } catch (_) {
+    // Fallback below
+  }
+  return 4096;
+}
+
+function bumpOutputTokens(currentTokens, retryIndex = 1) {
+  const base = Math.max(SIM_REPAIR_MIN_OUTPUT_TOKENS, Math.floor(Number(currentTokens) || 0));
+  const bumped = Math.max(base + 2048 * Math.max(1, retryIndex), Math.round(base * 1.5));
+  return Math.min(OUTPUT_TOKEN_CEIL, bumped);
+}
+
+function trimHistoryTextToTokens(text, maxTokens) {
+  const str = String(text || '');
+  const limit = Math.max(0, Math.floor(Number(maxTokens) || 0));
+  if (!str || limit <= 0) return '';
+  if (contextBudget.estimateTokens(str) <= limit) return str;
+  const chars = Array.from(str);
+  let lo = 0;
+  let hi = chars.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate = `${chars.slice(0, mid).join('')}…`;
+    if (contextBudget.estimateTokens(candidate) <= limit) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo > 0 ? `${chars.slice(0, lo).join('')}…` : '';
+}
+
+function buildBoundedCharacterHistory(historyLines, options = {}) {
+  const lines = Array.isArray(historyLines) ? historyLines.map(l => String(l || '').trim()).filter(Boolean) : [];
+  if (!lines.length) {
+    return { text: '', recentCount: 0, summarizedCount: 0, estimatedTokens: 0, maxTokens: 0 };
+  }
+  const recentWindow = Number.isInteger(options.recentWindow) && options.recentWindow > 0
+    ? options.recentWindow
+    : CHAR_HISTORY_RECENT_TURNS;
+  const contextWindow = Number(options.contextWindow) > 0
+    ? Math.floor(Number(options.contextWindow))
+    : safeResolveSimContextWindow(options.model || '');
+  const maxTokens = Number(options.maxTokens) > 0
+    ? Math.floor(Number(options.maxTokens))
+    : Math.max(512, Math.min(4096, Math.floor(contextWindow * 0.25)));
+
+  const buildEpisodicSummary = (earlierLines, budgetTokens) => {
+    if (!earlierLines.length || budgetTokens <= 0) return '';
+    const maxSamples = 6;
+    const picked = [];
+    if (earlierLines.length <= maxSamples) {
+      picked.push(...earlierLines);
+    } else {
+      for (let i = 0; i < maxSamples; i += 1) {
+        const idx = Math.min(earlierLines.length - 1, Math.floor((i * (earlierLines.length - 1)) / (maxSamples - 1)));
+        picked.push(earlierLines[idx]);
+      }
+    }
+    const perBulletCap = Math.max(16, Math.floor(budgetTokens / Math.max(1, picked.length)) - 6);
+    const bullets = picked.map(line => `- ${trimHistoryTextToTokens(line.replace(/\s+/g, ' '), perBulletCap)}`);
+    const rawBlock = `【早期经历压缩摘要（共 ${earlierLines.length} 回合）】\n${bullets.join('\n')}`;
+    return trimHistoryTextToTokens(rawBlock, budgetTokens);
+  };
+
+  let recent = lines.slice(-recentWindow);
+  let earlier = lines.slice(0, Math.max(0, lines.length - recentWindow));
+  const summaryBudget = Math.max(96, Math.floor(maxTokens * 0.3));
+  let summaryBlock = buildEpisodicSummary(earlier, summaryBudget);
+
+  const assemble = () => [summaryBlock, ...recent].filter(Boolean).join('\n');
+  let combined = assemble();
+
+  while (contextBudget.estimateTokens(combined) > maxTokens && recent.length > 1) {
+    earlier = [...earlier, recent.shift()];
+    summaryBlock = buildEpisodicSummary(earlier, summaryBudget);
+    combined = assemble();
+  }
+
+  if (contextBudget.estimateTokens(combined) > maxTokens) {
+    if (summaryBlock) {
+      const reducedSummaryBudget = Math.max(48, Math.floor(maxTokens * 0.2));
+      summaryBlock = buildEpisodicSummary(earlier, reducedSummaryBudget);
+    }
+    const remainingForRecent = Math.max(64, maxTokens - contextBudget.estimateTokens(summaryBlock) - 8);
+    recent = recent.map(line => trimHistoryTextToTokens(line, Math.max(48, Math.floor(remainingForRecent / Math.max(1, recent.length)))));
+    combined = trimHistoryTextToTokens(assemble(), maxTokens);
+  }
+
+  return {
+    text: combined,
+    recentCount: recent.length,
+    summarizedCount: earlier.length,
+    estimatedTokens: contextBudget.estimateTokens(combined),
+    maxTokens,
+  };
+}
+
+function parseCharacterDualChannelOutput(rawText, prevBdi = null, options = {}) {
   const baseBdi = cloneBdi(prevBdi);
+  const finishReason = String(options?.finishReason || '').trim().toLowerCase();
+  const truncated = Boolean(options?.truncated || finishReason === 'length');
+  if (truncated) {
+    return {
+      structured: false,
+      truncated: true,
+      publicAction: '',
+      innerMonologue: '',
+      actionType: 'wait',
+      actionIntent: null,
+      provenance: normalizeProvenance(null),
+      planRevisions: [],
+      mentalStateUpdates: [],
+      transmissions: [],
+      bdi: baseBdi,
+    };
+  }
   const parsed = extractJsonObject(rawText);
   if (parsed && (
     typeof parsed.public_action === 'string'
@@ -835,10 +998,25 @@ function parseCharacterDualChannelOutput(rawText, prevBdi = null) {
     || (parsed.bdi_update && typeof parsed.bdi_update === 'object')
   )) {
     const publicAction = typeof parsed.public_action === 'string'
-      ? parsed.public_action
+      ? parsed.public_action.trim()
       : (typeof parsed.publicAction === 'string'
-        ? parsed.publicAction
-        : (typeof parsed.action === 'string' ? parsed.action : ''));
+        ? parsed.publicAction.trim()
+        : (typeof parsed.action === 'string' ? parsed.action.trim() : ''));
+    if (!publicAction) {
+      return {
+        structured: false,
+        truncated: false,
+        publicAction: '',
+        innerMonologue: '',
+        actionType: 'wait',
+        actionIntent: null,
+        provenance: normalizeProvenance(null),
+        planRevisions: [],
+        mentalStateUpdates: [],
+        transmissions: [],
+        bdi: baseBdi,
+      };
+    }
     const innerMonologue = typeof parsed.inner_monologue === 'string'
       ? parsed.inner_monologue
       : (typeof parsed.innerMonologue === 'string' ? parsed.innerMonologue : '');
@@ -883,6 +1061,7 @@ function parseCharacterDualChannelOutput(rawText, prevBdi = null) {
     };
     return {
       structured: true,
+      truncated: false,
       publicAction,
       innerMonologue,
       actionType,
@@ -896,9 +1075,10 @@ function parseCharacterDualChannelOutput(rawText, prevBdi = null) {
   }
   return {
     structured: false,
-    publicAction: String(rawText || ''),
+    truncated: false,
+    publicAction: '',
     innerMonologue: '',
-    actionType: 'act',
+    actionType: 'wait',
     actionIntent: null,
     provenance: normalizeProvenance(null),
     planRevisions: [],
@@ -908,16 +1088,17 @@ function parseCharacterDualChannelOutput(rawText, prevBdi = null) {
   };
 }
 
-function parseGmActionOutcomes(resolutionText, characters = []) {
-  const fallbackMap = new Map();
-  for (const ch of characters) {
-    fallbackMap.set(Number(ch.id), {
-      character_id: Number(ch.id),
-      status: 'succeeded',
-      blocker_reason: '',
-      world_constraint: '',
-    });
+function parseGmActionOutcomes(resolutionText, characters = [], options = {}) {
+  const finishReason = String(options?.finishReason || '').trim().toLowerCase();
+  const truncated = Boolean(options?.truncated || finishReason === 'length');
+  if (truncated) {
+    return {
+      structured: false,
+      truncated: true,
+      outcomes: [],
+    };
   }
+  const allowedCharIds = new Set(characters.map(ch => Number(ch.id)).filter(id => Number.isInteger(id) && id > 0));
   const objs = extractAllJsonObjects(resolutionText);
   let rawList = null;
   for (const obj of objs) {
@@ -927,22 +1108,59 @@ function parseGmActionOutcomes(resolutionText, characters = []) {
     }
   }
   if (!Array.isArray(rawList)) {
-    return [...fallbackMap.values()];
+    return {
+      structured: false,
+      truncated: false,
+      outcomes: [],
+    };
   }
+  const outcomeMap = new Map();
+  let matchedCount = 0;
   for (const item of rawList) {
     if (!item || typeof item !== 'object') continue;
     const cid = parsePositiveInt(item.character_id ?? item.characterId);
     if (!cid) continue;
-    if (fallbackMap.size > 0 && !fallbackMap.has(cid)) continue;
-    const st = String(item.status || 'succeeded').trim().toLowerCase();
-    fallbackMap.set(cid, {
+    if (allowedCharIds.size > 0 && !allowedCharIds.has(cid)) continue;
+    const st = String(item.status || '').trim().toLowerCase();
+    if (!VALID_OUTCOME_STATUSES.has(st)) continue;
+    outcomeMap.set(cid, {
       character_id: cid,
-      status: VALID_OUTCOME_STATUSES.has(st) ? st : 'succeeded',
+      status: st,
       blocker_reason: String(item.blocker_reason ?? item.blockerReason ?? '').trim(),
       world_constraint: String(item.world_constraint ?? item.worldConstraint ?? '').trim(),
     });
+    matchedCount += 1;
   }
-  return [...fallbackMap.values()];
+  if (allowedCharIds.size > 0 && matchedCount === 0) {
+    return {
+      structured: false,
+      truncated: false,
+      outcomes: [],
+    };
+  }
+  const ordered = [];
+  if (allowedCharIds.size > 0) {
+    for (const ch of characters) {
+      const cid = Number(ch.id);
+      if (outcomeMap.has(cid)) {
+        ordered.push(outcomeMap.get(cid));
+      } else {
+        ordered.push({
+          character_id: cid,
+          status: 'partial',
+          blocker_reason: '主持人未显式裁决该角色结果',
+          world_constraint: '',
+        });
+      }
+    }
+  } else {
+    ordered.push(...outcomeMap.values());
+  }
+  return {
+    structured: true,
+    truncated: false,
+    outcomes: ordered,
+  };
 }
 
 function validateActionProvenance(provenance, compiledInput, gatedSecrets = []) {
@@ -1077,37 +1295,54 @@ function createInitialBeatState(beatSheet) {
   };
 }
 
-function parseBeatVerdict(resolutionText) {
-  const parsed = extractJsonObject(resolutionText);
-  if (parsed && typeof parsed.beat_status === 'string') {
-    const st = parsed.beat_status.trim().toLowerCase();
-    if (st === 'completed' || st === 'in_progress') {
-      return {
-        beat_status: st,
-        reason: typeof parsed.reason === 'string' ? parsed.reason.trim() : '',
-      };
+function parseBeatVerdict(resolutionText, options = {}) {
+  const finishReason = String(options?.finishReason || '').trim().toLowerCase();
+  const truncated = Boolean(options?.truncated || finishReason === 'length');
+  if (truncated) {
+    return { structured: false, truncated: true, beat_status: 'in_progress', reason: '' };
+  }
+  const objs = extractAllJsonObjects(resolutionText);
+  for (const parsed of objs) {
+    if (parsed && typeof parsed.beat_status === 'string') {
+      const st = parsed.beat_status.trim().toLowerCase();
+      if (st === 'completed' || st === 'in_progress') {
+        return {
+          structured: true,
+          truncated: false,
+          beat_status: st,
+          reason: typeof parsed.reason === 'string' ? parsed.reason.trim() : '',
+        };
+      }
     }
   }
-  return { beat_status: 'in_progress', reason: '' };
+  return { structured: false, truncated: false, beat_status: 'in_progress', reason: '' };
 }
 
-function parseCriticVerdict(criticText) {
-  const parsed = extractJsonObject(criticText);
-  if (parsed && typeof parsed.action === 'string') {
-    const action = parsed.action.trim().toLowerCase();
-    if (VALID_CRITIC_ACTIONS.has(action)) {
-      return {
-        structured: true,
-        action,
-        reason: typeof parsed.reason === 'string' ? parsed.reason.trim() : '',
-        directive: typeof parsed.directive === 'string' ? parsed.directive.trim() : '',
-      };
+function parseCriticVerdict(criticText, options = {}) {
+  const finishReason = String(options?.finishReason || '').trim().toLowerCase();
+  const truncated = Boolean(options?.truncated || finishReason === 'length');
+  if (!truncated) {
+    const parsed = extractJsonObject(criticText);
+    if (parsed && typeof parsed.action === 'string') {
+      const action = parsed.action.trim().toLowerCase();
+      if (VALID_CRITIC_ACTIONS.has(action)) {
+        return {
+          structured: true,
+          truncated: false,
+          action,
+          reason: typeof parsed.reason === 'string' ? parsed.reason.trim() : '',
+          directive: typeof parsed.directive === 'string' ? parsed.directive.trim() : '',
+        };
+      }
     }
   }
   return {
     structured: false,
-    action: 'approve',
-    reason: '',
+    truncated,
+    action: 'pause_for_author',
+    reason: truncated
+      ? '评论员输出被长度截断，按安全策略暂停等待作者确认。'
+      : '评论员输出缺少有效结构化裁决，按安全策略暂停等待作者确认。',
     directive: '',
   };
 }
@@ -2401,39 +2636,40 @@ function recordSimulationLlmCall({
   simId,
   role = 'simulation',
   modelName = '',
+  baseUrl = '',
   promptTokens = 0,
   completionTokens = 0,
   reasoningTokens = 0,
+  outputReserve = 0,
+  finishReason = '',
+  truncated = false,
+  errorCode = '',
+  error = '',
   costUsd = 0,
   durationMs = 0,
   status = 'ok',
 }) {
   if (!hasLlmCallsSimulationColumn()) return;
-  try {
-    db.run(
-      `INSERT INTO llm_calls
-       (book_id, conversation_id, scope, model, base_url, prompt_tokens, completion_tokens,
-        cache_hit_tokens, cache_miss_tokens, reasoning_tokens, system_tokens, history_tokens,
-        tool_tokens, schema_tokens, output_reserve, finish_reason, status, error, duration_ms,
-        parts_json, created_at, simulation_id, cost_usd)
-       VALUES (?, NULL, ?, ?, '', ?, ?, 0, 0, ?, 0, 0, 0, 0, 0, 'stop', ?, '', ?, '', ?, ?, ?)`,
-      [
-        Number(bookId) || null,
-        `simulation:${role}`,
-        String(modelName || ''),
-        promptTokens | 0,
-        completionTokens | 0,
-        reasoningTokens | 0,
-        String(status || 'ok'),
-        durationMs | 0,
-        new Date().toISOString(),
-        String(simId || ''),
-        Number(costUsd || 0),
-      ]
-    );
-  } catch (_) {
-    // Non-blocking telemetry
-  }
+  const cleanFinishReason = llmCallLog.sanitizeFinishReason(String(finishReason || ''));
+  llmCallLog.record({
+    bookId: Number(bookId) || null,
+    conversationId: null,
+    scope: `simulation:${role}`,
+    model: String(modelName || ''),
+    baseUrl: String(baseUrl || ''),
+    promptTokens: promptTokens | 0,
+    completionTokens: completionTokens | 0,
+    reasoningTokens: reasoningTokens | 0,
+    outputReserve: outputReserve | 0,
+    finishReason: cleanFinishReason,
+    truncated: Boolean(truncated || cleanFinishReason === 'length'),
+    status: String(status || 'ok'),
+    error: String(error || '').slice(0, 300),
+    errorCode: String(errorCode || ''),
+    simulationId: simId ? String(simId) : null,
+    costUsd: Number(costUsd || 0),
+    durationMs: durationMs | 0,
+  });
 }
 
 function buildSessionBudgetPayload(session) {
@@ -2600,10 +2836,16 @@ function executeSimulationLoop(session, {
 
   const invokeModelWithControl = async ({ turn, stepKey, messages, spec, ctx }) => {
     const wave4Ready = hasWave4LongRunColumns();
+    const resolvedOutputReserve = resolveStepOutputBudget(spec?.modelOverride, spec?.maxOutputTokens);
+    const estimatedPromptTokens = contextBudget.estimateMessagesTokens(messages)
+      + contextBudget.estimateTokens(String(spec?.systemPrompt || ''));
+    const estimatedCallTokens = estimatedPromptTokens + resolvedOutputReserve;
+
     if (wave4Ready) {
       const preBudget = simulationControl.checkAndConsumeBudget(db, session.id, {
         llmCalls: 1,
         tokens: 0,
+        reservedTokens: estimatedCallTokens,
         costUsd: 0,
       });
       if (!preBudget.allowed) {
@@ -2638,6 +2880,7 @@ function executeSimulationLoop(session, {
           modelName: resp.modelName || cassette.model || 'cassette-replay',
           toolEvents: Array.isArray(resp.toolEvents) ? resp.toolEvents : [],
           outcome: resp.outcome || { status: 'completed' },
+          finishReason: resp.finishReason || '',
           usage: resp.usage || {
             prompt_tokens: Number(cassette.prompt_tokens || 0),
             completion_tokens: Number(cassette.completion_tokens || 0),
@@ -2651,14 +2894,23 @@ function executeSimulationLoop(session, {
 
     if (!result) {
       const effectiveSpec = runner === runAgentHeadless
-        ? { ...(spec || {}), skipLlmCallLog: true }
-        : spec;
+        ? { ...(spec || {}), maxOutputTokens: resolvedOutputReserve, skipLlmCallLog: true }
+        : { ...(spec || {}), maxOutputTokens: resolvedOutputReserve };
       result = await runner(messages, effectiveSpec, ctx);
     }
 
     const durationMs = Date.now() - callStart;
     const { promptTokens, completionTokens, reasoningTokens, totalTokens, costUsd } = extractUsageAndCost(result);
     const modelName = result?.modelName || spec?.modelOverride?.model || (typeof spec?.modelOverride === 'string' ? spec.modelOverride : '') || 'default';
+    const finishReason = extractFinishReason(result);
+    const truncated = Boolean(result?.truncated || finishReason === 'length');
+    const errorCode = String(
+      result?.errorCode
+      ?? result?.error_code
+      ?? result?.outcome?.errorCode
+      ?? (result?.outcome?.status === 'failed' ? (result?.outcome?.reason || 'simulation_call_failed') : '')
+    );
+    const errorText = String(result?.error ?? result?.outcome?.error ?? '');
 
     if (wave4Ready && (totalTokens > 0 || costUsd > 0)) {
       const postBudget = simulationControl.checkAndConsumeBudget(db, session.id, {
@@ -2693,6 +2945,7 @@ function executeSimulationLoop(session, {
             finalContent: result?.finalContent ?? result?.text ?? '',
             text: result?.text ?? result?.finalContent ?? '',
             modelName,
+            finishReason,
             toolEvents: Array.isArray(result?.toolEvents) ? result.toolEvents : [],
             outcome: result?.outcome || { status: 'completed' },
             usage: result?.usage || { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: totalTokens, cost_usd: costUsd },
@@ -2715,6 +2968,11 @@ function executeSimulationLoop(session, {
         promptTokens,
         completionTokens,
         reasoningTokens,
+        outputReserve: resolvedOutputReserve,
+        finishReason,
+        truncated,
+        errorCode,
+        error: errorText,
         costUsd,
         durationMs,
         status: result?.outcome?.status === 'failed' ? 'error' : 'ok',
@@ -3007,6 +3265,10 @@ function executeSimulationLoop(session, {
               targetCharacterId: char.id,
             });
             const charAttendedHistory = historyByCharId.get(Number(char.id)) || [];
+            const boundedHistory = buildBoundedCharacterHistory(charAttendedHistory, {
+              model: resolveEffectiveModelName(modelOverrides.game_master),
+              recentWindow: CHAR_HISTORY_RECENT_TURNS,
+            });
             const obsPrompt = [
               premise
                 ? `【场景前提】${premise}`
@@ -3016,7 +3278,7 @@ function executeSimulationLoop(session, {
               beatPromptBlock,
               steeringBlock,
               gmObsEpistemicCues,
-              charAttendedHistory.length ? `【前序回合摘要】\n${charAttendedHistory.join('\n')}` : '【前序回合摘要】本回合为该角色首次在场回合。',
+              boundedHistory.text ? `【前序回合摘要】\n${boundedHistory.text}` : '【前序回合摘要】本回合为该角色首次在场回合。',
               `请作为主持人（Game Master），基于上方已提供的场景前提、认知提示与前序回合摘要，直接用简洁中文仅从「${char.name}」的视角描述第 ${turn} 回合该角色能够观察到的当前局面与线索（无需调用读取类工具）；不得向其泄露其他角色的私密认知或未见证的秘密。`,
             ].filter(Boolean).join('\n\n');
 
@@ -3186,7 +3448,8 @@ function executeSimulationLoop(session, {
               `请以「${char.name}」的身份思考并输出你的内心独白（inner_monologue）、公开行动与台词（public_action）、行动类型（action_type: act|wait|abandon|replan）、决策溯源（provenance）及心智与计划更新（bdi_update，含 plan_revisions）。`,
             ].filter(Boolean).join('\n\n');
 
-            const promptMessages = [{ role: 'user', content: charPrompt }];
+            const basePromptMessage = { role: 'user', content: charPrompt };
+            let promptMessages = [basePromptMessage];
             let charResult = null;
             let parsedDual = null;
             let candidateAction = '';
@@ -3229,8 +3492,17 @@ function executeSimulationLoop(session, {
               scratchpad: null,
             };
 
-            const maxLoopAttempts = maxDisclosureRetries + 2; // room for bounded replanning without starving disclosure gate
+            const maxLoopAttempts = maxDisclosureRetries + MAX_CHAR_PARSE_RETRIES + 2; // room for bounded parse + replan retries without starving disclosure gate
             let disclosureAttemptsUsed = 0;
+            let parseRetriesUsed = 0;
+            let charMaxOutputTokens = resolveStepOutputBudget(modelOverrides.character);
+            const setBoundedRetryMessages = (failureSummary, correctionFeedback) => {
+              promptMessages = [
+                basePromptMessage,
+                { role: 'assistant', content: failureSummary },
+                { role: 'user', content: correctionFeedback },
+              ];
+            };
             for (let loopIdx = 0; loopIdx <= maxLoopAttempts; loopIdx += 1) {
               attempts = loopIdx + 1;
               const charCall = await invokeModelWithControl({
@@ -3253,6 +3525,7 @@ function executeSimulationLoop(session, {
                   narrativeScope: charScopeInfo.scope,
                   tickSnapshot: pinnedTickSnapshot,
                   scratchpad: null,
+                  maxOutputTokens: charMaxOutputTokens,
                   maxSteps: budgets.maxSteps,
                   maxResultChars: budgets.maxResultChars,
                   watchdogMs: Math.min(budgets.turnMaxDurationMs, remainingMs()),
@@ -3273,7 +3546,55 @@ function executeSimulationLoop(session, {
               }
 
               const rawContent = charResult.finalContent || charResult.text || '';
-              parsedDual = parseCharacterDualChannelOutput(rawContent, prevBdi);
+              const charFinishReason = extractFinishReason(charResult);
+              parsedDual = parseCharacterDualChannelOutput(rawContent, prevBdi, {
+                finishReason: charFinishReason,
+                truncated: Boolean(charResult.truncated || charFinishReason === 'length'),
+              });
+
+              if (!parsedDual.structured || parsedDual.truncated) {
+                const canRetryParse = parseRetriesUsed < MAX_CHAR_PARSE_RETRIES
+                  && !session.controller.signal.aborted
+                  && !isTimedOut();
+                if (canRetryParse) {
+                  parseRetriesUsed += 1;
+                  charMaxOutputTokens = bumpOutputTokens(charMaxOutputTokens, parseRetriesUsed);
+                  const failureSummary = parsedDual.truncated
+                    ? '[上次输出因达到最大输出长度被截断，内容已脱敏]'
+                    : '[上次输出未返回合法双通道 JSON，内容已脱敏]';
+                  const parseFeedback = parsedDual.truncated
+                    ? '上次输出因篇幅过长被截断。请极度精简内容，严格输出单个完整 JSON 对象（包含简短的 inner_monologue、public_action、action_type、provenance 与 bdi_update），不要输出多余解释或长篇铺垫。'
+                    : '上次输出未按双通道 JSON 格式输出。请精简并严格输出单个完整 JSON 对象（包含 inner_monologue、public_action、action_type: act|wait|abandon|replan、provenance 与 bdi_update），不要输出纯文本或多余解释。';
+                  setBoundedRetryMessages(failureSummary, parseFeedback);
+                  continue;
+                }
+                redacted = true;
+                candidateAction = REDACTED_ACTION_TEXT;
+                innerMonologue = '';
+                actionType = 'wait';
+                rawActionIntent = null;
+                rawProvenance = normalizeProvenance({
+                  wait_condition: parsedDual.truncated
+                    ? '角色输出被截断，已按安全策略脱敏等待'
+                    : '角色输出格式解析失败，已按安全策略脱敏等待',
+                });
+                planRevisions = [];
+                mentalStateUpdates = [];
+                charTransmissions = [];
+                updatedBdi = cloneBdi(prevBdi);
+                verification = {
+                  passed: false,
+                  blocked: true,
+                  stage: 'parse_fail_closed',
+                  leakedFactIds: [],
+                  violations: [],
+                  parseError: true,
+                  truncated: Boolean(parsedDual.truncated),
+                };
+                actionSignature = normalizeActionSignature(candidateAction, rawProvenance);
+                break;
+              }
+
               candidateAction = parsedDual.publicAction;
               innerMonologue = parsedDual.innerMonologue;
               actionType = parsedDual.actionType || 'act';
@@ -3323,10 +3644,7 @@ function executeSimulationLoop(session, {
                     ? verification.violations.map(v => `${v.factId} (${v.violationType || 'first_order_leak'})`).join(', ')
                     : verification.leakedFactIds.join(', ');
                   const feedback = `上次输出触发了视角保密门禁（违规项：${violationSummary}）。请仅依据「${char.name}」亲历或已知的信息并遵守对在场听众的隐瞒边界重写本回合的行动与台词，不要提及、暗示或预设未见证的事件与保密关系。`;
-                  promptMessages.push(
-                    { role: 'assistant', content: rawContent },
-                    { role: 'user', content: feedback }
-                  );
+                  setBoundedRetryMessages('[上次输出触发视角保密门禁，原内容已脱敏]', feedback);
                   continue;
                 }
                 redacted = true;
@@ -3366,10 +3684,7 @@ function executeSimulationLoop(session, {
                     outcome: 'replan_prompted',
                   };
                   const replanFeedback = `你试图重复执行此前已连续受阻 ${priorBlockedCount} 次的相同动作（受阻原因：${prevPlanState.last_blocker || '条件不允许'}${prevPlanState.last_world_constraint ? `；世界约束：${prevPlanState.last_world_constraint}` : ''}）。请立即重新规划替代方案（action_type="replan" 或新的行动路线），或者选择等待（action_type="wait"）或放弃当前计划（action_type="abandon"），不得重复相同受阻动作。`;
-                  promptMessages.push(
-                    { role: 'assistant', content: rawContent },
-                    { role: 'user', content: replanFeedback }
-                  );
+                  setBoundedRetryMessages('[上次输出重复了已受阻的行动，原内容已脱敏]', replanFeedback);
                   continue;
                 }
                 // Bounded replanning still repeated the same blocked action -> force wait or abandon
@@ -3779,8 +4094,8 @@ function executeSimulationLoop(session, {
             beatPromptBlock,
             gmResolveEpistemicCues,
             activeBeat
-              ? '请作为主持人（Game Master）裁决本回合的结果与局势变化（公开裁决仅描述公开可见结果，不要复述未公开的私人观察；若存在前置确定性裁决结果，必须严格以裁决结果为准，不得宣称已被拒绝的行动成功），并在回复末尾附带 JSON：{"beat_status":"completed"|"in_progress","reason":"简明原因","action_outcomes":[{"character_id":1,"status":"succeeded|partial|blocked|failed","blocker_reason":"","world_constraint":""}]}；如有需要沉淀的人物状态、关系或心智变化，请通过 propose_story_event / propose_relation_change / propose_belief_update 暂存到沙盒（严禁直接修改正典）。'
-              : '请作为主持人（Game Master）裁决本回合的结果与局势变化（公开裁决仅描述公开可见结果，不要复述未公开的私人观察；若存在前置确定性裁决结果，必须严格以裁决结果为准，不得宣称已被拒绝的行动成功），并在回复末尾附带结构化行动结果 JSON：{"action_outcomes":[{"character_id":1,"status":"succeeded|partial|blocked|failed","blocker_reason":"","world_constraint":""}]}；如有需要沉淀的人物状态或关系变化，请通过 propose_story_event / propose_relation_change 记录到沙盒暂存区；如本回合出现秘密揭示、误信形成或欺骗导致角色一阶/二阶认知变化，请调用 propose_belief_update 暂存认知更新提案（严禁直接修改正典）。',
+              ? '请作为主持人（Game Master）裁决本回合的结果与局势变化。必须先在回复最开头输出一行严格结构化 JSON 裁决头（再续写公开裁决正文，避免长正文截断结构化字段）：{"beat_status":"completed"|"in_progress","reason":"简明原因","action_outcomes":[{"character_id":1,"status":"succeeded|partial|blocked|failed","blocker_reason":"","world_constraint":""}]}\n随后输出简明公开裁决正文（仅描述公开可见结果，不要复述未公开的私人观察；若存在前置确定性裁决结果，必须严格以裁决结果为准，不得宣称已被拒绝的行动成功）；如有需要沉淀的人物状态、关系或心智变化，请通过 propose_story_event / propose_relation_change / propose_belief_update 暂存到沙盒（严禁直接修改正典）。'
+              : '请作为主持人（Game Master）裁决本回合的结果与局势变化。必须先在回复最开头输出一行严格结构化 JSON 裁决头（再续写公开裁决正文，避免长正文截断结构化字段）：{"action_outcomes":[{"character_id":1,"status":"succeeded|partial|blocked|failed","blocker_reason":"","world_constraint":""}]}\n随后输出简明公开裁决正文（仅描述公开可见结果，不要复述未公开的私人观察；若存在前置确定性裁决结果，必须严格以裁决结果为准，不得宣称已被拒绝的行动成功）；如有需要沉淀的人物状态或关系变化，请通过 propose_story_event / propose_relation_change 记录到沙盒暂存区；如本回合出现秘密揭示、误信形成或欺骗导致角色一阶/二阶认知变化，请调用 propose_belief_update 暂存认知更新提案（严禁直接修改正典）。',
           ].filter(Boolean).join('\n\n');
 
           const gmResolveCall = await invokeModelWithControl({
@@ -3820,7 +4135,110 @@ function executeSimulationLoop(session, {
           }
 
           const resolutionText = gmResolveResult.finalContent || gmResolveResult.text || '';
-          const actionOutcomes = parseGmActionOutcomes(resolutionText, turnCharacters);
+          const gmResolveFinishReason = extractFinishReason(gmResolveResult);
+          const gmResolveTruncated = Boolean(gmResolveResult.truncated || gmResolveFinishReason === 'length');
+          let parsedGmOutcomes = parseGmActionOutcomes(resolutionText, turnCharacters, {
+            finishReason: gmResolveFinishReason,
+            truncated: gmResolveTruncated,
+          });
+          let parsedBeatVerdict = activeBeat
+            ? parseBeatVerdict(resolutionText, { finishReason: gmResolveFinishReason, truncated: gmResolveTruncated })
+            : { structured: true, truncated: false, beat_status: 'in_progress', reason: '' };
+
+          const needsGmRepair = !parsedGmOutcomes.structured
+            || parsedGmOutcomes.truncated
+            || (activeBeat && (!parsedBeatVerdict.structured || parsedBeatVerdict.truncated));
+          if (needsGmRepair && !session.controller.signal.aborted && !isTimedOut()) {
+            const charListHint = turnCharacters.map(c => `${c.name}(id=${c.id})`).join('、');
+            const repairSchema = activeBeat
+              ? '{"beat_status":"completed"|"in_progress","reason":"简明原因","action_outcomes":[{"character_id":1,"status":"succeeded|partial|blocked|failed","blocker_reason":"","world_constraint":""}]}'
+              : '{"action_outcomes":[{"character_id":1,"status":"succeeded|partial|blocked|failed","blocker_reason":"","world_constraint":""}]}';
+            const repairPrompt = [
+              `【结构化裁决修复】第 ${turn} 回合主持人输出缺少合法结构化 JSON 或已被长度截断。`,
+              `【在场角色】${charListHint}`,
+              `【裁决草稿片段】\n${resolutionText.slice(0, 1200)}`,
+              `请仅输出严格合法的单个 JSON 对象（不要任何正文或多余说明）：${repairSchema}`,
+            ].join('\n\n');
+            const gmRepairCall = await invokeModelWithControl({
+              turn,
+              stepKey: `gm_resolve_repair:r${turnRetry}`,
+              messages: [{ role: 'user', content: repairPrompt }],
+              spec: {
+                role: 'game_master',
+                systemPrompt: '你是故事推演结构化裁决修复器。请只输出严格合法的单个 JSON 对象，不要输出任何正文、解释或额外文字。',
+                modelOverride: modelOverrides.game_master,
+                toolProfile: 'agent-discuss',
+                autonomyMode: 'sandbox',
+                chapterId,
+                branchId: numericBranchId,
+                sceneId,
+                storyTimeOrder,
+                storyTimeLabel,
+                narrativeScope: chapterScope,
+                tickSnapshot: pinnedTickSnapshot,
+                scratchpad: session.scratchpad,
+                maxOutputTokens: Math.max(SIM_REPAIR_MIN_OUTPUT_TOKENS, resolveStepOutputBudget(modelOverrides.game_master)),
+                maxSteps: 1,
+                maxResultChars: budgets.maxResultChars,
+                watchdogMs: Math.min(budgets.turnMaxDurationMs, remainingMs()),
+                signal: session.controller.signal,
+                turn,
+              },
+              ctx: turnContext,
+            });
+            if (gmRepairCall.budgetExhausted) {
+              return session.toJSON();
+            }
+            if (handleRunnerOutcome(gmRepairCall.result, turn)) {
+              return session.toJSON();
+            }
+            const repairText = gmRepairCall.result?.finalContent || gmRepairCall.result?.text || '';
+            const repairFinishReason = extractFinishReason(gmRepairCall.result);
+            const repairTruncated = Boolean(gmRepairCall.result?.truncated || repairFinishReason === 'length');
+            if (!parsedGmOutcomes.structured || parsedGmOutcomes.truncated) {
+              parsedGmOutcomes = parseGmActionOutcomes(repairText, turnCharacters, {
+                finishReason: repairFinishReason,
+                truncated: repairTruncated,
+              });
+            }
+            if (activeBeat && (!parsedBeatVerdict.structured || parsedBeatVerdict.truncated)) {
+              parsedBeatVerdict = parseBeatVerdict(repairText, {
+                finishReason: repairFinishReason,
+                truncated: repairTruncated,
+              });
+            }
+          }
+
+          const stillMissingGmStructure = !parsedGmOutcomes.structured
+            || parsedGmOutcomes.truncated
+            || (activeBeat && (!parsedBeatVerdict.structured || parsedBeatVerdict.truncated));
+          if (stillMissingGmStructure) {
+            session.scratchpad.rollbackTurn(turn);
+            const canRetryGmTurn = turnRetry < maxTurnRetries
+              && !session.controller.signal.aborted
+              && !isTimedOut();
+            if (canRetryGmTurn) {
+              retryDirective = '上次主持人裁决缺少完整结构化 JSON 裁决头或被长度截断。请在回复最开头直接输出合法 JSON（含 action_outcomes'
+                + (activeBeat ? ' 与 beat_status' : '')
+                + '），再写简明裁决正文。';
+              continue;
+            }
+            session.status = 'paused';
+            session.reason = 'gm_resolution_unstructured';
+            session.pauseReason = 'gm_resolution_unstructured';
+            session.budgets.elapsedDurationMs = elapsedMs();
+            session.emit('simulation_paused', {
+              turn: session.currentTurn,
+              pausedAtTurn: turn,
+              reason: 'gm_resolution_unstructured',
+              pauseReason: 'gm_resolution_unstructured',
+              truncated: Boolean(parsedGmOutcomes.truncated || parsedBeatVerdict.truncated),
+            });
+            persistSession(session);
+            return session.toJSON();
+          }
+
+          const actionOutcomes = parsedGmOutcomes.outcomes;
           const outcomeByCharId = new Map(actionOutcomes.map(o => [Number(o.character_id), o]));
 
           // Authoritative adjudication override: even if GM prose claims a rejected action succeeded,
@@ -3940,7 +4358,56 @@ function executeSimulationLoop(session, {
             }
 
             const criticText = criticResult.finalContent || criticResult.text || '';
-            const verdict = parseCriticVerdict(criticText);
+            const criticFinishReason = extractFinishReason(criticResult);
+            const criticTruncated = Boolean(criticResult.truncated || criticFinishReason === 'length');
+            let verdict = parseCriticVerdict(criticText, {
+              finishReason: criticFinishReason,
+              truncated: criticTruncated,
+            });
+            if ((!verdict.structured || verdict.truncated) && !session.controller.signal.aborted && !isTimedOut()) {
+              const criticRepairPrompt = [
+                `【评论员裁决修复】第 ${turn} 回合评论员输出缺少有效 JSON 或已被长度截断。`,
+                `【原输出片段】\n${criticText.slice(0, 800)}`,
+                '请仅输出严格合法的单个 JSON 对象（不要多余文字）：{"action":"approve"|"steer_next_turn"|"retry_turn"|"pause_for_author","reason":"理由","directive":"导演指令"}',
+              ].join('\n\n');
+              const criticRepairCall = await invokeModelWithControl({
+                turn,
+                stepKey: `critic_repair:r${turnRetry}`,
+                messages: [{ role: 'user', content: criticRepairPrompt }],
+                spec: {
+                  role: 'critic',
+                  systemPrompt: '你是评论员裁决修复器。请只输出严格合法的单个 JSON 对象，不要输出任何正文或解释。',
+                  modelOverride: modelOverrides.critic,
+                  toolProfile: 'agent-discuss',
+                  autonomyMode: 'sandbox',
+                  chapterId,
+                  branchId: numericBranchId,
+                  sceneId,
+                  storyTimeOrder,
+                  narrativeScope: chapterScope,
+                  scratchpad: session.scratchpad,
+                  maxOutputTokens: Math.max(SIM_REPAIR_MIN_OUTPUT_TOKENS, resolveStepOutputBudget(modelOverrides.critic)),
+                  maxSteps: 1,
+                  maxResultChars: budgets.maxResultChars,
+                  watchdogMs: Math.min(budgets.turnMaxDurationMs, remainingMs()),
+                  signal: session.controller.signal,
+                  turn,
+                },
+                ctx: turnContext,
+              });
+              if (criticRepairCall.budgetExhausted) {
+                return session.toJSON();
+              }
+              if (handleRunnerOutcome(criticRepairCall.result, turn)) {
+                return session.toJSON();
+              }
+              const repairCriticText = criticRepairCall.result?.finalContent || criticRepairCall.result?.text || '';
+              const repairCriticFinishReason = extractFinishReason(criticRepairCall.result);
+              verdict = parseCriticVerdict(repairCriticText, {
+                finishReason: repairCriticFinishReason,
+                truncated: Boolean(criticRepairCall.result?.truncated || repairCriticFinishReason === 'length'),
+              });
+            }
             session.criticNotes = session.criticNotes
               ? `${session.criticNotes}\n[第${turn}回合] ${verdict.reason || criticText}`
               : (verdict.reason || criticText);
@@ -4042,7 +4509,9 @@ function executeSimulationLoop(session, {
           }
 
           if (activeBeat && session.beatState) {
-            const beatVerdict = parseBeatVerdict(resolutionText);
+            const beatVerdict = parsedBeatVerdict && parsedBeatVerdict.structured
+              ? parsedBeatVerdict
+              : parseBeatVerdict(resolutionText, { finishReason: gmResolveFinishReason, truncated: gmResolveTruncated });
             session.beatState.turnsOnCurrentBeat = (Number(session.beatState.turnsOnCurrentBeat) || 0) + 1;
             let advanceReason = null;
             if (beatVerdict.beat_status === 'completed') {
@@ -5288,6 +5757,10 @@ module.exports = {
   normalizeActionSignature,
   parseBeatVerdict,
   parseCriticVerdict,
+  buildBoundedCharacterHistory,
+  recordSimulationLlmCall,
+  MAX_CHAR_PARSE_RETRIES,
+  CHAR_HISTORY_RECENT_TURNS,
   REDACTED_ACTION_TEXT,
   REDACTED_OBSERVATION_TEXT,
   GM_SYSTEM_PROMPT,

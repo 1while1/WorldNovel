@@ -939,7 +939,7 @@ test('disclosureGate includes future-chapter unwitnessed events, exceeds LIMIT 1
   assert.equal(oldCheck.blocked, true, 'unwitnessed event beyond 100 rows must not be truncated');
   assert.ok(oldCheck.leakedFactIds.includes(`event:${oldTarget.event.id}`));
 
-  // Malformed LLM JSON must return safe fallback without throwing
+  // Malformed LLM JSON must fail closed without throwing
   const malformedCheck = await disclosureGate.verifyDisclosure(
     env.bookId,
     env.charA.id,
@@ -949,8 +949,8 @@ test('disclosureGate includes future-chapter unwitnessed events, exceeds LIMIT 1
       llmVerifier: async () => 'NOT VALID JSON {{{ broken',
     }
   );
-  assert.equal(malformedCheck.passed, true);
-  assert.equal(malformedCheck.blocked, false);
+  assert.equal(malformedCheck.passed, false);
+  assert.equal(malformedCheck.blocked, true);
   assert.equal(malformedCheck.parseError, true);
 });
 

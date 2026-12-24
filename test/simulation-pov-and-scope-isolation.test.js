@@ -121,14 +121,20 @@ test('#63 FANToM POV & objective isolation: private observation, resolution, pre
       }
 
       // GM resolution
+      const gmHeader = JSON.stringify({
+        action_outcomes: [
+          { character_id: alice.id, status: 'succeeded' },
+          { character_id: bob.id, status: 'succeeded' },
+        ],
+      });
       if (opts.turn === 1) {
         return {
-          finalContent: `甲暗中记下了暗号「${CODEWORD}」。门外传来敲门声，书房内外暂时隔绝。`,
+          finalContent: `${gmHeader}\n甲暗中记下了暗号「${CODEWORD}」。门外传来敲门声，书房内外暂时隔绝。`,
           modelName: 'gm-mock',
         };
       }
       return {
-        finalContent: `乙返回书房后得知了「${CODEWORD}」，两人达成默契。`,
+        finalContent: `${gmHeader}\n乙返回书房后得知了「${CODEWORD}」，两人达成默契。`,
         modelName: 'gm-mock',
       };
     },
@@ -476,7 +482,15 @@ test('#64 Branch & scene scope propagation across observation, character action,
       if (opts.role === 'game_master') {
         const phase = `gm_resolution:t${opts.turn}`;
         await verifyScopedToolsInCall(phase, opts, turnContext);
-        return { finalContent: '两人确认青石桥已断。', modelName: 'gm-mock' };
+        const gmHeader = JSON.stringify({
+          beat_status: 'in_progress',
+          reason: '已确认断桥现状',
+          action_outcomes: [
+            { character_id: alice.id, status: 'succeeded' },
+            { character_id: bob.id, status: 'succeeded' },
+          ],
+        });
+        return { finalContent: `${gmHeader}\n两人确认青石桥已断。`, modelName: 'gm-mock' };
       }
       // Critic: first call on Turn 1 triggers retry_turn; second call on Turn 1 triggers pause_for_author
       const phase = `critic:t${opts.turn}:n${turn1CriticCount + 1}`;
@@ -524,7 +538,15 @@ test('#64 Branch & scene scope propagation across observation, character action,
       }
       if (opts.role === 'game_master') {
         await verifyScopedToolsInCall(`resume_gm_resolution:t${opts.turn}`, opts, turnContext);
-        return { finalContent: '两人决定改道上游渡口。', modelName: 'gm-mock' };
+        const gmHeader = JSON.stringify({
+          beat_status: 'in_progress',
+          reason: '改道寻找上游渡口',
+          action_outcomes: [
+            { character_id: alice.id, status: 'succeeded' },
+            { character_id: bob.id, status: 'succeeded' },
+          ],
+        });
+        return { finalContent: `${gmHeader}\n两人决定改道上游渡口。`, modelName: 'gm-mock' };
       }
       await verifyScopedToolsInCall(`resume_critic:t${opts.turn}`, opts, turnContext);
       return { finalContent: '{"action":"approve","reason":"通过","directive":""}', modelName: 'critic-mock' };

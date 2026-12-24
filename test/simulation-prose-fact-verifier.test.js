@@ -66,10 +66,16 @@ async function runIssue76Simulation(bookId, chapterId, lin, shen) {
             modelName: 'gm-mock',
           };
         }
+        const outcomeHeader = JSON.stringify({
+          action_outcomes: [
+            { character_id: lin.id, status: 'succeeded' },
+            { character_id: shen.id, status: 'succeeded' },
+          ],
+        });
         return {
           finalContent: opts.turn === 1
-            ? '林雾左臂仅受轻伤擦伤，简单包扎后行动如常。'
-            : '沈墨亲手将密信送达林雾手中，林雾确认信封火漆完好。',
+            ? `${outcomeHeader}\n林雾左臂仅受轻伤擦伤，简单包扎后行动如常。`
+            : `${outcomeHeader}\n沈墨亲手将密信送达林雾手中，林雾确认信封火漆完好。`,
           modelName: 'gm-mock',
         };
       }

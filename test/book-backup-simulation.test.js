@@ -59,7 +59,13 @@ function makeHeadlessRunner(charA, charB, tag, { pauseOnTurn = null } = {}) {
       if (opts.targetCharacterId) {
         return { finalContent: `[${tag}] 第${opts.turn}回合观察：书房灯影摇曳。`, modelName: 'gm-mock' };
       }
-      return { finalContent: `[${tag}] 第${opts.turn}回合裁决：两人试探进一步升级。`, modelName: 'gm-mock' };
+      const gmHeader = JSON.stringify({
+        action_outcomes: [
+          { character_id: charA.id, status: 'succeeded' },
+          { character_id: charB.id, status: 'succeeded' },
+        ],
+      });
+      return { finalContent: `${gmHeader}\n[${tag}] 第${opts.turn}回合裁决：两人试探进一步升级。`, modelName: 'gm-mock' };
     }
     if (opts.role === 'character' && opts.viewerCharacterId === charA.id) {
       return {

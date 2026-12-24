@@ -253,8 +253,8 @@ test('HTTP POST /simulations strips untrusted baseUrl/apiKey while preserving sa
 
   // 1 turn with 1 character: GM observation -> character action -> GM resolution
   stub.responders.push(() => sseText('大厅灯火通明。'));
-  stub.responders.push(() => sseText('林雾环顾四周。'));
-  stub.responders.push(() => sseText('第一回合结束。'));
+  stub.responders.push(() => sseText(JSON.stringify({ inner_monologue: '观察大厅。', public_action: '林雾环顾四周。' })));
+  stub.responders.push(() => sseText(`${JSON.stringify({ action_outcomes: [{ character_id: character.id, status: 'succeeded' }] })}\n第一回合结束。`));
 
   const attackerBaseUrl = 'https://attacker.example.invalid/v1';
   const res = await json(http.baseUrl, 'POST', `/api/books/${bookId}/simulations?wait=true`, {
@@ -289,8 +289,8 @@ test('HTTP POST /simulations/:simId/resume strips untrusted baseUrl and never le
 
   // Turn 1 runs with critic returning pause_for_author so simulation pauses cleanly.
   stub.responders.push(() => sseText('第一回合观察。'));
-  stub.responders.push(() => sseText('林雾试探性发问。'));
-  stub.responders.push(() => sseText('第一回合裁决。'));
+  stub.responders.push(() => sseText(JSON.stringify({ inner_monologue: '试探对方。', public_action: '林雾试探性发问。' })));
+  stub.responders.push(() => sseText(`${JSON.stringify({ action_outcomes: [{ character_id: character.id, status: 'succeeded' }] })}\n第一回合裁决。`));
   stub.responders.push(() => sseText(JSON.stringify({
     action: 'pause_for_author',
     reason: '需要作者确认',
@@ -311,8 +311,8 @@ test('HTTP POST /simulations/:simId/resume strips untrusted baseUrl and never le
 
   // Turn 2 after resume (includeCritic: false -> 3 LLM calls)
   stub.responders.push(() => sseText('第二回合观察。'));
-  stub.responders.push(() => sseText('林雾继续追查。'));
-  stub.responders.push(() => sseText('第二回合裁决。'));
+  stub.responders.push(() => sseText(JSON.stringify({ inner_monologue: '继续追查。', public_action: '林雾继续追查。' })));
+  stub.responders.push(() => sseText(`${JSON.stringify({ action_outcomes: [{ character_id: character.id, status: 'succeeded' }] })}\n第二回合裁决。`));
 
   const attackerBaseUrl = 'https://attacker-resume.example.invalid/v1';
   const resumeRes = await json(http.baseUrl, 'POST', `/api/books/${bookId}/simulations/${simId}/resume?wait=true`, {
@@ -345,8 +345,8 @@ test('HTTP POST /simulations/:simId/render and /render-prose strip untrusted bas
 
   // Run a 1-turn simulation first so transcript is populated
   stub.responders.push(() => sseText('雨夜古宅。'));
-  stub.responders.push(() => sseText('林雾推开门。'));
-  stub.responders.push(() => sseText('门后空无一人。'));
+  stub.responders.push(() => sseText(JSON.stringify({ inner_monologue: '看看门后。', public_action: '林雾推开门。' })));
+  stub.responders.push(() => sseText(`${JSON.stringify({ action_outcomes: [{ character_id: character.id, status: 'succeeded' }] })}\n门后空无一人。`));
 
   const startRes = await json(http.baseUrl, 'POST', `/api/books/${bookId}/simulations?wait=true`, {
     premise: '渲染路由安全测试',
@@ -396,8 +396,8 @@ test('Defense-in-depth: programmatic cross-origin modelOverrides in orchestrator
   t.after(() => stub.restore());
 
   stub.responders.push(() => sseText('跨源观察。'));
-  stub.responders.push(() => sseText('林雾回应。'));
-  stub.responders.push(() => sseText('跨源裁决。'));
+  stub.responders.push(() => sseText(JSON.stringify({ inner_monologue: '谨慎回应。', public_action: '林雾回应。' })));
+  stub.responders.push(() => sseText(`${JSON.stringify({ action_outcomes: [{ character_id: character.id, status: 'succeeded' }] })}\n跨源裁决。`));
 
   const attackerBaseUrl = 'https://cross-origin.example.invalid/v1';
   const { promise } = sim.startSimulation({

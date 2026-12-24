@@ -272,10 +272,10 @@ test('headless 3-turn Concordia simulation with 1 GM and 2 characters runs witho
     stub.responders.push(() => sseText(`第${turn}回合沈墨观察：门口风声渐紧。`));
     // 2. Alice tool call + action
     stub.responders.push(() => sseToolCall(`tc_a_${turn}`, 'get_character_context', { character_id: alice.id }));
-    stub.responders.push(() => sseText(`林雾在第${turn}回合审视沈墨的袖口。`));
+    stub.responders.push(() => sseText(JSON.stringify({ inner_monologue: `第${turn}回合思考`, public_action: `林雾在第${turn}回合审视沈墨的袖口。` })));
     // 3. Bob tool call + action
     stub.responders.push(() => sseToolCall(`tc_b_${turn}`, 'get_character_relations', { character_id: bob.id }));
-    stub.responders.push(() => sseText(`沈墨在第${turn}回合低头添茶。`));
+    stub.responders.push(() => sseText(JSON.stringify({ inner_monologue: `第${turn}回合保持镇定`, public_action: `沈墨在第${turn}回合低头添茶。` })));
     // 4. GM resolution with sandboxed propose_story_event + narrative outcome
     stub.responders.push(() => sseToolCall(`tc_gm_${turn}`, 'propose_story_event', {
       book_id: bookId,
@@ -290,7 +290,12 @@ test('headless 3-turn Concordia simulation with 1 GM and 2 characters runs witho
         new_value: `大厅-第${turn}回合`,
       }],
     }));
-    stub.responders.push(() => sseText(`第${turn}回合裁决：两人气氛愈发紧张。`));
+    stub.responders.push(() => sseText(`${JSON.stringify({
+      action_outcomes: [
+        { character_id: alice.id, status: 'succeeded' },
+        { character_id: bob.id, status: 'succeeded' },
+      ],
+    })}\n第${turn}回合裁决：两人气氛愈发紧张。`));
   }
 
   const result = await sim.runSimulation({
@@ -362,9 +367,14 @@ test('concurrent writing-chat succeeds on the same book while simulation holds s
         simEntered = true;
         await simTurnGate;
       }
+      const content = spec.role === 'character'
+        ? JSON.stringify({ inner_monologue: '思考', public_action: `${spec.role} 完成` })
+        : (spec.role === 'game_master' && !spec.targetCharacterId
+          ? `${JSON.stringify({ action_outcomes: [{ character_id: alice.id, status: 'succeeded' }] })}\n${spec.role} 完成`
+          : `${spec.role} 完成`);
       return {
-        text: `${spec.role} 完成`,
-        finalContent: `${spec.role} 完成`,
+        text: content,
+        finalContent: content,
         outcome: { status: 'finished', reason: null },
         state: { status: 'finished', steps: 1 },
         toolEvents: [],
@@ -428,9 +438,14 @@ test('SSE subscriber disconnect never aborts an active simulation, while explici
         started1 = true;
         await gate1;
       }
+      const content = spec.role === 'character'
+        ? JSON.stringify({ inner_monologue: 'ok', public_action: 'ok' })
+        : (spec.role === 'game_master' && !spec.targetCharacterId
+          ? `${JSON.stringify({ action_outcomes: [{ character_id: alice.id, status: 'succeeded' }] })}\nok`
+          : 'ok');
       return {
-        text: 'ok',
-        finalContent: 'ok',
+        text: content,
+        finalContent: content,
         outcome: { status: 'finished', reason: null },
         state: { status: 'finished', steps: 1 },
         toolEvents: [],
@@ -563,9 +578,13 @@ test('character simulation enforces disclosureGate with bounded retry, redaction
       if (spec.role === 'character') {
         aliceCalls += 1;
         if (aliceCalls === 1) {
+          const leaked = JSON.stringify({
+            inner_monologue: '我要揭穿他。',
+            public_action: '林雾冷笑：“我知道你把密室钥匙藏在壁炉暗格里了！”',
+          });
           return {
-            text: '林雾冷笑：“我知道你把密室钥匙藏在壁炉暗格里了！”',
-            finalContent: '林雾冷笑：“我知道你把密室钥匙藏在壁炉暗格里了！”',
+            text: leaked,
+            finalContent: leaked,
             outcome: { status: 'finished', reason: null },
             toolEvents: [],
             modelName: 'actor-stub',
@@ -573,17 +592,24 @@ test('character simulation enforces disclosureGate with bounded retry, redaction
         }
         const lastMsg = messages[messages.length - 1]?.content || '';
         retryPromptSawFeedback = lastMsg.includes(`belief:${secretBelief.id}`) && !lastMsg.includes('壁炉暗格');
+        const clean = JSON.stringify({
+          inner_monologue: '先旁敲侧击试探一下。',
+          public_action: '林雾打量着大厅壁炉，试探性地询问管家昨晚的去向。',
+        });
         return {
-          text: '林雾打量着大厅壁炉，试探性地询问管家昨晚的去向。',
-          finalContent: '林雾打量着大厅壁炉，试探性地询问管家昨晚的去向。',
+          text: clean,
+          finalContent: clean,
           outcome: { status: 'finished', reason: null },
           toolEvents: [],
           modelName: 'actor-stub',
         };
       }
+      const gmContent = spec.role === 'game_master' && !spec.targetCharacterId
+        ? `${JSON.stringify({ action_outcomes: [{ character_id: alice.id, status: 'succeeded' }] })}\n${spec.role} 正常输出`
+        : `${spec.role} 正常输出`;
       return {
-        text: `${spec.role} 正常输出`,
-        finalContent: `${spec.role} 正常输出`,
+        text: gmContent,
+        finalContent: gmContent,
         outcome: { status: 'finished', reason: null },
         toolEvents: [],
         modelName: 'gm-stub',
@@ -616,17 +642,42 @@ test('character simulation enforces disclosureGate with bounded retry, redaction
     disclosureGate: { maxRetries: 1 },
     headlessRunner: async (_messages, spec) => {
       if (spec.role === 'character' && spec.viewerCharacterId === alice.id) {
+        const leaked = JSON.stringify({
+          inner_monologue: '直接点破。',
+          public_action: '林雾直接点破：“壁炉暗格里藏着密室钥匙！”',
+        });
         return {
-          text: '林雾直接点破：“壁炉暗格里藏着密室钥匙！”',
-          finalContent: '林雾直接点破：“壁炉暗格里藏着密室钥匙！”',
+          text: leaked,
+          finalContent: leaked,
           outcome: { status: 'finished', reason: null },
           toolEvents: [],
           modelName: 'actor-stub',
         };
       }
+      if (spec.role === 'character') {
+        const normal = JSON.stringify({
+          inner_monologue: '保持镇定。',
+          public_action: `${spec.role} 正常回应`,
+        });
+        return {
+          text: normal,
+          finalContent: normal,
+          outcome: { status: 'finished', reason: null },
+          toolEvents: [],
+          modelName: 'stub',
+        };
+      }
+      const gmOut = spec.role === 'game_master' && !spec.targetCharacterId
+        ? `${JSON.stringify({
+          action_outcomes: [
+            { character_id: alice.id, status: 'succeeded' },
+            { character_id: bob.id, status: 'succeeded' },
+          ],
+        })}\n${spec.role} 正常回应`
+        : `${spec.role} 正常回应`;
       return {
-        text: `${spec.role} 正常回应`,
-        finalContent: `${spec.role} 正常回应`,
+        text: gmOut,
+        finalContent: gmOut,
         outcome: { status: 'finished', reason: null },
         toolEvents: [],
         modelName: 'stub',
@@ -745,9 +796,14 @@ test('simulation sessions and turns persist to SQLite, evict after TTL, and hydr
           }],
         });
       }
+      const out = spec.role === 'character'
+        ? JSON.stringify({ inner_monologue: `t${spec.turn}`, public_action: `${spec.role}-t${spec.turn}` })
+        : (spec.role === 'game_master' && !spec.targetCharacterId
+          ? `${JSON.stringify({ action_outcomes: [{ character_id: alice.id, status: 'succeeded' }] })}\n${spec.role}-t${spec.turn}`
+          : `${spec.role}-t${spec.turn}`);
       return {
-        text: `${spec.role}-t${spec.turn}`,
-        finalContent: `${spec.role}-t${spec.turn}`,
+        text: out,
+        finalContent: out,
         outcome: { status: 'finished', reason: null },
         toolEvents: [],
         modelName: 'stub',
@@ -832,26 +888,34 @@ test('simulation delivers private per-character GM observations and withholds ra
         };
       }
       if (spec.role === 'character' && spec.viewerCharacterId === alice.id) {
+        const out = JSON.stringify({ inner_monologue: '防身准备。', public_action: '林雾悄悄拔出袖中银针准备试探。' });
         return {
-          text: '林雾悄悄拔出袖中银针准备试探。',
-          finalContent: '林雾悄悄拔出袖中银针准备试探。',
+          text: out,
+          finalContent: out,
           outcome: { status: 'finished', reason: null },
           toolEvents: [],
           modelName: 'actor-stub',
         };
       }
       if (spec.role === 'character' && spec.viewerCharacterId === bob.id) {
+        const out = JSON.stringify({ inner_monologue: '维持礼仪。', public_action: '沈墨不动声色地整理茶盘。' });
         return {
-          text: '沈墨不动声色地整理茶盘。',
-          finalContent: '沈墨不动声色地整理茶盘。',
+          text: out,
+          finalContent: out,
           outcome: { status: 'finished', reason: null },
           toolEvents: [],
           modelName: 'actor-stub',
         };
       }
+      const gmOut = `${JSON.stringify({
+        action_outcomes: [
+          { character_id: alice.id, status: 'succeeded' },
+          { character_id: bob.id, status: 'succeeded' },
+        ],
+      })}\n回合裁决：两人各自试探。`;
       return {
-        text: '回合裁决：两人各自试探。',
-        finalContent: '回合裁决：两人各自试探。',
+        text: gmOut,
+        finalContent: gmOut,
         outcome: { status: 'finished', reason: null },
         toolEvents: [],
         modelName: 'gm-stub',
@@ -968,9 +1032,14 @@ test('ephemeral text_delta chunks do not truncate >200-delta reconnect replay fo
           spec.onEvent({ type: 'text_delta', role: spec.role, text: `字${i}` });
         }
       }
+      const out = spec.role === 'character'
+        ? JSON.stringify({ inner_monologue: 'done', public_action: `${spec.role}-done` })
+        : (spec.role === 'game_master' && !spec.targetCharacterId
+          ? `${JSON.stringify({ action_outcomes: [{ character_id: alice.id, status: 'succeeded' }] })}\n${spec.role}-done`
+          : `${spec.role}-done`);
       return {
-        text: `${spec.role}-done`,
-        finalContent: `${spec.role}-done`,
+        text: out,
+        finalContent: out,
         outcome: { status: 'finished', reason: null },
         toolEvents: [],
         modelName: 'stub',
@@ -1009,13 +1078,20 @@ test('maxCachedSessions LRU eviction caps non-running in-memory sessions while p
   });
 
   sim.setMaxCachedSessions(2);
-  const okRunner = async () => ({
-    text: 'ok',
-    finalContent: 'ok',
-    outcome: { status: 'finished', reason: null },
-    toolEvents: [],
-    modelName: 'stub',
-  });
+  const okRunner = async (_messages, spec) => {
+    const out = spec.role === 'character'
+      ? JSON.stringify({ inner_monologue: 'ok', public_action: 'ok' })
+      : (spec.role === 'game_master' && !spec.targetCharacterId
+        ? `${JSON.stringify({ action_outcomes: [{ character_id: alice.id, status: 'succeeded' }] })}\nok`
+        : 'ok');
+    return {
+      text: out,
+      finalContent: out,
+      outcome: { status: 'finished', reason: null },
+      toolEvents: [],
+      modelName: 'stub',
+    };
+  };
 
   const s1 = await sim.runSimulation({ bookId, premise: '会话1', characterIds: [alice.id], turns: 1, headlessRunner: okRunner });
   const s2 = await sim.runSimulation({ bookId, premise: '会话2', characterIds: [alice.id], turns: 1, headlessRunner: okRunner });
