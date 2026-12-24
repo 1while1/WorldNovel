@@ -49,14 +49,66 @@ function semanticHit(row) {
   };
 }
 
+function enrichEventHitsTemporalMeta(bookId, hits) {
+  if (!Array.isArray(hits) || hits.length === 0) return hits;
+  const missingIds = [];
+  for (const hit of hits) {
+    if ((hit.sourceType === 'event' || hit.sourceType === 'story_event')
+      && (hit.location?.storyTimeOrder === undefined || hit.location?.storyTimeOrder === null || hit.branchId === undefined)) {
+      const eid = Number(hit.sourceId);
+      if (Number.isInteger(eid) && eid > 0) missingIds.push(eid);
+    }
+  }
+  if (!missingIds.length) return hits;
+  const uniqueIds = [...new Set(missingIds)];
+  const placeholders = uniqueIds.map(() => '?').join(',');
+  let rows = [];
+  try {
+    rows = db.all(
+      `SELECT e.id, e.branch_id, COALESCE(e.story_time_order, sc.story_time_order) AS effective_story_time_order
+       FROM story_events e
+       LEFT JOIN scenes sc ON sc.id = e.scene_id
+       WHERE e.book_id = ? AND e.id IN (${placeholders})`,
+      [bookId, ...uniqueIds]
+    );
+  } catch (_) {
+    return hits;
+  }
+  const byId = new Map(rows.map(r => [Number(r.id), r]));
+  return hits.map(hit => {
+    if (hit.sourceType !== 'event' && hit.sourceType !== 'story_event') return hit;
+    const row = byId.get(Number(hit.sourceId));
+    if (!row) return hit;
+    const nextLocation = hit.location ? { ...hit.location } : null;
+    if (nextLocation && nextLocation.storyTimeOrder == null && row.effective_story_time_order != null) {
+      nextLocation.storyTimeOrder = Number(row.effective_story_time_order);
+    }
+    const nextBranchId = hit.branchId !== undefined ? hit.branchId : (row.branch_id != null ? Number(row.branch_id) : null);
+    if (nextLocation === hit.location && nextBranchId === hit.branchId) return hit;
+    return {
+      ...hit,
+      ...(nextBranchId != null ? { branchId: nextBranchId } : {}),
+      location: nextLocation || (row.effective_story_time_order != null ? { storyTimeOrder: Number(row.effective_story_time_order) } : null),
+    };
+  });
+}
+
 async function searchEvidence(bookId, query, options = {}, dependencies = {}) {
   const scope = options.narrativeScope || narrativeScope(bookId, options.chapterId, null, {
-    viewerCharacterId: options.viewerCharacterId,
-    epistemicMode: options.epistemicMode,
+    viewerCharacterId: options.viewerCharacterId !== undefined ? options.viewerCharacterId : options.viewer_character_id,
+    povCharacterId: options.povCharacterId !== undefined ? options.povCharacterId : options.pov_character_id,
+    epistemicMode: options.epistemicMode !== undefined ? options.epistemicMode : options.epistemic_mode,
+    branchId: options.branchId !== undefined ? options.branchId : options.branch_id,
+    sceneId: options.sceneId !== undefined ? options.sceneId : options.scene_id,
+    storyTimeOrder: options.storyTimeOrder !== undefined ? options.storyTimeOrder : options.story_time_order,
   });
+  const branchId = scope?.branchId ?? (options.branchId !== undefined ? options.branchId : options.branch_id);
+  const storyTimeOrder = scope?.storyTimeOrder ?? (options.storyTimeOrder !== undefined ? options.storyTimeOrder : options.story_time_order);
   const structured = (dependencies.structured || searchStructured)(bookId, query, {
     limit: 20,
     narrativeScope: scope,
+    branchId,
+    storyTimeOrder,
   });
   const draft = (dependencies.draft || searchDrafts)(bookId, query, {
     limit: 20,
@@ -72,6 +124,8 @@ async function searchEvidence(bookId, query, options = {}, dependencies = {}) {
       excludeChapterId: options.excludeChapterId,
       chapterId: options.chapterId,
       narrativeScope: scope,
+      branchId,
+      storyTimeOrder,
     });
   } catch (_) {
     fts = [];
@@ -102,8 +156,11 @@ async function searchEvidence(bookId, query, options = {}, dependencies = {}) {
     degraded.push('semantic');
   }
 
+  const enrichedFts = (scope?.storyTimeOrder != null || scope?.branchId != null)
+    ? enrichEventHitsTemporalMeta(bookId, fts)
+    : fts;
   const scopedStructured = structured.filter(hit => allowsHit(scope, hit));
-  const scopedFts = fts.filter(hit => allowsHit(scope, hit));
+  const scopedFts = enrichedFts.filter(hit => allowsHit(scope, hit));
   const scopedSemantic = semantic.filter(hit => allowsHit(scope, hit));
   const scopedDraft = draft.filter(hit => allowsHit(scope, hit));
 
@@ -112,12 +169,18 @@ async function searchEvidence(bookId, query, options = {}, dependencies = {}) {
   try {
     const seeds = [...scopedStructured.slice(0, 6), ...scopedFts.slice(0, 6), ...scopedSemantic.slice(0, 6), ...scopedDraft.slice(0, 4)];
     const runGraph = dependencies.graph || expandWithGraphPpr;
-    graphHits = runGraph(bookId, seeds, {
+    const rawGraphHits = runGraph(bookId, seeds, {
       limit: 16,
       excludeChapterId: options.excludeChapterId,
       chapterId: options.chapterId,
       narrativeScope: scope,
-    }).filter(hit => allowsHit(scope, hit));
+      branchId,
+      storyTimeOrder,
+    });
+    const enrichedGraph = (scope?.storyTimeOrder != null || scope?.branchId != null)
+      ? enrichEventHitsTemporalMeta(bookId, rawGraphHits)
+      : rawGraphHits;
+    graphHits = enrichedGraph.filter(hit => allowsHit(scope, hit));
   } catch (_) {
     graphHits = [];
   }

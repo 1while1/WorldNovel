@@ -29,7 +29,7 @@ module.exports = {
   priority: 25,
   budget: 1600,
   build({ book, db, query, chapterId, narrativeScope }) {
-    if (narrativeScope?.historical) return null;
+    if (narrativeScope?.historical || narrativeScope?.branchId != null || narrativeScope?.isFlashback) return null;
     const { containsSecretKeyword } = require('../../domain/narrativeScope');
     const isPov = narrativeScope?.epistemicMode === 'pov' && Boolean(narrativeScope?.viewerCharacterId);
     const viewerId = isPov ? Number(narrativeScope.viewerCharacterId) : null;

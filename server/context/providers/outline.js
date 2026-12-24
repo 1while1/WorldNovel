@@ -10,13 +10,14 @@ module.exports = {
     const secretKeywords = isPov && Array.isArray(narrativeScope?.epistemic?.secretKeywords)
       ? narrativeScope.epistemic.secretKeywords
       : [];
+    const hideFutureOutlines = Boolean(isPov || narrativeScope?.historical || narrativeScope?.isFlashback);
     const parts = [];
-    if (!isPov && book.master_outline && book.master_outline.trim()) {
+    if (!hideFutureOutlines && book.master_outline && book.master_outline.trim()) {
       parts.push('◇ 全书总纲\n' + book.master_outline.trim());
     }
 
     // 定位当前章节所在卷（无章节时用最新一卷）
-    if (!isPov) {
+    if (!hideFutureOutlines) {
       let volume = null;
       if (chapterId) {
         volume = db.get(

@@ -31,14 +31,42 @@ module.exports = {
       : null;
     // 场景信号取正文保尾：正在写的位置在结尾，前文已由上下文其他节覆盖
     const sceneText = current ? String(current.content || '').slice(-4000) : '';
+    const branchId = narrativeScope?.branchId != null ? Number(narrativeScope.branchId) : null;
+    const storyTimeCutoff = narrativeScope?.storyTimeOrder !== undefined && narrativeScope?.storyTimeOrder !== null
+      ? Number(narrativeScope.storyTimeOrder)
+      : null;
+    const useChapterFilter = Boolean(narrativeScope?.historical || narrativeScope?.isFlashback || branchId != null);
+    const recentParams = [book.id];
+    let branchSql = ' AND e.branch_id IS NULL';
+    if (branchId != null) {
+      branchSql = ' AND (e.branch_id IS NULL OR e.branch_id = ?)';
+      recentParams.push(branchId);
+    }
+    let storyTimeSql = '';
+    if (storyTimeCutoff != null && (narrativeScope?.isFlashback || narrativeScope?.historical || narrativeScope?.sceneId != null)) {
+      storyTimeSql = ' AND (COALESCE(e.story_time_order, sc.story_time_order) IS NULL OR COALESCE(e.story_time_order, sc.story_time_order) <= ?)';
+      recentParams.push(storyTimeCutoff);
+    }
     const recentRows = db.all(`
-      SELECT ec.subject_ref, e.id AS event_id FROM story_event_changes ec
+      SELECT ec.subject_ref, e.id AS event_id, e.branch_id AS event_branch_id
+      FROM story_event_changes ec
       JOIN story_events e ON e.id = ec.event_id
-      WHERE e.book_id = ? AND ec.change_kind = 'character_state'${narrativeScope?.historical ? chapterClause(narrativeScope, 'e.chapter_id') : ''}
-      ORDER BY e.id DESC LIMIT 60`, [book.id]);
+      LEFT JOIN scenes sc ON sc.id = e.scene_id
+      WHERE e.book_id = ? AND ec.change_kind = 'character_state'${branchSql}${useChapterFilter ? chapterClause(narrativeScope, 'e.chapter_id') : ''}${storyTimeSql}
+      ORDER BY e.id DESC LIMIT 60`, recentParams);
+    const tombstoned = narrativeScope?.tombstonedEventIds;
+    const replaced = narrativeScope?.replacedCanonicalEventIds;
     const recentIds = new Set(
       recentRows
-        .filter(r => !isPov || isEventVisibleToViewer(r.event_id, narrativeScope.epistemic))
+        .filter(r => {
+          if (branchId != null && r.event_branch_id == null) {
+            const eid = Number(r.event_id);
+            if (tombstoned && tombstoned.has(eid)) return false;
+            if (replaced && replaced.has(eid)) return false;
+          }
+          if (isPov && !isEventVisibleToViewer(r.event_id, narrativeScope.epistemic)) return false;
+          return true;
+        })
         .map(r => Number(r.subject_ref))
     );
     const score = (c) => {

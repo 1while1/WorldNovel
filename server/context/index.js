@@ -123,7 +123,20 @@ function truncateToXmlSectionTokens(p, text, maxSectionTokens) {
 //（query = 用户最新输入，供检索 Provider 使用；systemTokenBudget = 系统提示整体 token 上限）
 // 返回 { text, parts, budget }：parts = 各节实际占用（token 估算，含是否被预算截断），供上下文组成面板
 async function assembleDetailed(ctx) {
-  ctx.writingTarget = writingTarget.resolveWritingTarget(ctx.book.id, ctx.selectedChapterId ?? ctx.chapterId, ctx.query);
+  const rawSceneId = ctx.sceneId !== undefined ? ctx.sceneId : ctx.scene_id;
+  let initialChapterId = ctx.selectedChapterId ?? ctx.chapterId;
+  if (initialChapterId == null && rawSceneId !== undefined && rawSceneId !== null && rawSceneId !== '') {
+    const parsedSceneId = Number(rawSceneId);
+    if (Number.isInteger(parsedSceneId) && parsedSceneId > 0) {
+      try {
+        const scRow = ctx.db.get('SELECT chapter_id FROM scenes WHERE id = ? AND book_id = ?', [parsedSceneId, ctx.book.id]);
+        if (scRow && scRow.chapter_id != null) initialChapterId = scRow.chapter_id;
+      } catch (_) {
+        // Defer validation errors to narrativeScope()
+      }
+    }
+  }
+  ctx.writingTarget = writingTarget.resolveWritingTarget(ctx.book.id, initialChapterId, ctx.query);
   ctx.selectedChapterId = ctx.writingTarget.selectedChapterId;
   ctx.chapterId = ctx.writingTarget.targetChapterId || ctx.writingTarget.anchorChapterId || null;
   ctx.chapterPositions = ctx.writingTarget.chapters;
@@ -133,7 +146,11 @@ async function assembleDetailed(ctx) {
     ctx.chapterPositions,
     {
       viewerCharacterId: ctx.viewerCharacterId !== undefined ? ctx.viewerCharacterId : ctx.viewer_character_id,
-      epistemicMode: ctx.epistemicMode || ctx.epistemic_mode,
+      povCharacterId: ctx.povCharacterId !== undefined ? ctx.povCharacterId : ctx.pov_character_id,
+      epistemicMode: ctx.epistemicMode !== undefined ? ctx.epistemicMode : ctx.epistemic_mode,
+      branchId: ctx.branchId !== undefined ? ctx.branchId : ctx.branch_id,
+      sceneId: rawSceneId,
+      storyTimeOrder: ctx.storyTimeOrder !== undefined ? ctx.storyTimeOrder : ctx.story_time_order,
     }
   );
   const budget = Number(ctx.systemTokenBudget) > 0
