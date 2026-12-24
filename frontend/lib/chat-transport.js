@@ -107,6 +107,33 @@ export function buildStreamKey(parts) {
 	return `${book}::${run}::${actor}`;
 }
 
+export function attachNarrativeScope(target, scope) {
+	const out = target && typeof target === "object" ? { ...target } : {};
+	if (!scope || typeof scope !== "object") return out;
+	if (scope.branchId != null && scope.branchId !== "" && out.branchId == null) {
+		out.branchId = Number(scope.branchId);
+	}
+	if (scope.sceneId != null && scope.sceneId !== "" && out.sceneId == null) {
+		out.sceneId = Number(scope.sceneId);
+	}
+	const rawViewer =
+		scope.viewerCharacterId != null && scope.viewerCharacterId !== ""
+			? Number(scope.viewerCharacterId)
+			: scope.povCharacterId != null && scope.povCharacterId !== ""
+				? Number(scope.povCharacterId)
+				: null;
+	if (
+		scope.epistemicMode === "pov" &&
+		rawViewer != null &&
+		Number.isFinite(rawViewer)
+	) {
+		if (out.viewerCharacterId == null) out.viewerCharacterId = rawViewer;
+		if (out.povCharacterId == null) out.povCharacterId = rawViewer;
+		if (out.epistemicMode == null) out.epistemicMode = "pov";
+	}
+	return out;
+}
+
 // ---------- 传输核心 ----------
 export function createChatTransport(deps) {
 	const d = deps || {};
@@ -214,10 +241,21 @@ export function createChatTransport(deps) {
 			if (typeof sink.typing === "function")
 				sink.typing(true, CONSULT_TYPING_TEXT);
 			try {
-				const data = await api("POST", CONSULT_PATH, {
-					question: content,
-					chapterId: context.getChapterId ? context.getChapterId() : null,
-				});
+				const scope =
+					typeof context.getNarrativeScope === "function"
+						? context.getNarrativeScope()
+						: null;
+				const data = await api(
+					"POST",
+					CONSULT_PATH,
+					attachNarrativeScope(
+						{
+							question: content,
+							chapterId: context.getChapterId ? context.getChapterId() : null,
+						},
+						scope,
+					),
+				);
 				if (typeof sink.typing === "function") sink.typing(false);
 				commitMessage({
 					role: "consultant",
@@ -259,8 +297,13 @@ export function createChatTransport(deps) {
 						actorId: streamOpts.actorId,
 					})
 				: DEFAULT_LANE_KEY;
+		const scope =
+			typeof context.getNarrativeScope === "function"
+				? context.getNarrativeScope()
+				: null;
+		const scopedBody = attachNarrativeScope(body, scope);
 		return enqueueChat({
-			body,
+			body: scopedBody,
 			bookId,
 			laneKey,
 			streamOpts: streamOpts || null,

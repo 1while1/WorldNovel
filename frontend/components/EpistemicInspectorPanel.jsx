@@ -9,6 +9,11 @@ import {
 	revealFact,
 	upsertBelief,
 } from "../lib/world-model-api.js";
+import {
+	getNarrativeScope,
+	setNarrativeScope,
+	subscribeNarrativeScope,
+} from "../lib/writing-prefs.js";
 
 const STATUS_LABELS = {
 	known: "已知",
@@ -19,7 +24,47 @@ const STATUS_LABELS = {
 
 export default function EpistemicInspectorPanel({ bookId }) {
 	const [matrix, setMatrix] = useState({ characters: [], facts: [] });
-	const [viewerFilter, setViewerFilter] = useState("");
+	const initialScope = getNarrativeScope(bookId);
+	const [viewerFilter, setViewerFilter] = useState(
+		initialScope.epistemicMode === "pov" &&
+			initialScope.viewerCharacterId != null
+			? String(initialScope.viewerCharacterId)
+			: "",
+	);
+
+	function selectSharedViewer(nextVal) {
+		const str = nextVal ? String(nextVal) : "";
+		setViewerFilter(str);
+		if (bookId != null) {
+			setNarrativeScope(
+				bookId,
+				str
+					? {
+							viewerCharacterId: Number(str),
+							povCharacterId: Number(str),
+							epistemicMode: "pov",
+						}
+					: {
+							viewerCharacterId: null,
+							povCharacterId: null,
+							epistemicMode: "omniscient",
+						},
+			);
+		}
+	}
+
+	useEffect(() => {
+		const syncFromShared = () => {
+			const sc = getNarrativeScope(bookId);
+			setViewerFilter(
+				sc.epistemicMode === "pov" && sc.viewerCharacterId != null
+					? String(sc.viewerCharacterId)
+					: "",
+			);
+		};
+		syncFromShared();
+		return subscribeNarrativeScope(syncFromShared);
+	}, [bookId]);
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState(null);
 	const [notice, setNotice] = useState(null);
@@ -174,7 +219,7 @@ export default function EpistemicInspectorPanel({ bookId }) {
 						aria-label="筛选角色视角"
 						data-epistemic-viewer-filter="1"
 						value={viewerFilter}
-						onChange={(e) => setViewerFilter(e.target.value)}
+						onChange={(e) => selectSharedViewer(e.target.value)}
 					>
 						<option value="">全部角色</option>
 						{characters.map((c) => (

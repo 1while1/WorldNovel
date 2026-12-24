@@ -39,6 +39,16 @@ export default function AgentScopeBar({
 	boundaryValue,
 	boundaryDisabled,
 	onBoundaryChange,
+	showNarrativeScope,
+	branchOptions,
+	branchValue,
+	onBranchChange,
+	sceneOptions,
+	sceneValue,
+	onSceneChange,
+	povOptions,
+	povValue,
+	onPovChange,
 	mode,
 	onToggleMode,
 	statusText,
@@ -47,9 +57,15 @@ export default function AgentScopeBar({
 	const scopeSelRef = useRef(null);
 	const convSelRef = useRef(null);
 	const boundarySelRef = useRef(null);
+	const branchSelRef = useRef(null);
+	const sceneSelRef = useRef(null);
+	const povSelRef = useRef(null);
 	useNativeChangeFallback(scopeSelRef, onScopeChange);
 	useNativeChangeFallback(convSelRef, onConversationChange);
 	useNativeChangeFallback(boundarySelRef, onBoundaryChange);
+	useNativeChangeFallback(branchSelRef, onBranchChange);
+	useNativeChangeFallback(sceneSelRef, onSceneChange);
+	useNativeChangeFallback(povSelRef, onPovChange);
 	return (
 		<div className="agent-scope-bar">
 			<label className="agent-scope-field">
@@ -101,6 +117,61 @@ export default function AgentScopeBar({
 					))}
 				</select>
 			</label>
+			{showNarrativeScope ? (
+				<>
+					<label className="agent-scope-field">
+						<span className="agent-scope-label">分支</span>
+						<select
+							id="agent-branch-select"
+							aria-label="时间线分支"
+							title="时间线分支：主干或 What-if 支线"
+							ref={branchSelRef}
+							value={branchValue || ""}
+							onChange={(e) => call(onBranchChange, e.target.value)}
+						>
+							{(branchOptions || [{ value: "", label: "主干" }]).map((o) => (
+								<option key={o.value} value={o.value}>
+									{o.label}
+								</option>
+							))}
+						</select>
+					</label>
+					<label className="agent-scope-field">
+						<span className="agent-scope-label">场景</span>
+						<select
+							id="agent-scene-select"
+							aria-label="当前场景"
+							title="当前场景：整章/全书或聚焦单个场景"
+							ref={sceneSelRef}
+							value={sceneValue || ""}
+							onChange={(e) => call(onSceneChange, e.target.value)}
+						>
+							{(sceneOptions || [{ value: "", label: "整章" }]).map((o) => (
+								<option key={o.value} value={o.value}>
+									{o.label}
+								</option>
+							))}
+						</select>
+					</label>
+					<label className="agent-scope-field">
+						<span className="agent-scope-label">视角</span>
+						<select
+							id="agent-pov-select"
+							aria-label="叙事视角"
+							title="叙事视角：全知视角或限知 POV 角色"
+							ref={povSelRef}
+							value={povValue || ""}
+							onChange={(e) => call(onPovChange, e.target.value)}
+						>
+							{(povOptions || [{ value: "", label: "全知视角" }]).map((o) => (
+								<option key={o.value} value={o.value}>
+									{o.label}
+								</option>
+							))}
+						</select>
+					</label>
+				</>
+			) : null}
 			<button
 				id="btn-agent-mode"
 				className={m.execute ? "btn" : "btn btn-ghost"}

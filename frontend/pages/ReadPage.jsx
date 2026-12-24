@@ -54,6 +54,10 @@ import {
 	waitRunEvents,
 } from "../lib/chat-event-hub.js";
 import { scrollToBottom } from "../lib/scroll-follow.js";
+import {
+	buildNarrativeScopePayload,
+	getNarrativeScope,
+} from "../lib/writing-prefs.js";
 
 // 消息来源标注（B5，:289 逐字）：侧边栏发的消息在库里标 source='read'。
 const SOURCE_LABELS = {
@@ -586,10 +590,14 @@ export default function ReadPage({ bookId, chapterId }) {
 					/* 忽略 */
 				}
 			}
+			const scopePayload = buildNarrativeScopePayload(
+				getNarrativeScope(s.bookId),
+			);
+			const reqBody = { ...scopePayload, ...body };
 			const res = await fetch(`/api/books/${s.bookId}/chat/stream`, {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify(body),
+				body: JSON.stringify(reqBody),
 				signal: runAbort.signal,
 			});
 			if (res.status === 409) {

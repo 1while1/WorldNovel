@@ -55,6 +55,7 @@ export function ChatPanel(props) {
 		consultPane,
 		contextPane,
 		headExtra,
+		narrativeScope,
 	} = props;
 	// 受控优先；未传 tab 时组件自己记（单测与旧调用方不需要关心标签）
 	const [ownTab, setOwnTab] = useState("chat");
@@ -146,6 +147,89 @@ export function ChatPanel(props) {
 					</button>
 				</span>
 			</div>
+			{narrativeScope ? (
+				<fieldset
+					className="ai-scope-bar"
+					aria-label="写作叙事范围（分支、场景与视角）"
+				>
+					<label className="ai-scope-field">
+						<span className="mz-sr-only">时间线分支</span>
+						<select
+							id="writing-branch-select"
+							aria-label="时间线分支"
+							title="时间线分支：主干或 What-if 支线"
+							value={
+								narrativeScope.branchId != null
+									? String(narrativeScope.branchId)
+									: ""
+							}
+							onChange={(e) =>
+								narrativeScope.onBranchChange?.(
+									e.target.value ? Number(e.target.value) : null,
+								)
+							}
+						>
+							<option value="">主干</option>
+							{(narrativeScope.branches || []).map((br) => (
+								<option key={br.id} value={String(br.id)}>
+									{br.name || `分支 #${br.id}`}
+								</option>
+							))}
+						</select>
+					</label>
+					<label className="ai-scope-field">
+						<span className="mz-sr-only">当前场景</span>
+						<select
+							id="writing-scene-select"
+							aria-label="当前场景"
+							title="当前章节场景：整章或聚焦单个场景"
+							value={
+								narrativeScope.sceneId != null
+									? String(narrativeScope.sceneId)
+									: ""
+							}
+							onChange={(e) =>
+								narrativeScope.onSceneChange?.(
+									e.target.value ? Number(e.target.value) : null,
+								)
+							}
+						>
+							<option value="">整章</option>
+							{(narrativeScope.scenes || []).map((sc) => (
+								<option key={sc.id} value={String(sc.id)}>
+									{sc.title || `场景 #${sc.id}`}
+								</option>
+							))}
+						</select>
+					</label>
+					<label className="ai-scope-field">
+						<span className="mz-sr-only">叙事视角</span>
+						<select
+							id="writing-pov-select"
+							aria-label="叙事视角"
+							title="叙事视角：全知视角或限知 POV 角色"
+							value={
+								narrativeScope.epistemicMode === "pov" &&
+								narrativeScope.viewerCharacterId != null
+									? String(narrativeScope.viewerCharacterId)
+									: ""
+							}
+							onChange={(e) =>
+								narrativeScope.onPovChange?.(
+									e.target.value ? Number(e.target.value) : null,
+								)
+							}
+						>
+							<option value="">全知视角</option>
+							{(narrativeScope.characters || []).map((ch) => (
+								<option key={ch.id} value={String(ch.id)}>
+									POV: {ch.name || `角色 #${ch.id}`}
+								</option>
+							))}
+						</select>
+					</label>
+				</fieldset>
+			) : null}
 			<div
 				id="ai-pane-chat"
 				className="ai-pane ai-pane-chat"

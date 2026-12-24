@@ -17,6 +17,7 @@ import {
 	createChatWorkspaceController,
 	useChatWorkspace,
 } from "../hooks/use-chat-workspace.js";
+import { useNarrativeScope } from "../hooks/use-writing-prefs.js";
 import {
 	getFocusState,
 	setFocusChatOpen,
@@ -88,6 +89,7 @@ function buildApi(controller) {
 		loadChat: withWritingStatusRefresh(controller.loadChat),
 		loadWorld: () => controller.loadWorld(),
 		loadCharacters: () => controller.loadCharacters(),
+		loadNarrativeScopeOptions: () => controller.loadNarrativeScopeOptions(),
 		bindChatEvents: () => controller.bindChatEvents(),
 		currentWritingConversationId: () => controller.currentConversationId(),
 		renderActionCard: (action, opts) =>
@@ -102,6 +104,7 @@ const NULL_API = {
 	async loadChat() {},
 	async loadWorld() {},
 	async loadCharacters() {},
+	async loadNarrativeScopeOptions() {},
 	bindChatEvents() {},
 	currentWritingConversationId() {
 		return null;
@@ -159,10 +162,29 @@ function ChatWorkspace({ controller }) {
 		() => getEditorMetaSnapshot()?.chapterId ?? null,
 		() => null,
 	);
-	// biome-ignore lint/correctness/useExhaustiveDependencies: 切到「本章上下文」或切章时重新组装（controller 稳定）
+	const bookId = controller.getBookId();
+	const activeScope = useNarrativeScope(bookId);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: 切章时加载当前章场景并校验 sceneId（controller 稳定）
+	useEffect(() => {
+		if (bookId != null && editorChapterId != null) {
+			controller.loadChapterScenes(editorChapterId);
+		}
+	}, [bookId, editorChapterId]);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: 切到「本章上下文」、切章或切叙事范围时重新组装（controller 稳定）
 	useEffect(() => {
 		if (tab === "context") controller.loadChapterContext();
-	}, [tab, editorChapterId]);
+	}, [
+		tab,
+		editorChapterId,
+		activeScope.branchId,
+		activeScope.sceneId,
+		activeScope.viewerCharacterId,
+		activeScope.epistemicMode,
+	]);
+
+	const scopeCharacters = state.characters.length
+		? state.characters
+		: state.scopeCharacters;
 
 	return (
 		<>
@@ -171,6 +193,32 @@ function ChatWorkspace({ controller }) {
 				tab={tab}
 				onTabChange={onTabChange}
 				headExtra={<ContinueStyleMenu />}
+				narrativeScope={{
+					branchId: activeScope.branchId,
+					sceneId: activeScope.sceneId,
+					viewerCharacterId: activeScope.viewerCharacterId,
+					epistemicMode: activeScope.epistemicMode,
+					branches: state.branches,
+					scenes: state.scenes,
+					characters: scopeCharacters,
+					onBranchChange: (branchId) =>
+						controller.updateNarrativeScope({ branchId }),
+					onSceneChange: (sceneId) => controller.selectNarrativeScene(sceneId),
+					onPovChange: (viewerCharacterId) =>
+						controller.updateNarrativeScope(
+							viewerCharacterId != null
+								? {
+										viewerCharacterId,
+										povCharacterId: viewerCharacterId,
+										epistemicMode: "pov",
+									}
+								: {
+										viewerCharacterId: null,
+										povCharacterId: null,
+										epistemicMode: "omniscient",
+									},
+						),
+				}}
 				consultPane={
 					<ConsultPane
 						records={state.consultLog}
