@@ -77,6 +77,8 @@ const TABLES = [
   { table: 'chapter_extraction_runs' },
   { table: 'simulation_sessions' },
   { table: 'simulation_turns', parent: 'simulation_sessions', fk: 'sim_id' },
+  { table: 'simulation_character_states', parent: 'simulation_sessions', fk: 'sim_id' },
+  { table: 'simulation_renders' },
   { table: 'projection_watermarks' },
   { table: 'sidebar_preferences' },
 ];
@@ -311,7 +313,7 @@ function restoreBookBackup(file, opts) {
     const deferredUpdates = [];
     for (const def of TABLES) {
       const cols = tableColumns(def.table);
-      const rawRows = data.tables[def.table] || [];
+      const rawRows = (data.tables && data.tables[def.table]) || [];
       const rows = def.table === 'world_entities'
         ? orderSelfReferencingRows(rawRows, 'parent_entity_id')
         : rawRows;

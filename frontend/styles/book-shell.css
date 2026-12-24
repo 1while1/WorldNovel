@@ -1478,7 +1478,7 @@ body.focus-mode #page-book .panel-chat .composer-card textarea {
 /* ---------- 暗色主题（阶段 3 只覆盖写作页） ----------
    栏内仍有不少旧样式读 base.css 的纸墨变量；写作页显示时把这些变量整体改指到令牌，
    挂在 body 上是为了让弹窗、提示条这类挂在 body 下的节点一起变暗。其他页面不受影响。 */
-:root[data-theme="dark"] body:has(> #page-book:not(.hidden)) {
+:root[data-theme="dark"] body[data-active-route="book"] {
 	color-scheme: dark;
 	--paper: var(--mz-surface);
 	--recessed: var(--mz-surface-2);
@@ -1503,78 +1503,71 @@ body.focus-mode #page-book .panel-chat .composer-card textarea {
 
 /* 旧样式里写死的浅底与深色悬停，暗色下会刺眼或看不见，逐条改指到令牌 */
 /* biome-ignore lint/style/noDescendingSpecificity: 前面已按令牌写过悬停的具体按钮理应继续优先，这里只兜底旧样式 */
-:root[data-theme="dark"] body:has(> #page-book:not(.hidden)) .btn:hover,
-:root[data-theme="dark"] body:has(> #page-book:not(.hidden)) .icon-btn:hover,
+:root[data-theme="dark"] body[data-active-route="book"] .btn:hover,
+:root[data-theme="dark"] body[data-active-route="book"] .icon-btn:hover,
+:root[data-theme="dark"] body[data-active-route="book"] #btn-mode.mode-on:hover,
 :root[data-theme="dark"]
-	body:has(> #page-book:not(.hidden))
-	#btn-mode.mode-on:hover,
-:root[data-theme="dark"]
-	body:has(> #page-book:not(.hidden))
+	body[data-active-route="book"]
 	.drift-badge:is(.error, .failed) {
 	background: rgba(255, 255, 255, 0.06);
 }
 /* biome-ignore lint/style/noDescendingSpecificity: 同上，只兜底旧样式的目录行悬停 */
-:root[data-theme="dark"] body:has(> #page-book:not(.hidden)) .item-row:hover {
+:root[data-theme="dark"] body[data-active-route="book"] .item-row:hover {
 	background: rgba(255, 255, 255, 0.06);
 }
 /* biome-ignore lint/style/noDescendingSpecificity: 同上 */
-:root[data-theme="dark"] body:has(> #page-book:not(.hidden)) .volume-row:hover {
+:root[data-theme="dark"] body[data-active-route="book"] .volume-row:hover {
 	background: rgba(255, 255, 255, 0.06);
 }
 :root[data-theme="dark"]
-	body:has(> #page-book:not(.hidden))
+	body[data-active-route="book"]
 	:is(.btn-stop:hover, .d-old, .drift-badge.major) {
 	background: color-mix(in srgb, var(--mz-danger) 14%, transparent);
 }
-:root[data-theme="dark"] body:has(> #page-book:not(.hidden)) .btn-danger {
+:root[data-theme="dark"] body[data-active-route="book"] .btn-danger {
 	background: var(--mz-danger);
 	border-color: var(--mz-danger);
 	color: var(--mz-bg);
 }
-:root[data-theme="dark"] body:has(> #page-book:not(.hidden)) .btn-danger:hover {
+:root[data-theme="dark"] body[data-active-route="book"] .btn-danger:hover {
 	background: color-mix(in srgb, var(--mz-danger) 85%, #fff);
 }
 :root[data-theme="dark"]
-	body:has(> #page-book:not(.hidden))
+	body[data-active-route="book"]
+	#page-book
 	.module-workbench-link {
 	border-color: var(--mz-line-2);
 }
-:root[data-theme="dark"] body:has(> #page-book:not(.hidden)) .modal-mask {
+:root[data-theme="dark"] body[data-active-route="book"] .modal-mask {
 	background: rgba(0, 0, 0, 0.55);
 }
-:root[data-theme="dark"]
-	body:has(> #page-book:not(.hidden))
-	:is(.modal, .toast) {
+:root[data-theme="dark"] body[data-active-route="book"] :is(.modal, .toast) {
 	box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5);
 }
 :root[data-theme="dark"]
-	body:has(> #page-book:not(.hidden))
+	body[data-active-route="book"]
 	:is(.drift-badge.minor, .lock-badge.relock) {
 	color: var(--mz-warn);
 	border-color: var(--mz-warn);
 }
-:root[data-theme="dark"]
-	body:has(> #page-book:not(.hidden))
-	.drift-badge.minor {
+:root[data-theme="dark"] body[data-active-route="book"] .drift-badge.minor {
 	background: var(--mz-warn-soft);
 }
 :root[data-theme="dark"]
-	body:has(> #page-book:not(.hidden))
+	body[data-active-route="book"]
 	:is(.relock-banner, .expired-banner, .ctx-bd-note) {
 	color: var(--mz-warn);
 	background: var(--mz-warn-soft);
 	border-color: color-mix(in srgb, var(--mz-warn) 40%, transparent);
 }
-:root[data-theme="dark"] body:has(> #page-book:not(.hidden)) .expired-tool {
+:root[data-theme="dark"] body[data-active-route="book"] .expired-tool {
 	border-color: color-mix(in srgb, var(--mz-warn) 50%, transparent);
 }
-:root[data-theme="dark"]
-	body:has(> #page-book:not(.hidden))
-	.expired-tool:hover {
+:root[data-theme="dark"] body[data-active-route="book"] .expired-tool:hover {
 	background: var(--mz-warn-soft);
 }
 :root[data-theme="dark"]
-	body:has(> #page-book:not(.hidden))
+	body[data-active-route="book"]
 	:is(
 		.tool-call-body pre,
 		.action-preview,
@@ -1586,32 +1579,33 @@ body.focus-mode #page-book .panel-chat .composer-card textarea {
 	border-color: var(--mz-line);
 }
 :root[data-theme="dark"]
-	body:has(> #page-book:not(.hidden))
+	body[data-active-route="book"]
 	:is(.action-preview .preview-changes, .ctx-meter, .archived-body) {
 	border-color: var(--mz-line);
 }
-:root[data-theme="dark"] body:has(> #page-book:not(.hidden)) .ctx-bar {
+:root[data-theme="dark"] body[data-active-route="book"] #page-book .ctx-bar {
 	background: var(--mz-line);
 }
 :root[data-theme="dark"]
-	body:has(> #page-book:not(.hidden))
+	body[data-active-route="book"]
 	.action-preview
 	.preview-warn {
 	color: var(--mz-danger);
 }
 :root[data-theme="dark"]
-	body:has(> #page-book:not(.hidden))
+	body[data-active-route="book"]
+	#page-book
 	.ctx-fill.ctx-warn {
 	background: var(--mz-danger);
 }
 :root[data-theme="dark"]
-	body:has(> #page-book:not(.hidden))
+	body[data-active-route="book"]
 	.msg-action.status-approved
 	.action-status {
 	color: var(--mz-success);
 }
 :root[data-theme="dark"]
-	body:has(> #page-book:not(.hidden))
+	body[data-active-route="book"]
 	.msg-action:is(.status-expired, .status-superseded)
 	.action-status {
 	color: var(--mz-warn);
