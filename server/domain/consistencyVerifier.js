@@ -16,6 +16,25 @@ const DEFAULT_MAX_CLAIMS = 12;
 const EVIDENCE_TOTAL_CAP = 80;
 const EVIDENCE_LEDGER_QUOTA = 50;
 const EVIDENCE_RETRIEVED_QUOTA = 30;
+const DECOMPOSE_MAX_TOKENS = 4096;
+const DECOMPOSE_RETRY_MAX_TOKENS = 8192;
+const VERIFY_MAX_TOKENS = 6000;
+const VERIFY_RETRY_MAX_TOKENS = 10000;
+
+function isEmptyOutputError(err) {
+  return Boolean(err && typeof err === 'object' && err.code === 'LLM_EMPTY_OUTPUT');
+}
+
+async function callLlmWithEmptyOutputRetry(llmCall, messages, opts, retryMaxTokens) {
+  try {
+    return await llmCall(messages, opts);
+  } catch (err) {
+    if (isEmptyOutputError(err) && retryMaxTokens > (opts.maxTokens || 0)) {
+      return await llmCall(messages, { ...opts, maxTokens: retryMaxTokens });
+    }
+    throw err;
+  }
+}
 
 function selectBalancedEvidence(ledgerEntries, retrievedList, opts = {}) {
   const totalCap = Math.max(1, Number(opts.totalCap) || EVIDENCE_TOTAL_CAP);
@@ -278,12 +297,17 @@ async function decomposeAtomicClaims(bookId, { title = '', content = '', maxClai
         content: `【章节标题】${title || '未命名章节'}${partHeader}\n\n【完整正文】\n${chunks[i]}`,
       },
     ];
-    const reply = await llmCall(messages, {
-      maxTokens: 1600,
-      temperature: 0.1,
-      signal,
-      meta: { bookId, scope: 'consistency-decompose' },
-    });
+    const reply = await callLlmWithEmptyOutputRetry(
+      llmCall,
+      messages,
+      {
+        maxTokens: DECOMPOSE_MAX_TOKENS,
+        temperature: 0.1,
+        signal,
+        meta: { bookId, scope: 'consistency-decompose' },
+      },
+      DECOMPOSE_RETRY_MAX_TOKENS
+    );
     const parsed = parseJsonLoose(reply);
     const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.claims) ? parsed.claims : []);
     for (const item of list) {
@@ -397,12 +421,17 @@ async function runTier2Verification(bookId, opts = {}) {
     },
   ];
 
-  const verifyReply = await llmCall(verifyMessages, {
-    maxTokens: 2000,
-    temperature: 0.1,
-    signal: opts.signal || null,
-    meta: { bookId: bid, scope: 'consistency-verify' },
-  });
+  const verifyReply = await callLlmWithEmptyOutputRetry(
+    llmCall,
+    verifyMessages,
+    {
+      maxTokens: VERIFY_MAX_TOKENS,
+      temperature: 0.1,
+      signal: opts.signal || null,
+      meta: { bookId: bid, scope: 'consistency-verify' },
+    },
+    VERIFY_RETRY_MAX_TOKENS
+  );
   const parsed = parseJsonLoose(verifyReply);
   const rawFindings = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.findings) ? parsed.findings : []);
   const claimMap = new Map(claims.map(c => [c.id, c]));

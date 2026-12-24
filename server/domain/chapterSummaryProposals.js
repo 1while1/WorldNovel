@@ -522,10 +522,10 @@ async function extractChapterProposals(book, chapter, summary, modelClient, opts
 
   let rawCandidates;
   try {
-    rawCandidates = await callStage1(2800, 0.15);
+    rawCandidates = await callStage1(5000, 0.15);
   } catch (_) {
     try {
-      rawCandidates = await callStage1(3800, 0.35);
+      rawCandidates = await callStage1(8000, 0.35);
     } catch (secondErr) {
       return { proposals: [], warning: `状态变化提取失败：${secondErr.message}`, skippedChanges: 0, discarded: [] };
     }
@@ -712,10 +712,10 @@ async function extractChapterProposals(book, chapter, summary, modelClient, opts
     };
     let stage2Result = null;
     try {
-      stage2Result = await callStage2(2000, 0.15);
+      stage2Result = await callStage2(4096, 0.15);
     } catch (_) {
       try {
-        stage2Result = await callStage2(2800, 0.3);
+        stage2Result = await callStage2(7000, 0.3);
       } catch (secondErr) {
         warnings.push(`认知与因果二阶段提取失败，已保留一阶段提案：${secondErr.message}`);
       }

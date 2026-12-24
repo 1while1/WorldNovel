@@ -22,6 +22,7 @@ function parseArgs(argv) {
   const opts = {
     mode: 'mock',
     chapters: 20,
+    turns: 10,
     outDir: null,
     skipStability: false,
     help: false,
@@ -36,6 +37,10 @@ function parseArgs(argv) {
       opts.chapters = Number(arg.slice('--chapters='.length));
     } else if (arg === '--chapters' && argv[i + 1]) {
       opts.chapters = Number(argv[++i]);
+    } else if (arg.startsWith('--turns=')) {
+      opts.turns = Number(arg.slice('--turns='.length));
+    } else if (arg === '--turns' && argv[i + 1]) {
+      opts.turns = Number(argv[++i]);
     } else if (arg.startsWith('--out-dir=')) {
       opts.outDir = arg.slice('--out-dir='.length).trim();
     } else if (arg === '--out-dir' && argv[i + 1]) {
@@ -293,10 +298,15 @@ async function runWorldModelAcceptance(rawOpts = {}) {
   const opts = {
     mode: 'mock',
     chapters: 20,
+    turns: 10,
     outDir: null,
     skipStability: false,
     ...rawOpts,
   };
+  const resolvedTurns = Number.isInteger(Number(opts.turns)) && Number(opts.turns) > 0
+    ? Math.floor(Number(opts.turns))
+    : 10;
+  opts.turns = resolvedTurns;
 
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'worldnovel-acceptance-'));
   const tempDbFile = path.join(tempDir, 'acceptance.db');
@@ -311,6 +321,29 @@ async function runWorldModelAcceptance(rawOpts = {}) {
   try {
     db = require('../server/db');
     await db.init({ filePath: tempDbFile });
+
+    if (opts.mode === 'live') {
+      const { llmConfig } = require('../server/llm');
+      const envApiKey = (process.env.NOVEL_EVAL_API_KEY || process.env.OPENAI_API_KEY || '').trim();
+      const envBaseUrl = (process.env.NOVEL_EVAL_BASE_URL || process.env.OPENAI_BASE_URL || '').trim();
+      const envModel = (process.env.NOVEL_EVAL_MODEL || '').trim();
+      if (envApiKey) {
+        db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('api_key', ?)", [envApiKey]);
+      }
+      if (envBaseUrl) {
+        db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('base_url', ?)", [envBaseUrl]);
+      }
+      if (envModel) {
+        db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('model', ?)", [envModel]);
+      }
+      const cfg = llmConfig();
+      if (!cfg.apiKey) {
+        throw new Error(
+          'Live acceptance mode (--mode=live) requires LLM credentials. ' +
+          'Set NOVEL_EVAL_API_KEY (or OPENAI_API_KEY) and optionally NOVEL_EVAL_BASE_URL / NOVEL_EVAL_MODEL.'
+        );
+      }
+    }
 
     const { seedBook } = require('../server/migrations/001-character-hub');
     const { seedEntityFieldDefinitions } = require('../server/migrations/034-entity-event-ontology');
@@ -497,9 +530,9 @@ async function runWorldModelAcceptance(rawOpts = {}) {
       branchId: mainBranchId,
       premise: '青岚星港三十日博弈：两派势力与三名角色围绕暗礁航道、有限补给与十五日承诺展开推演。',
       characterIds: [lin.id, su.id, zhou.id],
-      turns: 10,
+      turns: opts.turns,
       horizonDays: 30,
-      daysPerTurn: 3,
+      daysPerTurn: Math.max(1, Math.ceil(30 / opts.turns)),
       offscreenEnabled: true,
       protagonistId: lin.id,
       protagonistLocationId: port.id,
@@ -510,7 +543,7 @@ async function runWorldModelAcceptance(rawOpts = {}) {
     const offscreenEventsCount = (sim30.offscreenEvents || []).length;
     const discoveredCluesCount = (sim30.discoveredClues || []).length;
     const worldDayReached = Number(sim30.worldClockDay || 1);
-    const causalChainVerified = (sim30.transcript || []).length >= 10 && offscreenEventsCount > 0 && discoveredCluesCount > 0;
+    const causalChainVerified = (sim30.transcript || []).length >= opts.turns && offscreenEventsCount > 0 && discoveredCluesCount > 0;
 
     const stage2 = {
       passed: sim30.status === 'finished' && worldDayReached >= 30 && causalChainVerified,
@@ -560,7 +593,9 @@ async function runWorldModelAcceptance(rawOpts = {}) {
     ).n;
     const mainSampleText = (sim30.transcript || []).map(t => t.resolution || '').join('\n');
     const altSampleText = (altSim.transcript || []).map(t => t.resolution || '').join('\n');
-    const outcomesDiverged = mainSampleText !== altSampleText && altSampleText.includes('联合勘测');
+    const outcomesDiverged = opts.mode === 'live'
+      ? (mainSampleText !== altSampleText && altSampleText.trim().length > 0)
+      : (mainSampleText !== altSampleText && altSampleText.includes('联合勘测'));
     const mainBranchUnpolluted = mainTurnCountBeforeBranch === mainTurnCountAfterBranch;
 
     const stage3 = {
@@ -855,6 +890,7 @@ async function runWorldModelAcceptance(rawOpts = {}) {
       inputs: {
         mode: opts.mode,
         chapters: opts.chapters,
+        turns: opts.turns,
         skipStability: opts.skipStability,
       },
       costTelemetry,
@@ -923,7 +959,7 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
     console.log(
-      'Usage: node tools/run-world-model-acceptance.js [--mode=mock|live] [--chapters=20] [--out-dir=<dir>] [--skip-stability]'
+      'Usage: node tools/run-world-model-acceptance.js [--mode=mock|live] [--chapters=20] [--turns=10] [--out-dir=<dir>] [--skip-stability]'
     );
     process.exit(0);
   }
