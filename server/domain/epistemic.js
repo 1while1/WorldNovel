@@ -502,17 +502,63 @@ function getViewerEpistemicState(bookId, viewerCharacterId, options = {}) {
   const storyTimeOrder = options.storyTimeOrder !== undefined && options.storyTimeOrder !== null && options.storyTimeOrder !== ''
     ? Number(options.storyTimeOrder)
     : null;
+  const rawBranchId = options.branchId !== undefined ? options.branchId : options.branch_id;
+  const branchId = rawBranchId !== undefined && rawBranchId !== null && rawBranchId !== ''
+    ? Number(rawBranchId)
+    : null;
   const chapterPositions = listChapterPositions(bid);
   const chapterRanks = new Map(chapterPositions.map((ch, idx) => [Number(ch.id), ch.global_ordinal ?? idx + 1]));
 
-  const witnessRows = db.all(
-    `SELECT ew.event_id, ew.witness_role, ew.chapter_id, e.chapter_id AS event_chapter_id, e.story_time_order
-     FROM event_witnesses ew
-     JOIN story_events e ON e.id = ew.event_id
-     WHERE ew.book_id = ? AND ew.character_id = ?`,
-    [bid, viewer.id]
+  let tombstonedEventIds = null;
+  let replacedCanonicalEventIds = null;
+  if (branchId != null && Number.isInteger(branchId) && branchId > 0) {
+    try {
+      tombstonedEventIds = new Set(
+        db.all(
+          'SELECT canonical_event_id FROM branch_event_tombstones WHERE book_id = ? AND branch_id = ?',
+          [bid, branchId]
+        ).map(r => Number(r.canonical_event_id))
+      );
+      replacedCanonicalEventIds = new Set(
+        db.all(
+          'SELECT replaces_canonical_event_id FROM story_events WHERE book_id = ? AND branch_id = ? AND replaces_canonical_event_id IS NOT NULL',
+          [bid, branchId]
+        ).map(r => Number(r.replaces_canonical_event_id))
+      );
+    } catch (_) {
+      tombstonedEventIds = new Set();
+      replacedCanonicalEventIds = new Set();
+    }
+  }
+
+  const witnessRows = (branchId != null
+    ? db.all(
+      `SELECT ew.event_id, ew.witness_role, ew.chapter_id,
+              e.chapter_id AS event_chapter_id, e.branch_id AS event_branch_id,
+              COALESCE(e.story_time_order, sc.story_time_order) AS effective_story_time_order
+       FROM event_witnesses ew
+       JOIN story_events e ON e.id = ew.event_id
+       LEFT JOIN scenes sc ON sc.id = e.scene_id
+       WHERE ew.book_id = ? AND ew.character_id = ? AND (e.branch_id IS NULL OR e.branch_id = ?)`,
+      [bid, viewer.id, branchId]
+    )
+    : db.all(
+      `SELECT ew.event_id, ew.witness_role, ew.chapter_id,
+              e.chapter_id AS event_chapter_id, e.branch_id AS event_branch_id,
+              COALESCE(e.story_time_order, sc.story_time_order) AS effective_story_time_order
+       FROM event_witnesses ew
+       JOIN story_events e ON e.id = ew.event_id
+       LEFT JOIN scenes sc ON sc.id = e.scene_id
+       WHERE ew.book_id = ? AND ew.character_id = ? AND e.branch_id IS NULL`,
+      [bid, viewer.id]
+    )
   ).filter(row => {
-    if (storyTimeOrder != null && row.story_time_order != null && Number(row.story_time_order) > storyTimeOrder) {
+    if (branchId != null && row.event_branch_id == null) {
+      const eid = Number(row.event_id);
+      if (tombstonedEventIds && tombstonedEventIds.has(eid)) return false;
+      if (replacedCanonicalEventIds && replacedCanonicalEventIds.has(eid)) return false;
+    }
+    if (storyTimeOrder != null && row.effective_story_time_order != null && Number(row.effective_story_time_order) > storyTimeOrder) {
       return false;
     }
     if (!allowedSet) return true;

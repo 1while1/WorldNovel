@@ -1,6 +1,12 @@
 const db = require('../db');
 const anchors = require('./anchors');
-const { chapterClause, containsSecretKeyword } = require('../domain/narrativeScope');
+const {
+  chapterClause,
+  containsSecretKeyword,
+  resolveBranchOverlay,
+  isCanonicalEventIncludedInBranch,
+} = require('../domain/narrativeScope');
+const { listChapterPositions } = require('../domain/chapterNavigation');
 const { isEventVisibleToViewer, isRelationVisibleToViewer } = require('../domain/epistemic');
 
 function includes(text, query) {
@@ -38,7 +44,28 @@ function searchStructured(bookId, queryText, options = {}) {
   const hiddenKeywords = isPov && Array.isArray(viewerState?.secretKeywords)
     ? viewerState.secretKeywords.filter(Boolean)
     : [];
+  const rawBranchId = scope?.branchId !== undefined
+    ? scope.branchId
+    : (options.branchId !== undefined ? options.branchId : options.branch_id);
+  const branchId = rawBranchId !== undefined && rawBranchId !== null && rawBranchId !== ''
+    ? Number(rawBranchId)
+    : null;
+  const rawStoryTime = scope?.storyTimeOrder !== undefined
+    ? scope.storyTimeOrder
+    : (options.storyTimeOrder !== undefined ? options.storyTimeOrder : options.story_time_order);
+  const storyTimeCutoff = rawStoryTime !== undefined && rawStoryTime !== null && rawStoryTime !== '' && Number.isFinite(Number(rawStoryTime))
+    ? Number(rawStoryTime)
+    : null;
   const isHistorical = Boolean(scope && scope.historical);
+  const isFlashback = Boolean(scope && scope.isFlashback);
+  const useTemporalReplay = Boolean(isHistorical || isFlashback || branchId != null);
+
+  let chapterRankById = null;
+  let branchOverlay = null;
+  if (branchId != null) {
+    chapterRankById = new Map(listChapterPositions(bookId).map((ch, idx) => [Number(ch.id), ch.global_ordinal ?? idx + 1]));
+    branchOverlay = scope?.branchOverlay || resolveBranchOverlay(bookId, branchId, chapterRankById);
+  }
 
   for (const character of characters) {
     const exactName = character.name.toLocaleLowerCase('zh-CN') === query;
@@ -66,26 +93,57 @@ function searchStructured(bookId, queryText, options = {}) {
     }
   }
 
-  if (isHistorical) {
-    // Bi-temporal historical replay: resolve latest non-superseded relation snapshot per public_id within scope
-    const changeRows = db.all(
-      `SELECT ec.subject_ref, ec.new_value_json, e.id AS event_id, e.chapter_id
+  if (useTemporalReplay) {
+    // Bi-temporal historical/branch/flashback replay: resolve latest non-superseded relation snapshot per public_id within scope
+    const relParams = [bookId];
+    let relBranchSql = 'AND e.branch_id IS NULL';
+    if (branchId != null) {
+      relBranchSql = 'AND (e.branch_id IS NULL OR e.branch_id = ?)';
+      relParams.push(branchId);
+    }
+    const rawRelChanges = db.all(
+      `SELECT ec.subject_ref, ec.new_value_json, e.id AS event_id, e.chapter_id, e.branch_id,
+              e.supersedes_event_id, sc.scene_order,
+              COALESCE(e.story_time_order, sc.story_time_order) AS effective_story_time_order
        FROM story_event_changes ec
        JOIN story_events e ON e.id = ec.event_id
-       WHERE ec.book_id = ? AND ec.change_kind = 'relation' AND e.branch_id IS NULL ${chapterClause(scope, 'e.chapter_id')}
-         AND NOT EXISTS (
-           SELECT 1 FROM story_events s
-           WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL ${chapterClause(scope, 's.chapter_id')}
-         )
+       LEFT JOIN scenes sc ON sc.id = e.scene_id
+       WHERE ec.book_id = ? AND ec.change_kind = 'relation' ${relBranchSql} ${chapterClause(scope, 'e.chapter_id')}
        ORDER BY e.id ASC, ec.id ASC`,
-      [bookId]
+      relParams
     );
+    const eligibleRelChanges = rawRelChanges.filter(row => {
+      if (branchOverlay && row.branch_id == null) {
+        if (!isCanonicalEventIncludedInBranch({
+          id: row.event_id,
+          chapter_id: row.chapter_id,
+          scene_order: row.scene_order,
+          effective_story_time_order: row.effective_story_time_order,
+        }, branchOverlay, chapterRankById)) {
+          return false;
+        }
+      }
+      if (storyTimeCutoff != null && row.effective_story_time_order != null && Number(row.effective_story_time_order) > storyTimeCutoff) {
+        return false;
+      }
+      return true;
+    });
+    const supersededRelEventIds = new Set();
+    for (const row of eligibleRelChanges) {
+      if (row.supersedes_event_id != null) supersededRelEventIds.add(Number(row.supersedes_event_id));
+    }
     const latestRel = new Map();
-    for (const row of changeRows) {
+    for (const row of eligibleRelChanges) {
+      if (supersededRelEventIds.has(Number(row.event_id))) continue;
       let val = null;
       try { val = JSON.parse(row.new_value_json); } catch (_) { val = null; }
       if (!val || typeof val !== 'object') continue;
-      latestRel.set(row.subject_ref, { val, chapterId: row.chapter_id });
+      latestRel.set(row.subject_ref, {
+        val,
+        chapterId: row.chapter_id,
+        storyTimeOrder: row.effective_story_time_order != null ? Number(row.effective_story_time_order) : null,
+        branchId: row.branch_id != null ? Number(row.branch_id) : null,
+      });
     }
     if (latestRel.size > 0) {
       const charMap = new Map(db.all('SELECT id, name FROM characters WHERE book_id = ?', [bookId]).map(c => [Number(c.id), c.name]));
@@ -102,10 +160,17 @@ function searchStructured(bookId, queryText, options = {}) {
           continue;
         }
         if (hiddenKeywords.length && containsSecretKeyword(haystack, hiddenKeywords)) continue;
+        const loc = rec.chapterId || rec.storyTimeOrder != null
+          ? {
+            ...(rec.chapterId ? { chapterId: rec.chapterId } : {}),
+            ...(rec.storyTimeOrder != null ? { storyTimeOrder: rec.storyTimeOrder } : {}),
+          }
+          : null;
         hits.push({
           anchor: anchors.relation(publicId),
           sourceType: 'relation',
           sourceId: publicId,
+          ...(rec.branchId != null ? { branchId: rec.branchId } : {}),
           secrecy: v.secrecy || 'public',
           title: `${aName} ↔ ${bName} · ${label}`,
           quote: v.note || `${label}，强度 ${v.strength || 3}`,
@@ -114,7 +179,7 @@ function searchStructured(bookId, queryText, options = {}) {
           canonicalStatus: 'canonical',
           relevance: 0.84,
           matchReason: '历史人物关系回放匹配',
-          location: rec.chapterId ? { chapterId: rec.chapterId } : null,
+          location: loc,
           stale: false,
         });
       }
@@ -151,21 +216,50 @@ function searchStructured(bookId, queryText, options = {}) {
       });
     }
   }
-  // Bi-temporal event query: exclude branch-only events and superseded events within scope
-  const supersededClause = `AND e.branch_id IS NULL AND NOT EXISTS (
-    SELECT 1 FROM story_events s
-    WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL ${chapterClause(scope, 's.chapter_id')}
-  )`;
+  // Bi-temporal & branch-aware event query: honor branch_id, branch_event_tombstones, story_time_order, and supersession
+  const evParams = [bookId];
+  let evBranchSql = 'AND e.branch_id IS NULL';
+  let evSupersededBranchSql = 's.branch_id IS NULL';
+  if (branchId != null) {
+    evBranchSql = `AND (e.branch_id IS NULL OR e.branch_id = ?)
+      AND NOT (e.branch_id IS NULL AND EXISTS (
+        SELECT 1 FROM branch_event_tombstones t
+        WHERE t.book_id = e.book_id AND t.branch_id = ? AND t.canonical_event_id = e.id
+      ))`;
+    evParams.push(branchId, branchId);
+    evSupersededBranchSql = '(s.branch_id IS NULL OR s.branch_id = ?)';
+    evParams.push(branchId);
+  }
+  let evStoryTimeSql = '';
+  let evSupersededStoryTimeSql = '';
+  if (storyTimeCutoff != null) {
+    evSupersededStoryTimeSql = ' AND (COALESCE(s.story_time_order, sc2.story_time_order) IS NULL OR COALESCE(s.story_time_order, sc2.story_time_order) <= ?)';
+    evParams.push(storyTimeCutoff);
+    evStoryTimeSql = ' AND (COALESCE(e.story_time_order, sc.story_time_order) IS NULL OR COALESCE(e.story_time_order, sc.story_time_order) <= ?)';
+    evParams.push(storyTimeCutoff);
+  }
+  evParams.push(query);
+
   const eventRows = db.all(
-    `SELECT e.* FROM story_events e
-     WHERE e.book_id = ? ${chapterClause(scope, 'e.chapter_id')} ${supersededClause}
+    `SELECT e.*, sc.scene_order, COALESCE(e.story_time_order, sc.story_time_order) AS effective_story_time_order
+     FROM story_events e
+     LEFT JOIN scenes sc ON sc.id = e.scene_id
+     WHERE e.book_id = ? ${chapterClause(scope, 'e.chapter_id')} ${evBranchSql}
+       AND NOT EXISTS (
+         SELECT 1 FROM story_events s
+         LEFT JOIN scenes sc2 ON sc2.id = s.scene_id
+         WHERE s.supersedes_event_id = e.id AND ${evSupersededBranchSql} ${chapterClause(scope, 's.chapter_id')}${evSupersededStoryTimeSql}
+       )${evStoryTimeSql}
        AND instr(lower(e.title) || ' ' || lower(e.summary) || ' ' || lower(e.source_quote), ?) > 0
      ORDER BY e.id DESC LIMIT ${EVENTS_PREFILTER_LIMIT}`,
-    [bookId, query]
+    evParams
   );
   for (const event of eventRows) {
+    if (branchOverlay && event.branch_id == null) {
+      if (!isCanonicalEventIncludedInBranch(event, branchOverlay, chapterRankById)) continue;
+    }
     if (isPov && viewerState && !isEventVisibleToViewer(event.id, viewerState)) continue;
-    if (scope?.storyTimeOrder != null && event.story_time_order != null && Number(event.story_time_order) > Number(scope.storyTimeOrder)) {
+    if (storyTimeCutoff != null && event.effective_story_time_order != null && Number(event.effective_story_time_order) > storyTimeCutoff) {
       continue;
     }
     const eventHay = `${event.title} ${event.summary} ${event.source_quote}`;
@@ -175,6 +269,7 @@ function searchStructured(bookId, queryText, options = {}) {
       anchor: anchors.event(event.id),
       sourceType: 'event',
       sourceId: String(event.id),
+      ...(event.branch_id != null ? { branchId: Number(event.branch_id) } : {}),
       title: `故事事件 · ${event.title}`,
       quote: event.source_quote || event.summary || event.title,
       context: event.summary,
@@ -182,11 +277,11 @@ function searchStructured(bookId, queryText, options = {}) {
       canonicalStatus: 'canonical',
       relevance: 0.82,
       matchReason: '正式事件文本匹配',
-      location: event.chapter_id ? {
-        chapterId: event.chapter_id,
-        paragraphIndex: event.paragraph_index,
-        revisionHash: event.source_revision_hash,
-        ...(event.story_time_order != null ? { storyTimeOrder: event.story_time_order } : {}),
+      location: (event.chapter_id || event.effective_story_time_order != null) ? {
+        ...(event.chapter_id ? { chapterId: event.chapter_id } : {}),
+        ...(event.paragraph_index != null ? { paragraphIndex: event.paragraph_index } : {}),
+        ...(event.source_revision_hash ? { revisionHash: event.source_revision_hash } : {}),
+        ...(event.effective_story_time_order != null ? { storyTimeOrder: Number(event.effective_story_time_order) } : {}),
       } : null,
       stale: Boolean(event.source_stale),
     });
@@ -217,17 +312,43 @@ function searchStructured(bookId, queryText, options = {}) {
       });
     }
   }
+  let threadChapterMinTime = null;
+  if (isFlashback && storyTimeCutoff != null) {
+    threadChapterMinTime = new Map();
+    try {
+      for (const sc of db.all('SELECT chapter_id, story_time_order FROM scenes WHERE book_id = ? AND story_time_order IS NOT NULL', [bookId])) {
+        const cid = Number(sc.chapter_id);
+        const sto = Number(sc.story_time_order);
+        const prev = threadChapterMinTime.get(cid);
+        if (prev === undefined || sto < prev) threadChapterMinTime.set(cid, sto);
+      }
+      for (const ev of db.all('SELECT chapter_id, story_time_order FROM story_events WHERE book_id = ? AND branch_id IS NULL AND story_time_order IS NOT NULL', [bookId])) {
+        const cid = Number(ev.chapter_id);
+        const sto = Number(ev.story_time_order);
+        const prev = threadChapterMinTime.get(cid);
+        if (prev === undefined || sto < prev) threadChapterMinTime.set(cid, sto);
+      }
+    } catch (_) { /* ignore */ }
+  }
   for (const thread of db.all(
     `SELECT * FROM story_threads WHERE book_id = ?
        AND instr(lower(title) || ' ' || lower(summary), ?) > 0`,
     [bookId, query]
   )) {
+    if (branchId != null) {
+      // Canonical latest story_threads projection is not branch-scoped; skip to prevent canonical leakage into branches
+      continue;
+    }
     if (isHistorical) {
       if (!thread.opened_chapter_id || !scope.allowedIdSet || !scope.allowedIdSet.has(Number(thread.opened_chapter_id))) {
         continue;
       }
     } else if (isPov && scope?.allowedIdSet && thread.opened_chapter_id && !scope.allowedIdSet.has(Number(thread.opened_chapter_id))) {
       continue;
+    }
+    if (threadChapterMinTime && thread.opened_chapter_id != null) {
+      const openTime = threadChapterMinTime.get(Number(thread.opened_chapter_id));
+      if (openTime !== undefined && openTime > storyTimeCutoff) continue;
     }
     const threadHay = `${thread.title} ${thread.summary}`;
     if (!includes(threadHay, query)) continue;

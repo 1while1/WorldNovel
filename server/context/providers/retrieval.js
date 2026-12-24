@@ -100,6 +100,11 @@ module.exports = {
       excludeChapterId: chapterId,
       chapterId,
       narrativeScope: ctx.narrativeScope,
+      branchId: ctx.narrativeScope?.branchId,
+      sceneId: ctx.narrativeScope?.sceneId,
+      storyTimeOrder: ctx.narrativeScope?.storyTimeOrder,
+      viewerCharacterId: ctx.narrativeScope?.viewerCharacterId,
+      epistemicMode: ctx.narrativeScope?.epistemicMode,
     });
     ctx.retrievalAnchor = anchors ? {
       triggered: true,

@@ -20,19 +20,203 @@ function containsSecretKeyword(text, secretKeywords) {
   });
 }
 
-function resolveChapterStoryTimeOrder(bookId, chapterId) {
+function parseOptionalPositiveId(value, field) {
+  if (value === undefined || value === null || value === '') return null;
+  const id = Number(value);
+  if (!Number.isInteger(id) || id <= 0) {
+    throw new DomainError('VALIDATION_ERROR', `${field} 必须是正整数`, 400, { field });
+  }
+  return id;
+}
+
+function resolveBranchOverlay(bookId, branchId, chapterRankById) {
+  if (branchId == null) return null;
+  const branch = db.get('SELECT * FROM timeline_branches WHERE id = ? AND book_id = ?', [branchId, bookId]);
+  if (!branch) {
+    throw new DomainError('BRANCH_NOT_FOUND', '时间线分支不存在或不属于本书', 404, { field: 'branchId' });
+  }
+  let tombstonedEventIds = new Set();
+  try {
+    tombstonedEventIds = new Set(
+      db.all(
+        'SELECT canonical_event_id FROM branch_event_tombstones WHERE book_id = ? AND branch_id = ?',
+        [bookId, branchId]
+      ).map(r => Number(r.canonical_event_id))
+    );
+  } catch (_) {
+    tombstonedEventIds = new Set();
+  }
+  let replacedCanonicalEventIds = new Set();
+  try {
+    replacedCanonicalEventIds = new Set(
+      db.all(
+        'SELECT replaces_canonical_event_id FROM story_events WHERE book_id = ? AND branch_id = ? AND replaces_canonical_event_id IS NOT NULL',
+        [bookId, branchId]
+      ).map(r => Number(r.replaces_canonical_event_id))
+    );
+  } catch (_) {
+    replacedCanonicalEventIds = new Set();
+  }
+  let forkScene = null;
+  if (branch.fork_scene_id != null) {
+    try {
+      forkScene = db.get(
+        'SELECT id, chapter_id, scene_order, story_time_order FROM scenes WHERE id = ? AND book_id = ?',
+        [branch.fork_scene_id, bookId]
+      );
+    } catch (_) {
+      forkScene = null;
+    }
+  }
+  const forkStoryTime = branch.fork_story_time_order !== null && branch.fork_story_time_order !== undefined
+    ? Number(branch.fork_story_time_order)
+    : (forkScene && forkScene.story_time_order !== null && forkScene.story_time_order !== undefined
+      ? Number(forkScene.story_time_order)
+      : null);
+  const forkChapterId = branch.fork_chapter_id != null
+    ? Number(branch.fork_chapter_id)
+    : (forkScene ? Number(forkScene.chapter_id) : null);
+  const forkChapterRank = forkChapterId != null && chapterRankById
+    ? (chapterRankById.get(forkChapterId) ?? null)
+    : null;
+  const forkSceneOrder = forkScene ? Number(forkScene.scene_order) : null;
+  const forkEventId = branch.fork_event_id != null ? Number(branch.fork_event_id) : null;
+
+  return {
+    branch,
+    tombstonedEventIds,
+    replacedCanonicalEventIds,
+    forkStoryTime,
+    forkChapterId,
+    forkChapterRank,
+    forkSceneOrder,
+    forkEventId,
+  };
+}
+
+function isCanonicalEventIncludedInBranch(ev, overlay, chapterRankById) {
+  if (!overlay) return true;
+  const eid = Number(ev.id);
+  if (overlay.tombstonedEventIds && overlay.tombstonedEventIds.has(eid)) return false;
+  if (overlay.replacedCanonicalEventIds && overlay.replacedCanonicalEventIds.has(eid)) return false;
+  const effectiveStoryTime = ev.effective_story_time_order !== undefined
+    ? ev.effective_story_time_order
+    : (ev.story_time_order !== undefined ? ev.story_time_order : null);
+  if (overlay.forkStoryTime !== null && overlay.forkStoryTime !== undefined) {
+    if (effectiveStoryTime !== null && effectiveStoryTime !== undefined) {
+      return Number(effectiveStoryTime) <= overlay.forkStoryTime;
+    }
+    if (overlay.forkChapterRank !== null && overlay.forkChapterRank !== undefined && chapterRankById) {
+      if (ev.chapter_id == null) return false;
+      const evRank = chapterRankById.get(Number(ev.chapter_id));
+      if (evRank === undefined || evRank > overlay.forkChapterRank) return false;
+      if (evRank === overlay.forkChapterRank && overlay.forkSceneOrder !== null && ev.scene_order != null) {
+        return Number(ev.scene_order) <= overlay.forkSceneOrder;
+      }
+      return true;
+    }
+    return false;
+  }
+  if (overlay.forkChapterRank !== null && overlay.forkChapterRank !== undefined && chapterRankById) {
+    if (ev.chapter_id == null) return false;
+    const evRank = chapterRankById.get(Number(ev.chapter_id));
+    if (evRank === undefined || evRank > overlay.forkChapterRank) return false;
+    if (evRank === overlay.forkChapterRank && overlay.forkSceneOrder !== null && ev.scene_order != null) {
+      return Number(ev.scene_order) <= overlay.forkSceneOrder;
+    }
+    return true;
+  }
+  if (overlay.forkEventId !== null && overlay.forkEventId !== undefined) {
+    return eid <= overlay.forkEventId;
+  }
+  return true;
+}
+
+function loadSceneForScope(bookId, sceneId) {
+  const row = db.get(
+    `SELECT sc.*,
+       c.title AS chapter_title,
+       ch.name AS pov_character_name,
+       we.name AS location_entity_name
+     FROM scenes sc
+     JOIN chapters c ON c.id = sc.chapter_id
+     LEFT JOIN characters ch ON ch.id = sc.pov_character_id
+     LEFT JOIN world_entities we ON we.id = sc.location_entity_id
+     WHERE sc.id = ? AND sc.book_id = ?`,
+    [sceneId, bookId]
+  );
+  if (!row) {
+    throw new DomainError('SCENE_NOT_FOUND', '场景不存在或不属于本书', 404, { field: 'sceneId' });
+  }
+  return row;
+}
+
+function resolveChapterStoryTimeOrder(bookId, chapterId, branchId = null) {
   if (chapterId == null) return null;
   try {
-    const row = db.get(
-      `SELECT MAX(val) AS max_order FROM (
-         SELECT story_time_order AS val FROM scenes
-         WHERE book_id = ? AND chapter_id = ? AND story_time_order IS NOT NULL
-         UNION ALL
-         SELECT story_time_order AS val FROM story_events
-         WHERE book_id = ? AND chapter_id = ? AND branch_id IS NULL AND story_time_order IS NOT NULL
-       )`,
-      [bookId, Number(chapterId), bookId, Number(chapterId)]
-    );
+    const row = branchId != null
+      ? db.get(
+        `SELECT MAX(val) AS max_order FROM (
+           SELECT story_time_order AS val FROM scenes
+           WHERE book_id = ? AND chapter_id = ? AND story_time_order IS NOT NULL
+           UNION ALL
+           SELECT e.story_time_order AS val FROM story_events e
+           WHERE e.book_id = ? AND e.chapter_id = ? AND (e.branch_id IS NULL OR e.branch_id = ?)
+             AND e.story_time_order IS NOT NULL
+             AND NOT (e.branch_id IS NULL AND EXISTS (
+               SELECT 1 FROM branch_event_tombstones t
+               WHERE t.book_id = e.book_id AND t.branch_id = ? AND t.canonical_event_id = e.id
+             ))
+         )`,
+        [bookId, Number(chapterId), bookId, Number(chapterId), branchId, branchId]
+      )
+      : db.get(
+        `SELECT MAX(val) AS max_order FROM (
+           SELECT story_time_order AS val FROM scenes
+           WHERE book_id = ? AND chapter_id = ? AND story_time_order IS NOT NULL
+           UNION ALL
+           SELECT story_time_order AS val FROM story_events
+           WHERE book_id = ? AND chapter_id = ? AND branch_id IS NULL AND story_time_order IS NOT NULL
+         )`,
+        [bookId, Number(chapterId), bookId, Number(chapterId)]
+      );
+    return row && row.max_order != null ? Number(row.max_order) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function resolveTimelineMaxStoryTimeOrder(bookId, allowedIds, branchId = null) {
+  try {
+    const hasAllowed = Array.isArray(allowedIds) && allowedIds.length > 0;
+    const chFilter = hasAllowed ? ` AND chapter_id IN (${allowedIds.map(Number).join(',')})` : '';
+    const evChFilter = hasAllowed ? ` AND e.chapter_id IN (${allowedIds.map(Number).join(',')})` : '';
+    const row = branchId != null
+      ? db.get(
+        `SELECT MAX(val) AS max_order FROM (
+           SELECT story_time_order AS val FROM scenes
+           WHERE book_id = ? AND story_time_order IS NOT NULL${chFilter}
+           UNION ALL
+           SELECT e.story_time_order AS val FROM story_events e
+           WHERE e.book_id = ? AND (e.branch_id IS NULL OR e.branch_id = ?)
+             AND e.story_time_order IS NOT NULL${evChFilter}
+             AND NOT (e.branch_id IS NULL AND EXISTS (
+               SELECT 1 FROM branch_event_tombstones t
+               WHERE t.book_id = e.book_id AND t.branch_id = ? AND t.canonical_event_id = e.id
+             ))
+         )`,
+        [bookId, bookId, branchId, branchId]
+      )
+      : db.get(
+        `SELECT MAX(val) AS max_order FROM (
+           SELECT story_time_order AS val FROM scenes
+           WHERE book_id = ? AND story_time_order IS NOT NULL${chFilter}
+           UNION ALL
+           SELECT e.story_time_order AS val FROM story_events e
+           WHERE e.book_id = ? AND e.branch_id IS NULL AND e.story_time_order IS NOT NULL${evChFilter}
+         )`,
+        [bookId, bookId]
+      );
     return row && row.max_order != null ? Number(row.max_order) : null;
   } catch (_) {
     return null;
@@ -41,14 +225,62 @@ function resolveChapterStoryTimeOrder(bookId, chapterId) {
 
 function narrativeScope(bookId, chapterId, positions, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
-  const rawViewerId = opts.viewerCharacterId !== undefined ? opts.viewerCharacterId : opts.viewer_character_id;
-  const hasViewer = rawViewerId !== undefined && rawViewerId !== null && rawViewerId !== '';
-  const requestedMode = opts.epistemicMode || opts.epistemic_mode || (hasViewer ? 'pov' : 'omniscient');
+  const rawBranchId = opts.branchId !== undefined ? opts.branchId : opts.branch_id;
+  const rawSceneId = opts.sceneId !== undefined ? opts.sceneId : opts.scene_id;
+  const rawExplicitStoryTime = opts.storyTimeOrder !== undefined ? opts.storyTimeOrder : opts.story_time_order;
+  const hasExplicitStoryTime = rawExplicitStoryTime !== undefined && rawExplicitStoryTime !== null && rawExplicitStoryTime !== '';
+
+  const pickViewer = () => {
+    const candidates = [
+      opts.viewerCharacterId,
+      opts.viewer_character_id,
+      opts.povCharacterId,
+      opts.pov_character_id,
+    ];
+    for (const c of candidates) {
+      if (c !== undefined && c !== null && c !== '') return c;
+    }
+    return undefined;
+  };
+  const explicitViewerId = pickViewer();
+  const hasExplicitViewer = explicitViewerId !== undefined;
+
+  const rawRequestedMode = opts.epistemicMode !== undefined ? opts.epistemicMode : opts.epistemic_mode;
+  const requestedMode = rawRequestedMode || (hasExplicitViewer ? 'pov' : 'omniscient');
   if (!EPISTEMIC_MODES.has(requestedMode)) {
-    throw new DomainError('VALIDATION_ERROR', `epistemicMode 必须是 omniscient 或 pov`, 400, { field: 'epistemicMode' });
+    throw new DomainError('VALIDATION_ERROR', 'epistemicMode 必须是 omniscient 或 pov', 400, { field: 'epistemicMode' });
   }
+
+  const branchId = parseOptionalPositiveId(rawBranchId, 'branchId');
+  const sceneId = parseOptionalPositiveId(rawSceneId, 'sceneId');
+
+  let scene = null;
+  if (sceneId != null) {
+    scene = loadSceneForScope(bookId, sceneId);
+    if (chapterId != null && Number(scene.chapter_id) !== Number(chapterId)) {
+      throw new DomainError('VALIDATION_ERROR', '场景不属于指定的叙事边界章节', 400, { field: 'sceneId' });
+    }
+  }
+
+  const inheritedViewerId = (!hasExplicitViewer && requestedMode === 'pov' && scene && scene.pov_character_id != null)
+    ? scene.pov_character_id
+    : undefined;
+  const effectiveRawViewerId = hasExplicitViewer ? explicitViewerId : inheritedViewerId;
+  const hasViewer = effectiveRawViewerId !== undefined && effectiveRawViewerId !== null && effectiveRawViewerId !== '';
   const epistemicMode = requestedMode === 'pov' && hasViewer ? 'pov' : 'omniscient';
-  if (chapterId == null && epistemicMode !== 'pov') return null;
+
+  if (chapterId == null && epistemicMode !== 'pov' && branchId == null && sceneId == null && !hasExplicitStoryTime) {
+    return null;
+  }
+
+  const chapters = (chapterId != null || branchId != null)
+    ? (positions || listChapterPositions(bookId))
+    : null;
+  const chapterRankById = chapters
+    ? new Map(chapters.map((ch, idx) => [Number(ch.id), ch.global_ordinal ?? idx + 1]))
+    : null;
+
+  const branchOverlay = branchId != null ? resolveBranchOverlay(bookId, branchId, chapterRankById) : null;
 
   let chapterScope = {
     chapterId: null,
@@ -58,14 +290,18 @@ function narrativeScope(bookId, chapterId, positions, options = {}) {
     storyTimeOrder: null,
   };
   if (chapterId != null) {
-    const chapters = positions || listChapterPositions(bookId);
     const current = chapters.find(chapter => chapter.id === Number(chapterId));
     if (!current) throw new DomainError('CHAPTER_NOT_FOUND', '叙事边界章节不属于本书', 404);
     const allowedIds = chapters.filter(chapter => chapter.global_ordinal <= current.global_ordinal).map(chapter => chapter.id);
-    const explicitStoryTime = opts.storyTimeOrder !== undefined ? opts.storyTimeOrder : opts.story_time_order;
-    const storyTimeOrder = explicitStoryTime !== undefined && explicitStoryTime !== null && explicitStoryTime !== ''
-      ? Number(explicitStoryTime)
-      : resolveChapterStoryTimeOrder(bookId, current.id);
+    let storyTimeOrder = null;
+    if (hasExplicitStoryTime) {
+      const parsed = Number(rawExplicitStoryTime);
+      storyTimeOrder = Number.isFinite(parsed) ? parsed : null;
+    } else if (scene && scene.story_time_order !== null && scene.story_time_order !== undefined) {
+      storyTimeOrder = Number(scene.story_time_order);
+    } else {
+      storyTimeOrder = resolveChapterStoryTimeOrder(bookId, current.id, branchId);
+    }
     chapterScope = {
       chapterId: current.id,
       historical: current.global_ordinal < chapters.length,
@@ -74,26 +310,47 @@ function narrativeScope(bookId, chapterId, positions, options = {}) {
       storyTimeOrder: Number.isFinite(storyTimeOrder) ? storyTimeOrder : null,
     };
   } else {
-    const explicitStoryTime = opts.storyTimeOrder !== undefined ? opts.storyTimeOrder : opts.story_time_order;
-    if (explicitStoryTime !== undefined && explicitStoryTime !== null && explicitStoryTime !== '') {
-      const parsed = Number(explicitStoryTime);
-      chapterScope.storyTimeOrder = Number.isFinite(parsed) ? parsed : null;
+    let storyTimeOrder = null;
+    if (hasExplicitStoryTime) {
+      const parsed = Number(rawExplicitStoryTime);
+      storyTimeOrder = Number.isFinite(parsed) ? parsed : null;
+    } else if (scene && scene.story_time_order !== null && scene.story_time_order !== undefined) {
+      storyTimeOrder = Number(scene.story_time_order);
     }
+    chapterScope.storyTimeOrder = Number.isFinite(storyTimeOrder) ? storyTimeOrder : null;
   }
+
+  const timelineMaxOrder = chapterScope.storyTimeOrder != null
+    ? resolveTimelineMaxStoryTimeOrder(bookId, chapterScope.allowedIds, branchId)
+    : null;
+  const isFlashback = Boolean(
+    chapterScope.storyTimeOrder != null
+    && timelineMaxOrder != null
+    && Number(chapterScope.storyTimeOrder) < Number(timelineMaxOrder)
+  );
 
   let epistemic = null;
   let viewerCharacterId = null;
   if (epistemicMode === 'pov') {
-    epistemic = getViewerEpistemicState(bookId, rawViewerId, {
+    epistemic = getViewerEpistemicState(bookId, effectiveRawViewerId, {
       allowedIdSet: chapterScope.allowedIdSet,
       allowedIds: chapterScope.allowedIds,
       storyTimeOrder: chapterScope.storyTimeOrder,
+      branchId,
     });
     viewerCharacterId = epistemic.viewerCharacterId;
   }
 
   return {
     ...chapterScope,
+    branchId,
+    branch: branchOverlay ? branchOverlay.branch : null,
+    branchOverlay,
+    tombstonedEventIds: branchOverlay ? branchOverlay.tombstonedEventIds : null,
+    replacedCanonicalEventIds: branchOverlay ? branchOverlay.replacedCanonicalEventIds : null,
+    sceneId,
+    scene,
+    isFlashback,
     epistemicMode,
     viewerCharacterId,
     epistemic,
@@ -122,31 +379,91 @@ function allowsHit(scope, hit) {
       if (containsSecretKeyword(hay, scope.epistemic.secretKeywords)) return false;
     }
   }
-  if (!Array.isArray(scope.allowedIds)) return true;
+  const hitBranchId = hit.branchId !== undefined
+    ? hit.branchId
+    : (hit.location?.branchId !== undefined ? hit.location.branchId : null);
+  if (scope.branchId != null) {
+    if (hitBranchId != null && Number(hitBranchId) !== Number(scope.branchId)) return false;
+    if (hit.sourceType === 'event' || hit.sourceType === 'story_event') {
+      const eid = Number(hit.sourceId);
+      if (scope.tombstonedEventIds && scope.tombstonedEventIds.has(eid)) return false;
+      if (scope.replacedCanonicalEventIds && scope.replacedCanonicalEventIds.has(eid)) return false;
+    }
+  } else if (hitBranchId != null) {
+    return false;
+  }
+  if (scope.storyTimeOrder !== undefined && scope.storyTimeOrder !== null
+    && hit.location?.storyTimeOrder !== undefined && hit.location?.storyTimeOrder !== null) {
+    if (Number(hit.location.storyTimeOrder) > Number(scope.storyTimeOrder)) return false;
+  }
+  if ((scope.historical || scope.isFlashback || scope.branchId != null)
+    && ['character_state', 'entity_state'].includes(hit.sourceType)) {
+    return false;
+  }
+  if (!Array.isArray(scope.allowedIds)) {
+    if ((scope.isFlashback || scope.branchId != null) && !hit.location && ['relation', 'thread'].includes(hit.sourceType)) {
+      return false;
+    }
+    return true;
+  }
   if (hit.location?.chapterId) {
     const chapterId = Number(hit.location.chapterId);
     return scope.allowedIdSet ? scope.allowedIdSet.has(chapterId) : scope.allowedIds.includes(chapterId);
   }
-  if (scope.storyTimeOrder !== undefined && scope.storyTimeOrder !== null && hit.location?.storyTimeOrder !== undefined && hit.location?.storyTimeOrder !== null) {
-    return Number(hit.location.storyTimeOrder) <= Number(scope.storyTimeOrder);
-  }
   if (['chapter_final', 'chapter_draft', 'event'].includes(hit.sourceType)) return false;
-  return !scope.historical || !['relation', 'thread'].includes(hit.sourceType);
+  return !(scope.historical || scope.isFlashback || scope.branchId != null) || !['relation', 'thread'].includes(hit.sourceType);
 }
 
 function historicalStateText(bookId, scope) {
   const isPov = scope?.epistemicMode === 'pov' && Boolean(scope.epistemic);
-  let events = db.all(
-    'SELECT e.*, sc.scene_order, COALESCE(e.story_time_order, sc.story_time_order) AS effective_story_time_order'
-    + ' FROM story_events e LEFT JOIN scenes sc ON sc.id = e.scene_id'
-    + ' WHERE e.book_id = ? AND e.branch_id IS NULL' + chapterClause(scope, 'e.chapter_id')
-    + ' AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL' + chapterClause(scope, 's.chapter_id') + ')',
-    [bookId]
-  );
+  const branchId = scope?.branchId != null ? Number(scope.branchId) : null;
+  const storyTimeCutoff = scope?.storyTimeOrder !== undefined && scope?.storyTimeOrder !== null
+    ? Number(scope.storyTimeOrder)
+    : null;
+  const positions = listChapterPositions(bookId);
+  const chapterRankById = new Map(positions.map((ch, idx) => [Number(ch.id), ch.global_ordinal ?? idx + 1]));
+  const branchOverlay = branchId != null
+    ? (scope.branchOverlay || resolveBranchOverlay(bookId, branchId, chapterRankById))
+    : null;
+
+  const rawEvents = branchId != null
+    ? db.all(
+      'SELECT e.*, sc.scene_order, COALESCE(e.story_time_order, sc.story_time_order) AS effective_story_time_order'
+      + ' FROM story_events e LEFT JOIN scenes sc ON sc.id = e.scene_id'
+      + ' WHERE e.book_id = ? AND (e.branch_id IS NULL OR e.branch_id = ?)' + chapterClause(scope, 'e.chapter_id'),
+      [bookId, branchId]
+    )
+    : db.all(
+      'SELECT e.*, sc.scene_order, COALESCE(e.story_time_order, sc.story_time_order) AS effective_story_time_order'
+      + ' FROM story_events e LEFT JOIN scenes sc ON sc.id = e.scene_id'
+      + ' WHERE e.book_id = ? AND e.branch_id IS NULL' + chapterClause(scope, 'e.chapter_id'),
+      [bookId]
+    );
+
+  // Filter by branch overlay and storyTimeOrder cutoff before computing supersession
+  // so future-time or tombstoned events cannot supersede active past events.
+  let events = rawEvents.filter(event => {
+    if (branchOverlay && event.branch_id == null) {
+      if (!isCanonicalEventIncludedInBranch(event, branchOverlay, chapterRankById)) return false;
+    }
+    if (storyTimeCutoff != null && event.effective_story_time_order != null && Number(event.effective_story_time_order) > storyTimeCutoff) {
+      return false;
+    }
+    return true;
+  });
+
+  const supersededIds = new Set();
+  for (const event of events) {
+    if (event.supersedes_event_id != null) {
+      supersededIds.add(Number(event.supersedes_event_id));
+    }
+  }
+  events = events.filter(event => !supersededIds.has(Number(event.id)));
+
   if (isPov) {
     events = events.filter(event => isEventVisibleToViewer(event.id, scope.epistemic));
   }
-  const ranks = new Map((scope.allowedIds || []).map((id, index) => [id, index]));
+  const ranks = new Map((scope.allowedIds || positions.map(p => p.id)).map((id, index) => [id, index]));
   events.sort((left, right) => {
     const lt = left.effective_story_time_order;
     const rt = right.effective_story_time_order;
@@ -189,6 +506,7 @@ function historicalStateText(bookId, scope) {
       const label = (change.name || change.subject_ref) + '·' + change.field_key;
       const meta = `[chapterId=${event.chapter_id}, eventId=${event.id}`
         + (event.effective_story_time_order != null ? `, storyTime=${event.effective_story_time_order}` : '')
+        + (event.branch_id != null ? `, branchId=${event.branch_id}` : '')
         + ']';
       const text = label + '=' + JSON.stringify(value) + ' ' + meta;
       if (change.change_kind === 'character_state') {
@@ -210,6 +528,17 @@ function historicalStateText(bookId, scope) {
     }
   }
   const lines = [...states.values(), ...relations.values(), ...threadChanges.values()];
+  const scopeTags = [];
+  if (scope?.chapterId != null) scopeTags.push(`chapterId=${scope.chapterId}`);
+  if (branchId != null) {
+    const bName = branchOverlay?.branch?.name ? `「${branchOverlay.branch.name}」` : '';
+    scopeTags.push(`分支${bName}(branchId=${branchId})`);
+  }
+  if (storyTimeCutoff != null) {
+    scopeTags.push(`storyTime<=${storyTimeCutoff}${scope?.isFlashback ? '（倒叙/闪回）' : ''}`);
+  }
+  const scopeSummary = scopeTags.length ? scopeTags.join('、') : `chapterId=${scope?.chapterId}`;
+
   if (isPov) {
     for (const belief of scope.epistemic.falseBeliefs) {
       if (belief.belief_claim) {
@@ -221,10 +550,10 @@ function historicalStateText(bookId, scope) {
         lines.push(`【${scope.epistemic.viewerName}怀疑】${belief.belief_claim}`);
       }
     }
-    return `【视角历史认知】截至chapterId=${scope.chapterId}、仅限视角人物「${scope.epistemic.viewerName}」亲历与已知的记录；未见证事件与保密关系已隔离。\n`
+    return `【视角历史认知】截至${scopeSummary}、仅限视角人物「${scope.epistemic.viewerName}」亲历与已知的记录；未见证事件与保密关系已隔离。\n`
       + (lines.length ? lines.join('\n') : '暂无该视角人物可追溯的历史见证记录。');
   }
-  return '【历史正典】截至chapterId=' + scope.chapterId + '的事件状态、关系与线索记录；未注入全书最新投影。\n'
+  return `【历史正典】截至${scopeSummary}的事件状态、关系与线索记录；未注入全书最新投影。\n`
     + (lines.length ? lines.join('\n') : '暂无可追溯的历史状态；不得用全书最新状态补猜。');
 }
 
@@ -239,4 +568,6 @@ module.exports = {
   historicalStateText,
   getAsOfState,
   containsSecretKeyword,
+  resolveBranchOverlay,
+  isCanonicalEventIncludedInBranch,
 };
