@@ -3,9 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setAppForTests } from "./app-runtime.js";
 import {
 	acceptProposal,
+	advanceWorldClock,
 	batchReviewProposals,
 	cancelBackfill,
+	cancelCausalPropagationRun,
+	cancelScheduledEvent,
 	checkDisclosure,
+	createScheduledEvent,
 	createWorldEntityLink,
 	deleteBelief,
 	deleteWitness,
@@ -14,6 +18,7 @@ import {
 	exportSimulationRender,
 	extractChapterProposals,
 	getBackfillStatus,
+	getCausalPropagationRun,
 	getCharacterMentalState,
 	getCharacterWorldbuildingSetup,
 	getDramaticIrony,
@@ -22,27 +27,41 @@ import {
 	getProposal,
 	getSimulationCharacterStates,
 	getSimulationDecisionInputs,
+	getWorldClock,
 	interveneSimulation,
 	listBeliefHistory,
 	listBeliefs,
+	listBranchCausalInvalidations,
+	listCausalPropagationRuns,
 	listExtractionRuns,
 	listProposalDiscards,
 	listProposalRevisions,
 	listProposals,
+	listScheduledEvents,
 	listSecondOrderBeliefs,
 	listSimulationRenders,
 	listWitnesses,
 	listWorldEntityLinks,
 	mergeProposal,
+	pauseCausalPropagationRun,
+	pauseSimulation,
+	pauseWorldClock,
+	previewBranchTimeSkip,
 	previewSimulationInput,
+	previewWorldClockSkip,
 	recordWitness,
 	rejectProposal,
 	rejectProposalsByJob,
 	renderSimulationProse,
+	rescheduleScheduledEvent,
+	resolveBranchCausalInvalidation,
+	resumeCausalPropagationRun,
 	resumeSimulation,
+	resumeWorldClock,
 	revealFact,
 	runCounterfactualDiff,
 	saveCharacterWorldbuildingSetup,
+	setWorldClock,
 	startBackfill,
 	testWorldRule,
 	updateProposal,
@@ -616,6 +635,146 @@ describe("world-model-api proposal & backfill wrappers", () => {
 		apiMock.mockRejectedValueOnce(new Error("后端校验错误"));
 		await expect(validateSimulationSetup(bid, {})).rejects.toThrow(
 			"后端校验错误",
+		);
+	});
+
+	it("wires world clock, scheduled events, causal propagation, branch invalidation, preview-skip, and pauseSimulation", async () => {
+		const bid = "book/9";
+		const enc = encodeURIComponent(bid);
+
+		await getWorldClock(bid, { branch_id: 5 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/clock?branch_id=5`,
+			undefined,
+		);
+
+		await setWorldClock(bid, { current_story_time: 10, branch_id: 5 });
+		expect(apiMock).toHaveBeenLastCalledWith("PUT", `/api/books/${enc}/clock`, {
+			current_story_time: 10,
+			branch_id: 5,
+		});
+
+		await pauseWorldClock(bid, { branch_id: 5 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/clock/pause`,
+			{ branch_id: 5 },
+		);
+
+		await resumeWorldClock(bid, { branch_id: 5 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/clock/resume`,
+			{ branch_id: 5 },
+		);
+
+		await advanceWorldClock(bid, { days: 3, branch_id: 5 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/clock/advance`,
+			{ days: 3, branch_id: 5 },
+		);
+
+		await previewWorldClockSkip(bid, { days: 10 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/clock/preview-skip`,
+			{ days: 10 },
+		);
+
+		await listScheduledEvents(bid, { branch_id: 5 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/scheduled-events?branch_id=5`,
+			undefined,
+		);
+
+		await createScheduledEvent(bid, { title: "商队出发", due_story_time: 3 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/scheduled-events`,
+			{ title: "商队出发", due_story_time: 3 },
+		);
+
+		await cancelScheduledEvent(bid, 12, { branch_id: 5, reason: "改道" });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/scheduled-events/12/cancel`,
+			{ branch_id: 5, reason: "改道" },
+		);
+
+		await rescheduleScheduledEvent(bid, 12, {
+			due_story_time: 9,
+			branch_id: 5,
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/scheduled-events/12/reschedule`,
+			{ due_story_time: 9, branch_id: 5 },
+		);
+
+		await listCausalPropagationRuns(bid, { status: "paused_budget" });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/causal-propagation/runs?status=paused_budget`,
+			undefined,
+		);
+
+		await getCausalPropagationRun(bid, "run-7");
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/causal-propagation/runs/run-7`,
+			undefined,
+		);
+
+		await pauseCausalPropagationRun(bid, "run-7");
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/causal-propagation/runs/run-7/pause`,
+			{},
+		);
+
+		await resumeCausalPropagationRun(bid, "run-7", { extra_budget: 10 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/causal-propagation/runs/run-7/resume`,
+			{ extra_budget: 10 },
+		);
+
+		await cancelCausalPropagationRun(bid, "run-7");
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/causal-propagation/runs/run-7/cancel`,
+			{},
+		);
+
+		await listBranchCausalInvalidations(bid, 5);
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/branches/5/causal-invalidations`,
+			undefined,
+		);
+
+		await resolveBranchCausalInvalidation(bid, 5, 88, { reason: "已替代" });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/branches/5/causal-invalidations/88/resolve`,
+			{ reason: "已替代" },
+		);
+
+		await previewBranchTimeSkip(bid, 5, { target_story_time: 13 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/branches/5/preview-skip`,
+			{ target_story_time: 13 },
+		);
+
+		await pauseSimulation(bid, "sim-42");
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/simulations/sim-42/pause`,
+			{},
 		);
 	});
 });

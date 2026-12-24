@@ -57,6 +57,14 @@ export function cancelSimulation(bookId, simId) {
 	);
 }
 
+export function pauseSimulation(bookId, simId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/pause`,
+		payload,
+	);
+}
+
 export function promoteSimulationProposals(bookId, simId, payload = {}) {
 	return api(
 		"POST",
@@ -647,6 +655,138 @@ export function runCounterfactualDiff(bookId, payload = {}) {
 	return api(
 		"POST",
 		`/api/books/${encodeBook(bookId)}/simulations/counterfactual-diff`,
+		payload,
+	);
+}
+
+// ---- 9. World Clock & Scheduled Event Queue (#69) ----
+
+export function getWorldClock(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/clock${buildQuery(params)}`,
+	);
+}
+
+export function setWorldClock(bookId, payload = {}) {
+	return api("PUT", `/api/books/${encodeBook(bookId)}/clock`, payload);
+}
+
+export function pauseWorldClock(bookId, payload = {}) {
+	return api("POST", `/api/books/${encodeBook(bookId)}/clock/pause`, payload);
+}
+
+export function resumeWorldClock(bookId, payload = {}) {
+	return api("POST", `/api/books/${encodeBook(bookId)}/clock/resume`, payload);
+}
+
+export function advanceWorldClock(bookId, payload = {}) {
+	return api("POST", `/api/books/${encodeBook(bookId)}/clock/advance`, payload);
+}
+
+export function previewWorldClockSkip(bookId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/clock/preview-skip`,
+		payload,
+	);
+}
+
+export function listScheduledEvents(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/scheduled-events${buildQuery(params)}`,
+	);
+}
+
+export function createScheduledEvent(bookId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/scheduled-events`,
+		payload,
+	);
+}
+
+export function cancelScheduledEvent(bookId, eventId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/scheduled-events/${encodeURIComponent(eventId)}/cancel`,
+		payload,
+	);
+}
+
+export function rescheduleScheduledEvent(bookId, eventId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/scheduled-events/${encodeURIComponent(eventId)}/reschedule`,
+		payload,
+	);
+}
+
+// ---- 10. Cascading Causality Propagation & Branch Causal Invalidations (#73) ----
+
+export function listCausalPropagationRuns(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/causal-propagation/runs${buildQuery(params)}`,
+	);
+}
+
+export function getCausalPropagationRun(bookId, runId) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/causal-propagation/runs/${encodeURIComponent(runId)}`,
+	);
+}
+
+export function pauseCausalPropagationRun(bookId, runId) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/causal-propagation/runs/${encodeURIComponent(runId)}/pause`,
+		{},
+	);
+}
+
+export function resumeCausalPropagationRun(bookId, runId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/causal-propagation/runs/${encodeURIComponent(runId)}/resume`,
+		payload,
+	);
+}
+
+export function cancelCausalPropagationRun(bookId, runId) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/causal-propagation/runs/${encodeURIComponent(runId)}/cancel`,
+		{},
+	);
+}
+
+export function listBranchCausalInvalidations(bookId, branchId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/branches/${encodeURIComponent(branchId)}/causal-invalidations${buildQuery(params)}`,
+	);
+}
+
+export function resolveBranchCausalInvalidation(
+	bookId,
+	branchId,
+	eventId,
+	payload = {},
+) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/branches/${encodeURIComponent(branchId)}/causal-invalidations/${encodeURIComponent(eventId)}/resolve`,
+		payload,
+	);
+}
+
+export function previewBranchTimeSkip(bookId, branchId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/branches/${encodeURIComponent(branchId)}/preview-skip`,
 		payload,
 	);
 }
