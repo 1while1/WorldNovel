@@ -46,6 +46,8 @@ const TABLES = [
   { table: 'planning_notes' },
   { table: 'handoffs' },
   { table: 'chapter_versions', parent: 'chapters', fk: 'chapter_id' },
+  { table: 'world_entries' },
+  { table: 'world_entities' },
   { table: 'scenes' },
   { table: 'timeline_branches' },
   { table: 'story_events' },
@@ -59,8 +61,6 @@ const TABLES = [
   { table: 'story_threads' },
   { table: 'story_thread_characters' },
   { table: 'story_state' },
-  { table: 'world_entries' },
-  { table: 'world_entities' },
   { table: 'entity_field_definitions' },
   { table: 'entity_state_values' },
   { table: 'world_rules' },
@@ -74,13 +74,29 @@ const TABLES = [
   { table: 'advisor_adoptions', parent: 'advisor_suggestions', fk: 'suggestion_id' },
   { table: 'polish_history' },
   { table: 'chapter_extraction_runs' },
+  { table: 'simulation_sessions' },
+  { table: 'simulation_turns', parent: 'simulation_sessions', fk: 'sim_id' },
   { table: 'projection_watermarks' },
   { table: 'sidebar_preferences' },
 ];
 
+// 恢复时存在跨表环（timeline_branches.fork_event_id <-> story_events.branch_id）或
+// 同表自引用（story_events.supersedes_event_id / replaces_canonical_event_id）的列：
+// 第一遍先置 NULL 插入全部行，同一事务内第二遍再 UPDATE 回填非空外键。
+const DEFERRED_FK_COLUMNS = {
+  timeline_branches: ['fork_event_id'],
+  story_events: ['supersedes_event_id', 'replaces_canonical_event_id'],
+};
+
 const columnCache = new Map();
+let columnCacheGeneration = -1;
 
 function tableColumns(table) {
+  const generation = typeof db.getConnectionGeneration === 'function' ? db.getConnectionGeneration() : 0;
+  if (generation !== columnCacheGeneration) {
+    columnCache.clear();
+    columnCacheGeneration = generation;
+  }
   if (!columnCache.has(table)) {
     const rows = db.all(`PRAGMA table_info(${table})`);
     columnCache.set(table, rows.map(r => r.name));
@@ -289,13 +305,42 @@ function restoreBookBackup(file, opts) {
   }
   db.transaction(() => {
     insertRow('books', data.book, tableColumns('books'));
+    const deferredUpdates = [];
     for (const def of TABLES) {
       const cols = tableColumns(def.table);
       const rawRows = data.tables[def.table] || [];
       const rows = def.table === 'world_entities'
         ? orderSelfReferencingRows(rawRows, 'parent_entity_id')
         : rawRows;
-      for (const row of rows) insertRow(def.table, row, cols);
+      const deferredCols = (DEFERRED_FK_COLUMNS[def.table] || []).filter(c => cols.includes(c));
+      for (const row of rows) {
+        if (deferredCols.length && row.id !== null && row.id !== undefined) {
+          const patch = {};
+          let hasDeferred = false;
+          for (const col of deferredCols) {
+            if (row[col] !== null && row[col] !== undefined) {
+              patch[col] = row[col];
+              hasDeferred = true;
+            }
+          }
+          if (hasDeferred) {
+            const nulledRow = { ...row };
+            for (const col of Object.keys(patch)) nulledRow[col] = null;
+            insertRow(def.table, nulledRow, cols);
+            deferredUpdates.push({ table: def.table, id: row.id, patch });
+            continue;
+          }
+        }
+        insertRow(def.table, row, cols);
+      }
+    }
+    for (const item of deferredUpdates) {
+      const patchCols = Object.keys(item.patch);
+      const assignments = patchCols.map(c => `${c} = ?`).join(', ');
+      db.run(
+        `UPDATE ${item.table} SET ${assignments} WHERE id = ?`,
+        [...patchCols.map(c => item.patch[c]), item.id]
+      );
     }
     for (const b of plan.bindings) insertRow('book_style_packs', b, tableColumns('book_style_packs'));
     // 旧版备份（无 conversations 节）恢复的 messages 没有 conversation_id：
