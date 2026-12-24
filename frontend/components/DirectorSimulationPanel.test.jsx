@@ -1434,4 +1434,250 @@ describe("DirectorSimulationPanel（真实后端推演与 SSE 流）", () => {
 		expect(provBox.textContent).toContain("ev:ferry_closed");
 		expect(provBox.textContent).toContain("已重试 1 次");
 	});
+
+	it("支持运行中显式暂停/恢复、世界时钟控制与跳时只读预览，以及结构化裁决回合渲染（兼容旧回合）", async () => {
+		let clockState = {
+			current_story_time: 3,
+			story_time_label: "第3日",
+			status: "running",
+			calendar_unit: "day",
+			branch_id: null,
+		};
+
+		const runningSim = {
+			id: "sim_pause_1",
+			bookId: 7,
+			premise: "商队护送与路障裁决",
+			status: "running",
+			turns: 3,
+			currentTurn: 1,
+			characters: [
+				{ id: 1, name: "沈砚", role: "主角" },
+				{ id: 2, name: "林岚", role: "搭档" },
+			],
+			transcript: [
+				{
+					turn: 1,
+					story_time_order: 3,
+					story_time_label: "第3日",
+					observations: {
+						1: "沈砚看到北门商队已集结",
+						2: "林岚注意到暗哨正在移动",
+					},
+					action_intents: [
+						{
+							action_id: "act_1",
+							character_id: 1,
+							title: "领取通行令牌",
+						},
+						{
+							action_id: "act_2",
+							character_id: 2,
+							title: "强行翻越封锁桥",
+						},
+					],
+					adjudication_verdicts: [
+						{
+							action_id: "act_1",
+							status: "approved",
+							reason_code: "OK",
+							message: "符合仓库库存规则",
+						},
+						{
+							action_id: "act_2",
+							status: "rejected",
+							reason_code: "ROUTE_BLOCKED",
+							rule_key: "travel_passable",
+							message: "桥梁已坍塌无法通行",
+						},
+					],
+					state_deltas: [
+						{
+							subject_name: "沈砚",
+							field_key: "token_count",
+							old_value: 0,
+							new_value: 1,
+						},
+					],
+				},
+				{
+					turn: 2,
+					observation: "旧格式回合：夜雨渐大",
+					actions: [
+						{ characterId: 1, characterName: "沈砚", action: "暂避屋檐" },
+					],
+					resolution: "众人原地待命",
+				},
+			],
+			scratchpad: { proposals: [] },
+		};
+
+		setAppForTests({
+			api: vi.fn(async (method, path, body) => {
+				apiCalls.push({ method, path, body });
+				if (method === "GET" && path.includes("/characters")) {
+					return {
+						characters: [
+							{ id: 1, name: "沈砚", role: "主角" },
+							{ id: 2, name: "林岚", role: "搭档" },
+						],
+					};
+				}
+				if (method === "GET" && path.endsWith("/branches")) {
+					return { items: [] };
+				}
+				if (method === "GET" && path.endsWith("/simulations")) {
+					return { simulations: [runningSim] };
+				}
+				if (method === "GET" && path.includes("/simulations/sim_pause_1")) {
+					return { simulation: runningSim, events: [] };
+				}
+				if (
+					method === "POST" &&
+					path.endsWith("/simulations/sim_pause_1/pause")
+				) {
+					return { simulation: { ...runningSim, status: "paused" } };
+				}
+				if (
+					method === "POST" &&
+					path.endsWith("/simulations/sim_pause_1/resume")
+				) {
+					return { simulation: { ...runningSim, status: "running" } };
+				}
+				if (method === "GET" && path.includes("/clock")) {
+					return { clock: clockState };
+				}
+				if (method === "POST" && path.endsWith("/clock/pause")) {
+					clockState = { ...clockState, status: "paused" };
+					return { clock: clockState };
+				}
+				if (method === "POST" && path.endsWith("/clock/resume")) {
+					clockState = { ...clockState, status: "running" };
+					return { clock: clockState };
+				}
+				if (method === "POST" && path.endsWith("/clock/advance")) {
+					clockState = {
+						...clockState,
+						current_story_time:
+							clockState.current_story_time + (body.days || 1),
+						story_time_label: `第${clockState.current_story_time + (body.days || 1)}日`,
+					};
+					return { clock: clockState, triggered: [{ scheduled_event_id: 1 }] };
+				}
+				if (method === "POST" && path.endsWith("/clock/preview-skip")) {
+					return {
+						dry_run: true,
+						from_story_time: clockState.current_story_time,
+						target_story_time: clockState.current_story_time + (body.days || 1),
+						triggered: [
+							{ scheduled_event_id: 1, title: "商队出发", due_story_time: 3 },
+						],
+						rescheduled: [],
+						invalidated: [
+							{
+								scheduled_event_id: 2,
+								title: "商队抵达",
+								reason: "道路中断",
+							},
+						],
+						unexecuted: [],
+					};
+				}
+				return {};
+			}),
+		});
+
+		globalThis.fetch = vi.fn(async () => makeSSEResponse([]));
+
+		await act(async () => {
+			root.render(<DirectorSimulationPanel bookId="7" streamStore={store} />);
+		});
+		await flush(10);
+
+		// 1. 世界时钟读数与暂停/恢复/只读跳时预览/推进
+		expect(host.querySelector('[data-clock-time="1"]')?.textContent).toContain(
+			"T=3",
+		);
+		expect(host.querySelector('[data-clock-time="1"]')?.textContent).toContain(
+			"第3日",
+		);
+		await act(async () => {
+			host.querySelector('[data-clock-pause="1"]').click();
+		});
+		await flush(6);
+		expect(
+			host.querySelector('[data-clock-status="paused"]')?.textContent,
+		).toContain("已暂停");
+		await act(async () => {
+			host.querySelector('[data-clock-resume="1"]').click();
+		});
+		await flush(6);
+		expect(
+			host.querySelector('[data-clock-status="running"]')?.textContent,
+		).toContain("运行中");
+
+		await act(async () => {
+			host.querySelector('[data-clock-preview-skip="1"]').click();
+		});
+		await flush(6);
+		const previewBox = host.querySelector('[data-clock-preview-result="1"]');
+		expect(previewBox).toBeTruthy();
+		expect(previewBox.textContent).toContain("商队出发");
+		expect(previewBox.textContent).toContain("道路中断");
+
+		await act(async () => {
+			host.querySelector('[data-clock-advance="1"]').click();
+		});
+		await flush(6);
+		expect(host.querySelector('[data-clock-time="1"]')?.textContent).toContain(
+			"T=4",
+		);
+
+		// 2. 选择运行中的推演会话，验证 Pause 按钮与 Resume 恢复
+		await act(async () => {
+			host.querySelector('[data-sim-history="sim_pause_1"]').click();
+		});
+		await flush(8);
+		const pauseBtn = host.querySelector(
+			'.director-tick-controls [data-sim-pause="1"]',
+		);
+		expect(pauseBtn).toBeTruthy();
+
+		await act(async () => {
+			pauseBtn.click();
+		});
+		await flush(8);
+		expect(
+			apiCalls.some(
+				(c) =>
+					c.method === "POST" &&
+					c.path === "/api/books/7/simulations/sim_pause_1/pause",
+			),
+		).toBe(true);
+		expect(
+			host.querySelector('.director-tick-controls [data-sim-resume="1"]'),
+		).toBeTruthy();
+
+		// 3. 结构化裁决回合 + 兼容旧回合渲染
+		const turnHistory = host.querySelector('[data-sim-turn-history="1"]');
+		expect(turnHistory).toBeTruthy();
+		expect(
+			host.querySelector('[data-turn-observations="1"]')?.textContent,
+		).toContain("沈砚看到北门商队已集结");
+		expect(
+			host.querySelector('[data-turn-action-intents="1"]')?.textContent,
+		).toContain("领取通行令牌");
+		expect(
+			host.querySelector('[data-verdict-status="approved"]')?.textContent,
+		).toContain("批准");
+		expect(
+			host.querySelector('[data-verdict-status="rejected"]')?.textContent,
+		).toContain("ROUTE_BLOCKED");
+		expect(
+			host.querySelector('[data-turn-state-deltas="1"]')?.textContent,
+		).toContain("token_count");
+		expect(
+			host.querySelector('[data-sim-turn-card="2"]')?.textContent,
+		).toContain("旧格式回合：夜雨渐大");
+	});
 });

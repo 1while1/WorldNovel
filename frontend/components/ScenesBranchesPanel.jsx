@@ -4,15 +4,25 @@
 import { useEffect, useState } from "react";
 import { getApp } from "../lib/app-runtime.js";
 import {
+	advanceWorldClock,
 	archiveBranch,
+	cancelScheduledEvent,
 	createBranch,
 	createScene,
+	createScheduledEvent,
 	deleteScene,
 	getAsOfState,
 	getBranchDiff,
+	getWorldClock,
 	listBranches,
 	listScenes,
+	listScheduledEvents,
+	pauseWorldClock,
+	previewBranchTimeSkip,
+	previewWorldClockSkip,
 	promoteBranchEvents,
+	rescheduleScheduledEvent,
+	resumeWorldClock,
 } from "../lib/world-model-api.js";
 import {
 	getNarrativeScope,
@@ -25,6 +35,19 @@ function fmtStateValue(val) {
 	if (typeof val === "object") return JSON.stringify(val);
 	return String(val);
 }
+
+const SCHEDULED_STATUS_LABELS = {
+	pending: "待触发",
+	triggered: "已触发",
+	rescheduled: "已延期",
+	cancelled: "已取消",
+	invalidated: "前置失效",
+};
+
+const CLOCK_STATUS_LABELS = {
+	running: "运行中",
+	paused: "已暂停",
+};
 
 export default function ScenesBranchesPanel({ bookId }) {
 	const [chapters, setChapters] = useState([]);
@@ -64,6 +87,20 @@ export default function ScenesBranchesPanel({ bookId }) {
 	const [asOfLoading, setAsOfLoading] = useState(false);
 	const [branchDiff, setBranchDiff] = useState(null);
 	const [selectedDiffEventIds, setSelectedDiffEventIds] = useState([]);
+
+	// 分支/正典世界时钟、定时事件队列与只读跳时预览 (#69)
+	const [branchClock, setBranchClock] = useState(null);
+	const [scheduledEvents, setScheduledEvents] = useState([]);
+	const [clockBusy, setClockBusy] = useState(false);
+	const [schedTitle, setSchedTitle] = useState("");
+	const [schedDueTime, setSchedDueTime] = useState("");
+	const [schedEventType, setSchedEventType] = useState("world_event");
+	const [schedPriority, setSchedPriority] = useState("100");
+	const [rescheduleDrafts, setRescheduleDrafts] = useState({});
+	const [previewMode, setPreviewMode] = useState("days");
+	const [previewDays, setPreviewDays] = useState("10");
+	const [previewTargetTime, setPreviewTargetTime] = useState("");
+	const [previewResult, setPreviewResult] = useState(null);
 
 	function selectSharedBranch(nextVal) {
 		const str = nextVal ? String(nextVal) : "";
@@ -183,11 +220,189 @@ export default function ScenesBranchesPanel({ bookId }) {
 		}
 	}
 
-	// biome-ignore lint/correctness/useExhaustiveDependencies: 初始进入或切换活跃分支时自动拉取 as-of 快照
+	// biome-ignore lint/correctness/useExhaustiveDependencies: 初始进入或切换活跃分支时自动拉取 as-of 快照与时钟/定时队列
 	useEffect(() => {
 		if (!bookId) return;
 		loadAsOfSnapshot({ branch_id: activeBranchId });
+		loadClockAndQueue(activeBranchId);
+		setPreviewResult(null);
 	}, [bookId, activeBranchId]);
+
+	async function loadClockAndQueue(branchScopeId = activeBranchId) {
+		if (!bookId) return;
+		const params = branchScopeId ? { branch_id: branchScopeId } : undefined;
+		try {
+			const [clockRes, schedRes] = await Promise.all([
+				getWorldClock(bookId, params).catch(() => ({})),
+				listScheduledEvents(bookId, params).catch(() => ({ items: [] })),
+			]);
+			if (clockRes?.clock) {
+				setBranchClock(clockRes.clock);
+			} else {
+				setBranchClock({
+					current_story_time: 0,
+					story_time_label: "第0日",
+					status: "running",
+					calendar_unit: "day",
+					branch_id: branchScopeId ? Number(branchScopeId) : null,
+					persisted: false,
+				});
+			}
+			setScheduledEvents(Array.isArray(schedRes?.items) ? schedRes.items : []);
+		} catch {
+			// 保持优雅降级
+		}
+	}
+
+	async function handleToggleBranchClock() {
+		if (!bookId) return;
+		setClockBusy(true);
+		setError(null);
+		try {
+			const payload = activeBranchId
+				? { branch_id: Number(activeBranchId) }
+				: {};
+			const isPaused = branchClock?.status === "paused";
+			const res = isPaused
+				? await resumeWorldClock(bookId, payload)
+				: await pauseWorldClock(bookId, payload);
+			if (res?.clock) setBranchClock(res.clock);
+			setNotice(
+				isPaused ? "当前时间线世界时钟已恢复。" : "当前时间线世界时钟已暂停。",
+			);
+		} catch (err) {
+			setError(err?.message || "切换世界时钟状态失败");
+		} finally {
+			setClockBusy(false);
+		}
+	}
+
+	async function handleAdvanceBranchClock(deltaDays = 1) {
+		if (!bookId) return;
+		setClockBusy(true);
+		setError(null);
+		try {
+			const payload = {
+				days: Number(deltaDays) || 1,
+				...(activeBranchId ? { branch_id: Number(activeBranchId) } : {}),
+			};
+			const res = await advanceWorldClock(bookId, payload);
+			if (res?.clock) setBranchClock(res.clock);
+			await loadClockAndQueue(activeBranchId);
+			setNotice(
+				`已推进世界时钟 ${payload.days} 单位（触发 ${(res?.triggered || []).length} 条定时事件）。`,
+			);
+		} catch (err) {
+			setError(err?.message || "推进世界时钟失败");
+		} finally {
+			setClockBusy(false);
+		}
+	}
+
+	async function handleCreateScheduledEvent(ev) {
+		ev.preventDefault();
+		const title = schedTitle.trim();
+		const due = Number(schedDueTime);
+		if (!bookId || !title || !Number.isFinite(due)) return;
+		setClockBusy(true);
+		setError(null);
+		try {
+			await createScheduledEvent(bookId, {
+				title,
+				due_story_time: due,
+				event_type: schedEventType.trim() || "world_event",
+				priority: Number(schedPriority) || 100,
+				...(activeBranchId ? { branch_id: Number(activeBranchId) } : {}),
+			});
+			setSchedTitle("");
+			setSchedDueTime("");
+			setNotice(`已新增定时事件「${title}」（T=${due}）。`);
+			await loadClockAndQueue(activeBranchId);
+		} catch (err) {
+			setError(err?.message || "新增定时事件失败");
+		} finally {
+			setClockBusy(false);
+		}
+	}
+
+	async function handleCancelScheduledEvent(eventId) {
+		if (!bookId) return;
+		setClockBusy(true);
+		setError(null);
+		try {
+			await cancelScheduledEvent(bookId, eventId, {
+				reason: "作者在分支面板取消",
+				...(activeBranchId ? { branch_id: Number(activeBranchId) } : {}),
+			});
+			setNotice(`已取消定时事件 #${eventId}。`);
+			await loadClockAndQueue(activeBranchId);
+		} catch (err) {
+			setError(err?.message || "取消定时事件失败");
+		} finally {
+			setClockBusy(false);
+		}
+	}
+
+	async function handleRescheduleScheduledEvent(eventId) {
+		if (!bookId) return;
+		const nextDue = Number(rescheduleDrafts[eventId]);
+		if (!Number.isFinite(nextDue)) {
+			setError("请输入有效的改期目标故事时间");
+			return;
+		}
+		setClockBusy(true);
+		setError(null);
+		try {
+			await rescheduleScheduledEvent(bookId, eventId, {
+				due_story_time: nextDue,
+				...(activeBranchId ? { branch_id: Number(activeBranchId) } : {}),
+			});
+			setRescheduleDrafts((prev) => {
+				const next = { ...prev };
+				delete next[eventId];
+				return next;
+			});
+			setNotice(`已将定时事件 #${eventId} 改期至 T=${nextDue}。`);
+			await loadClockAndQueue(activeBranchId);
+		} catch (err) {
+			setError(err?.message || "定时事件改期失败");
+		} finally {
+			setClockBusy(false);
+		}
+	}
+
+	async function handleRunPreviewSkip(ev) {
+		if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+		if (!bookId) return;
+		const payload = {};
+		if (previewMode === "target_story_time") {
+			const target = Number(previewTargetTime);
+			if (!Number.isFinite(target)) {
+				setError("请输入有效的目标故事时间");
+				return;
+			}
+			payload.target_story_time = target;
+		} else {
+			const days = Number(previewDays);
+			if (!Number.isFinite(days) || days < 0) {
+				setError("请输入有效的跳时天数");
+				return;
+			}
+			payload.days = days;
+		}
+		setClockBusy(true);
+		setError(null);
+		try {
+			const res = activeBranchId
+				? await previewBranchTimeSkip(bookId, activeBranchId, payload)
+				: await previewWorldClockSkip(bookId, payload);
+			setPreviewResult(res || null);
+		} catch (err) {
+			setError(err?.message || "跳时只读预览失败");
+		} finally {
+			setClockBusy(false);
+		}
+	}
 
 	async function handleCreateScene(ev) {
 		ev.preventDefault();
@@ -682,6 +897,318 @@ export default function ScenesBranchesPanel({ bookId }) {
 							) : null}
 						</div>
 					</div>
+
+					<section
+						className="studio-card studio-clock-queue-box"
+						data-branch-clock-section="1"
+						aria-label="分支世界时钟、定时事件队列与跳时只读预览"
+					>
+						<div className="studio-detail-head">
+							<div>
+								<h3>
+									世界时钟与定时事件队列（
+									{activeBranchId ? `分支 #${activeBranchId}` : "正典主线"}）
+								</h3>
+								<p className="field-hint">
+									新增、取消、改期与跳时操作仅作用于当前选中的分支或正典时间线，绝不污染其他分支。
+								</p>
+							</div>
+							{branchClock ? (
+								<div className="studio-row-actions">
+									<span className="studio-badge" data-branch-clock-readout="1">
+										T={branchClock.current_story_time ?? 0}
+										{branchClock.story_time_label
+											? ` · ${branchClock.story_time_label}`
+											: ""}
+									</span>
+									<span
+										className={`studio-badge is-clock-${branchClock.status || "running"}`}
+										data-branch-clock-status={branchClock.status || "running"}
+									>
+										{CLOCK_STATUS_LABELS[branchClock.status] ||
+											branchClock.status ||
+											"running"}
+									</span>
+									<button
+										type="button"
+										className="btn btn-outline btn-small"
+										data-branch-clock-toggle="1"
+										disabled={clockBusy}
+										onClick={handleToggleBranchClock}
+									>
+										{branchClock.status === "paused" ? "恢复时钟" : "暂停时钟"}
+									</button>
+									<button
+										type="button"
+										className="btn btn-outline btn-small"
+										data-branch-clock-advance="1"
+										disabled={clockBusy || branchClock.status === "paused"}
+										onClick={() => handleAdvanceBranchClock(1)}
+									>
+										+1 推进
+									</button>
+								</div>
+							) : null}
+						</div>
+
+						<form
+							className="studio-inline-form"
+							onSubmit={handleCreateScheduledEvent}
+						>
+							<input
+								type="text"
+								data-sched-title-input="1"
+								placeholder="定时事件标题（如：商队抵达北城）"
+								value={schedTitle}
+								onChange={(e) => setSchedTitle(e.target.value)}
+							/>
+							<input
+								type="number"
+								data-sched-due-input="1"
+								placeholder="触发故事时间（如 8）"
+								value={schedDueTime}
+								onChange={(e) => setSchedDueTime(e.target.value)}
+							/>
+							<input
+								type="text"
+								data-sched-type-input="1"
+								placeholder="事件类型"
+								value={schedEventType}
+								onChange={(e) => setSchedEventType(e.target.value)}
+							/>
+							<input
+								type="number"
+								data-sched-priority-input="1"
+								placeholder="优先级（默认 100）"
+								value={schedPriority}
+								onChange={(e) => setSchedPriority(e.target.value)}
+							/>
+							<button
+								type="submit"
+								className="btn btn-primary btn-small"
+								data-sched-create="1"
+								disabled={
+									clockBusy || !schedTitle.trim() || schedDueTime === ""
+								}
+							>
+								+ 新增定时事件
+							</button>
+						</form>
+
+						{scheduledEvents.length === 0 ? (
+							<div className="workbench-empty-card">
+								当前时间线暂无定时事件。
+							</div>
+						) : (
+							<ul className="studio-rule-list" data-sched-event-list="1">
+								{scheduledEvents.map((ev) => {
+									const canMutate =
+										ev.status === "pending" || ev.status === "rescheduled";
+									return (
+										<li
+											key={ev.id}
+											data-sched-event-item={ev.id}
+											className="studio-rule-item"
+										>
+											<div>
+												<strong>{ev.title}</strong>
+												<div className="studio-meta-row">
+													<span className="studio-badge">
+														T={ev.due_story_time}
+													</span>
+													<span className="studio-badge">
+														优先级 {ev.priority ?? 100}
+													</span>
+													<span
+														className={`studio-badge is-sched-${ev.status}`}
+														data-sched-status={ev.status}
+													>
+														{SCHEDULED_STATUS_LABELS[ev.status] || ev.status}
+													</span>
+													{ev.branch_id != null ? (
+														<span className="studio-badge">
+															分支覆盖 #{ev.branch_id}
+														</span>
+													) : (
+														<span className="studio-badge">正典继承</span>
+													)}
+												</div>
+												{ev.invalidation_reason ? (
+													<p className="field-hint">
+														说明：{ev.invalidation_reason}
+													</p>
+												) : null}
+											</div>
+											{canMutate ? (
+												<div className="studio-row-actions">
+													<input
+														type="number"
+														className="studio-compact-number"
+														aria-label={`事件 ${ev.title} 改期时间`}
+														data-sched-reschedule-input={ev.id}
+														placeholder="新时间"
+														value={rescheduleDrafts[ev.id] ?? ""}
+														onChange={(e) =>
+															setRescheduleDrafts((prev) => ({
+																...prev,
+																[ev.id]: e.target.value,
+															}))
+														}
+													/>
+													<button
+														type="button"
+														className="btn btn-outline btn-small"
+														data-sched-reschedule={ev.id}
+														disabled={
+															clockBusy ||
+															rescheduleDrafts[ev.id] === undefined ||
+															rescheduleDrafts[ev.id] === ""
+														}
+														onClick={() =>
+															handleRescheduleScheduledEvent(ev.id)
+														}
+													>
+														改期
+													</button>
+													<button
+														type="button"
+														className="btn btn-ghost btn-small"
+														data-sched-cancel={ev.id}
+														disabled={clockBusy}
+														onClick={() => handleCancelScheduledEvent(ev.id)}
+													>
+														取消
+													</button>
+												</div>
+											) : null}
+										</li>
+									);
+								})}
+							</ul>
+						)}
+
+						<div className="studio-detail-box" data-branch-preview-skip-box="1">
+							<div className="studio-detail-head">
+								<h4>
+									跳时只读预览（Dry-Run Preview ·{" "}
+									{activeBranchId ? `分支 #${activeBranchId}` : "正典主线"}）
+								</h4>
+							</div>
+							<form
+								className="studio-inline-form"
+								onSubmit={handleRunPreviewSkip}
+							>
+								<select
+									aria-label="预览输入模式"
+									data-preview-skip-mode="1"
+									value={previewMode}
+									onChange={(e) => setPreviewMode(e.target.value)}
+								>
+									<option value="days">按跳时天数（days）</option>
+									<option value="target_story_time">
+										按目标故事时间（target_story_time）
+									</option>
+								</select>
+								{previewMode === "target_story_time" ? (
+									<input
+										type="number"
+										data-preview-skip-target="1"
+										placeholder="目标故事时间（如 13）"
+										value={previewTargetTime}
+										onChange={(e) => setPreviewTargetTime(e.target.value)}
+									/>
+								) : (
+									<input
+										type="number"
+										min="0"
+										data-preview-skip-days="1"
+										placeholder="跳时天数（如 10）"
+										value={previewDays}
+										onChange={(e) => setPreviewDays(e.target.value)}
+									/>
+								)}
+								<button
+									type="submit"
+									className="btn btn-primary btn-small"
+									data-preview-skip-run="1"
+									disabled={clockBusy}
+								>
+									运行只读预览
+								</button>
+							</form>
+
+							{previewResult ? (
+								<div
+									className="clock-preview-summary"
+									data-preview-skip-result="1"
+								>
+									<div className="studio-meta-row">
+										<span className="studio-badge">
+											T={previewResult.from_story_time} → T=
+											{previewResult.target_story_time}
+										</span>
+										<span className="studio-badge">只读模拟（零落库）</span>
+										{previewResult.capped ? (
+											<span className="studio-badge">已达步数上限</span>
+										) : null}
+									</div>
+									<div className="clock-preview-grid">
+										<div data-preview-category="triggered">
+											<h5>
+												已触发（{(previewResult.triggered || []).length}）
+											</h5>
+											<ul>
+												{(previewResult.triggered || []).map((it, idx) => (
+													<li key={it.scheduled_event_id ?? idx}>
+														{it.title}（T={it.due_story_time}）
+													</li>
+												))}
+											</ul>
+										</div>
+										<div data-preview-category="rescheduled">
+											<h5>
+												已延期（{(previewResult.rescheduled || []).length}）
+											</h5>
+											<ul>
+												{(previewResult.rescheduled || []).map((it, idx) => (
+													<li key={it.scheduled_event_id ?? idx}>
+														{it.title}（T={it.from_story_time} → T=
+														{it.rescheduled_to_time}）
+														{it.reason ? `：${it.reason}` : ""}
+													</li>
+												))}
+											</ul>
+										</div>
+										<div data-preview-category="invalidated">
+											<h5>
+												前置失效（{(previewResult.invalidated || []).length}）
+											</h5>
+											<ul>
+												{(previewResult.invalidated || []).map((it, idx) => (
+													<li key={it.scheduled_event_id ?? idx}>
+														{it.title}
+														{it.reason ? `：${it.reason}` : ""}
+													</li>
+												))}
+											</ul>
+										</div>
+										<div data-preview-category="unexecuted">
+											<h5>
+												未执行（{(previewResult.unexecuted || []).length}）
+											</h5>
+											<ul>
+												{(previewResult.unexecuted || []).map((it, idx) => (
+													<li key={it.scheduled_event_id ?? idx}>
+														{it.title}（T={it.due_story_time}）
+													</li>
+												))}
+											</ul>
+										</div>
+									</div>
+								</div>
+							) : null}
+						</div>
+					</section>
 
 					<section
 						className="studio-card studio-as-of-box"
