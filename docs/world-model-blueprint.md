@@ -298,7 +298,7 @@ Phase 1: Baseline Fixes + World Ontology + Declarative Rules + Core FK Indexes (
 
 | Module Area | Phase 1 | Phase 2 | Phase 3 | Phase 4 |
 |---|---|---|---|---|
-| `server/db.js` & `server/migrations/` | `034-entity-event-ontology.js`, `035-core-fk-indexes.js` | `036-bitemporal-scenes-branches.js`, `037-epistemic-beliefs.js`, `040-temporal-belief-versioning.js` | `038-hybrid-rag-fts5.js`; built-in `node:sqlite` (`DatabaseSync` + WAL) | `039-simulation-sessions.js` |
+| `server/db.js` & `server/migrations/` | `034-entity-event-ontology.js`, `035-core-fk-indexes.js` | `036-bitemporal-scenes-branches.js`, `037-epistemic-beliefs.js`, `040-temporal-belief-versioning.js`, `041-proposal-ontology-staging.js` | `038-hybrid-rag-fts5.js`; built-in `node:sqlite` (`DatabaseSync` + WAL) | `039-simulation-sessions.js` |
 | `server/domain/` | `worldEntities.js`, `worldRules.js`, `proposals.js`, `chapterSummaryProposals.js`, `relations.js` | `scenes.js`, `branches.js`, `temporalState.js`, `epistemic.js`, `narrativeScope.js` | `causalGraph.js`, `consistencyInvariants.js`, `consistencyVerifier.js`, `stateAudit.js` | `disclosureGate.js` |
 | `server/routes/` | `world.js`, `relations.js`, `evidence.js` | `scenes.js`, `branches.js`, `epistemic.js`, `ledger.js` (`/ledger/as-of`) | `ledger.js` (`/ledger/causal-edges`), `chapters.js` (`/verify-consistency`) | `simulation.js` |
 | `server/context/` | `providers/memory.js` (`volumes.summary_stale`) | `index.js` (`PROVIDER_FLOORS`), `providers/scene.js`, `providers/threads.js`, `providers/hub.js` (POV filter) | `providers/retrieval.js` (Hybrid Graph RAG) | POV-scoped context assembly for character agents |
@@ -312,7 +312,7 @@ Phase 1: Baseline Fixes + World Ontology + Declarative Rules + Core FK Indexes (
 
 ### 6.1 Forward-Only Additive Migrations
 
-1. **Sequential numbering**: Migrations `034-entity-event-ontology.js` through `040-temporal-belief-versioning.js` are registered in `MIGRATION_FILES` and `MIGRATIONS` in `server/migrations/index.js` and covered by `test/db-migrations.test.js` on isolated `NOVEL_DB_FILE` paths.
+1. **Sequential numbering**: Migrations `034-entity-event-ontology.js` through `041-proposal-ontology-staging.js` are registered in `MIGRATION_FILES` and `MIGRATIONS` in `server/migrations/index.js` and covered by `test/db-migrations.test.js` on isolated `NOVEL_DB_FILE` paths.
 2. **Non-destructive data preservation**:
    - `034-entity-event-ontology.js` preserves `world_entries` intact and backfills `world_entities` via `legacy_world_entry_id`.
    - `036-bitemporal-scenes-branches.js` adds nullable bi-temporal and branch columns to `story_events` and `event_proposals` so legacy rows fall back to discourse ordering without manual backfill.

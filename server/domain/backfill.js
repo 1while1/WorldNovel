@@ -193,20 +193,57 @@ function targetChapters(bookId, opts = {}) {
   return ids;
 }
 
-// 该「章节 + 人物 + 字段」是否已有未被取代的正式事件记录过 → 回填时跳过，避免与既有正典重复
+const CANONIZABLE_CHANGE_KINDS = new Set([
+  'character_state',
+  'relation',
+  'world_entity_state',
+  'thread_transition',
+  'plot_event',
+]);
+
+// 该「章节 + 变化类型 + 对象 + 字段」是否已有未被取代的正式事件记录过 → 回填与定稿抽取共用，避免与既有正典重复
 function isChangeCanonized(bookId, chapterId, change) {
-  if (!change || change.change_kind !== 'character_state') return false;
-  const subjectRef = change.subject_ref == null ? '' : String(change.subject_ref);
-  const fieldKey = change.field_key == null ? '' : String(change.field_key);
+  if (!change || typeof change !== 'object') return false;
+  const kind = change.change_kind == null ? '' : String(change.change_kind).trim();
+  if (!CANONIZABLE_CHANGE_KINDS.has(kind)) return false;
+  const subjectRef = change.subject_ref == null ? '' : String(change.subject_ref).trim();
+  const fieldKey = change.field_key == null ? '' : String(change.field_key).trim();
+  if (kind === 'plot_event') {
+    const effectiveSubject = subjectRef || String(bookId);
+    const effectiveField = fieldKey || 'plot';
+    if (change.new_value !== undefined && change.new_value !== null) {
+      return !!db.get(
+        `SELECT 1 AS hit FROM story_event_changes ec
+         JOIN story_events e ON e.id = ec.event_id
+         WHERE ec.book_id = ? AND e.chapter_id = ? AND ec.change_kind = 'plot_event'
+           AND ec.subject_ref = ? AND ec.field_key = ? AND ec.new_value_json = ?
+           AND e.branch_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+         LIMIT 1`,
+        [Number(bookId), Number(chapterId), effectiveSubject, effectiveField, JSON.stringify(change.new_value)]
+      );
+    }
+    return !!db.get(
+      `SELECT 1 AS hit FROM story_event_changes ec
+       JOIN story_events e ON e.id = ec.event_id
+       WHERE ec.book_id = ? AND e.chapter_id = ? AND ec.change_kind = 'plot_event'
+         AND ec.subject_ref = ? AND ec.field_key = ?
+         AND e.branch_id IS NULL
+         AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+       LIMIT 1`,
+      [Number(bookId), Number(chapterId), effectiveSubject, effectiveField]
+    );
+  }
   if (!subjectRef || !fieldKey) return false;
   return !!db.get(
     `SELECT 1 AS hit FROM story_event_changes ec
      JOIN story_events e ON e.id = ec.event_id
-     WHERE ec.book_id = ? AND e.chapter_id = ? AND ec.change_kind = 'character_state'
+     WHERE ec.book_id = ? AND e.chapter_id = ? AND ec.change_kind = ?
        AND ec.subject_ref = ? AND ec.field_key = ?
+       AND e.branch_id IS NULL
        AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
      LIMIT 1`,
-    [Number(bookId), Number(chapterId), subjectRef, fieldKey]
+    [Number(bookId), Number(chapterId), kind, subjectRef, fieldKey]
   );
 }
 

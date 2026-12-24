@@ -511,6 +511,7 @@ function listThreads(bookId, filters = {}) {
 }
 
 module.exports = {
+  MUTABLE_FIELDS,
   createThread,
   updateThread,
   getThread,
