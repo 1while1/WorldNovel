@@ -176,6 +176,44 @@ export function deleteWorldRule(bookId, ruleId) {
 	);
 }
 
+export function testWorldRule(bookId, payload) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/world/rules/test`,
+		payload,
+	);
+}
+
+export function listWorldEntityLinks(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/world/entity-links${buildQuery(params)}`,
+	);
+}
+
+export function createWorldEntityLink(bookId, payload) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/world/entity-links`,
+		payload,
+	);
+}
+
+export function updateWorldEntityLink(bookId, linkId, payload) {
+	return api(
+		"PATCH",
+		`/api/books/${encodeBook(bookId)}/world/entity-links/${encodeURIComponent(linkId)}`,
+		payload,
+	);
+}
+
+export function deleteWorldEntityLink(bookId, linkId) {
+	return api(
+		"DELETE",
+		`/api/books/${encodeBook(bookId)}/world/entity-links/${encodeURIComponent(linkId)}`,
+	);
+}
+
 // ---- 3. Scenes, Branches & Bi-Temporal Ledger ----
 
 export function listScenes(bookId, params) {
