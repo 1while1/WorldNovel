@@ -149,4 +149,243 @@ describe("WorldOntologyPanel（世界本体与声明式规则）", () => {
 			"启用",
 		);
 	});
+
+	it("支持实体关系边的创建、筛选、编辑、删除与全书视图切换", async () => {
+		const entities = [
+			{ id: 1, name: "北境军团", entity_type: "faction", summary: "边防势力" },
+			{ id: 2, name: "霜河渡口", entity_type: "location", summary: "要塞渡口" },
+		];
+		const links = [
+			{
+				id: 50,
+				book_id: 7,
+				source_entity_id: 1,
+				target_entity_id: 2,
+				link_type: "controls",
+				label: "驻防控制",
+				symmetric: false,
+				note: "常年驻军",
+				source_entity: entities[0],
+				target_entity: entities[1],
+			},
+		];
+
+		setAppForTests({
+			api: vi.fn(async (method, path, body) => {
+				apiCalls.push({ method, path, body });
+				if (method === "GET" && path === "/api/books/7/world/entities") {
+					return { items: [...entities] };
+				}
+				if (method === "GET" && path.match(/\/world\/entities\/\d+$/)) {
+					return { entity: entities[0], states: [] };
+				}
+				if (method === "GET" && path === "/api/books/7/world/rules") {
+					return { items: [] };
+				}
+				if (method === "GET" && path === "/api/books/7/world/entity-links") {
+					return { items: [...links] };
+				}
+				if (method === "POST" && path === "/api/books/7/world/entity-links") {
+					const created = {
+						id: 51,
+						book_id: 7,
+						...body,
+						source_entity: entities[0],
+						target_entity: entities[1],
+					};
+					links.push(created);
+					return { link: created };
+				}
+				if (
+					method === "PATCH" &&
+					path === "/api/books/7/world/entity-links/50"
+				) {
+					links[0] = { ...links[0], ...body };
+					return { link: links[0] };
+				}
+				if (
+					method === "DELETE" &&
+					path === "/api/books/7/world/entity-links/50"
+				) {
+					return { deleted: true, id: 50 };
+				}
+				return {};
+			}),
+		});
+
+		await act(async () => {
+			root.render(<WorldOntologyPanel bookId="7" />);
+		});
+		await flush();
+
+		expect(host.textContent).toContain("驻防控制");
+		expect(host.querySelector('[data-links-group="outgoing"]')).not.toBeNull();
+
+		// 创建新关系边
+		await act(async () => {
+			const targetSel = host.querySelector("[data-link-target-select]");
+			targetSel.value = "2";
+			targetSel.dispatchEvent(new Event("change", { bubbles: true }));
+			setInputValue(host.querySelector("[data-link-label-input]"), "秘密通道");
+		});
+		await act(async () => {
+			host.querySelector("[data-link-create-btn]").click();
+		});
+		await flush();
+		expect(
+			apiCalls.some(
+				(c) =>
+					c.method === "POST" &&
+					c.path === "/api/books/7/world/entity-links" &&
+					c.body?.source_entity_id === 1 &&
+					c.body?.target_entity_id === 2 &&
+					c.body?.label === "秘密通道",
+			),
+		).toBe(true);
+
+		// 切换全书关系图览并删除关系边
+		await act(async () => {
+			host.querySelector("[data-links-view-book]").click();
+		});
+		await flush();
+		expect(host.querySelector("[data-book-links-list]")).not.toBeNull();
+
+		await act(async () => {
+			host.querySelector('[data-link-delete="50"]').click();
+		});
+		await flush();
+		expect(
+			apiCalls.some(
+				(c) =>
+					c.method === "DELETE" &&
+					c.path === "/api/books/7/world/entity-links/50",
+			),
+		).toBe(true);
+	});
+
+	it("支持 custom_guard 配置编辑、Dry-Run 试运行、提交 config 及编辑已有规则", async () => {
+		const rules = [
+			{
+				id: 20,
+				rule_key: "guard_realm_jump",
+				name: "禁止越级突破",
+				rule_type: "custom_guard",
+				enforcement: "block",
+				severity: "high",
+				enabled: true,
+				description: "旧说明",
+				config: {
+					version: 1,
+					scope: "event",
+					when: { op: "eq", path: "change.old_value", value: "炼气" },
+					assert: { op: "neq", path: "change.new_value", value: "元婴" },
+				},
+			},
+		];
+
+		setAppForTests({
+			api: vi.fn(async (method, path, body) => {
+				apiCalls.push({ method, path, body });
+				if (method === "GET" && path === "/api/books/7/world/entities") {
+					return { items: [] };
+				}
+				if (method === "GET" && path === "/api/books/7/world/entity-links") {
+					return { items: [] };
+				}
+				if (method === "GET" && path === "/api/books/7/world/rules") {
+					return { items: [...rules] };
+				}
+				if (method === "POST" && path === "/api/books/7/world/rules/test") {
+					return {
+						valid: true,
+						matched: true,
+						violations: [{ rule_key: "test_guard", message: "命中越级突破" }],
+					};
+				}
+				if (method === "POST" && path === "/api/books/7/world/rules") {
+					const created = { id: 21, ...body };
+					rules.push(created);
+					return { rule: created };
+				}
+				if (method === "PATCH" && path === "/api/books/7/world/rules/20") {
+					rules[0] = { ...rules[0], ...body };
+					return { rule: rules[0] };
+				}
+				return {};
+			}),
+		});
+
+		await act(async () => {
+			root.render(<WorldOntologyPanel bookId="7" />);
+		});
+		await flush();
+
+		// 切换到 custom_guard 并执行 Dry-Run
+		await act(async () => {
+			const typeSel = host.querySelector("[data-rule-type-select]");
+			typeSel.value = "custom_guard";
+			typeSel.dispatchEvent(new Event("change", { bubbles: true }));
+			setInputValue(host.querySelector("[data-rule-key-input]"), "no_jump");
+			setInputValue(host.querySelector("[data-rule-name-input]"), "境界守卫");
+		});
+		await flush();
+		expect(
+			host.querySelector('[data-custom-guard-editor="create"]'),
+		).not.toBeNull();
+
+		await act(async () => {
+			host.querySelector('[data-guard-dryrun-btn="create"]').click();
+		});
+		await flush();
+		expect(
+			apiCalls.some(
+				(c) =>
+					c.method === "POST" &&
+					c.path === "/api/books/7/world/rules/test" &&
+					c.body?.rule_type === "custom_guard" &&
+					c.body?.config?.version === 1,
+			),
+		).toBe(true);
+		expect(host.textContent).toContain("命中越级突破");
+
+		// 提交创建 custom_guard（必须携带 config 对象）
+		await act(async () => {
+			host.querySelector("[data-rule-create]").click();
+		});
+		await flush();
+		expect(
+			apiCalls.some(
+				(c) =>
+					c.method === "POST" &&
+					c.path === "/api/books/7/world/rules" &&
+					c.body?.rule_type === "custom_guard" &&
+					c.body?.config?.version === 1,
+			),
+		).toBe(true);
+
+		// 编辑已有规则
+		await act(async () => {
+			host.querySelector('[data-rule-edit="20"]').click();
+		});
+		await flush();
+		await act(async () => {
+			setInputValue(
+				host.querySelector('[data-rule-edit-name="20"]'),
+				"越级突破守卫v2",
+			);
+		});
+		await act(async () => {
+			host.querySelector('[data-rule-edit-save="20"]').click();
+		});
+		await flush();
+		expect(
+			apiCalls.some(
+				(c) =>
+					c.method === "PATCH" &&
+					c.path === "/api/books/7/world/rules/20" &&
+					c.body?.name === "越级突破守卫v2" &&
+					c.body?.config?.version === 1,
+			),
+		).toBe(true);
+	});
 });

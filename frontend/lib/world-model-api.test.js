@@ -5,6 +5,8 @@ import {
 	acceptProposal,
 	batchReviewProposals,
 	cancelBackfill,
+	createWorldEntityLink,
+	deleteWorldEntityLink,
 	extractChapterProposals,
 	getBackfillStatus,
 	getProposal,
@@ -12,11 +14,14 @@ import {
 	listProposalDiscards,
 	listProposalRevisions,
 	listProposals,
+	listWorldEntityLinks,
 	mergeProposal,
 	rejectProposal,
 	rejectProposalsByJob,
 	startBackfill,
+	testWorldRule,
 	updateProposal,
+	updateWorldEntityLink,
 	verifyProposal,
 } from "./world-model-api.js";
 
@@ -158,6 +163,68 @@ describe("world-model-api proposal & backfill wrappers", () => {
 			"GET",
 			`/api/books/${enc}/ledger/extraction-runs?limit=5`,
 			undefined,
+		);
+	});
+
+	it("wires world entity links CRUD and custom_guard dry-run testWorldRule", async () => {
+		const bid = "book/7";
+		const enc = encodeURIComponent(bid);
+
+		await listWorldEntityLinks(bid, {
+			entity_id: 3,
+			link_type: "allied_with",
+			branch_id: "",
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/world/entity-links?entity_id=3&link_type=allied_with`,
+			undefined,
+		);
+
+		await createWorldEntityLink(bid, {
+			source_entity_id: 3,
+			target_entity_id: 4,
+			link_type: "allied_with",
+			symmetric: true,
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/world/entity-links`,
+			{
+				source_entity_id: 3,
+				target_entity_id: 4,
+				link_type: "allied_with",
+				symmetric: true,
+			},
+		);
+
+		await updateWorldEntityLink(bid, 9, { label: "盟约", note: "更新" });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"PATCH",
+			`/api/books/${enc}/world/entity-links/9`,
+			{ label: "盟约", note: "更新" },
+		);
+
+		await deleteWorldEntityLink(bid, 9);
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"DELETE",
+			`/api/books/${enc}/world/entity-links/9`,
+			undefined,
+		);
+
+		await testWorldRule(bid, {
+			rule_type: "custom_guard",
+			config: { version: 1, scope: "event" },
+			mode: "event",
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/world/rules/test`,
+			{
+				rule_type: "custom_guard",
+				config: { version: 1, scope: "event" },
+				mode: "event",
+			},
 		);
 	});
 });
