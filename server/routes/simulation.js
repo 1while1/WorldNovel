@@ -12,6 +12,34 @@ const { DomainError } = require('../domain/errors');
 
 const router = express.Router({ mergeParams: true });
 
+const ALLOWED_SIMULATION_OVERRIDE_ROLES = ['game_master', 'character', 'critic'];
+
+// 仅保留安全的模型名选择，剥离未鉴权 HTTP 请求中夹带的 baseUrl/apiKey，防止重定向目标主机或外带存储密钥。
+function sanitizeModelOverride(raw) {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed || undefined;
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const model = typeof raw.model === 'string' ? raw.model.trim() : '';
+    return model ? { model } : undefined;
+  }
+  return undefined;
+}
+
+function sanitizeModelOverrides(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const sanitized = {};
+  for (const role of ALLOWED_SIMULATION_OVERRIDE_ROLES) {
+    if (!Object.hasOwn(raw, role)) continue;
+    const entry = sanitizeModelOverride(raw[role]);
+    if (entry !== undefined) {
+      sanitized[role] = entry;
+    }
+  }
+  return Object.keys(sanitized).length > 0 ? sanitized : undefined;
+}
+
 function assertSimulationBook(bookId, simId) {
   const state = sim.getSimulation(simId);
   if (Number(state.bookId) !== Number(bookId)) {
@@ -34,7 +62,7 @@ router.post('/:bookId/simulations', async (req, res, next) => {
       sceneId: body.sceneId ?? body.scene_id,
       beatSheet: body.beatSheet ?? body.beat_sheet ?? body.beats,
       maxTurnRetries: body.maxTurnRetries ?? body.max_turn_retries,
-      modelOverrides: body.modelOverrides || body.model_overrides,
+      modelOverrides: sanitizeModelOverrides(body.modelOverrides || body.model_overrides),
       budgets: body.budgets,
       includeCritic: Boolean(body.includeCritic ?? body.include_critic),
     });
@@ -185,7 +213,7 @@ router.post('/:bookId/simulations/:simId/resume', async (req, res, next) => {
       additionalTurns: body.additionalTurns ?? body.additional_turns,
       turns: body.turns,
       maxTurnRetries: body.maxTurnRetries ?? body.max_turn_retries,
-      modelOverrides: body.modelOverrides || body.model_overrides,
+      modelOverrides: sanitizeModelOverrides(body.modelOverrides || body.model_overrides),
       budgets: body.budgets,
       includeCritic: body.includeCritic !== undefined
         ? Boolean(body.includeCritic)
@@ -211,7 +239,7 @@ async function handleRenderProse(req, res, next) {
       povCharacterId: body.povCharacterId ?? body.pov_character_id,
       turnStart: body.turnStart ?? body.turn_start,
       turnEnd: body.turnEnd ?? body.turn_end,
-      modelOverride: body.modelOverride ?? body.model_override,
+      modelOverride: sanitizeModelOverride(body.modelOverride ?? body.model_override),
       styleEnabled: body.styleEnabled !== undefined ? body.styleEnabled : body.style_enabled,
     });
     return res.status(201).json({ render });
