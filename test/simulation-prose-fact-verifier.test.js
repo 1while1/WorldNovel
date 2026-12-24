@@ -362,3 +362,109 @@ test('Issue #76: bidirectional fact verifier flags state conflicts & omissions, 
   assert.equal(db.get('SELECT COUNT(*) AS n FROM simulation_render_verifications WHERE book_id = ?', [bookId]).n, verCountBefore);
   assert.deepEqual(db.all('PRAGMA foreign_key_check'), []);
 });
+
+test('Issue #104: render -> edit (multi-line) -> POST /verify -> POST /export -> GET /renders & /verifications share one persisted prose version with zero hash drift', async (t) => {
+  const location = createTempLocation();
+  await db.init({ filePath: location.filePath });
+  const app = createApp({ db });
+  const srv = await listen(app);
+  t.after(async () => {
+    await srv.close();
+    sim.clearSessions();
+    cleanup(location);
+  });
+
+  const { bookId, chapterId, lin, shen } = seedIssue76Scenario();
+  const simRes = await runIssue76Simulation(bookId, chapterId, lin, shen);
+
+  // 1. Create initial render with multi-line prose
+  const initialProse = '初稿第一行：雨夜寂静。\n初稿第二行：林雾左臂轻伤。';
+  const render = await proseRenderer.renderSimulationProse(simRes.id, {
+    bookId,
+    povCharacterId: lin.id,
+    turnStart: 1,
+    turnEnd: 2,
+    styleEnabled: false,
+    proseRunner: async () => ({
+      modelName: 'issue104-mock',
+      text: JSON.stringify({
+        prose: initialProse,
+        sceneMetadata: {
+          title: '廊下密信',
+          abstract_act: '林雾负轻伤接过密信',
+          pov_character_id: lin.id,
+          location_label: '旧宅书房',
+          story_time_label: '雨夜',
+        },
+      }),
+    }),
+  });
+  assert.equal(render.renderedProse, initialProse);
+
+  const chaptersBeforeVerify = db.get('SELECT COUNT(*) AS n FROM chapters WHERE book_id = ?', [bookId]).n;
+  const scenesBeforeVerify = db.get('SELECT COUNT(*) AS n FROM scenes WHERE book_id = ?', [bookId]).n;
+
+  // 2. Author edits prose with CRLF + LF newlines and calls POST /verify
+  const editedWithCrlf = '修订第一段：廊下青砖湿滑，林雾左臂受了轻伤擦伤。\r\n修订第二段：书房灯火摇曳，沈墨亲手将火漆密信送达林雾手中。';
+  const expectedNormalized = editedWithCrlf.replace(/\r\n/g, '\n');
+
+  const verifyRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/simulations/${simRes.id}/renders/${render.id}/verify`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content: editedWithCrlf }),
+  });
+  assert.equal(verifyRes.status, 201);
+  const verifyJson = await verifyRes.json();
+  assert.ok(verifyJson.verification?.id);
+  assert.ok(verifyJson.render?.id);
+  assert.equal(verifyJson.render.renderedProse, expectedNormalized);
+
+  // Zero-Auto-Canon: verify must NOT touch chapters or scenes
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM chapters WHERE book_id = ?', [bookId]).n, chaptersBeforeVerify);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM scenes WHERE book_id = ?', [bookId]).n, scenesBeforeVerify);
+
+  // 3. Reload via GET /renders and GET /verifications -> zero hash drift (no false stale warning)
+  const listBeforeExport = await fetch(`${srv.baseUrl}/api/books/${bookId}/simulations/${simRes.id}/renders`).then(r => r.json());
+  const reloadedBeforeExport = listBeforeExport.renders.find(r => r.id === render.id);
+  assert.equal(reloadedBeforeExport.renderedProse, expectedNormalized);
+
+  const versRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/simulations/${simRes.id}/renders/${render.id}/verifications`).then(r => r.json());
+  assert.ok(versRes.verifications.length >= 1);
+  const latestVer = versRes.verifications[0];
+  assert.equal(
+    proseFactVerifier.computeProseContentHash(reloadedBeforeExport.renderedProse),
+    latestVer.contentHash,
+    'Reloaded renderedProse hash must match latest verification contentHash with zero drift'
+  );
+
+  // 4. POST /export using the same edited prose
+  const confirmedIds = (verifyJson.verification.disputes || []).map(d => d.id);
+  const exportRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/simulations/${simRes.id}/renders/${render.id}/export`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      mode: 'new_chapter',
+      title: '第二章 修订定稿',
+      content: editedWithCrlf,
+      createScene: true,
+      confirmedDisputes: confirmedIds,
+    }),
+  });
+  assert.equal(exportRes.status, 200);
+  const exportJson = await exportRes.json();
+  assert.equal(exportJson.render.renderedProse, expectedNormalized);
+  assert.equal(exportJson.render.exportTarget.chapterId, exportJson.chapter.id);
+  assert.equal(exportJson.render.exportTarget.sceneId, exportJson.scene.id);
+
+  // 5. Final GET /renders reload confirms consistent prose and exportTarget
+  const listAfterExport = await fetch(`${srv.baseUrl}/api/books/${bookId}/simulations/${simRes.id}/renders`).then(r => r.json());
+  const reloadedAfterExport = listAfterExport.renders.find(r => r.id === render.id);
+  assert.equal(reloadedAfterExport.renderedProse, expectedNormalized);
+  assert.equal(reloadedAfterExport.exportTarget.chapterId, exportJson.chapter.id);
+  assert.equal(reloadedAfterExport.exportTarget.sceneId, exportJson.scene.id);
+  assert.equal(
+    proseFactVerifier.computeProseContentHash(reloadedAfterExport.renderedProse),
+    latestVer.contentHash
+  );
+});
+

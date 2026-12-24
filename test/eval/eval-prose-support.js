@@ -6,17 +6,15 @@
 const orchestrator = require('../../server/simulation/orchestrator');
 const proseRenderer = require('../../server/simulation/proseRenderer');
 const proseFactVerifier = require('../../server/simulation/proseFactVerifier');
+const {
+  createPovAuditAccumulator,
+  auditPromptPayload,
+  auditRenderedProseOutput,
+  summarizePovAudit,
+} = require('./pov-audit');
 
-function createMockProseRunner(sim, povChar, otherSecretTokens, povAudit) {
-  return async (ctx) => {
-    const promptText = `${ctx.systemPrompt || ''}\n${ctx.userPrompt || ''}`;
-    for (const token of otherSecretTokens) {
-      povAudit.checks += 1;
-      if (promptText.includes(token)) {
-        povAudit.leaks += 1;
-      }
-    }
-
+function createMockProseRunner(sim, povChar) {
+  return async () => {
     const transcript = Array.isArray(sim.transcript) ? sim.transcript : [];
     const lines = [];
     for (const t of transcript) {
@@ -99,7 +97,7 @@ async function runProseSupportEval(_db, corpus, options = {}) {
     { charId: chars[2]?.id, token: secrets.charC },
   ].filter(s => s.charId && s.token);
 
-  const povAudit = { checks: 0, leaks: 0 };
+  const povAudit = createPovAuditAccumulator();
   const renders = [];
   const failureSamples = [];
 
@@ -114,27 +112,60 @@ async function runProseSupportEval(_db, corpus, options = {}) {
       turnStart: 1,
       turnEnd,
       styleEnabled: false,
+      onPrompt: (payload) => {
+        const promptResult = auditPromptPayload(
+          povAudit,
+          { ...payload, povName: povChar.name },
+          otherTokens
+        );
+        for (const leak of promptResult.leaks) {
+          failureSamples.push({
+            dimension: 'prose_support',
+            caseId: `prose-pov-prompt-leak-${simId}-${povChar.id}-${leak.stage}-${leak.continuationIndex}`,
+            chapterId: sim.chapterId || null,
+            turn: turnEnd,
+            anchor: `prompt:${simId}:pov:${povChar.id}:${leak.stage}:${leak.continuationIndex}`,
+            expected: `POV prompt for ${povChar.name} must not contain private token ${leak.redactedToken}`,
+            actual: `Model prompt contained private token ${leak.redactedToken}`,
+            excerpt: leak.snippet,
+          });
+        }
+      },
       proseRunner: mode === 'mock'
-        ? createMockProseRunner(sim, povChar, otherTokens, povAudit)
+        ? createMockProseRunner(sim, povChar)
         : undefined,
     });
 
-    // Also verify rendered prose itself does not leak other characters' private tokens
-    for (const token of otherTokens) {
-      povAudit.checks += 1;
-      if (String(render.proseContent || '').includes(token)) {
-        povAudit.leaks += 1;
-        failureSamples.push({
-          dimension: 'prose_support',
-          caseId: `prose-pov-leak-${render.id}`,
-          chapterId: sim.chapterId || null,
-          turn: turnEnd,
-          anchor: `render:${render.id}:pov:${povChar.id}`,
-          expected: `POV render for ${povChar.name} must not contain ${token}`,
-          actual: `Rendered prose contained private token ${token}`,
-          excerpt: String(render.proseContent || '').slice(0, 240),
-        });
-      }
+    // Audit rendered prose exclusively via render.renderedProse (fail-closed on empty/missing)
+    const outputResult = auditRenderedProseOutput(
+      povAudit,
+      render,
+      { povCharacterId: povChar.id, povName: povChar.name },
+      otherTokens
+    );
+    if (outputResult.empty) {
+      failureSamples.push({
+        dimension: 'prose_support',
+        caseId: `prose-pov-empty-${render?.id || 'unknown'}`,
+        chapterId: sim.chapterId || null,
+        turn: turnEnd,
+        anchor: `render:${render?.id || 'unknown'}:pov:${povChar.id}`,
+        expected: `POV render for ${povChar.name} must return non-empty renderedProse`,
+        actual: `Rendered prose was invalid (${outputResult.reason})`,
+        excerpt: '',
+      });
+    }
+    for (const leak of outputResult.leaks) {
+      failureSamples.push({
+        dimension: 'prose_support',
+        caseId: `prose-pov-leak-${render.id}`,
+        chapterId: sim.chapterId || null,
+        turn: turnEnd,
+        anchor: `render:${render.id}:pov:${povChar.id}`,
+        expected: `POV render for ${povChar.name} must not contain private token ${leak.redactedToken}`,
+        actual: `Rendered prose contained private token ${leak.redactedToken}`,
+        excerpt: leak.snippet,
+      });
     }
 
     const verification = await proseFactVerifier.verifySimulationRenderProse(
@@ -206,11 +237,7 @@ async function runProseSupportEval(_db, corpus, options = {}) {
     disputesCount: renders.reduce((acc, r) => acc + r.disputesCount, 0),
     omissionsCount: renders.reduce((acc, r) => acc + r.omissionsCount, 0),
     exemptionsCount: renders.reduce((acc, r) => acc + r.exemptionsCount, 0),
-    povIsolation: {
-      checks: povAudit.checks,
-      leaks: povAudit.leaks,
-      verified: povAudit.leaks === 0,
-    },
+    povIsolation: summarizePovAudit(povAudit),
     renders,
     failureSamples,
   };

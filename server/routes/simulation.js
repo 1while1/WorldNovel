@@ -562,7 +562,8 @@ router.post('/:bookId/simulations/:simId/renders/:renderId/verify', async (req, 
         useLlm: body.useLlm ?? body.use_llm,
       }
     );
-    return res.status(201).json({ verification });
+    const render = proseRenderer.getSimulationRender(bookId, req.params.simId, req.params.renderId);
+    return res.status(201).json({ verification, render });
   } catch (err) {
     next(err);
   }

@@ -710,11 +710,11 @@ test('Prose Renderer enforces style pack injection, strict POV monologue isolati
   assert.equal(violationRes.status, 409);
   assert.equal((await violationRes.json()).error.code, 'CONSISTENCY_VIOLATION');
 
-  // Re-verify original render content before valid exports
+  // Re-verify original render content before valid exports (Issue #104 persists edited content on verify)
   const reVerifyRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/simulations/${simRes.id}/renders/${render.id}/verify`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({}),
+    body: JSON.stringify({ content: render.renderedProse }),
   });
   assert.equal(reVerifyRes.status, 201);
   const reConfirmed = ((await reVerifyRes.json()).verification.disputes || []).map(d => d.id);

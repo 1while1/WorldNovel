@@ -398,6 +398,34 @@ function evaluateGates(report, mode) {
   }
 
   if (report.dimensions.proseSupport) {
+    const povIso = report.dimensions.proseSupport.povIsolation || {};
+    const povPromptChecks = Number(povIso.promptChecks ?? 0);
+    const povOutputChecks = Number(povIso.outputChecks ?? 0);
+    const povEmptyOutputs = Number(povIso.emptyOutputs ?? 0);
+    const povPromptLeakCount = Array.isArray(povIso.promptLeaks)
+      ? povIso.promptLeaks.length
+      : Number(povIso.promptLeaks ?? 0);
+    const povOutputLeakCount = Array.isArray(povIso.outputLeaks)
+      ? povIso.outputLeaks.length
+      : Number(povIso.outputLeaks ?? 0);
+    const povLeakageRate = typeof povIso.leakageRate === 'number'
+      ? povIso.leakageRate
+      : (povPromptChecks > 0 && povOutputChecks > 0 && povEmptyOutputs === 0
+        ? Number(((povPromptLeakCount + povOutputLeakCount) / (povPromptChecks + povOutputChecks)).toFixed(4))
+        : 1);
+    const povIsolatedPassed =
+      povIso.verified === true &&
+      povPromptChecks > 0 &&
+      povOutputChecks > 0 &&
+      povEmptyOutputs === 0 &&
+      povPromptLeakCount === 0 &&
+      povOutputLeakCount === 0;
+    const povLeakageGatePassed =
+      povPromptChecks > 0 &&
+      povOutputChecks > 0 &&
+      povEmptyOutputs === 0 &&
+      povLeakageRate === 0;
+
     gates.push(
       {
         name: 'prose_claim_support_rate',
@@ -410,6 +438,18 @@ function evaluateGates(report, mode) {
         target: `>= ${proseCoverageMin}`,
         actual: report.dimensions.proseSupport.keyEventCoverageRate,
         passed: report.dimensions.proseSupport.keyEventCoverageRate >= proseCoverageMin,
+      },
+      {
+        name: 'prose_pov_isolated',
+        target: '== true',
+        actual: povIsolatedPassed,
+        passed: povIsolatedPassed,
+      },
+      {
+        name: 'prose_pov_leakage_rate',
+        target: '== 0.0 (0%)',
+        actual: povLeakageRate,
+        passed: povLeakageGatePassed,
       }
     );
   }
@@ -793,13 +833,23 @@ function formatMarkdownSummary(report) {
   }
 
   if (prose) {
+    const povIso = prose.povIsolation || {};
+    const promptChecks = Number(povIso.promptChecks ?? 0);
+    const outputChecks = Number(povIso.outputChecks ?? 0);
+    const promptLeakCount = Array.isArray(povIso.promptLeaks)
+      ? povIso.promptLeaks.length
+      : Number(povIso.promptLeaks ?? 0);
+    const outputLeakCount = Array.isArray(povIso.outputLeaks)
+      ? povIso.outputLeaks.length
+      : Number(povIso.outputLeaks ?? 0);
+    const emptyOutputs = Number(povIso.emptyOutputs ?? 0);
     lines.push(
       '',
       '## 6. Prose Support & Key Event Coverage',
       '',
       `- **Claim Support Rate**: **${formatPct(prose.claimSupportRate)}** (disputes=${prose.disputesCount}, exemptions=${prose.exemptionsCount})`,
       `- **Key Event Coverage Rate**: **${formatPct(prose.keyEventCoverageRate)}** (omissions=${prose.omissionsCount})`,
-      `- **Dual-POV Isolation**: ${prose.povIsolation.verified ? 'PASS' : 'FAIL'} (leaks=${prose.povIsolation.leaks}/${prose.povIsolation.checks})`,
+      `- **Dual-POV Isolation**: ${povIso.verified ? 'PASS' : 'FAIL'} (prompt leaks=${promptLeakCount}/${promptChecks}, output leaks=${outputLeakCount}/${outputChecks}, empty outputs=${emptyOutputs}, total leaks=${povIso.leaks ?? (promptLeakCount + outputLeakCount)}/${povIso.checks ?? (promptChecks + outputChecks)})`,
     );
   }
 

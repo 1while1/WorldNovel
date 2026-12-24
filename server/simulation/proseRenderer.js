@@ -608,8 +608,22 @@ async function renderSimulationProse(simId, options = {}) {
     let continuationsUsed = 0;
     let proseTruncated = false;
     const abortSignal = options.abortSignal || options.signal || undefined;
+    const onPrompt = typeof options.onPrompt === 'function' ? options.onPrompt : null;
+    const resolvedPovCharacterId = povCharacter ? povCharacter.id : null;
 
     if (typeof options.proseRunner === 'function') {
+      if (onPrompt) {
+        await onPrompt({
+          stage: 'prose_runner',
+          continuationIndex: 0,
+          systemPrompt,
+          userPrompt,
+          povCharacterId: resolvedPovCharacterId,
+          simId: simKey,
+          turnStart,
+          turnEnd,
+        });
+      }
       rawOutput = await options.proseRunner({
         systemPrompt,
         userPrompt,
@@ -617,7 +631,7 @@ async function renderSimulationProse(simId, options = {}) {
         role: 'prose_renderer',
         simId: simKey,
         bookId,
-        povCharacterId: povCharacter ? povCharacter.id : null,
+        povCharacterId: resolvedPovCharacterId,
         storylineId: storyline ? storyline.id : null,
         storyline,
         turnStart,
@@ -629,6 +643,18 @@ async function renderSimulationProse(simId, options = {}) {
         resolvedModelName = rawOutput.modelName;
       }
     } else {
+      if (onPrompt) {
+        await onPrompt({
+          stage: 'prose_render',
+          continuationIndex: 0,
+          systemPrompt,
+          userPrompt,
+          povCharacterId: resolvedPovCharacterId,
+          simId: simKey,
+          turnStart,
+          turnEnd,
+        });
+      }
       const firstRun = await budgetedAiRunner.runBudgetedGenerateText({
         role: 'creative_prose',
         modelRole: 'prose_renderer',
@@ -667,6 +693,18 @@ async function renderSimulationProse(simId, options = {}) {
           proseTail,
           '上一段正文因长度限制尚未写完。请紧接上文自然续写剩余情节与收尾，直接输出 Markdown 正文，不要重复前文内容，也不要输出 JSON 或解释。',
         ].join('\n\n');
+        if (onPrompt) {
+          await onPrompt({
+            stage: 'prose_render_continue',
+            continuationIndex: continuationsUsed,
+            systemPrompt,
+            userPrompt: continuePrompt,
+            povCharacterId: resolvedPovCharacterId,
+            simId: simKey,
+            turnStart,
+            turnEnd,
+          });
+        }
         const nextRun = await budgetedAiRunner.runBudgetedGenerateText({
           role: 'creative_prose',
           modelRole: 'prose_renderer',
@@ -1026,9 +1064,10 @@ function exportSimulationRender(bookId, simId, renderId, options = {}) {
       confirmedDisputes: normalizedConfirmedDisputes,
       exportedAt: new Date().toISOString(),
     };
+    const persistedProse = String(proseContent).replace(/\r\n/g, '\n');
     db.run(
-      'UPDATE simulation_renders SET export_target_json = ? WHERE id = ? AND book_id = ?',
-      [JSON.stringify(exportTarget), render.id, bid]
+      'UPDATE simulation_renders SET rendered_prose = ?, export_target_json = ? WHERE id = ? AND book_id = ?',
+      [persistedProse, JSON.stringify(exportTarget), render.id, bid]
     );
     const updatedRow = db.get('SELECT * FROM simulation_renders WHERE id = ?', [render.id]);
     return {

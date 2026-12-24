@@ -10,6 +10,12 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const {
+  createPovAuditAccumulator,
+  auditPromptPayload,
+  auditRenderedProseOutput,
+  summarizePovAudit,
+} = require('../test/eval/pov-audit');
 
 const PRIVATE_TOKENS = {
   linPrivate: 'LIN_PRIVATE_INNER_881',
@@ -233,16 +239,8 @@ function makeScenarioRunner({ lin, su, zhou, variant = 'main', pauseCriticOnTurn
   };
 }
 
-function makeDualPovProseRunner(sim, povChar, forbiddenTokens, audit) {
-  return async (ctx) => {
-    const promptCombined = `${ctx.systemPrompt || ''}\n${ctx.userPrompt || ''}`;
-    for (const token of forbiddenTokens) {
-      audit.promptChecks += 1;
-      if (promptCombined.includes(token)) {
-        audit.promptLeaks.push({ pov: povChar.name, token });
-      }
-    }
-
+function makeDualPovProseRunner(sim, povChar) {
+  return async () => {
     const lines = [];
     for (const t of (sim.transcript || [])) {
       for (const act of (Array.isArray(t.actions) ? t.actions : [])) {
@@ -713,7 +711,7 @@ async function runWorldModelAcceptance(rawOpts = {}) {
     });
     const candidatesCount = (storyline.candidates || []).length;
 
-    const povAudit = { promptChecks: 0, promptLeaks: [], outputChecks: 0, outputLeaks: [] };
+    const povAuditAcc = createPovAuditAccumulator();
 
     // POV A (Lin): must NEVER see Su's private intel or inner monologue
     const linForbidden = [PRIVATE_TOKENS.suIntel, PRIVATE_TOKENS.suPrivate, PRIVATE_TOKENS.zhouPrivate];
@@ -724,16 +722,19 @@ async function runWorldModelAcceptance(rawOpts = {}) {
       turnStart: 1,
       turnEnd: (sim30.transcript || []).length,
       styleEnabled: false,
+      onPrompt: (payload) => {
+        auditPromptPayload(povAuditAcc, { ...payload, povName: lin.name }, linForbidden);
+      },
       proseRunner: opts.mode === 'live'
         ? undefined
-        : makeDualPovProseRunner(sim30, lin, linForbidden, povAudit),
+        : makeDualPovProseRunner(sim30, lin),
     });
-    for (const tok of linForbidden) {
-      povAudit.outputChecks += 1;
-      if (String(renderLin.proseContent || '').includes(tok)) {
-        povAudit.outputLeaks.push({ pov: lin.name, token: tok });
-      }
-    }
+    auditRenderedProseOutput(
+      povAuditAcc,
+      renderLin,
+      { povCharacterId: lin.id, povName: lin.name },
+      linForbidden
+    );
 
     // POV B (Su): must NEVER see Lin's private inner monologue
     const suForbidden = [PRIVATE_TOKENS.linPrivate, PRIVATE_TOKENS.zhouPrivate];
@@ -744,16 +745,21 @@ async function runWorldModelAcceptance(rawOpts = {}) {
       turnStart: 1,
       turnEnd: (sim30.transcript || []).length,
       styleEnabled: false,
+      onPrompt: (payload) => {
+        auditPromptPayload(povAuditAcc, { ...payload, povName: su.name }, suForbidden);
+      },
       proseRunner: opts.mode === 'live'
         ? undefined
-        : makeDualPovProseRunner(sim30, su, suForbidden, povAudit),
+        : makeDualPovProseRunner(sim30, su),
     });
-    for (const tok of suForbidden) {
-      povAudit.outputChecks += 1;
-      if (String(renderSu.proseContent || '').includes(tok)) {
-        povAudit.outputLeaks.push({ pov: su.name, token: tok });
-      }
-    }
+    auditRenderedProseOutput(
+      povAuditAcc,
+      renderSu,
+      { povCharacterId: su.id, povName: su.name },
+      suForbidden
+    );
+
+    const povAudit = summarizePovAudit(povAuditAcc);
 
     // Bidirectional pre-export verification on both dual-POV renders
     const verLin = await proseFactVerifier.verifySimulationRenderProse(bookId, sim30.id, renderLin.id, {});
@@ -788,7 +794,7 @@ async function runWorldModelAcceptance(rawOpts = {}) {
       canonCountsAfterExport.chapters === canonCountsBefore.chapters + 1 &&
       canonCountsAfterExport.scenes === canonCountsBefore.scenes + 1;
 
-    const strictPovIsolated = povAudit.promptLeaks.length === 0 && povAudit.outputLeaks.length === 0;
+    const strictPovIsolated = povAudit.verified;
     const separateMetricsVerified =
       typeof verLin.claimSupportRate === 'number' &&
       typeof verLin.keyEventCoverageRate === 'number' &&
