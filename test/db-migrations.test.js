@@ -51,6 +51,7 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
       { version: 'proposal_ontology_staging_v1' },
       { version: 'read_evidence_v1' },
       { version: 'relock_pending_v1' },
+      { version: 'simulation_bdi_beats_renders_v1' },
       { version: 'simulation_sessions_v1' },
       { version: 'style_packs_v1' },
       { version: 'style_rules_general_v1' },
@@ -90,6 +91,8 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
     'character_beliefs',
     'simulation_sessions',
     'simulation_turns',
+    'simulation_character_states',
+    'simulation_renders',
   ]) {
     assert.equal(tables.has(name), true, `missing table ${name}`);
   }
@@ -141,7 +144,7 @@ test('migration is idempotent and seedBook initializes books created later', asy
   db.close();
   await db.init({ filePath: location.filePath });
 
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 42);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 43);
   assert.equal(
     db.get('SELECT COUNT(*) AS n FROM state_field_definitions WHERE book_id = ?', [location.bookId]).n,
     8
@@ -950,6 +953,77 @@ test('proposal_ontology_staging_v1：提案本体暂存列就位、兼容旧行�
   const m041 = require('../server/migrations/041-proposal-ontology-staging');
   assert.doesNotThrow(() => m041.up(db));
   assert.equal(db.get('SELECT id FROM event_proposals WHERE id = ?', [propId]).id, propId);
+});
+
+test('simulation_bdi_beats_renders_v1：BDI/节拍/正文渲染表与扩展列就位、外键级联与幂等性（迁移 044）', async t => {
+  const location = await createLegacySeed();
+  t.after(() => cleanup(location));
+  await db.init({ filePath: location.filePath });
+
+  assert.equal(
+    db.get("SELECT COUNT(*) AS n FROM schema_versions WHERE version = 'simulation_bdi_beats_renders_v1'").n,
+    1
+  );
+
+  const sessionCols = new Set(db.all('PRAGMA table_info(simulation_sessions)').map(c => c.name));
+  for (const col of ['scene_id', 'beat_sheet_json', 'beat_state_json', 'steering_queue_json']) {
+    assert.equal(sessionCols.has(col), true, `simulation_sessions 缺少列 ${col}`);
+  }
+
+  const stateCols = new Set(db.all('PRAGMA table_info(simulation_character_states)').map(c => c.name));
+  for (const col of [
+    'id', 'sim_id', 'character_id', 'turn', 'beliefs_json', 'desires_json',
+    'intentions_json', 'emotional_state', 'inner_monologue', 'public_action',
+    'disclosure_meta_json', 'created_at',
+  ]) {
+    assert.equal(stateCols.has(col), true, `simulation_character_states 缺少列 ${col}`);
+  }
+
+  const renderCols = new Set(db.all('PRAGMA table_info(simulation_renders)').map(c => c.name));
+  for (const col of [
+    'id', 'sim_id', 'book_id', 'pov_character_id', 'turn_start', 'turn_end',
+    'style_packs_json', 'rendered_prose', 'scene_metadata_json', 'model_name',
+    'export_target_json', 'created_at',
+  ]) {
+    assert.equal(renderCols.has(col), true, `simulation_renders 缺少列 ${col}`);
+  }
+
+  const now = new Date().toISOString();
+  db.run(
+    `INSERT INTO simulation_sessions (id, book_id, premise, created_at, updated_at)
+     VALUES ('sim_mig_044', ?, '迁移测试前提', ?, ?)`,
+    [location.bookId, now, now]
+  );
+  db.run(
+    `INSERT INTO simulation_character_states (sim_id, character_id, turn, beliefs_json, inner_monologue, public_action, created_at)
+     VALUES ('sim_mig_044', ?, 0, '["已知线索"]', '暗自警惕', '', ?)`,
+    [location.characterId, now]
+  );
+  db.run(
+    `INSERT INTO simulation_renders (id, sim_id, book_id, pov_character_id, turn_start, turn_end, rendered_prose, created_at)
+     VALUES ('rnd_mig_044', 'sim_mig_044', ?, ?, 1, 1, '渲染正文草稿', ?)`,
+    [location.bookId, location.characterId, now]
+  );
+
+  // UNIQUE(sim_id, character_id, turn) 约束生效
+  assert.throws(() => {
+    db.run(
+      `INSERT INTO simulation_character_states (sim_id, character_id, turn, created_at)
+       VALUES ('sim_mig_044', ?, 0, ?)`,
+      [location.characterId, now]
+    );
+  });
+
+  // 幂等重跑 044 不报错且保留已有数据
+  const m044 = require('../server/migrations/044-simulation-bdi-beats-renders');
+  assert.doesNotThrow(() => m044.up(db));
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM simulation_character_states WHERE sim_id = 'sim_mig_044'").n, 1);
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM simulation_renders WHERE id = 'rnd_mig_044'").n, 1);
+
+  // 删除 simulation_sessions 级联清理 simulation_character_states 和 simulation_renders
+  db.run("DELETE FROM simulation_sessions WHERE id = 'sim_mig_044'");
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM simulation_character_states WHERE sim_id = 'sim_mig_044'").n, 0);
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM simulation_renders WHERE id = 'rnd_mig_044'").n, 0);
 });
 
 
