@@ -641,4 +641,252 @@ describe("EpistemicInspectorPanel（认知矩阵工作台与提案治理）", ()
 		expect(resultBox.textContent).toContain("interlocutor_concealment");
 		expect(resultBox.textContent).toContain("听众：林岚");
 	});
+
+	it("支持 #74 定向信任编辑、信息转述与来源链/消融、同锚点信念纠错历史及记忆显著性衰减", async () => {
+		const transmissions = [
+			{
+				id: 101,
+				speaker_id: 1,
+				speaker_name: "沈砚",
+				listener_id: 2,
+				listener_name: "林岚",
+				fact_key: "fact:granary_fire",
+				world_day: 3,
+				source_transmission_id: null,
+				speaker_believed_content: "北门粮仓完好",
+				stated_content: "北门粮仓昨晚起火烧毁",
+				distortion_type: "lie",
+				deception_motive: "测试林岚反应",
+				trust_score_used: 0.85,
+				adoption_outcome: "false_belief",
+				adoption_reason: "听者定向信任度 0.85 >= 0.60，采信失真内容形成误信",
+			},
+		];
+
+		setAppForTests({
+			api: createBaseMockHandler({
+				onCall: (method, path, body) => {
+					if (
+						method === "GET" &&
+						path.startsWith("/api/books/7/relations/trust")
+					) {
+						return {
+							trust_score: 0.5,
+							trust_a_to_b: 0.5,
+							trust_b_to_a: 0.5,
+							relation_public_id: "rel_1_2",
+						};
+					}
+					if (method === "PUT" && path === "/api/books/7/relations/trust") {
+						return {
+							trust_score: body.trust_score,
+							trust_a_to_b: body.trust_score,
+							trust_b_to_a: 0.4,
+							relation_public_id: "rel_1_2",
+						};
+					}
+					if (
+						method === "GET" &&
+						path.startsWith("/api/books/7/epistemic/transmissions/101/chain")
+					) {
+						return {
+							target_transmission_id: 101,
+							hop_count: 1,
+							has_distortion: true,
+							chain: transmissions,
+						};
+					}
+					if (
+						method === "GET" &&
+						path.startsWith("/api/books/7/epistemic/transmissions")
+					) {
+						return { items: transmissions };
+					}
+					if (
+						method === "POST" &&
+						path === "/api/books/7/epistemic/transmissions/ablation"
+					) {
+						return {
+							ablated_transmission_ids: [101],
+							affected_character_count: 1,
+							diffs: [
+								{
+									character_id: 2,
+									character_name: "林岚",
+									fact_key: "fact:granary_fire",
+									with_transmission: { status: "false_belief" },
+									without_transmission: { status: "unknown" },
+								},
+							],
+						};
+					}
+					if (
+						method === "POST" &&
+						path === "/api/books/7/epistemic/transmissions"
+					) {
+						const created = {
+							id: 102,
+							...body,
+							speaker_name: "沈砚",
+							listener_name: "林岚",
+							trust_score_used: 0.85,
+							adoption_outcome: "false_belief",
+							adoption_reason: "定向信任度高，采信谎言",
+						};
+						transmissions.push(created);
+						return {
+							transmission: created,
+							adoption: { adoption_outcome: "false_belief" },
+						};
+					}
+					if (
+						method === "POST" &&
+						path === "/api/books/7/epistemic/beliefs/correct"
+					) {
+						return {
+							current_belief: { id: 202, version: 2, status: "known" },
+							history: [
+								{
+									id: 201,
+									version: 1,
+									fact_key: body.fact_key,
+									status: "false_belief",
+									belief_claim: "以为北门粮仓烧毁",
+									is_current: 0,
+									revision_reason: "hearsay_lie",
+								},
+								{
+									id: 202,
+									version: 2,
+									fact_key: body.fact_key,
+									status: "known",
+									belief_claim: body.new_claim,
+									is_current: 1,
+									supersedes_belief_id: 201,
+									contradicted_by_event_id:
+										body.contradicting_evidence_id || 88,
+									revision_reason: "corrected",
+								},
+							],
+						};
+					}
+					if (
+						method === "POST" &&
+						path === "/api/books/7/epistemic/beliefs/decay"
+					) {
+						return {
+							updated_count: 1,
+							min_salience: 0.25,
+							active_recall: [],
+							faded_beliefs: [
+								{
+									id: 202,
+									character_id: 2,
+									character_name: "林岚",
+									fact_key: "fact:granary_fire",
+									status: "known",
+									belief_claim: "北门粮仓完好",
+									effective_salience: 0.18,
+									faded: true,
+								},
+							],
+							beliefs: [
+								{
+									id: 202,
+									character_id: 2,
+									character_name: "林岚",
+									fact_key: "fact:granary_fire",
+									status: "known",
+									belief_claim: "北门粮仓完好",
+									effective_salience: 0.18,
+									faded: true,
+								},
+							],
+						};
+					}
+					return undefined;
+				},
+			}),
+		});
+
+		await act(async () => {
+			root.render(<EpistemicInspectorPanel bookId={7} />);
+		});
+		await flush();
+
+		await act(async () => {
+			activateTab(host.querySelector('[data-epistemic-tab="propagation"]'));
+		});
+		await flush();
+
+		// 1. 编辑保存定向信任
+		await act(async () => {
+			setInputValue(host.querySelector('[data-trust-score="1"]'), "0.85");
+		});
+		await act(async () => {
+			host.querySelector('[data-trust-save="1"]').click();
+		});
+		await flush();
+		expect(
+			apiCalls.some(
+				(c) =>
+					c.method === "PUT" &&
+					c.path === "/api/books/7/relations/trust" &&
+					c.body?.trust_score === 0.85,
+			),
+		).toBe(true);
+
+		// 2. 查看转述列表、来源链与消融对照
+		expect(
+			host.querySelector('[data-transmission-item="101"]')?.textContent,
+		).toContain("北门粮仓昨晚起火烧毁");
+		await act(async () => {
+			host.querySelector('[data-trans-chain-btn="101"]').click();
+		});
+		await flush();
+		expect(
+			host.querySelector('[data-transmission-chain="1"]')?.textContent,
+		).toContain("含失真/欺骗");
+
+		await act(async () => {
+			host.querySelector('[data-trans-ablation-btn="101"]').click();
+		});
+		await flush();
+		expect(
+			host.querySelector('[data-transmission-ablation="1"]')?.textContent,
+		).toContain("受影响角色 1 位");
+
+		// 3. 同锚点信念纠错并查看版本历史时间线
+		await act(async () => {
+			setInputValue(
+				host.querySelector('[data-correct-fact-key="1"]'),
+				"fact:granary_fire",
+			);
+			setInputValue(
+				host.querySelector('[data-correct-claim="1"]'),
+				"实地核实粮仓完好",
+			);
+			setInputValue(host.querySelector('[data-correct-evidence="1"]'), "88");
+		});
+		await act(async () => {
+			host.querySelector('[data-correct-submit="1"]').click();
+		});
+		await flush();
+		const timeline = host.querySelector('[data-correction-timeline="1"]');
+		expect(timeline?.textContent).toContain("v1");
+		expect(timeline?.textContent).toContain("v2");
+		expect(timeline?.textContent).toContain("反证事件：#88");
+
+		// 4. 记忆显著性衰减与客观正典保护提示
+		expect(
+			host.querySelector('[data-salience-canon-guard="1"]')?.textContent,
+		).toContain("仅影响主观回忆，不改写客观事实");
+		await act(async () => {
+			host.querySelector('[data-salience-apply="1"]').click();
+		});
+		await flush();
+		expect(
+			host.querySelector('[data-salience-report="1"]')?.textContent,
+		).toContain("已淡忘（低于回忆阈值） · 18%");
+	});
 });

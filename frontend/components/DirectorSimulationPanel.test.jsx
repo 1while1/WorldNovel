@@ -1680,4 +1680,215 @@ describe("DirectorSimulationPanel（真实后端推演与 SSE 流）", () => {
 			host.querySelector('[data-sim-turn-card="2"]')?.textContent,
 		).toContain("旧格式回合：夜雨渐大");
 	});
+
+	it("支持 #78 解除 20 轮上限、30 天长程/预算/回放配置及检查点 Diff/Reject/Branch/Replay 审查", async () => {
+		const pausedSim = {
+			id: "sim_long_78",
+			bookId: 7,
+			premise: "三十日漕运商战",
+			status: "paused",
+			turns: 35,
+			currentTurn: 12,
+			world_clock_day: 15,
+			horizon_days: 30,
+			max_llm_calls: 50,
+			used_llm_calls: 50,
+			max_tokens: 20000,
+			used_tokens: 14500,
+			max_cost_usd: 0.5,
+			used_cost_usd: 0.24,
+			pause_reason: "llm_call_budget",
+			characters: [
+				{ id: 1, name: "沈砚", role: "主角" },
+				{ id: 2, name: "林岚", role: "搭档" },
+			],
+			transcript: [],
+			scratchpad: { proposals: [] },
+		};
+		const checkpoints = [
+			{
+				id: 901,
+				seq: 1,
+				turn_index: 12,
+				phase: "turn_committed",
+				world_day: 15,
+				world_minute: 720,
+			},
+		];
+		let diffDeltas = [
+			{
+				id: "delta_grain_1",
+				kind: "state_change",
+				target: "盐帮",
+				field: "grain",
+				before: 100,
+				after: 60,
+				status: "pending",
+			},
+		];
+
+		setAppForTests({
+			api: vi.fn(async (method, path, body) => {
+				apiCalls.push({ method, path, body });
+				if (method === "GET" && path.includes("/characters")) {
+					return {
+						characters: [
+							{ id: 1, name: "沈砚", role: "主角" },
+							{ id: 2, name: "林岚", role: "搭档" },
+						],
+					};
+				}
+				if (method === "GET" && path.endsWith("/branches")) {
+					return { items: [] };
+				}
+				if (method === "GET" && path.endsWith("/simulations")) {
+					return { simulations: [] };
+				}
+				if (method === "POST" && path.includes("/validate-setup")) {
+					return { valid: true, errors: [], warnings: [] };
+				}
+				if (method === "POST" && path.endsWith("/simulations")) {
+					return { simulation: pausedSim };
+				}
+				if (
+					method === "GET" &&
+					path.endsWith("/simulations/sim_long_78/checkpoints")
+				) {
+					return { items: checkpoints };
+				}
+				if (
+					method === "GET" &&
+					path.includes("/simulations/sim_long_78/diff")
+				) {
+					return {
+						total_deltas: diffDeltas.length,
+						pending_deltas: diffDeltas.filter((d) => d.status === "pending"),
+						rejected_deltas: diffDeltas.filter((d) => d.status === "rejected"),
+						deltas: diffDeltas,
+					};
+				}
+				if (
+					method === "POST" &&
+					path.endsWith("/simulations/sim_long_78/reject")
+				) {
+					diffDeltas = diffDeltas.map((d) =>
+						d.id === body.delta_id ? { ...d, status: "rejected" } : d,
+					);
+					return {
+						rejected_delta_id: body.delta_id,
+						diff: {
+							total_deltas: diffDeltas.length,
+							pending_deltas: [],
+							rejected_deltas: diffDeltas,
+							deltas: diffDeltas,
+						},
+					};
+				}
+				if (
+					method === "POST" &&
+					path.endsWith("/simulations/sim_long_78/branch")
+				) {
+					return {
+						branch: { id: 77, name: body.name || "第 15 天分歧线" },
+						simulation: { id: "sim_branch_77" },
+					};
+				}
+				if (
+					method === "POST" &&
+					path.endsWith("/simulations/sim_long_78/replay")
+				) {
+					return { equivalent: true, diff_count: 0, diffs: [] };
+				}
+				if (method === "GET" && path.includes("/simulations/sim_long_78")) {
+					return { simulation: pausedSim, events: [] };
+				}
+				return {};
+			}),
+		});
+
+		globalThis.fetch = vi.fn(async () => makeSSEResponse([]));
+
+		await act(async () => {
+			root.render(<DirectorSimulationPanel bookId={7} streamStore={store} />);
+		});
+		await flush(8);
+
+		const setVal = (sel, val) => {
+			const el = host.querySelector(sel);
+			const proto =
+				el.tagName === "SELECT"
+					? window.HTMLSelectElement.prototype
+					: window.HTMLInputElement.prototype;
+			Object.getOwnPropertyDescriptor(proto, "value").set.call(el, val);
+			el.dispatchEvent(new Event("input", { bubbles: true }));
+			el.dispatchEvent(new Event("change", { bubbles: true }));
+		};
+
+		// 1. 解除 20 轮硬限制，配置 35 轮 / 30 天 / 预算 / 回放 / 离场开关
+		await act(async () => {
+			setVal('[data-sim-premise="1"]', "三十日漕运商战");
+			setVal('[data-sim-turns="1"]', "35");
+			setVal('[data-sim-horizon-days="1"]', "30");
+			setVal('[data-sim-max-llm-calls="1"]', "50");
+			setVal('[data-sim-max-tokens="1"]', "20000");
+			setVal('[data-sim-max-cost-usd="1"]', "0.5");
+			setVal('[data-sim-replay-mode="1"]', "record");
+			host.querySelector('[data-sim-offscreen-enabled="1"]').click();
+		});
+
+		await act(async () => {
+			host.querySelector('[data-sim-start="1"]').click();
+		});
+		await flush(10);
+
+		const startCall = apiCalls.find(
+			(c) => c.method === "POST" && c.path === "/api/books/7/simulations",
+		);
+		expect(startCall?.body?.turns).toBe(35);
+		expect(startCall?.body?.horizonDays).toBe(30);
+		expect(startCall?.body?.maxLlmCalls).toBe(50);
+		expect(startCall?.body?.maxTokens).toBe(20000);
+		expect(startCall?.body?.maxCostUsd).toBe(0.5);
+		expect(startCall?.body?.replayMode).toBe("record");
+		expect(startCall?.body?.offscreenEnabled).toBe(true);
+
+		// 2. 实时预算与暂停原因展示
+		const budgetBar = host.querySelector('[data-sim-budget-bar="1"]');
+		expect(budgetBar?.textContent).toContain("LLM 调用：50 / 50");
+		expect(budgetBar?.textContent).toContain("LLM 调用次数预算耗尽");
+
+		// 3. 检查差异 & 逐条拒绝
+		await act(async () => {
+			host.querySelector('[data-sim-diff-btn="1"]').click();
+		});
+		await flush(6);
+		expect(
+			host.querySelector('[data-sim-diff-result="1"]')?.textContent,
+		).toContain("grain");
+
+		await act(async () => {
+			host.querySelector('[data-sim-reject-delta="delta_grain_1"]').click();
+		});
+		await flush(6);
+		expect(
+			host.querySelector('[data-delta-rejected="delta_grain_1"]'),
+		).toBeTruthy();
+
+		// 4. 从检查点建立分支 & Cassette 确定性回放
+		await act(async () => {
+			host.querySelector('[data-sim-branch-btn="1"]').click();
+		});
+		await flush(6);
+		expect(
+			host.querySelector('[data-sim-branch-result="1"]')?.textContent,
+		).toContain("sim_branch_77");
+
+		await act(async () => {
+			host.querySelector('[data-sim-replay-btn="1"]').click();
+		});
+		await flush(6);
+		expect(
+			host.querySelector('[data-sim-replay-result="1"]')?.textContent,
+		).toContain("轨迹完全等价（0 差异）");
+	});
 });
