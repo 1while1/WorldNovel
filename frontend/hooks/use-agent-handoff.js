@@ -8,7 +8,7 @@
 // 绑定预览三按钮（等值 legacy :1099-1106）。纯逻辑与 bodyHTML 在 lib/agent-handoff.js。
 // 说明：legacy 的 `a && a.b ? a.b : c` / `!a || !a.b` 布尔链按源码逐字保留（charter §2 S4-3 不等价
 // 教训：可选链会把 null 变 undefined），故以行内 suppression 压制 useOptionalChain 告警、不改写法。
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
 	defaultTargetId,
 	handoffComposeBodyHTML,
@@ -27,6 +27,13 @@ export function useAgentHandoff(deps) {
 	const submittingRef = useRef(false);
 	const acceptingRef = useRef(false);
 	const cancellingRef = useRef(false);
+	const mountedRef = useRef(true);
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
 
 	function toast(message) {
 		if (typeof d.toast === "function") d.toast(message);
@@ -81,7 +88,9 @@ export function useAgentHandoff(deps) {
 		if (s.bookScope) return;
 		const bookSel = pickIn(body, "#handoff-target-book");
 		if (!bookSel) return;
+		let bookChangeSeq = 0;
 		bookSel.addEventListener("change", async () => {
+			const reqSeq = ++bookChangeSeq;
 			const hint = pickIn(body, "#handoff-target-hint");
 			const sel = pickIn(body, "#handoff-target-conversation");
 			const bookId = Number(bookSel.value);
@@ -96,6 +105,20 @@ export function useAgentHandoff(deps) {
 			}
 			if (hint) hint.textContent = "正在读取该书的写作会话…";
 			const list = await loadWritingConversations(bookId);
+			const mask =
+				typeof document === "undefined"
+					? null
+					: document.getElementById("modal-mask");
+			if (
+				!mountedRef.current ||
+				reqSeq !== bookChangeSeq ||
+				!bookSel.isConnected ||
+				modalBody() !== body ||
+				mask?.classList.contains("hidden") ||
+				Number(bookSel.value) !== bookId
+			) {
+				return;
+			}
 			let bookTitle = "";
 			for (const b of books || [])
 				if (Number(b.id) === bookId) bookTitle = b.title || "";

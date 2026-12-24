@@ -718,4 +718,72 @@ describe("T4 use-agent-handoff（笔记/交接流程执行）", () => {
 		);
 		expect(toasts.at(-1)).toBe("作废失败：网络炸");
 	});
+
+	it("T4-11 交接弹窗快速切书与关窗竞态守卫：慢响应旧书不覆盖新书写作会话下拉框", async () => {
+		let resolveBook1;
+		let resolveBook2;
+		routes["GET /api/conversations?kind=writing&bookId=1"] = () =>
+			new Promise((resolve) => {
+				resolveBook1 = () =>
+					resolve([{ id: "w-1", title: "甲书写作会话", status: "active" }]);
+			});
+		routes["GET /api/conversations?kind=writing&bookId=2"] = () =>
+			new Promise((resolve) => {
+				resolveBook2 = () =>
+					resolve([{ id: "w-2", title: "乙书写作会话", status: "active" }]);
+			});
+		await mountHook();
+		await act(async () => {
+			await hook.createHandoff({
+				conversation: ACTIVE_CONV,
+				scope: { kind: "global" },
+				books: [
+					{ id: 1, title: "甲书" },
+					{ id: 2, title: "乙书" },
+				],
+				boundaryChapters: [],
+				boundaryChapterId: null,
+				picks: PICKS,
+			});
+		});
+		const body = modalBody();
+		const bookSel = body.querySelector("#handoff-target-book");
+		const convSel = body.querySelector("#handoff-target-conversation");
+
+		// 先选甲书（慢），再迅速选乙书（快）
+		bookSel.value = "1";
+		bookSel.dispatchEvent(new Event("change", { bubbles: true }));
+		bookSel.value = "2";
+		bookSel.dispatchEvent(new Event("change", { bubbles: true }));
+
+		await act(async () => {
+			resolveBook2();
+			await Promise.resolve();
+		});
+		expect(convSel.innerHTML).toContain("乙书写作会话");
+
+		// 旧请求甲书迟到返回，不得覆盖乙书下拉框
+		await act(async () => {
+			resolveBook1();
+			await Promise.resolve();
+		});
+		expect(convSel.innerHTML).toContain("乙书写作会话");
+		expect(convSel.innerHTML).not.toContain("甲书写作会话");
+
+		// 再次选甲书后立即关闭弹窗，迟到响应不得写回已关闭弹窗
+		let resolveBook1Late;
+		routes["GET /api/conversations?kind=writing&bookId=1"] = () =>
+			new Promise((resolve) => {
+				resolveBook1Late = () =>
+					resolve([{ id: "w-1-late", title: "迟到甲书", status: "active" }]);
+			});
+		bookSel.value = "1";
+		bookSel.dispatchEvent(new Event("change", { bubbles: true }));
+		closeModal();
+		await act(async () => {
+			resolveBook1Late();
+			await Promise.resolve();
+		});
+		expect(convSel.innerHTML).not.toContain("迟到甲书");
+	});
 });

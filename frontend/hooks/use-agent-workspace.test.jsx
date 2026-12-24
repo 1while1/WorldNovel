@@ -1726,4 +1726,122 @@ describe("T4 use-agent-workspace（装配）", () => {
 		expect($("agent-pick-bar").classList.contains("hidden")).toBe(false);
 		expect($("btn-agent-save-note").disabled).toBe(false);
 	});
+
+	it("T4-25 异步守卫：压缩/还原飞行期切换会话时，迟到响应不覆盖新会话历史也不误弹 toast", async () => {
+		let resolveCompress;
+		let resolveRestore;
+		const convs = [
+			...CONVERSATIONS,
+			{
+				id: "c-global-2",
+				kind: "agent",
+				scope: "global",
+				book_id: null,
+				title: "全局二",
+				status: "active",
+			},
+		];
+		await boot({
+			seed: { agent_scope_v1: "global" },
+			route: (req) => {
+				if (
+					req.method === "GET" &&
+					req.url.indexOf("/api/conversations?") === 0
+				)
+					return { body: convs };
+				if (
+					req.method === "GET" &&
+					req.url.indexOf("/api/conversations/c-global-2/messages") === 0
+				) {
+					return {
+						body: {
+							messages: [
+								{
+									id: 21,
+									role: "assistant",
+									content: "会话二专属历史",
+									source: "agent",
+								},
+							],
+						},
+					};
+				}
+				if (
+					req.method === "POST" &&
+					req.url === "/api/conversations/c-global/compress"
+				) {
+					return new Promise((resolve) => {
+						resolveCompress = () =>
+							resolve({
+								body: { coveredMessageIds: [1], usageEstimate: 500 },
+							});
+					});
+				}
+				if (
+					req.method === "POST" &&
+					req.url === "/api/conversations/c-global-2/compress/restore"
+				) {
+					return new Promise((resolve) => {
+						resolveRestore = () => resolve({ body: { restored: 3 } });
+					});
+				}
+				return null;
+			},
+		});
+		toasts.length = 0;
+		// 在 c-global 发起压缩，请求飞行期间切到 c-global-2
+		const compressPromise = ws.spaceProps.topbar.onCompress();
+		await act(async () => {
+			await ws.spaceProps.scopeBar.onConversationChange("c-global-2");
+		});
+		await act(async () => {
+			resolveCompress();
+			await compressPromise;
+		});
+		expect(toasts.some((t) => t.includes("已归档"))).toBe(false);
+		expect(flat(bubbles())).toContain("会话二专属历史");
+
+		// 在 c-global-2 发起还原，请求飞行期间切回 c-global
+		toasts.length = 0;
+		const restorePromise = ws.spaceProps.topbar.onRestore();
+		await act(async () => {
+			await ws.spaceProps.scopeBar.onConversationChange("c-global");
+		});
+		await act(async () => {
+			resolveRestore();
+			await restorePromise;
+		});
+		expect(toasts.some((t) => t.includes("已还原"))).toBe(false);
+		expect(flat(bubbles())).toContain("这是服务端历史回复");
+	});
+
+	it("T4-26 流内 error 帧不重复 toast：onError 弹一次「助手出错：…」，catch 仍渲染错误气泡但不二次 toast", async () => {
+		await boot({
+			seed: { agent_scope_v1: "global" },
+			route: (req) => {
+				if (req.method === "POST" && req.url === "/api/agent/chat") {
+					return {
+						sse: [
+							{
+								type: "error",
+								errorText: "[WATCHDOG_TIMEOUT] 运行超时",
+								error: { code: "WATCHDOG_TIMEOUT", message: "运行超时" },
+							},
+						],
+					};
+				}
+				return null;
+			},
+		});
+		toasts.length = 0;
+		await act(async () => {
+			ws.spaceProps.composer.onChange("触发流内错误");
+		});
+		await act(async () => {
+			await ws.submit();
+		});
+		const errorToasts = toasts.filter((t) => t.includes("运行超时"));
+		expect(errorToasts).toEqual(["助手出错：运行超时"]);
+		expect(flat(bubbles())).toContain("出错了：运行超时");
+	});
 });
