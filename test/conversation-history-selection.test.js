@@ -89,7 +89,8 @@ test('旧消息裁剪与最近全文窗口在模型请求和组成估算中保�
   const detail = await json(http.baseUrl, 'GET', '/api/books/' + book.id + '/context-breakdown?conversationId=' + encodeURIComponent(writing.id));
   assert.equal(detail.status, 200);
   const lastUser = db.get('SELECT content FROM messages WHERE conversation_id = ? AND role = ? ORDER BY id DESC LIMIT 1', [writing.id, 'user']);
-  const preview = await buildChatMessages(book, lastUser.content, null, HISTORY_MESSAGE_LIMIT, writing.id);
+  const { assembleWritingChatMessages } = require('../server/routes/chat');
+  const preview = await assembleWritingChatMessages(book, lastUser.content, null, HISTORY_MESSAGE_LIMIT, writing.id);
   assert.equal(detail.body.history.chatTokens, preview.messages.slice(1).reduce((sum, m) => sum + require('../server/contextBudget').estimateTokens(m.content), 0));
 });
 

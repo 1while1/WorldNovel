@@ -58,10 +58,12 @@ function formatMessageLine(m) {
 }
 
 /**
- * Legacy helper kept for compatibility: formats messages without destructive
- * 500-char clipping by default unless caller explicitly specifies perMessage/total.
+ * Legacy helper kept for compatibility: formats messages with optional per-message
+ * clipping (default 500 chars) and tail-preserving total limit (default 12000 chars).
+ * Wave 2A rolling compaction uses partitionMessagesIntoChunks instead and does not
+ * call this helper.
  */
-function buildCompressTranscript(messages, { perMessage = null, total = null } = {}) {
+function buildCompressTranscript(messages, { perMessage = 500, total = 12000 } = {}) {
   const list = Array.isArray(messages) ? messages : [];
   const transcript = list
     .map(m => {

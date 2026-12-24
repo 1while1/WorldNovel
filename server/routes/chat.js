@@ -2327,6 +2327,7 @@ router.delete('/:bookId/chat', async (req, res, next) => {
 //（2026-09-30，直接调用+fetch 剧本 mock，compactBook 同款导出先例）
 router.compactBook = compactBook;
 router.buildCompressTranscript = buildCompressTranscript;
+router.assembleWritingChatMessages = assembleWritingChatMessages;
 router.followUpRounds = followUpRounds;
 router.streamContinue = streamContinue;
 router.continueNonStream = continueNonStream;
