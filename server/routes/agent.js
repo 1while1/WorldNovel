@@ -16,7 +16,7 @@ const actionStore = require('../actionStore');
 const runSvc = require('../runtime/run-service');
 const conversationSvc = require('../conversations/service');
 const { historyFacts } = require('../chat/tool-history');
-const { toModelHistory, extractHistorySummaries, formatSystemEventEnvelope } = require('../agent/history-messages');
+const { toModelHistory, mergeConsecutiveSameRole, extractHistorySummaries, formatSystemEventEnvelope } = require('../agent/history-messages');
 const { estimateTokens, estimateMessagesTokens } = require('../contextBudget');
 const {
   allocateAgentTokenBudget,
@@ -239,7 +239,7 @@ async function assembleAgentModelMessages(ctx, newContent, options = {}) {
 
   const effectiveHistoryBudget = Math.max(0, budget.remainingBudget - actualSnapshotTokens);
   const historyPairs = toModelHistory(ctx.messages, { maxTokens: effectiveHistoryBudget });
-  const messages = [...historyPairs, { role: 'user', content: newContent }];
+  const messages = mergeConsecutiveSameRole([...historyPairs, { role: 'user', content: newContent }]);
   return {
     systemBlocks,
     messages,
@@ -491,6 +491,15 @@ router.post('/chat', async (req, res, next) => {
     // 必须绑定 book_id——执行书内变更前必须明确绑定一本书，契约 3.3）
     const mode = req.body.mode === 'execute' ? 'execute' : 'discuss';
     const bookId = parsePositiveInt(req.body.book_id);
+    const convBookId = conv.scope === 'book' ? parsePositiveInt(conv.book_id) : null;
+    if (convBookId && bookId && bookId !== convBookId) {
+      return res.status(400).json({
+        error: {
+          code: 'BOOK_SCOPE_MISMATCH',
+          message: `该会话已绑定书籍 ${convBookId}，不能传入不同的 book_id（${bookId}）`,
+        },
+      });
+    }
     if (mode === 'execute' && !bookId) {
       return res.status(400).json({ error: { code: 'BOOK_REQUIRED', message: 'execute 模式必须绑定 book_id' } });
     }
@@ -500,7 +509,6 @@ router.post('/chat', async (req, res, next) => {
     }
     // 服务端历史组装：统一预算分配 + 书资料快照（时序边界）+ 可信工具证据 + 预算裁剪历史
     const ctx = conversationSvc.getConversationContext({ conversationId: conv.id });
-    const convBookId = conv.scope === 'book' ? parsePositiveInt(conv.book_id) : null;
     const effectiveBookId = convBookId || bookId;
     const effectiveChapterId = extractChapterId(req.body);
     const scopeOptions = parseAndValidateScopeParams(effectiveBookId, req.body, { chapterId: effectiveChapterId });
@@ -589,6 +597,18 @@ router.post('/actions/:confirmationId/confirm', async (req, res, next) => {
       });
     }
     const sessionId = claimedSession || action.sessionId;
+    if (action.status === 'expired') {
+      return res.status(409).json({
+        error: { code: 'CONFIRMATION_EXPIRED', message: '确认动作已过期，请重新发起请求' },
+        confirmation_id: action.id,
+      });
+    }
+    if (action.status === 'executing') {
+      return res.status(409).json({
+        error: { code: 'ACTION_EXECUTING', message: '该操作正在执行中，请稍候' },
+        confirmation_id: action.id,
+      });
+    }
     if (action.status === 'approved' || action.status === 'failed' || action.status === 'rejected') {
       const r = action.result && typeof action.result === 'object' ? action.result : {};
       if (action.status === 'approved') return res.json({ ok: true, status: 'approved', result: action.result, replayed: true, confirmation_id: action.id });
@@ -627,9 +647,20 @@ router.post('/actions/:confirmationId/confirm', async (req, res, next) => {
       // executeTool 内部已 settle('approved', result)；resume 可直接读取该可信结果
       return res.json({ ok: true, status: 'approved', result, confirmation_id: action.id });
     } catch (err) {
-      // 执行失败：executeTool 已 settle('failed', {error,code})。回传结构化错误（非堆栈），
-      // 前端仍可 resume 让模型知晓失败并决定修正——HTTP 200 表示“确认操作已受理并结算”
-      return res.json({ ok: false, status: 'failed', error: serializeToolError(err, action.name), confirmation_id: action.id });
+      // 执行失败：只有 executeTool 已真正把动作结算为 failed 时，才返回 HTTP 200 供前端继续 resume；
+      // 若动作仍未结算（例如校验/授权前抛错、状态为 pending/executing/expired 等），返回真实 4xx/5xx，
+      // 避免前端误以为已结算而调用 /resume 触发 409 ACTION_NOT_SETTLED。
+      const latest = actionStore.get(action.id);
+      if (latest && latest.status === 'failed') {
+        return res.json({ ok: false, status: 'failed', error: serializeToolError(err, action.name), confirmation_id: action.id });
+      }
+      const status = Number.isInteger(err && err.status) && err.status >= 400 && err.status < 600
+        ? err.status
+        : 409;
+      return res.status(status).json({
+        error: serializeToolError(err, action.name),
+        confirmation_id: action.id,
+      });
     } finally {
       if (writeScope) runSvc.releaseScopes([writeScope], lockOwner);
     }

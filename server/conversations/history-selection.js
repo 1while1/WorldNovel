@@ -6,7 +6,7 @@ function selectHistory({ conversationId = null, bookId = null, limit = 12 }) {
   const cap = Math.max(1, Math.min(Number(limit) || 12, 200));
   const rows = conversationId
     ? db.all('SELECT id, role, content, source, tools_json, tool_facts_json FROM messages WHERE conversation_id = ? AND COALESCE(compressed, 0) = 0 ORDER BY id DESC LIMIT ?', [conversationId, cap]).reverse()
-    : db.all('SELECT id, role, content, source, tools_json, tool_facts_json FROM messages WHERE book_id = ? AND COALESCE(compressed, 0) != 1 ORDER BY id DESC LIMIT ?', [bookId, cap]).reverse();
+    : db.all('SELECT id, role, content, source, tools_json, tool_facts_json FROM messages WHERE book_id = ? AND COALESCE(compressed, 0) = 0 ORDER BY id DESC LIMIT ?', [bookId, cap]).reverse();
   const summaries = conversationId ? db.all(
     "SELECT content FROM conversation_summaries WHERE conversation_id = ? AND status = 'active' ORDER BY id ASC",
     [conversationId]

@@ -431,8 +431,11 @@ test('resume 协议契约（approved/rejected/failed）及后续 /chat 回放：
   assert.deepEqual(extractHistorySummaries(sampleRows), ['【上下文压缩存档】\n旧梗概']);
   const converted = toModelHistory(sampleRows);
   assert.equal(converted.some(m => m.role === 'system'), false, 'toModelHistory 不得产出 role=system');
-  assert.equal(converted[1].role, 'user');
-  assert.ok(converted[1].content.includes('<server_system_event origin="server" trusted="true">'));
+  assert.equal(converted.length, 2, '相邻 user 消息（含转译后的系统事件）应合并为单条 user');
+  assert.equal(converted[0].role, 'user');
+  assert.ok(converted[0].content.includes('你好'));
+  assert.ok(converted[0].content.includes('<server_system_event origin="server" trusted="true">'));
+  assert.equal(converted[1].role, 'assistant');
 
   // 覆盖 approved / rejected / failed 三种结算态的 /api/agent/actions/:id/resume
   const cases = [
