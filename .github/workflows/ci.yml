@@ -46,6 +46,19 @@ jobs:
         run: npm run build
       - name: Test backend
         run: npm test
+      - name: Verify Wave 3 token-budget matrix, fault-injection, capability parity, and eval gates (offline)
+        env:
+          NOVEL_DB_FILE: ${{ runner.temp }}/plotforge-wave3-ci.db
+        run: |
+          node --test --test-concurrency=1 \
+            test/wave3-multi-tier-budget-matrix.test.js \
+            test/wave3-starvation-fault-injection.test.js \
+            test/wave3-model-capability-parity.test.js \
+            test/wave3-eval-gates.test.js \
+            test/chat-tool-misc.test.js \
+            test/conversation-compression.test.js \
+            test/conversation-history-selection.test.js
+          node test/eval/run-eval.js --fail-on-regression --tiers=8192,16384,32768,65536,131072
       - name: Test frontend
         run: npm run test:fe -- --no-file-parallelism
       - name: Verify native embedding on Linux

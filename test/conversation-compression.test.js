@@ -378,3 +378,69 @@ test('运行中禁止从 Agent 与写作入口还原，结束后可以还原', a
     assert.equal(db.get("SELECT COUNT(*) AS n FROM conversation_summaries WHERE conversation_id = ? AND status = 'active'", [conv.id]).n, 0);
   }
 });
+
+test('Issue #115 无损滚动压缩：长中文消息首尾不同关键事实、多字节字符与时间顺序完整保留', async t => {
+  const compression = loadCompression();
+  assert.ok(compression);
+  const { bookId, stub } = await httpCtx(t, '无损滚动分块');
+  const conv = conversationSvc.createConversation({ kind: 'writing', scope: 'book', bookId });
+
+  const HEAD_FACT = 'HEAD_FACT_青铜古镜藏于北港钟楼暗格🔑';
+  const MID_MARKER = 'MID_FACT_潮汐图谱第三页🌊';
+  const TAIL_FACT = 'TAIL_FACT_玄铁密钥已交予沈青羽保管⚓';
+  const longChineseMsg = `${HEAD_FACT}。`
+    + '林渊在雨夜逐页核对旧港航运账册，记录每一艘商船的火漆印记与停泊时间。'.repeat(70)
+    + ` ${MID_MARKER} `
+    + '钟楼守夜人的脚步声在楼梯间回响，两人约定次日黎明在修船厂汇合。'.repeat(70)
+    + ` ${TAIL_FACT}`;
+
+  // 1. 纯函数 partitionMessagesIntoChunks 在紧凑块预算下无损拆分：首尾关键事实、多字节 emoji 与顺序全部保留
+  const chunks = compression.partitionMessagesIntoChunks(
+    [
+      { id: 101, role: 'user', content: longChineseMsg },
+      { id: 102, role: 'assistant', content: 'SECOND_MSG_已记录首尾线索与时间线顺序。' },
+    ],
+    450
+  );
+  assert.ok(chunks.length >= 3, `长中文消息应被拆为多块无损处理，实际 ${chunks.length} 块`);
+  const joinedChunks = chunks.map(c => c.text).join('\n');
+  assert.ok(joinedChunks.includes(HEAD_FACT), '无损分块必须保留消息开头关键事实与 emoji');
+  assert.ok(joinedChunks.includes(MID_MARKER), '无损分块必须保留消息中段关键事实与 emoji');
+  assert.ok(joinedChunks.includes(TAIL_FACT), '无损分块必须保留消息结尾关键事实与 emoji');
+  assert.ok(joinedChunks.includes('SECOND_MSG_已记录首尾线索与时间线顺序'), '后续消息必须按顺序保留');
+  assert.ok(
+    joinedChunks.indexOf(HEAD_FACT) < joinedChunks.indexOf(MID_MARKER)
+    && joinedChunks.indexOf(MID_MARKER) < joinedChunks.indexOf(TAIL_FACT)
+    && joinedChunks.indexOf(TAIL_FACT) < joinedChunks.indexOf('SECOND_MSG_'),
+    '分块输出必须严格保持原有时间与文本顺序'
+  );
+  // 校验所有分块无断裂代理对或替换字符
+  for (const ch of chunks) {
+    assert.ok(!ch.text.includes('\uFFFD'), '分块不得包含 UTF-8 替换字符');
+    const stripped = ch.text.replace(/[🔑🌊⚓]/gu, '');
+    assert.ok(!/[\uD800-\uDFFF]/.test(stripped), '分块不得劈开 UTF-16 代理对');
+  }
+  // 只有该长消息的最后一片子块携带 id=101，确保全部子块摘要完成后才标记 compressed=1
+  const chunksWithId101 = chunks.filter(c => c.messageIds.includes(101));
+  assert.equal(chunksWithId101.length, 1, '超长消息 ID 只应挂在最后一个子块上');
+
+  // 2. 端到端 compressConversation（8K 窗口）将首尾事实按序全部送入滚动摘要 LLM，不截断丢弃
+  conversationSvc.appendMessage({ conversationId: conv.id, role: 'user', content: longChineseMsg });
+  conversationSvc.appendMessage({ conversationId: conv.id, role: 'assistant', content: 'SECOND_MSG_确认收到长消息分析。' });
+  conversationSvc.appendMessage({ conversationId: conv.id, role: 'user', content: 'RECENT_USER_最新一轮请求' });
+  conversationSvc.appendMessage({ conversationId: conv.id, role: 'assistant', content: 'RECENT_ASSISTANT_最新一轮回复' });
+
+  for (let i = 0; i < 8; i++) {
+    stub.responders.push(() => summaryJson(`【已确认的资料与设定】第${i + 1}阶段滚动摘要：保留 ${HEAD_FACT} 与 ${TAIL_FACT}。`));
+  }
+  const res = await compression.compressConversation({
+    conversationId: conv.id,
+    targetTokens: 20,
+    contextWindow: 8192,
+  });
+  assert.equal(res.coveredMessageIds.length, 2);
+  const allPrompts = stub.calls.map(c => c.body.messages[1].content).join('\n');
+  assert.ok(allPrompts.includes(HEAD_FACT), '端到端滚动压缩必须把开头关键事实送入摘要模型');
+  assert.ok(allPrompts.includes(TAIL_FACT), '端到端滚动压缩必须把结尾关键事实送入摘要模型');
+  assert.ok(allPrompts.indexOf(HEAD_FACT) < allPrompts.indexOf(TAIL_FACT), '端到端滚动压缩必须保持首尾顺序');
+});

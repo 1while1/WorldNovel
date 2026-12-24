@@ -45,6 +45,41 @@ test('压缩转录：单条超 500 字截断', () => {
   assert.ok(!transcript.includes('长'.repeat(600)), '单条内容应被裁到 500 字');
 });
 
+// Issue #115 回归与调用者审计：
+//   - 调用者审计（2026-12）：buildCompressTranscript 仅保留在 server/conversations/compression.js
+//     （及 server/routes/chat.js 兼容重导出）供兼容接口与单测使用；生产滚动压缩 compressConversation
+//     已统一改用无损 token 分块 partitionMessagesIntoChunks，不再调用本函数。
+//   - 显式限额契约：默认 perMessage=500 / total=12000，支持显式传 0/null 关闭截断，且在多字节/代理对边界安全。
+test('Issue #115 压缩转录：显式限额边界、省略标记、opt-out 与多字节代理对安全', () => {
+  // 1. perMessage 精确边界：等于限额不截断、超出 1 码点触发 '…' 省略标记
+  const exactPer = buildCompressTranscript([{ role: 'user', content: '甲'.repeat(20) }], { perMessage: 20, total: 0 });
+  assert.equal(exactPer, '作者：' + '甲'.repeat(20));
+  assert.ok(!exactPer.includes('…'), '恰好等于 perMessage 时不得附加省略号');
+
+  const overPer = buildCompressTranscript([{ role: 'user', content: '甲'.repeat(21) }], { perMessage: 20, total: 0 });
+  assert.equal(overPer, '作者：' + '甲'.repeat(20) + '…');
+
+  // 2. opt-out：perMessage=0 / null 与 total=0 / null 关闭截断，保留完整首尾事实
+  const longWithHeadTail = 'HEAD_FACT_青铜古镜' + '中'.repeat(1200) + 'TAIL_FACT_玄铁密钥';
+  const optOutZero = buildCompressTranscript([{ role: 'user', content: longWithHeadTail }], { perMessage: 0, total: 0 });
+  assert.ok(optOutZero.includes('HEAD_FACT_青铜古镜') && optOutZero.includes('TAIL_FACT_玄铁密钥'));
+  assert.ok(!optOutZero.includes('…'), 'opt-out (perMessage=0) 不得截断');
+  const optOutNull = buildCompressTranscript([{ role: 'user', content: longWithHeadTail }], { perMessage: null, total: null });
+  assert.equal(optOutNull, optOutZero);
+
+  // 3. total 精确边界：等于 total 不裁、超出 1 码点按尾保留且不劈开代理对
+  const emojiContent = '😀'.repeat(15); // 每个 emoji 占 2 个 UTF-16 码元、1 个 Unicode 码点
+  const perEmoji = buildCompressTranscript([{ role: 'user', content: emojiContent }], { perMessage: 10, total: 0 });
+  assert.equal((perEmoji.match(/😀/g) || []).length, 10, 'perMessage 按码点保留 10 个完整 emoji');
+  assert.ok(perEmoji.endsWith('…'));
+  assert.ok(!/[\uD800-\uDFFF]/.test(perEmoji.replace(/😀/g, '')), 'perMessage 截断不得残留孤立代理项');
+
+  const tailEmoji = buildCompressTranscript([{ role: 'user', content: '前文' + '🚀'.repeat(12) }], { perMessage: 0, total: 8 });
+  assert.equal((tailEmoji.match(/🚀/g) || []).length, 8, 'total 保尾截断按码点保留 8 个完整 emoji');
+  assert.ok(!tailEmoji.includes('\uFFFD'), 'total 截断不得产生替换字符');
+  assert.ok(!/[\uD800-\uDFFF]/.test(tailEmoji.replace(/🚀/g, '')), 'total 截断不得劈开代理对');
+});
+
 test('grep_chapters：空/空白关键词报错，不返回伪命中', async t => {
   const bookId = await setup(t);
   db.run("INSERT INTO chapters (book_id, title, content) VALUES (?, '第一章', '正文')", [bookId]);
