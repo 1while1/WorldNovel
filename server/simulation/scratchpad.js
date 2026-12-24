@@ -3,6 +3,7 @@
 // then promotes selected/all deltas into standard pending event_proposals for author review.
 const proposals = require('../domain/proposals');
 const relations = require('../domain/relations');
+const db = require('../db');
 
 function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sceneId = null, storyTimeOrder = null, initialState = null } = {}) {
   const effectiveSceneId = sceneId ?? initialState?.sceneId ?? null;
@@ -40,6 +41,52 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
     };
   }
 
+  function toMentalStateUpdateChange(item, meta = {}) {
+    if (!item || typeof item !== 'object') return null;
+    const numericBranchId = meta.branchId != null && /^\d+$/.test(String(meta.branchId))
+      ? Number(meta.branchId)
+      : (branchId != null && /^\d+$/.test(String(branchId)) ? Number(branchId) : null);
+    const turnVal = meta.turn ?? item.source_turn ?? null;
+    const stoVal = meta.storyTimeOrder ?? effectiveStoryTimeOrder ?? item.story_time_order ?? null;
+    const provenance = {
+      ...(simId ? { source_session_id: String(simId) } : {}),
+      ...(turnVal != null ? { source_turn: Number(turnVal) } : {}),
+      ...(numericBranchId != null ? { source_branch_id: numericBranchId } : {}),
+      ...(stoVal != null ? { story_time_order: Number(stoVal) } : {}),
+    };
+    if (item.change_kind === 'mental_state_update') {
+      const inner = item.new_value && typeof item.new_value === 'object' ? item.new_value : {};
+      return {
+        ...item,
+        new_value: {
+          ...provenance,
+          ...inner,
+        },
+      };
+    }
+    const targetType = item.target_type
+      || (item.commitment_id !== undefined || item.due_condition !== undefined ? 'commitment'
+        : (item.decision !== undefined && item.plan_id !== undefined ? 'plan_revision' : 'mental_state'));
+    const charId = item.character_id ?? item.characterId ?? item.subject_ref;
+    const fieldKey = item.field_key
+      || (targetType === 'commitment'
+        ? `commitment:${item.commitment_id || item.item_id || 'c'}`
+        : (targetType === 'plan_revision'
+          ? `plan_revision:${item.plan_id || item.item_id || 'p'}`
+          : `${item.kind || 'goal'}:${item.item_id || item.id || 'g'}`));
+    return {
+      change_kind: 'mental_state_update',
+      subject_ref: String(charId || ''),
+      field_key: fieldKey,
+      new_value: {
+        ...provenance,
+        ...item,
+        target_type: targetType,
+        ...(charId != null ? { character_id: Number(charId) } : {}),
+      },
+    };
+  }
+
   function addProposalDelta(delta = {}) {
     const entry = {
       id: nextId('prop'),
@@ -49,10 +96,12 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
       title: String(delta.title || '').trim(),
       summary: String(delta.summary || '').trim(),
       chapter_id: delta.chapter_id ?? chapterId ?? null,
+      story_time_order: delta.story_time_order ?? effectiveStoryTimeOrder ?? null,
       importance: delta.importance || 'normal',
       source_quote: String(delta.source_quote || '').trim(),
       changes: Array.isArray(delta.changes) ? delta.changes : [],
       belief_updates: Array.isArray(delta.belief_updates) ? delta.belief_updates : [],
+      mental_state_updates: Array.isArray(delta.mental_state_updates) ? delta.mental_state_updates : [],
       witnesses: Array.isArray(delta.witnesses) ? delta.witnesses : [],
       relation: delta.relation || null,
       model: delta.model || '',
@@ -87,6 +136,16 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
     mutations.push(entry);
 
     if (entry.tool === 'propose_story_event') {
+      const rawChanges = Array.isArray(entry.args.changes) ? entry.args.changes : [];
+      const rawMental = Array.isArray(entry.args.mental_state_updates) ? entry.args.mental_state_updates : [];
+      const enrichedChanges = rawChanges.map(ch => (
+        ch && ch.change_kind === 'mental_state_update'
+          ? toMentalStateUpdateChange(ch, { turn: entry.turn, branchId: entry.branchId, storyTimeOrder: entry.storyTimeOrder })
+          : ch
+      ));
+      const extraMentalChanges = rawMental
+        .map(m => toMentalStateUpdateChange(m, { turn: entry.turn, branchId: entry.branchId, storyTimeOrder: entry.storyTimeOrder }))
+        .filter(Boolean);
       addProposalDelta({
         mutationId: entry.id,
         turn: entry.turn,
@@ -94,10 +153,12 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
         title: entry.args.title,
         summary: entry.args.summary,
         chapter_id: entry.args.chapter_id,
+        story_time_order: entry.args.story_time_order ?? entry.storyTimeOrder,
         importance: entry.args.importance,
         source_quote: entry.args.source_quote,
-        changes: entry.args.changes,
+        changes: [...enrichedChanges, ...extraMentalChanges],
         belief_updates: entry.args.belief_updates,
+        mental_state_updates: rawMental,
         witnesses: entry.args.witnesses,
         model: entry.model,
       });
@@ -108,6 +169,7 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
         tool: entry.tool,
         title: entry.args.title,
         summary: entry.args.summary,
+        story_time_order: entry.args.story_time_order ?? entry.storyTimeOrder,
         relation: entry.args.relation,
         model: entry.model,
       });
@@ -125,6 +187,7 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
         title: entry.args.title || '模拟回合认知更新提案',
         summary: entry.args.summary || '',
         chapter_id: entry.args.chapter_id,
+        story_time_order: entry.args.story_time_order ?? entry.storyTimeOrder,
         importance: entry.args.importance,
         source_quote: entry.args.source_quote,
         changes: stagedChanges,
@@ -132,6 +195,31 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
         witnesses: entry.args.witnesses,
         model: entry.model,
       });
+    } else if (entry.tool === 'propose_mental_state_update' || entry.tool === 'mental_state_update') {
+      const rawUpdates = Array.isArray(entry.args.mental_state_updates)
+        ? entry.args.mental_state_updates
+        : (Array.isArray(entry.args.updates)
+          ? entry.args.updates
+          : (entry.args.character_id != null || entry.args.subject_ref != null ? [entry.args] : []));
+      const stagedChanges = Array.isArray(entry.args.changes) && entry.args.changes.length
+        ? entry.args.changes.map(c => toMentalStateUpdateChange(c, { turn: entry.turn, branchId: entry.branchId, storyTimeOrder: entry.storyTimeOrder })).filter(Boolean)
+        : rawUpdates.map(u => toMentalStateUpdateChange(u, { turn: entry.turn, branchId: entry.branchId, storyTimeOrder: entry.storyTimeOrder })).filter(Boolean);
+      if (stagedChanges.length > 0) {
+        addProposalDelta({
+          mutationId: entry.id,
+          turn: entry.turn,
+          tool: 'propose_mental_state_update',
+          title: entry.args.title || `模拟第 ${entry.turn ?? 0} 回合心智与计划更新提案`,
+          summary: entry.args.summary || '',
+          chapter_id: entry.args.chapter_id,
+          story_time_order: entry.args.story_time_order ?? entry.storyTimeOrder,
+          importance: entry.args.importance,
+          source_quote: entry.args.source_quote,
+          changes: stagedChanges,
+          mental_state_updates: rawUpdates,
+          model: entry.model,
+        });
+      }
     }
 
     return entry;
@@ -183,15 +271,29 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
           }, { checkOld: false })];
         } else if (Array.isArray(delta.belief_updates) && delta.belief_updates.length > 0 && changes.length === 0) {
           changes = delta.belief_updates.map(toBeliefUpdateChange).filter(Boolean);
+        } else if (Array.isArray(delta.mental_state_updates) && delta.mental_state_updates.length > 0 && changes.length === 0) {
+          changes = delta.mental_state_updates
+            .map(u => toMentalStateUpdateChange(u, { turn: delta.turn, branchId, storyTimeOrder: delta.story_time_order ?? effectiveStoryTimeOrder }))
+            .filter(Boolean);
         }
+        changes = changes.map(ch => (
+          ch && ch.change_kind === 'mental_state_update'
+            ? toMentalStateUpdateChange(ch, { turn: delta.turn, branchId, storyTimeOrder: delta.story_time_order ?? effectiveStoryTimeOrder })
+            : ch
+        ));
+        const numericBranchId = branchId != null && /^\d+$/.test(String(branchId)) ? Number(branchId) : null;
+        const deltaStoryTime = delta.story_time_order !== undefined && delta.story_time_order !== null
+          ? Number(delta.story_time_order)
+          : (effectiveStoryTimeOrder !== null && effectiveStoryTimeOrder !== undefined ? Number(effectiveStoryTimeOrder) : null);
         const created = proposals.createProposal(targetBookId, {
           title: delta.title,
           summary: delta.summary,
           chapter_id: delta.chapter_id,
+          ...(deltaStoryTime !== null && Number.isFinite(deltaStoryTime) ? { story_time_order: deltaStoryTime } : {}),
           importance: delta.importance || 'normal',
           source_type: 'advisor',
           source_quote: delta.source_quote || `simulation:${simId || 'headless'}:turn:${delta.turn ?? 0}`,
-          source_branch_id: branchId || null,
+          source_branch_id: numericBranchId,
           changes,
           witnesses: Array.isArray(delta.witnesses) ? delta.witnesses : [],
           created_by: 'agent',
@@ -207,6 +309,23 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
           code: err && err.code ? err.code : 'PROMOTE_FAILED',
           message: err && err.message ? err.message : String(err),
         });
+      }
+    }
+
+    if (promoted.length > 0 && simId) {
+      try {
+        const hasCol = db.all('PRAGMA table_info(simulation_sessions)').some(c => c.name === 'adoption_status');
+        if (hasCol) {
+          db.run(
+            `UPDATE simulation_sessions
+             SET adoption_status = CASE WHEN adoption_status = 'adopted' THEN 'adopted' ELSE 'proposed' END,
+                 updated_at = ?
+             WHERE id = ?`,
+            [new Date().toISOString(), String(simId)]
+          );
+        }
+      } catch (_) {
+        // Best-effort metadata update
       }
     }
 

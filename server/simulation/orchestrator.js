@@ -13,16 +13,34 @@ const disclosureGate = require('../domain/disclosureGate');
 const epistemic = require('../domain/epistemic');
 const scenes = require('../domain/scenes');
 const { narrativeScope } = require('../domain/narrativeScope');
+const { validateWorldbuildingSetup } = require('../domain/worldbuildingValidator');
 const { createScratchpad } = require('./scratchpad');
+const {
+  compileCharacterDecisionInput,
+  buildCharacterSystemPrompt: buildCompiledCharacterSystemPrompt,
+  formatBdiBlock: formatCompiledBdiBlock,
+  diffDecisionInputs,
+  normalizeActionSignature,
+  capDecisionInputSnapshot,
+  runCounterfactualDiff,
+  syncAdoptedSimulationSessions,
+} = require('./decisionInput');
 
 const DEFAULT_TURNS = 3;
 const MAX_TURNS = 20;
 const DEFAULT_MAX_TURN_RETRIES = 1;
 const MAX_TURN_RETRIES_CAP = 3;
+const DEFAULT_MAX_BLOCKED_RETRIES = 2;
+const MAX_BLOCKED_RETRIES_CAP = 5;
 const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_CACHED_SESSIONS = 100;
 const REDACTED_ACTION_TEXT = '[已由视角保密门禁拦截：输出包含该角色未知的受控秘密]';
+const REDACTED_OBSERVATION_TEXT = '[已由视角保密门禁脱敏：主持人观察包含该角色未知的受控秘密，仅保留当前公开环境态势]';
 const VALID_CRITIC_ACTIONS = new Set(['approve', 'steer_next_turn', 'retry_turn', 'pause_for_author']);
+const VALID_ACTION_TYPES = new Set(['act', 'wait', 'abandon', 'replan']);
+const VALID_OUTCOME_STATUSES = new Set(['succeeded', 'partial', 'blocked', 'failed']);
+const VALID_PLAN_DECISIONS = new Set(['continue', 'adjust', 'abandon', 'complete']);
+const DEAD_VALUES = new Set(['死亡', '已死', '身亡', '阵亡', '逝世', '殒命', 'dead', 'deceased']);
 
 let sessionTtlMs = DEFAULT_SESSION_TTL_MS;
 let maxCachedSessions = DEFAULT_MAX_CACHED_SESSIONS;
@@ -265,7 +283,13 @@ function reconstructTurnObservationsFromEvents(events) {
   return result;
 }
 
-function loadBookAndCharacters(bookId, characterIds) {
+function isDeadLifeStatus(value) {
+  if (value === null || value === undefined) return false;
+  const s = String(value).trim();
+  return DEAD_VALUES.has(s) || DEAD_VALUES.has(s.toLowerCase());
+}
+
+function loadBookAndCharacters(bookId, characterIds, options = {}) {
   const bid = parsePositiveInt(bookId);
   if (!bid) throw new DomainError('VALIDATION_ERROR', 'bookId 必须是正整数', 400, { field: 'bookId' });
   const book = db.get('SELECT id, title FROM books WHERE id = ?', [bid]);
@@ -279,33 +303,68 @@ function loadBookAndCharacters(bookId, characterIds) {
   const chars = [];
   for (const cid of uniqueIds) {
     const row = db.get(
-      'SELECT id, book_id, name, role, intro, personality, background, note FROM characters WHERE id = ? AND book_id = ?',
+      'SELECT id, book_id, name, role, intro, personality, background, note, archived_at FROM characters WHERE id = ? AND book_id = ?',
       [cid, bid]
     );
     if (!row) {
       throw new DomainError('CHARACTER_NOT_FOUND', `人物 ${cid} 不存在或不属于书籍 ${bid}`, 404, { characterId: cid, bookId: bid });
+    }
+    if (!options.skipLifecycleGuard) {
+      if (row.archived_at) {
+        throw new DomainError(
+          'WORLDBUILDING_VALIDATION_FAILED',
+          `推演参与者「${row.name}」(#${cid}) 已归档，不能参与推演`,
+          422,
+          {
+            validation: {
+              valid: false,
+              errors: [{
+                code: 'PARTICIPANT_ARCHIVED',
+                severity: 'error',
+                entity_type: 'character',
+                entity_id: cid,
+                field: 'archived_at',
+                message: `推演参与者「${row.name}」(#${cid}) 已归档，不能参与推演`,
+              }],
+              warnings: [],
+            },
+          }
+        );
+      }
+      const lifeRow = db.get(
+        "SELECT value_json FROM character_state_values WHERE book_id = ? AND character_id = ? AND field_key = 'life_status'",
+        [bid, cid]
+      );
+      const lifeVal = lifeRow ? parseJsonSafe(lifeRow.value_json, null) : null;
+      if (isDeadLifeStatus(lifeVal)) {
+        throw new DomainError(
+          'WORLDBUILDING_VALIDATION_FAILED',
+          `推演参与者「${row.name}」(#${cid}) 生存状态为「${lifeVal}」，不能参与推演`,
+          422,
+          {
+            validation: {
+              valid: false,
+              errors: [{
+                code: 'PARTICIPANT_DEAD',
+                severity: 'error',
+                entity_type: 'character',
+                entity_id: cid,
+                field: 'life_status',
+                message: `推演参与者「${row.name}」(#${cid}) 生存状态为「${lifeVal}」，不能参与推演`,
+              }],
+              warnings: [],
+            },
+          }
+        );
+      }
     }
     chars.push(row);
   }
   return { book, characters: chars };
 }
 
-function buildCharacterSystemPrompt(character, premise, bdiState = null) {
-  const lines = [
-    `你正在故事推演沙盒中扮演角色「${character.name}」（character_id=${character.id}）。`,
-    character.role ? `角色定位：${character.role}` : '',
-    character.intro ? `人物简介：${character.intro}` : '',
-    character.personality ? `性格特征：${character.personality}` : '',
-    character.background ? `背景设定：${character.background}` : '',
-    premise ? `当前场景前提：${premise}` : '',
-    bdiState ? formatBdiBlock(bdiState) : '',
-    '行为规则：',
-    '1. 始终以该角色的视角、性格和已知信息思考并提出本回合的行动与台词。',
-    '2. 需要查证背景、关系、时间线或线索时，使用你可用的只读角色工具（character profile）；不得尝试直接修改正典。',
-    '3. 请以结构化 JSON 输出本回合双通道响应（inner_monologue 仅自己与导演可见，public_action 为在场可见的行动与台词）：',
-    '{"inner_monologue":"你的私密内心独白与算计","public_action":"你公开说出的台词与可见动作","bdi_update":{"beliefs":["更新后的认知要点"],"desires":["当前愿望"],"intentions":["下一步意图"],"emotional_state":"当前情绪"}}',
-  ].filter(Boolean);
-  return lines.join('\n');
+function buildCharacterSystemPrompt(character, premise, bdiState = null, compiledInput = null, opts = {}) {
+  return buildCompiledCharacterSystemPrompt(character, premise, bdiState, compiledInput, opts);
 }
 
 function normalizeStringList(value) {
@@ -324,19 +383,8 @@ function normalizeStringList(value) {
   return out;
 }
 
-function formatBdiBlock(bdi) {
-  if (!bdi || typeof bdi !== 'object') return '';
-  const beliefs = Array.isArray(bdi.beliefs) ? bdi.beliefs : [];
-  const desires = Array.isArray(bdi.desires) ? bdi.desires : [];
-  const intentions = Array.isArray(bdi.intentions) ? bdi.intentions : [];
-  const emotionalState = String(bdi.emotionalState ?? bdi.emotional_state ?? '').trim();
-  if (!beliefs.length && !desires.length && !intentions.length && !emotionalState) return '';
-  const lines = ['【你的当前心智状态（BDI，仅你本人可见）】'];
-  if (beliefs.length) lines.push(`- 认知(Beliefs)：${beliefs.join('；')}`);
-  if (desires.length) lines.push(`- 愿望(Desires)：${desires.join('；')}`);
-  if (intentions.length) lines.push(`- 意图(Intentions)：${intentions.join('；')}`);
-  if (emotionalState) lines.push(`- 情绪(Emotional State)：${emotionalState}`);
-  return lines.join('\n');
+function formatBdiBlock(bdi, extra = {}) {
+  return formatCompiledBdiBlock(bdi, extra);
 }
 
 function extractJsonObject(rawText) {
@@ -367,12 +415,128 @@ function extractJsonObject(rawText) {
   return null;
 }
 
+function extractAllJsonObjects(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return [];
+  const results = [];
+  const fencedRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let match;
+  while ((match = fencedRegex.exec(text)) !== null) {
+    if (match[1] && match[1].trim()) {
+      try {
+        const parsed = JSON.parse(match[1].trim());
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) results.push(parsed);
+      } catch (_) {
+        // ignore
+      }
+    }
+  }
+  const single = extractJsonObject(text);
+  if (single) results.push(single);
+  // Also scan balanced brace substrings for trailing JSON blocks
+  let depth = 0;
+  let start = -1;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === '}') {
+      if (depth > 0) depth -= 1;
+      if (depth === 0 && start >= 0) {
+        const slice = text.slice(start, i + 1);
+        try {
+          const parsed = JSON.parse(slice);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) results.push(parsed);
+        } catch (_) {
+          // ignore
+        }
+        start = -1;
+      }
+    }
+  }
+  return results;
+}
+
 function cloneBdi(bdi = null) {
   return {
     beliefs: Array.isArray(bdi?.beliefs) ? [...bdi.beliefs] : [],
     desires: Array.isArray(bdi?.desires) ? [...bdi.desires] : [],
     intentions: Array.isArray(bdi?.intentions) ? [...bdi.intentions] : [],
     emotionalState: String(bdi?.emotionalState ?? bdi?.emotional_state ?? '').trim(),
+  };
+}
+
+function createInitialPlanState(compiledInput = null) {
+  const topGoal = compiledInput?.goals?.[0] || null;
+  return {
+    status: 'active',
+    active_goal_id: topGoal ? String(topGoal.item_id) : null,
+    revision_count: 0,
+    failed_attempts: 0,
+    blocked_action_counts: {},
+    last_blocker: '',
+    last_world_constraint: '',
+    wait_condition: '',
+    abandon_reason: '',
+  };
+}
+
+function clonePlanState(planState = null) {
+  const base = createInitialPlanState(null);
+  if (!planState || typeof planState !== 'object') return base;
+  return {
+    status: String(planState.status || 'active'),
+    active_goal_id: planState.active_goal_id ?? null,
+    revision_count: Number(planState.revision_count || 0),
+    failed_attempts: Number(planState.failed_attempts || 0),
+    blocked_action_counts: planState.blocked_action_counts && typeof planState.blocked_action_counts === 'object'
+      ? { ...planState.blocked_action_counts }
+      : {},
+    last_blocker: String(planState.last_blocker || ''),
+    last_world_constraint: String(planState.last_world_constraint || ''),
+    wait_condition: String(planState.wait_condition || ''),
+    abandon_reason: String(planState.abandon_reason || ''),
+  };
+}
+
+function normalizePlanRevisions(rawRevisions) {
+  if (!Array.isArray(rawRevisions)) return [];
+  const out = [];
+  for (const rev of rawRevisions) {
+    if (!rev || typeof rev !== 'object') continue;
+    const planId = String(rev.plan_id ?? rev.planId ?? rev.item_id ?? '').trim();
+    const decision = String(rev.decision || '').trim().toLowerCase();
+    if (!planId || !VALID_PLAN_DECISIONS.has(decision)) continue;
+    out.push({
+      plan_id: planId,
+      decision,
+      rationale: String(rev.rationale || rev.reason || '').trim(),
+      evidence_refs: normalizeStringList(rev.evidence_refs ?? rev.evidenceRefs ?? []),
+    });
+  }
+  return out;
+}
+
+function normalizeProvenance(rawProv) {
+  if (!rawProv || typeof rawProv !== 'object' || Array.isArray(rawProv)) {
+    return {
+      goal_id: null,
+      epistemic_refs: [],
+      capabilities_used: [],
+      constraints_respected: [],
+      wait_condition: '',
+      abandon_reason: '',
+    };
+  }
+  const rawGoalId = rawProv.goal_id ?? rawProv.goalId ?? null;
+  return {
+    goal_id: rawGoalId !== null && rawGoalId !== undefined && String(rawGoalId).trim() ? String(rawGoalId).trim() : null,
+    epistemic_refs: normalizeStringList(rawProv.epistemic_refs ?? rawProv.epistemicRefs ?? []),
+    capabilities_used: normalizeStringList(rawProv.capabilities_used ?? rawProv.capabilitiesUsed ?? []),
+    constraints_respected: normalizeStringList(rawProv.constraints_respected ?? rawProv.constraintsRespected ?? []),
+    wait_condition: String(rawProv.wait_condition ?? rawProv.waitCondition ?? '').trim(),
+    abandon_reason: String(rawProv.abandon_reason ?? rawProv.abandonReason ?? '').trim(),
   };
 }
 
@@ -384,6 +548,8 @@ function parseCharacterDualChannelOutput(rawText, prevBdi = null) {
     || typeof parsed.publicAction === 'string'
     || typeof parsed.inner_monologue === 'string'
     || typeof parsed.innerMonologue === 'string'
+    || typeof parsed.action_type === 'string'
+    || typeof parsed.actionType === 'string'
     || (parsed.bdi_update && typeof parsed.bdi_update === 'object')
   )) {
     const publicAction = typeof parsed.public_action === 'string'
@@ -397,6 +563,15 @@ function parseCharacterDualChannelOutput(rawText, prevBdi = null) {
     const upd = parsed.bdi_update && typeof parsed.bdi_update === 'object'
       ? parsed.bdi_update
       : (parsed.bdiUpdate && typeof parsed.bdiUpdate === 'object' ? parsed.bdiUpdate : {});
+    const rawActionType = String(parsed.action_type ?? parsed.actionType ?? 'act').trim().toLowerCase();
+    const actionType = VALID_ACTION_TYPES.has(rawActionType) ? rawActionType : 'act';
+    const provenance = normalizeProvenance(parsed.provenance);
+    const planRevisions = normalizePlanRevisions(
+      parsed.plan_revisions ?? parsed.planRevisions ?? upd.plan_revisions ?? upd.planRevisions
+    );
+    const mentalStateUpdates = Array.isArray(parsed.mental_state_updates)
+      ? parsed.mental_state_updates
+      : (Array.isArray(upd.mental_state_updates) ? upd.mental_state_updates : []);
     const nextBdi = {
       beliefs: Array.isArray(upd.beliefs) ? normalizeStringList(upd.beliefs) : baseBdi.beliefs,
       desires: Array.isArray(upd.desires) ? normalizeStringList(upd.desires) : baseBdi.desires,
@@ -409,6 +584,10 @@ function parseCharacterDualChannelOutput(rawText, prevBdi = null) {
       structured: true,
       publicAction,
       innerMonologue,
+      actionType,
+      provenance,
+      planRevisions,
+      mentalStateUpdates,
       bdi: nextBdi,
     };
   }
@@ -416,7 +595,97 @@ function parseCharacterDualChannelOutput(rawText, prevBdi = null) {
     structured: false,
     publicAction: String(rawText || ''),
     innerMonologue: '',
+    actionType: 'act',
+    provenance: normalizeProvenance(null),
+    planRevisions: [],
+    mentalStateUpdates: [],
     bdi: baseBdi,
+  };
+}
+
+function parseGmActionOutcomes(resolutionText, characters = []) {
+  const fallbackMap = new Map();
+  for (const ch of characters) {
+    fallbackMap.set(Number(ch.id), {
+      character_id: Number(ch.id),
+      status: 'succeeded',
+      blocker_reason: '',
+      world_constraint: '',
+    });
+  }
+  const objs = extractAllJsonObjects(resolutionText);
+  let rawList = null;
+  for (const obj of objs) {
+    if (obj && Array.isArray(obj.action_outcomes)) {
+      rawList = obj.action_outcomes;
+      break;
+    }
+  }
+  if (!Array.isArray(rawList)) {
+    return [...fallbackMap.values()];
+  }
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const cid = parsePositiveInt(item.character_id ?? item.characterId);
+    if (!cid) continue;
+    if (fallbackMap.size > 0 && !fallbackMap.has(cid)) continue;
+    const st = String(item.status || 'succeeded').trim().toLowerCase();
+    fallbackMap.set(cid, {
+      character_id: cid,
+      status: VALID_OUTCOME_STATUSES.has(st) ? st : 'succeeded',
+      blocker_reason: String(item.blocker_reason ?? item.blockerReason ?? '').trim(),
+      world_constraint: String(item.world_constraint ?? item.worldConstraint ?? '').trim(),
+    });
+  }
+  return [...fallbackMap.values()];
+}
+
+function validateActionProvenance(provenance, compiledInput, gatedSecrets = []) {
+  const prov = normalizeProvenance(provenance);
+  const activeGoalIds = new Set((compiledInput?.goals || []).map(g => String(g.item_id)));
+  const goalValid = !prov.goal_id || activeGoalIds.has(prov.goal_id);
+
+  const allowedRefs = new Set();
+  for (const group of ['known', 'suspected', 'falseBeliefs', 'secondOrder']) {
+    for (const b of (compiledInput?.beliefs?.[group] || [])) {
+      if (b.fact_key) allowedRefs.add(String(b.fact_key));
+      if (b.id != null) allowedRefs.add(`belief:${b.id}`);
+      if (b.subject_kind && b.subject_ref) allowedRefs.add(`${b.subject_kind}:${b.subject_ref}`);
+    }
+  }
+  for (const rel of (compiledInput?.relations || [])) {
+    if (rel.public_id) allowedRefs.add(`relation:${rel.public_id}`);
+  }
+  const gatedRefSet = new Set();
+  for (const sec of (gatedSecrets || [])) {
+    if (sec.factId) gatedRefSet.add(String(sec.factId));
+    if (sec.factKey) gatedRefSet.add(String(sec.factKey));
+  }
+
+  const invalidEpistemicRefs = [];
+  const sanitizedEpistemicRefs = [];
+  for (const ref of prov.epistemic_refs) {
+    const r = String(ref).trim();
+    if (!r) continue;
+    const isGated = gatedRefSet.has(r);
+    const isPublicObservation = r.startsWith('obs:') || r.startsWith('public:') || r.startsWith('turn:');
+    if (isGated || (!isPublicObservation && allowedRefs.size > 0 && !allowedRefs.has(r))) {
+      invalidEpistemicRefs.push(r);
+    } else {
+      sanitizedEpistemicRefs.push(r);
+    }
+  }
+
+  return {
+    provenance: {
+      ...prov,
+      epistemic_refs: sanitizedEpistemicRefs,
+    },
+    validation: {
+      valid: goalValid && invalidEpistemicRefs.length === 0,
+      goalValid,
+      invalidEpistemicRefs,
+    },
   };
 }
 
@@ -585,6 +854,22 @@ function hasExtendedSessionColumns() {
   }
 }
 
+function hasWave1SessionColumns() {
+  try {
+    return db.all('PRAGMA table_info(simulation_sessions)').some(col => col.name === 'proactive_mode');
+  } catch (_) {
+    return false;
+  }
+}
+
+function hasWave1StateColumns() {
+  try {
+    return db.all('PRAGMA table_info(simulation_character_states)').some(col => col.name === 'decision_input_json');
+  } catch (_) {
+    return false;
+  }
+}
+
 function formatCharacterStateRow(row) {
   if (!row) return null;
   return {
@@ -599,6 +884,10 @@ function formatCharacterStateRow(row) {
     innerMonologue: row.inner_monologue || '',
     publicAction: row.public_action || '',
     disclosureMeta: parseJsonSafe(row.disclosure_meta_json, {}),
+    decisionInput: parseJsonSafe(row.decision_input_json, {}),
+    planState: parseJsonSafe(row.plan_state_json, {}),
+    pendingFeedback: parseJsonSafe(row.pending_feedback_json, []),
+    provenance: parseJsonSafe(row.provenance_json, {}),
     createdAt: row.created_at,
   };
 }
@@ -607,6 +896,51 @@ function persistCharacterState(simId, characterId, turn, state) {
   if (!simId || !hasCharacterStatesTable()) return;
   try {
     const now = state.createdAt || new Date().toISOString();
+    const cappedDecisionInput = capDecisionInputSnapshot(state.decisionInput || {});
+    const planStateObj = state.planState && typeof state.planState === 'object' ? state.planState : {};
+    const pendingFeedbackArr = Array.isArray(state.pendingFeedback) ? state.pendingFeedback : [];
+    const provenanceObj = state.provenance && typeof state.provenance === 'object' ? state.provenance : {};
+
+    if (hasWave1StateColumns()) {
+      db.run(
+        `INSERT INTO simulation_character_states (
+           sim_id, character_id, turn, beliefs_json, desires_json, intentions_json,
+           emotional_state, inner_monologue, public_action, disclosure_meta_json,
+           decision_input_json, plan_state_json, pending_feedback_json, provenance_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(sim_id, character_id, turn) DO UPDATE SET
+           beliefs_json = excluded.beliefs_json,
+           desires_json = excluded.desires_json,
+           intentions_json = excluded.intentions_json,
+           emotional_state = excluded.emotional_state,
+           inner_monologue = excluded.inner_monologue,
+           public_action = excluded.public_action,
+           disclosure_meta_json = excluded.disclosure_meta_json,
+           decision_input_json = excluded.decision_input_json,
+           plan_state_json = excluded.plan_state_json,
+           pending_feedback_json = excluded.pending_feedback_json,
+           provenance_json = excluded.provenance_json`,
+        [
+          String(simId),
+          Number(characterId),
+          Number(turn),
+          JSON.stringify(Array.isArray(state.beliefs) ? state.beliefs : []),
+          JSON.stringify(Array.isArray(state.desires) ? state.desires : []),
+          JSON.stringify(Array.isArray(state.intentions) ? state.intentions : []),
+          String(state.emotionalState ?? state.emotional_state ?? ''),
+          String(state.innerMonologue ?? state.inner_monologue ?? ''),
+          String(state.publicAction ?? state.public_action ?? ''),
+          JSON.stringify(state.disclosureMeta && typeof state.disclosureMeta === 'object' ? state.disclosureMeta : {}),
+          JSON.stringify(cappedDecisionInput),
+          JSON.stringify(planStateObj),
+          JSON.stringify(pendingFeedbackArr),
+          JSON.stringify(provenanceObj),
+          now,
+        ]
+      );
+      return;
+    }
+
     db.run(
       `INSERT INTO simulation_character_states (
          sim_id, character_id, turn, beliefs_json, desires_json, intentions_json,
@@ -683,63 +1017,126 @@ function setSessionCharacterState(session, entry) {
   list.sort((a, b) => Number(a.turn) - Number(b.turn));
 }
 
-function getLatestCharacterBdi(session, characterId) {
+function getLatestCharacterStateEntry(session, characterId) {
   const list = session?.characterStates?.[String(characterId)];
-  if (!Array.isArray(list) || !list.length) {
-    return cloneBdi(null);
+  if (!Array.isArray(list) || !list.length) return null;
+  return list[list.length - 1];
+}
+
+function getLatestCharacterBdi(session, characterId) {
+  const latest = getLatestCharacterStateEntry(session, characterId);
+  if (!latest) return cloneBdi(null);
+  return cloneBdi(latest);
+}
+
+function getLatestCharacterPlanState(session, characterId, compiledInput = null) {
+  const latest = getLatestCharacterStateEntry(session, characterId);
+  if (latest && latest.planState && typeof latest.planState === 'object' && Object.keys(latest.planState).length > 0) {
+    return clonePlanState(latest.planState);
   }
-  return cloneBdi(list[list.length - 1]);
+  return createInitialPlanState(compiledInput);
+}
+
+function getLatestCharacterPendingFeedback(session, characterId) {
+  const latest = getLatestCharacterStateEntry(session, characterId);
+  return Array.isArray(latest?.pendingFeedback) ? latest.pendingFeedback.map(f => ({ ...f })) : [];
 }
 
 function seedInitialCharacterBdi(session, characters, { chapterScope = null, chapterId = null, branchId = null } = {}) {
   const numericBranchId = branchId != null && /^\d+$/.test(String(branchId)) ? Number(branchId) : null;
+  const effectiveChapterId = chapterScope ? chapterScope.chapterId : chapterId;
+  const effectiveStoryTimeOrder = chapterScope?.storyTimeOrder ?? session.storyTimeOrder ?? null;
+  syncAdoptedSimulationSessions(db, session.bookId);
+
   for (const char of characters) {
     const existing = session.characterStates?.[String(char.id)] || [];
     if (existing.some(s => Number(s.turn) === 0)) continue;
 
     const beliefs = [];
+    const desires = [];
+    const intentions = [];
+    let emotionalState = '';
+    let compiled = null;
+
     try {
-      const state = epistemic.getViewerEpistemicState(session.bookId, char.id, {
-        chapterId: chapterScope ? chapterScope.chapterId : chapterId,
-        storyTimeOrder: chapterScope ? chapterScope.storyTimeOrder : undefined,
+      compiled = compileCharacterDecisionInput(db, session.bookId, char, {
+        premise: session.premise,
         branchId: numericBranchId,
+        asOfChapter: effectiveChapterId,
+        storyTimeOrder: effectiveStoryTimeOrder,
         allowedIdSet: chapterScope ? chapterScope.allowedIdSet : undefined,
+        proactiveMode: session.proactiveMode,
       });
+      const ci = compiled.compiledInput;
       // Strictly include ONLY knownBeliefs, suspectedBeliefs, falseBeliefs, and secondOrderBeliefs.
       // NEVER include unknownBeliefs or secretKeywords.
-      for (const b of (state?.knownBeliefs || [])) {
+      for (const b of (ci.beliefs?.known || [])) {
         const claim = String(b.belief_claim || b.fact_key || '').trim();
         if (claim) beliefs.push(`[已知] ${b.fact_key ? `${b.fact_key}: ` : ''}${claim}`);
       }
-      for (const b of (state?.suspectedBeliefs || [])) {
+      for (const b of (ci.beliefs?.suspected || [])) {
         const claim = String(b.belief_claim || b.fact_key || '').trim();
         if (claim) beliefs.push(`[怀疑] ${b.fact_key ? `${b.fact_key}: ` : ''}${claim}`);
       }
-      for (const b of (state?.falseBeliefs || [])) {
+      for (const b of (ci.beliefs?.falseBeliefs || [])) {
         const claim = String(b.belief_claim || b.fact_key || '').trim();
         if (claim) beliefs.push(`[确信] ${b.fact_key ? `${b.fact_key}: ` : ''}${claim}`);
       }
-      for (const b of (state?.secondOrderBeliefs || [])) {
+      for (const b of (ci.beliefs?.secondOrder || [])) {
         const about = b.about_character_name || (b.about_character_id ? `#${b.about_character_id}` : '');
         const attrLabel = ATTRIBUTED_STATUS_LABELS[b.attributed_status] || b.attributed_status || '认知';
         const claim = String(b.belief_claim || b.fact_key || '').trim();
         if (claim) beliefs.push(`[他人认知] 认为${about}${attrLabel}(${b.fact_key || ''}): ${claim}`);
       }
+      // Hydrate Turn 0 desires/intentions/emotions from replayed mental state + worldbuilding setup (#68 AC1)
+      for (const g of (ci.goals || [])) {
+        const src = g.source_session_id ? ` [来源:${g.source_session_id}]` : '';
+        desires.push(`${g.title}${g.progress > 0 ? `（进度${Math.round(g.progress * 100)}%）` : ''}${src}`);
+      }
+      for (const p of (ci.plans || [])) {
+        const src = p.source_session_id ? ` [来源:${p.source_session_id}]` : '';
+        intentions.push(`[计划:${p.item_id}] ${p.title}${src}`);
+      }
+      for (const c of (ci.commitments || [])) {
+        const due = c.due_condition ? `（${c.due_condition}）` : '';
+        const src = c.source_session_id ? ` [来源:${c.source_session_id}]` : '';
+        intentions.push(`[承诺:${c.commitment_id}] ${c.summary}${due}${src}`);
+      }
+      if (ci.emotions && ci.emotions.length > 0) {
+        emotionalState = ci.emotions
+          .map(e => String(e.emotional_state || e.title || '').trim())
+          .filter(Boolean)
+          .join('；');
+      }
     } catch (_) {
-      // Epistemic seeding is best-effort
+      // Best-effort seeding
     }
+
+    const planState = createInitialPlanState(compiled?.compiledInput || null);
+    const decisionInputSnapshot = compiled
+      ? capDecisionInputSnapshot({
+        compiledInput: compiled.compiledInput,
+        systemPrompt: compiled.systemPrompt,
+        charPrompt: '',
+        secretLeakCheck: compiled.secretLeakCheck,
+      })
+      : {};
 
     const turn0 = {
       simId: session.id,
       characterId: Number(char.id),
       turn: 0,
       beliefs: normalizeStringList(beliefs),
-      desires: [],
-      intentions: [],
-      emotionalState: '',
+      desires: normalizeStringList(desires),
+      intentions: normalizeStringList(intentions),
+      emotionalState,
       innerMonologue: '',
       publicAction: '',
       disclosureMeta: {},
+      decisionInput: decisionInputSnapshot,
+      planState,
+      pendingFeedback: [],
+      provenance: {},
       createdAt: new Date().toISOString(),
     };
     setSessionCharacterState(session, turn0);
@@ -751,6 +1148,69 @@ function persistSession(session) {
   if (!session || !hasSimulationTables()) return;
   try {
     const now = new Date().toISOString();
+    if (hasExtendedSessionColumns() && hasWave1SessionColumns()) {
+      db.run(
+        `INSERT INTO simulation_sessions (
+           id, book_id, book_title, premise, characters_json, turns, current_turn,
+           chapter_id, branch_id, scene_id, story_time_order, adoption_status, proactive_mode, max_blocked_retries,
+           beat_sheet_json, beat_state_json, steering_queue_json,
+           model_overrides_json, budgets_json, include_critic,
+           status, reason, error, critic_notes, scratchpad_json, events_json,
+           created_at, updated_at, finished_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           turns = excluded.turns,
+           current_turn = excluded.current_turn,
+           scene_id = excluded.scene_id,
+           story_time_order = excluded.story_time_order,
+           adoption_status = CASE WHEN simulation_sessions.adoption_status = 'adopted' THEN 'adopted' ELSE excluded.adoption_status END,
+           proactive_mode = excluded.proactive_mode,
+           max_blocked_retries = excluded.max_blocked_retries,
+           beat_sheet_json = excluded.beat_sheet_json,
+           beat_state_json = excluded.beat_state_json,
+           steering_queue_json = excluded.steering_queue_json,
+           status = excluded.status,
+           reason = excluded.reason,
+           error = excluded.error,
+           critic_notes = excluded.critic_notes,
+           scratchpad_json = excluded.scratchpad_json,
+           events_json = excluded.events_json,
+           updated_at = excluded.updated_at,
+           finished_at = excluded.finished_at`,
+        [
+          session.id,
+          session.bookId,
+          session.bookTitle || '',
+          session.premise || '',
+          JSON.stringify(session.characters || []),
+          session.turns,
+          session.currentTurn,
+          session.chapterId ?? null,
+          session.branchId ?? null,
+          session.sceneId ?? null,
+          session.storyTimeOrder ?? null,
+          session.adoptionStatus || 'draft',
+          session.proactiveMode ? 1 : 0,
+          Number.isInteger(session.maxBlockedRetries) ? session.maxBlockedRetries : DEFAULT_MAX_BLOCKED_RETRIES,
+          JSON.stringify(session.beatSheet || []),
+          JSON.stringify(session.beatState || {}),
+          JSON.stringify(session.steeringQueue || []),
+          JSON.stringify(session.modelOverrides || {}),
+          JSON.stringify(session.budgets || {}),
+          session.includeCritic ? 1 : 0,
+          session.status,
+          session.reason ?? null,
+          session.error ?? null,
+          session.criticNotes ?? null,
+          JSON.stringify(session.scratchpad.snapshot()),
+          JSON.stringify(session.events || []),
+          session.createdAt,
+          now,
+          session.finishedAt ?? null,
+        ]
+      );
+      return;
+    }
     if (hasExtendedSessionColumns()) {
       db.run(
         `INSERT INTO simulation_sessions (
@@ -943,7 +1403,10 @@ function hydrateSessionFromDb(simId) {
     chapterId: row.chapter_id != null ? Number(row.chapter_id) : null,
     branchId: parseBranchId(row.branch_id),
     sceneId: row.scene_id != null ? Number(row.scene_id) : parsePositiveInt(scratchpadState?.sceneId),
-    storyTimeOrder: parseOptionalFiniteNumber(scratchpadState?.storyTimeOrder),
+    storyTimeOrder: row.story_time_order != null ? parseOptionalFiniteNumber(row.story_time_order) : parseOptionalFiniteNumber(scratchpadState?.storyTimeOrder),
+    adoptionStatus: row.adoption_status || 'draft',
+    proactiveMode: Boolean(row.proactive_mode),
+    maxBlockedRetries: row.max_blocked_retries != null ? Number(row.max_blocked_retries) : DEFAULT_MAX_BLOCKED_RETRIES,
     beatSheet,
     beatState,
     steeringQueue,
@@ -981,7 +1444,7 @@ function sessionRowToJSON(row) {
     branchId: parseBranchId(row.branch_id),
     chapterId: row.chapter_id != null ? Number(row.chapter_id) : null,
     sceneId: row.scene_id != null ? Number(row.scene_id) : null,
-    storyTimeOrder: null,
+    storyTimeOrder: row.story_time_order != null ? parseOptionalFiniteNumber(row.story_time_order) : null,
     mutations: [],
     proposals: [],
     notes: [],
@@ -997,7 +1460,10 @@ function sessionRowToJSON(row) {
     chapterId: row.chapter_id != null ? Number(row.chapter_id) : null,
     branchId: parseBranchId(row.branch_id),
     sceneId: row.scene_id != null ? Number(row.scene_id) : parsePositiveInt(scratchpad?.sceneId),
-    storyTimeOrder: parseOptionalFiniteNumber(scratchpad?.storyTimeOrder),
+    storyTimeOrder: row.story_time_order != null ? parseOptionalFiniteNumber(row.story_time_order) : parseOptionalFiniteNumber(scratchpad?.storyTimeOrder),
+    adoptionStatus: row.adoption_status || 'draft',
+    proactiveMode: Boolean(row.proactive_mode),
+    maxBlockedRetries: row.max_blocked_retries != null ? Number(row.max_blocked_retries) : DEFAULT_MAX_BLOCKED_RETRIES,
     beatSheet,
     beatState,
     steeringQueue,
@@ -1063,7 +1529,9 @@ function hasInMemorySession(simId) {
 
 function createSessionObject({
   simId, book, characters, premise, turns, chapterId, branchId,
-  sceneId = null, storyTimeOrder = null, beatSheet = [], beatState = null, steeringQueue = [], characterStates = {},
+  sceneId = null, storyTimeOrder = null, adoptionStatus = 'draft',
+  proactiveMode = false, maxBlockedRetries = DEFAULT_MAX_BLOCKED_RETRIES,
+  beatSheet = [], beatState = null, steeringQueue = [], characterStates = {},
   modelOverrides, budgets, includeCritic, maxTurnRetries = DEFAULT_MAX_TURN_RETRIES, initialScratchpad = null,
 }) {
   const controller = new AbortController();
@@ -1094,6 +1562,11 @@ function createSessionObject({
     branchId: normalizedBranchId,
     sceneId: sceneId ?? null,
     storyTimeOrder: normalizedStoryTimeOrder,
+    adoptionStatus: adoptionStatus || 'draft',
+    proactiveMode: Boolean(proactiveMode),
+    maxBlockedRetries: Number.isInteger(Number(maxBlockedRetries)) && Number(maxBlockedRetries) >= 1
+      ? Math.min(MAX_BLOCKED_RETRIES_CAP, Number(maxBlockedRetries))
+      : DEFAULT_MAX_BLOCKED_RETRIES,
     beatSheet: Array.isArray(beatSheet) ? beatSheet : [],
     beatState: beatState || null,
     steeringQueue: Array.isArray(steeringQueue) ? [...steeringQueue] : [],
@@ -1149,6 +1622,9 @@ function createSessionObject({
     branchId: session.branchId,
     sceneId: session.sceneId,
     storyTimeOrder: session.storyTimeOrder ?? null,
+    adoptionStatus: session.adoptionStatus || 'draft',
+    proactiveMode: Boolean(session.proactiveMode),
+    maxBlockedRetries: session.maxBlockedRetries ?? DEFAULT_MAX_BLOCKED_RETRIES,
     beatSheet: session.beatSheet,
     beatState: session.beatState,
     steeringQueue: session.steeringQueue,
@@ -1165,6 +1641,66 @@ function createSessionObject({
   });
 
   return session;
+}
+
+function scheduleCharactersForTurn(session, characters, { chapterScope = null, chapterId = null, numericBranchId = null, storyTimeOrder = null } = {}) {
+  if (!session.proactiveMode || characters.length <= 1) {
+    return { ordered: characters, schedule: null };
+  }
+  const scored = characters.map((char, idx) => {
+    let compiled = null;
+    try {
+      compiled = compileCharacterDecisionInput(db, session.bookId, char, {
+        premise: session.premise,
+        branchId: numericBranchId,
+        asOfChapter: chapterId,
+        storyTimeOrder,
+        allowedIdSet: chapterScope ? chapterScope.allowedIdSet : undefined,
+        proactiveMode: true,
+      });
+    } catch (_) {
+      compiled = null;
+    }
+    const goals = compiled?.compiledInput?.goals || [];
+    const topGoal = goals[0] || null;
+    const topPriority = topGoal
+      ? Number(topGoal.priority || 0)
+      : (compiled?.compiledInput?.states?.goal ? 50 : 0);
+    const pendingFeedback = getLatestCharacterPendingFeedback(session, char.id);
+    const planState = getLatestCharacterPlanState(session, char.id, compiled?.compiledInput || null);
+    const prevEntry = getLatestCharacterStateEntry(session, char.id);
+    const prevBeliefCount = Array.isArray(prevEntry?.beliefs) ? prevEntry.beliefs.length : 0;
+    const currentBeliefCount = (compiled?.compiledInput?.beliefs?.known?.length || 0)
+      + (compiled?.compiledInput?.beliefs?.suspected?.length || 0)
+      + (compiled?.compiledInput?.beliefs?.falseBeliefs?.length || 0);
+    const recentEpistemicBoost = currentBeliefCount > prevBeliefCount ? 40 : 0;
+    const feedbackBoost = pendingFeedback.length > 0 ? 150 : 0;
+    const commitmentBoost = (compiled?.compiledInput?.commitments?.length || 0) > 0 ? 25 : 0;
+    const waitingPenalty = planState.status === 'waiting' || planState.status === 'abandoned' ? -500 : 0;
+    const score = topPriority * 10 + feedbackBoost + recentEpistemicBoost + commitmentBoost + waitingPenalty;
+    return {
+      char,
+      idx,
+      score,
+      topGoalId: topGoal ? topGoal.item_id : null,
+      topPriority,
+      hasPendingFeedback: pendingFeedback.length > 0,
+      planStatus: planState.status,
+    };
+  });
+  scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+  return {
+    ordered: scored.map(s => s.char),
+    schedule: scored.map(s => ({
+      characterId: Number(s.char.id),
+      characterName: s.char.name,
+      topGoalId: s.topGoalId,
+      topPriority: s.topPriority,
+      hasPendingFeedback: s.hasPendingFeedback,
+      planStatus: s.planStatus,
+      score: s.score,
+    })),
+  };
 }
 
 function executeSimulationLoop(session, {
@@ -1318,11 +1854,28 @@ function executeSimulationLoop(session, {
             : '';
           const beatPromptBlock = formatActiveBeatPrompt(session.beatState);
 
-          // Step 1: Game Master frames private per-character observations for this turn.
+          // Proactive mode dynamic character scheduling (#70 AC1)
+          const scheduled = scheduleCharactersForTurn(session, characters, {
+            chapterScope,
+            chapterId,
+            numericBranchId,
+            storyTimeOrder,
+          });
+          const turnCharacters = scheduled.ordered;
+          if (scheduled.schedule && turnRetry === 0) {
+            session.emit('proactive_schedule', {
+              turn,
+              order: scheduled.schedule,
+            });
+          }
+
+          // Step 1: Game Master frames private per-character observations for this turn,
+          // followed by deterministic GM secret interception before delivering to character (#67 AC3).
           const observations = [];
           const observationsByCharId = new Map();
+          const gatedSecretsByCharId = new Map();
           const gmObsToolEvents = [];
-          for (const char of characters) {
+          for (const char of turnCharacters) {
             if (session.controller.signal.aborted) {
               session.status = 'cancelled';
               session.reason = 'user_cancelled';
@@ -1336,16 +1889,18 @@ function executeSimulationLoop(session, {
               return session.toJSON();
             }
 
-            const gmObsEpistemicCues = buildGmEpistemicCues(book.id, characters, {
+            const gmObsEpistemicCues = buildGmEpistemicCues(book.id, turnCharacters, {
               chapterId,
               branchId: numericBranchId,
               storyTimeOrder,
               targetCharacterId: char.id,
             });
             const obsPrompt = [
-              `【场景前提】${premise}`,
+              premise
+                ? `【场景前提】${premise}`
+                : '【主动议程模式】当前无固定前提，请客观描述角色所处环境与公开线索，让角色基于自身目标主动决策。',
               `【目标视角角色】${char.name}(id=${char.id})`,
-              `【参与角色】${characters.map(c => `${c.name}(id=${c.id})`).join('、')}`,
+              `【参与角色】${turnCharacters.map(c => `${c.name}(id=${c.id})`).join('、')}`,
               beatPromptBlock,
               steeringBlock,
               gmObsEpistemicCues,
@@ -1382,13 +1937,46 @@ function executeSimulationLoop(session, {
               return session.toJSON();
             }
 
-            const charObsText = gmObsResult.finalContent || gmObsResult.text || '';
+            let charObsText = gmObsResult.finalContent || gmObsResult.text || '';
+            let obsRedacted = false;
+            let obsGatedSecrets = [];
+            try {
+              obsGatedSecrets = disclosureGate.collectGatedSecrets(book.id, char.id, {
+                chapterId,
+                storyTimeOrder: storyTimeOrder ?? undefined,
+                branchId: numericBranchId,
+                allowedIdSet: chapterScope ? chapterScope.allowedIdSet : undefined,
+              });
+              const obsDet = disclosureGate.checkDeterministic(charObsText, obsGatedSecrets);
+              if (obsDet.blocked) {
+                obsRedacted = true;
+                charObsText = REDACTED_OBSERVATION_TEXT;
+                const violationTypes = [...new Set((obsDet.violations || []).map(v => v.violationType || 'first_order_leak'))];
+                session.emit('disclosure_gate', {
+                  turn,
+                  phase: 'gm_observation',
+                  characterId: char.id,
+                  characterName: char.name,
+                  attempt: 1,
+                  blocked: true,
+                  outcome: 'observation_redacted',
+                  stage: 'deterministic',
+                  leakedFactIds: obsDet.leakedFactIds,
+                  violationTypes,
+                  violations: obsDet.violations,
+                });
+              }
+            } catch (_) {
+              // Best-effort observation gating
+            }
+            gatedSecretsByCharId.set(char.id, obsGatedSecrets);
             observationsByCharId.set(char.id, charObsText);
             observations.push({
               characterId: char.id,
               characterName: char.name,
               visibility: 'private',
               text: charObsText,
+              ...(obsRedacted ? { redacted: true } : {}),
               modelName: gmObsResult.modelName,
               outcome: gmObsResult.outcome,
             });
@@ -1402,6 +1990,7 @@ function executeSimulationLoop(session, {
               characterName: char.name,
               visibility: 'private',
               text: charObsText,
+              ...(obsRedacted ? { redacted: true } : {}),
               modelName: gmObsResult.modelName,
               outcome: gmObsResult.outcome,
             });
@@ -1412,11 +2001,13 @@ function executeSimulationLoop(session, {
             : observations.map(o => `${o.characterName}：${o.text}`).join('\n');
 
           // Step 2: Each participating character queries canon via 'character' profile and proposes
-          // dual-channel output (private inner_monologue + public_action + bdi_update) based ONLY on
-          // their own private GM observation and their own latest persisted BDI snapshot.
+          // dual-channel output based ONLY on their compiled decision input, private GM observation,
+          // their own latest persisted BDI/plan state, and their own private pending feedback.
           const actions = [];
           const pendingBdiRows = [];
-          for (const char of characters) {
+          const stagedRepetitionGuards = [];
+          const stagedPlanTransitions = [];
+          for (const char of turnCharacters) {
             if (session.controller.signal.aborted) {
               session.status = 'cancelled';
               session.reason = 'user_cancelled';
@@ -1431,12 +2022,39 @@ function executeSimulationLoop(session, {
             }
 
             const prevBdi = getLatestCharacterBdi(session, char.id);
-            const charBdiBlock = formatBdiBlock(prevBdi);
+            const prevPlanState = getLatestCharacterPlanState(session, char.id);
+            const prevPendingFeedback = getLatestCharacterPendingFeedback(session, char.id);
+
+            const compiled = compileCharacterDecisionInput(db, book.id, char, {
+              premise,
+              branchId: numericBranchId,
+              asOfChapter: chapterId,
+              storyTimeOrder,
+              allowedIdSet: chapterScope ? chapterScope.allowedIdSet : undefined,
+              bdiState: prevBdi,
+              planState: prevPlanState,
+              proactiveMode: session.proactiveMode,
+            });
+
+            const charBdiBlock = formatBdiBlock(prevBdi, {
+              activePlans: compiled.compiledInput.plans,
+              commitments: compiled.compiledInput.commitments,
+              resources: compiled.compiledInput.resources,
+              newEvidence: prevPendingFeedback.map(f => `第${f.turn}回合受阻(${f.status})：${f.blocker_reason || '未说明'}${f.world_constraint ? ` [约束:${f.world_constraint}]` : ''}`),
+              planState: prevPlanState,
+            });
             const charObservation = observationsByCharId.get(char.id) || '';
+            const feedbackBlock = prevPendingFeedback.length
+              ? [
+                '【上回合受阻反馈与世界约束（仅你本人可见，请据此调整计划，勿盲目重复相同受阻动作）】',
+                ...prevPendingFeedback.map(f => `- 回合 ${f.turn}（${f.status}）：${f.blocker_reason || '行动受阻'}${f.world_constraint ? `；世界约束：${f.world_constraint}` : ''}`),
+              ].join('\n')
+              : '';
             const charPrompt = [
               charBdiBlock,
+              feedbackBlock,
               `【第 ${turn} 回合·你的私人观察】\n${charObservation}`,
-              `请以「${char.name}」的身份思考并输出你的内心独白（inner_monologue）、公开行动与台词（public_action）及心智状态更新（bdi_update）。`,
+              `请以「${char.name}」的身份思考并输出你的内心独白（inner_monologue）、公开行动与台词（public_action）、行动类型（action_type: act|wait|abandon|replan）、决策溯源（provenance）及心智与计划更新（bdi_update，含 plan_revisions）。`,
             ].filter(Boolean).join('\n\n');
 
             const promptMessages = [{ role: 'user', content: charPrompt }];
@@ -1444,11 +2062,18 @@ function executeSimulationLoop(session, {
             let parsedDual = null;
             let candidateAction = '';
             let innerMonologue = '';
+            let actionType = 'act';
+            let rawProvenance = normalizeProvenance(null);
+            let planRevisions = [];
+            let mentalStateUpdates = [];
             let updatedBdi = cloneBdi(prevBdi);
             let verification = null;
             let monologueAudit = null;
             let attempts = 0;
             let redacted = false;
+            let replanPrompted = false;
+            let repetitionGuardInfo = null;
+            let actionSignature = '';
 
             const charScopeInfo = buildSimulationScope(book.id, {
               chapterId,
@@ -1469,13 +2094,15 @@ function executeSimulationLoop(session, {
               narrativeScope: charScopeInfo.scope,
             };
 
-            for (let attempt = 0; attempt <= maxDisclosureRetries; attempt += 1) {
-              attempts = attempt + 1;
+            const maxLoopAttempts = maxDisclosureRetries + 2; // room for bounded replanning without starving disclosure gate
+            let disclosureAttemptsUsed = 0;
+            for (let loopIdx = 0; loopIdx <= maxLoopAttempts; loopIdx += 1) {
+              attempts = loopIdx + 1;
               charResult = await runner(
                 promptMessages,
                 {
                   role: 'character',
-                  systemPrompt: buildCharacterSystemPrompt(char, premise, prevBdi),
+                  systemPrompt: compiled.systemPrompt,
                   modelOverride: modelOverrides.character,
                   toolProfile: 'character',
                   autonomyMode: 'sandbox',
@@ -1506,12 +2133,16 @@ function executeSimulationLoop(session, {
               parsedDual = parseCharacterDualChannelOutput(rawContent, prevBdi);
               candidateAction = parsedDual.publicAction;
               innerMonologue = parsedDual.innerMonologue;
+              actionType = parsedDual.actionType || 'act';
+              rawProvenance = parsedDual.provenance;
+              planRevisions = parsedDual.planRevisions || [];
+              mentalStateUpdates = parsedDual.mentalStateUpdates || [];
               updatedBdi = parsedDual.bdi;
 
-              const peerListenerIds = characters
+              const peerListenerIds = turnCharacters
                 .filter(c => Number(c.id) !== Number(char.id))
                 .map(c => Number(c.id));
-              // Strict epistemic isolation: blocking disclosure gate validates ONLY public_action.
+              // Strict epistemic isolation: blocking disclosure gate ALWAYS validates public_action (never bypassed).
               verification = await disclosureGate.verifyDisclosure(book.id, char.id, candidateAction, {
                 chapterId,
                 storyTimeOrder: storyTimeOrder ?? undefined,
@@ -1522,52 +2153,114 @@ function executeSimulationLoop(session, {
                 llmVerifier: typeof gateConfig.llmVerifier === 'function' ? gateConfig.llmVerifier : undefined,
               });
 
-              if (verification.passed) {
-                if (attempt > 0) {
-                  session.emit('disclosure_gate', {
-                    turn,
-                    characterId: char.id,
-                    characterName: char.name,
-                    attempt: attempts,
-                    blocked: false,
-                    outcome: 'passed_after_retry',
-                    stage: verification.stage,
-                    leakedFactIds: [],
-                    violationTypes: [],
-                    violations: [],
-                  });
+              if (!verification.passed) {
+                const canRetryDisclosure = disclosureAttemptsUsed < maxDisclosureRetries
+                  && !session.controller.signal.aborted
+                  && !isTimedOut();
+                const violationTypes = [...new Set((verification.violations || []).map(v => v.violationType || 'first_order_leak'))];
+                session.emit('disclosure_gate', {
+                  turn,
+                  characterId: char.id,
+                  characterName: char.name,
+                  attempt: attempts,
+                  blocked: true,
+                  outcome: canRetryDisclosure ? 'retry' : 'redacted',
+                  stage: verification.stage,
+                  leakedFactIds: verification.leakedFactIds,
+                  violationTypes,
+                  violations: verification.violations,
+                });
+
+                if (canRetryDisclosure) {
+                  disclosureAttemptsUsed += 1;
+                  const violationSummary = (verification.violations || []).length
+                    ? verification.violations.map(v => `${v.factId} (${v.violationType || 'first_order_leak'})`).join(', ')
+                    : verification.leakedFactIds.join(', ');
+                  const feedback = `上次输出触发了视角保密门禁（违规项：${violationSummary}）。请仅依据「${char.name}」亲历或已知的信息并遵守对在场听众的隐瞒边界重写本回合的行动与台词，不要提及、暗示或预设未见证的事件与保密关系。`;
+                  promptMessages.push(
+                    { role: 'assistant', content: rawContent },
+                    { role: 'user', content: feedback }
+                  );
+                  continue;
                 }
+                redacted = true;
+                candidateAction = REDACTED_ACTION_TEXT;
+                actionSignature = normalizeActionSignature(candidateAction, rawProvenance);
                 break;
               }
 
-              const canRetry = attempt < maxDisclosureRetries && !session.controller.signal.aborted && !isTimedOut();
-              const violationTypes = [...new Set((verification.violations || []).map(v => v.violationType || 'first_order_leak'))];
-              session.emit('disclosure_gate', {
-                turn,
-                characterId: char.id,
-                characterName: char.name,
-                attempt: attempts,
-                blocked: true,
-                outcome: canRetry ? 'retry' : 'redacted',
-                stage: verification.stage,
-                leakedFactIds: verification.leakedFactIds,
-                violationTypes,
-                violations: verification.violations,
-              });
-
-              if (canRetry) {
-                const violationSummary = (verification.violations || []).length
-                  ? verification.violations.map(v => `${v.factId} (${v.violationType || 'first_order_leak'})`).join(', ')
-                  : verification.leakedFactIds.join(', ');
-                const feedback = `上次输出触发了视角保密门禁（违规项：${violationSummary}）。请仅依据「${char.name}」亲历或已知的信息并遵守对在场听众的隐瞒边界重写本回合的行动与台词，不要提及、暗示或预设未见证的事件与保密关系。`;
-                promptMessages.push(
-                  { role: 'assistant', content: rawContent },
-                  { role: 'user', content: feedback }
-                );
-              } else {
-                redacted = true;
-                candidateAction = REDACTED_ACTION_TEXT;
+              if (disclosureAttemptsUsed > 0) {
+                session.emit('disclosure_gate', {
+                  turn,
+                  characterId: char.id,
+                  characterName: char.name,
+                  attempt: attempts,
+                  blocked: false,
+                  outcome: 'passed_after_retry',
+                  stage: verification.stage,
+                  leakedFactIds: [],
+                  violationTypes: [],
+                  violations: [],
+                });
               }
+
+              // Repetition guard for blocked actions (#70 AC2): runs AFTER disclosureGate passes.
+              actionSignature = normalizeActionSignature(candidateAction, rawProvenance);
+              const priorBlockedCount = Number(prevPlanState.blocked_action_counts?.[actionSignature] || 0);
+              const maxBlocked = session.maxBlockedRetries ?? DEFAULT_MAX_BLOCKED_RETRIES;
+              if (actionType === 'act' && priorBlockedCount >= maxBlocked) {
+                if (!replanPrompted && !session.controller.signal.aborted && !isTimedOut()) {
+                  replanPrompted = true;
+                  repetitionGuardInfo = {
+                    turn,
+                    characterId: char.id,
+                    characterName: char.name,
+                    signature: actionSignature,
+                    blockedCount: priorBlockedCount,
+                    outcome: 'replan_prompted',
+                  };
+                  const replanFeedback = `你试图重复执行此前已连续受阻 ${priorBlockedCount} 次的相同动作（受阻原因：${prevPlanState.last_blocker || '条件不允许'}${prevPlanState.last_world_constraint ? `；世界约束：${prevPlanState.last_world_constraint}` : ''}）。请立即重新规划替代方案（action_type="replan" 或新的行动路线），或者选择等待（action_type="wait"）或放弃当前计划（action_type="abandon"），不得重复相同受阻动作。`;
+                  promptMessages.push(
+                    { role: 'assistant', content: rawContent },
+                    { role: 'user', content: replanFeedback }
+                  );
+                  continue;
+                }
+                // Bounded replanning still repeated the same blocked action -> force wait or abandon
+                const topGoal = compiled.compiledInput.goals?.[0] || null;
+                const shouldAbandon = Boolean(topGoal && topGoal.abandon_condition);
+                actionType = shouldAbandon ? 'abandon' : 'wait';
+                const forcedPlanStatus = shouldAbandon ? 'abandoned' : 'waiting';
+                candidateAction = shouldAbandon
+                  ? `${char.name}意识到原有路线持续受阻（${prevPlanState.last_blocker || '约束未解除'}），决定暂时放弃当前行动计划。`
+                  : `${char.name}意识到原有路线持续受阻（${prevPlanState.last_blocker || '约束未解除'}），停止盲目重复尝试，改为原地等待条件变化或新线索。`;
+                rawProvenance = {
+                  ...rawProvenance,
+                  ...(shouldAbandon
+                    ? { abandon_reason: rawProvenance.abandon_reason || `受阻动作重复达到上限(${maxBlocked})` }
+                    : { wait_condition: rawProvenance.wait_condition || `等待受阻约束解除（${prevPlanState.last_world_constraint || prevPlanState.last_blocker || '条件变化'}）` }),
+                };
+                repetitionGuardInfo = {
+                  turn,
+                  characterId: char.id,
+                  characterName: char.name,
+                  signature: actionSignature,
+                  blockedCount: priorBlockedCount,
+                  maxBlockedRetries: maxBlocked,
+                  forcedActionType: actionType,
+                  forcedPlanStatus,
+                };
+                // Re-verify disclosure on forced action text as a defense-in-depth guarantee
+                verification = await disclosureGate.verifyDisclosure(book.id, char.id, candidateAction, {
+                  chapterId,
+                  storyTimeOrder: storyTimeOrder ?? undefined,
+                  branchId: numericBranchId,
+                  allowedIdSet: chapterScope ? chapterScope.allowedIdSet : undefined,
+                  listenerCharacterIds: peerListenerIds,
+                });
+              }
+
+              break;
             }
 
             if (session.controller.signal.aborted) {
@@ -1575,6 +2268,122 @@ function executeSimulationLoop(session, {
               session.reason = 'user_cancelled';
               session.emit('simulation_cancelled', { turn, reason: session.reason });
               return session.toJSON();
+            }
+
+            // Validate provenance against active goals and POV epistemic refs (#70 AC1)
+            const obsGatedSecrets = gatedSecretsByCharId.get(char.id) || [];
+            const provResult = validateActionProvenance(rawProvenance, compiled.compiledInput, obsGatedSecrets);
+            const validatedProvenance = {
+              ...provResult.provenance,
+              action_type: actionType,
+              action_signature: actionSignature || normalizeActionSignature(candidateAction, provResult.provenance),
+              validation: provResult.validation,
+            };
+
+            // Stage plan state transitions locally (only committed AFTER Critic approves!)
+            const nextPlanState = clonePlanState(prevPlanState);
+            if (validatedProvenance.goal_id) {
+              nextPlanState.active_goal_id = validatedProvenance.goal_id;
+            }
+            if (actionType === 'wait') {
+              nextPlanState.status = 'waiting';
+              nextPlanState.wait_condition = validatedProvenance.wait_condition || '等待条件变化';
+              stagedPlanTransitions.push({
+                turn,
+                characterId: char.id,
+                characterName: char.name,
+                fromStatus: prevPlanState.status,
+                toStatus: 'waiting',
+                actionType: 'wait',
+                reason: nextPlanState.wait_condition,
+              });
+            } else if (actionType === 'abandon') {
+              nextPlanState.status = 'abandoned';
+              nextPlanState.abandon_reason = validatedProvenance.abandon_reason || '主动放弃当前计划';
+              stagedPlanTransitions.push({
+                turn,
+                characterId: char.id,
+                characterName: char.name,
+                fromStatus: prevPlanState.status,
+                toStatus: 'abandoned',
+                actionType: 'abandon',
+                reason: nextPlanState.abandon_reason,
+              });
+            } else if (actionType === 'replan' || planRevisions.some(r => r.decision === 'adjust')) {
+              nextPlanState.status = 'replanning';
+              nextPlanState.revision_count += 1;
+              stagedPlanTransitions.push({
+                turn,
+                characterId: char.id,
+                characterName: char.name,
+                fromStatus: prevPlanState.status,
+                toStatus: 'replanning',
+                actionType,
+                reason: planRevisions[0]?.rationale || '依据反馈调整计划',
+              });
+            }
+            if (repetitionGuardInfo) {
+              stagedRepetitionGuards.push(repetitionGuardInfo);
+            }
+
+            // Stage plan_revisions & mental_state_updates into scratchpad (rolled back on Critic retry_turn!)
+            const charMentalChanges = [];
+            for (const rev of planRevisions) {
+              charMentalChanges.push({
+                target_type: 'plan_revision',
+                character_id: char.id,
+                plan_id: rev.plan_id,
+                decision: rev.decision,
+                rationale: rev.rationale,
+                evidence_refs: rev.evidence_refs,
+                resource_snapshot: { resources: compiled.compiledInput.resources },
+                source_session_id: simId,
+                source_turn: turn,
+                source_branch_id: numericBranchId,
+                story_time_order: storyTimeOrder,
+              });
+              if (rev.decision === 'abandon' || rev.decision === 'complete') {
+                charMentalChanges.push({
+                  target_type: 'mental_state',
+                  character_id: char.id,
+                  kind: 'plan',
+                  item_id: rev.plan_id,
+                  title: rev.plan_id,
+                  status: rev.decision === 'complete' ? 'completed' : 'abandoned',
+                  description: rev.rationale,
+                  source_session_id: simId,
+                  source_turn: turn,
+                  source_branch_id: numericBranchId,
+                  story_time_order: storyTimeOrder,
+                });
+              }
+            }
+            for (const mu of mentalStateUpdates) {
+              if (!mu || typeof mu !== 'object') continue;
+              charMentalChanges.push({
+                ...mu,
+                character_id: mu.character_id ?? char.id,
+                source_session_id: simId,
+                source_turn: turn,
+                source_branch_id: numericBranchId,
+                story_time_order: storyTimeOrder,
+              });
+            }
+            if (charMentalChanges.length > 0) {
+              session.scratchpad.recordMutation({
+                tool: 'propose_mental_state_update',
+                title: `第 ${turn} 回合「${char.name}」心智与计划修订`,
+                role: 'character',
+                actor: `character:${char.id}`,
+                turn,
+                args: {
+                  title: `第 ${turn} 回合「${char.name}」心智与计划修订`,
+                  summary: planRevisions.map(r => `${r.plan_id}:${r.decision}(${r.rationale})`).join('；') || '角色心智更新',
+                  chapter_id: chapterId,
+                  story_time_order: storyTimeOrder,
+                  mental_state_updates: charMentalChanges,
+                },
+              });
             }
 
             // Non-blocking disclosure audit on inner_monologue (1st-order only; no peer listeners).
@@ -1611,6 +2420,13 @@ function executeSimulationLoop(session, {
               ...(monologueAudit ? { innerMonologue: monologueAudit } : {}),
             };
 
+            const decisionInputSnapshot = capDecisionInputSnapshot({
+              compiledInput: compiled.compiledInput,
+              systemPrompt: compiled.systemPrompt,
+              charPrompt,
+              secretLeakCheck: compiled.secretLeakCheck,
+            });
+
             const bdiRecord = {
               simId,
               characterId: Number(char.id),
@@ -1623,6 +2439,13 @@ function executeSimulationLoop(session, {
               innerMonologue,
               publicAction: candidateAction,
               disclosureMeta,
+              decisionInput: decisionInputSnapshot,
+              planState: nextPlanState,
+              pendingFeedback: [], // populated below from GM action_outcomes before commit
+              provenance: validatedProvenance,
+              actionType,
+              actionSignature: validatedProvenance.action_signature,
+              planRevisions,
               createdAt: new Date().toISOString(),
             };
             pendingBdiRows.push(bdiRecord);
@@ -1631,6 +2454,10 @@ function executeSimulationLoop(session, {
               characterId: char.id,
               characterName: char.name,
               action: candidateAction,
+              actionType,
+              action_type: actionType,
+              provenance: validatedProvenance,
+              planRevisions,
               innerMonologue,
               bdiState: {
                 beliefs: updatedBdi.beliefs,
@@ -1641,6 +2468,7 @@ function executeSimulationLoop(session, {
               modelName: charResult.modelName,
               toolEvents: charResult.toolEvents || [],
               outcome: charResult.outcome,
+              ...(repetitionGuardInfo ? { repetitionGuardTriggered: true } : {}),
               disclosure: {
                 passed: Boolean(verification && verification.passed),
                 redacted,
@@ -1655,6 +2483,9 @@ function executeSimulationLoop(session, {
               characterId: char.id,
               characterName: char.name,
               action: actionRecord.action,
+              actionType: actionRecord.actionType,
+              provenance: actionRecord.provenance,
+              planRevisions: actionRecord.planRevisions,
               innerMonologue: actionRecord.innerMonologue,
               bdiState: actionRecord.bdiState,
               monologueDisclosureWarning: Boolean(monologueAudit && monologueAudit.blocked),
@@ -1674,19 +2505,19 @@ function executeSimulationLoop(session, {
           // Step 3: Game Master resolves the turn outcome and emits any sandboxed state deltas.
           // STRICT EPISTEMIC ISOLATION: resolvePrompt receives ONLY public action (a.action),
           // NEVER any character's innerMonologue or private BDI.
-          const gmResolveEpistemicCues = buildGmEpistemicCues(book.id, characters, {
+          const gmResolveEpistemicCues = buildGmEpistemicCues(book.id, turnCharacters, {
             chapterId,
             branchId: numericBranchId,
             storyTimeOrder,
           });
           const resolvePrompt = [
             `【第 ${turn} 回合·初始观察】\n${observationText}`,
-            `【角色行动提案】\n${actions.map(a => `- ${a.characterName}(id=${a.characterId})：${a.action}`).join('\n')}`,
+            `【角色行动提案】\n${actions.map(a => `- ${a.characterName}(id=${a.characterId}, type=${a.actionType})：${a.action}`).join('\n')}`,
             beatPromptBlock,
             gmResolveEpistemicCues,
             activeBeat
-              ? '请作为主持人（Game Master）裁决本回合的结果与局势变化（公开裁决仅描述公开可见结果，不要复述未公开的私人观察），并在回复末尾附带节拍完成判定 JSON：{"beat_status":"completed"|"in_progress","reason":"简明原因"}；如有需要沉淀的人物状态或关系变化，请通过 propose_story_event / propose_relation_change / propose_belief_update 暂存到沙盒（严禁直接修改正典）。'
-              : '请作为主持人（Game Master）裁决本回合的结果与局势变化（公开裁决仅描述公开可见结果，不要复述未公开的私人观察）；如有需要沉淀的人物状态或关系变化，请通过 propose_story_event / propose_relation_change 记录到沙盒暂存区；如本回合出现秘密揭示、误信形成或欺骗导致角色一阶/二阶认知变化，请调用 propose_belief_update 暂存认知更新提案（严禁直接修改正典）。',
+              ? '请作为主持人（Game Master）裁决本回合的结果与局势变化（公开裁决仅描述公开可见结果，不要复述未公开的私人观察），并在回复末尾附带 JSON：{"beat_status":"completed"|"in_progress","reason":"简明原因","action_outcomes":[{"character_id":1,"status":"succeeded|partial|blocked|failed","blocker_reason":"","world_constraint":""}]}；如有需要沉淀的人物状态、关系或心智变化，请通过 propose_story_event / propose_relation_change / propose_belief_update 暂存到沙盒（严禁直接修改正典）。'
+              : '请作为主持人（Game Master）裁决本回合的结果与局势变化（公开裁决仅描述公开可见结果，不要复述未公开的私人观察），并在回复末尾附带结构化行动结果 JSON：{"action_outcomes":[{"character_id":1,"status":"succeeded|partial|blocked|failed","blocker_reason":"","world_constraint":""}]}；如有需要沉淀的人物状态或关系变化，请通过 propose_story_event / propose_relation_change 记录到沙盒暂存区；如本回合出现秘密揭示、误信形成或欺骗导致角色一阶/二阶认知变化，请调用 propose_belief_update 暂存认知更新提案（严禁直接修改正典）。',
           ].filter(Boolean).join('\n\n');
 
           const gmResolveResult = await runner(
@@ -1718,6 +2549,51 @@ function executeSimulationLoop(session, {
           }
 
           const resolutionText = gmResolveResult.finalContent || gmResolveResult.text || '';
+          const actionOutcomes = parseGmActionOutcomes(resolutionText, turnCharacters);
+          const outcomeByCharId = new Map(actionOutcomes.map(o => [Number(o.character_id), o]));
+
+          // Apply GM action_outcomes ONLY to staged pendingBdiRows (NOT committed until Critic approves!)
+          for (const bdiRow of pendingBdiRows) {
+            const out = outcomeByCharId.get(Number(bdiRow.characterId));
+            if (out && (out.status === 'blocked' || out.status === 'failed')) {
+              const prevStatus = bdiRow.planState.status;
+              if (bdiRow.actionType !== 'wait' && bdiRow.actionType !== 'abandon') {
+                bdiRow.planState.status = 'blocked';
+              }
+              bdiRow.planState.failed_attempts = Number(bdiRow.planState.failed_attempts || 0) + 1;
+              const sig = bdiRow.actionSignature || normalizeActionSignature(bdiRow.publicAction, bdiRow.provenance);
+              bdiRow.planState.blocked_action_counts[sig] = Number(bdiRow.planState.blocked_action_counts[sig] || 0) + 1;
+              bdiRow.planState.last_blocker = out.blocker_reason || '行动受阻';
+              bdiRow.planState.last_world_constraint = out.world_constraint || '';
+              bdiRow.pendingFeedback = [{
+                turn,
+                status: out.status,
+                blocker_reason: out.blocker_reason || '行动受阻',
+                world_constraint: out.world_constraint || '',
+                action_signature: sig,
+              }];
+              stagedPlanTransitions.push({
+                turn,
+                characterId: bdiRow.characterId,
+                characterName: bdiRow.characterName,
+                fromStatus: prevStatus,
+                toStatus: bdiRow.planState.status,
+                actionType: bdiRow.actionType,
+                outcomeStatus: out.status,
+                reason: out.blocker_reason || '行动受阻',
+                worldConstraint: out.world_constraint || '',
+              });
+            } else {
+              // Cleared after turn commits
+              bdiRow.pendingFeedback = [];
+              if (bdiRow.actionType === 'act' && (bdiRow.planState.status === 'blocked' || bdiRow.planState.status === 'replanning')) {
+                bdiRow.planState.status = 'active';
+                bdiRow.planState.last_blocker = '';
+                bdiRow.planState.last_world_constraint = '';
+              }
+            }
+          }
+
           session.scratchpad.addNote({ turn, role: 'game_master', text: resolutionText });
 
           // Step 4: Per-turn Structured Critic Gate when includeCritic is enabled.
@@ -1725,7 +2601,7 @@ function executeSimulationLoop(session, {
           let pauseMeta = null;
           if (session.includeCritic && !session.controller.signal.aborted && !isTimedOut()) {
             const criticPrompt = [
-              `【场景前提】${premise}`,
+              `【场景前提】${premise || '主动议程模式'}`,
               beatPromptBlock,
               historySummary.length ? `【前序回合摘要】\n${historySummary.slice(-4).join('\n')}` : '',
               `【第 ${turn} 回合记录】\n观察：${observationText}\n行动：${actions.map(a => `${a.characterName}:${a.action}`).join(' | ')}\n裁决：${resolutionText}`,
@@ -1779,6 +2655,8 @@ function executeSimulationLoop(session, {
                   directive: verdict.directive,
                   modelName: criticResult.modelName,
                 });
+                // Rollback scratchpad; staged pendingBdiRows (planState, failed_attempts, pendingFeedback)
+                // were NEVER committed, so retry starts cleanly without double-counting (#70 AC2).
                 session.scratchpad.rollbackTurn(turn);
                 retryDirective = verdict.directive || verdict.reason || '请修正本回合的人物动机与节奏偏差并重新推演。';
                 continue;
@@ -1832,8 +2710,14 @@ function executeSimulationLoop(session, {
             }
           }
 
-          // Commit turn: persist BDI rows, emit character_bdi_updated, evaluate beat advancement,
-          // persist turn & session.
+          // Commit turn: persist BDI + decisionInput + planState + pendingFeedback + provenance,
+          // emit committed events, evaluate beat advancement, persist turn & session.
+          for (const rg of stagedRepetitionGuards) {
+            session.emit('repetition_guard_triggered', rg);
+          }
+          for (const tr of stagedPlanTransitions) {
+            session.emit('character_plan_transition', tr);
+          }
           for (const bdiRow of pendingBdiRows) {
             setSessionCharacterState(session, bdiRow);
             persistCharacterState(simId, bdiRow.characterId, turn, bdiRow);
@@ -1848,6 +2732,8 @@ function executeSimulationLoop(session, {
               innerMonologue: bdiRow.innerMonologue,
               publicAction: bdiRow.publicAction,
               disclosureMeta: bdiRow.disclosureMeta,
+              planState: bdiRow.planState,
+              provenance: bdiRow.provenance,
             });
           }
 
@@ -1885,6 +2771,7 @@ function executeSimulationLoop(session, {
             observation: observationText,
             observations,
             actions,
+            actionOutcomes,
             resolution: resolutionText,
             gmModelName: gmResolveResult.modelName,
             gmToolEvents: [...gmObsToolEvents, ...(gmResolveResult.toolEvents || [])],
@@ -1896,6 +2783,7 @@ function executeSimulationLoop(session, {
           session.emit('gm_resolution', {
             turn,
             text: resolutionText,
+            actionOutcomes,
             modelName: gmResolveResult.modelName,
             proposalCount: session.scratchpad.snapshot().proposals.length,
           });
@@ -1955,11 +2843,10 @@ function executeSimulationLoop(session, {
 }
 
 function startSimulation(options = {}) {
-  const { book, characters } = loadBookAndCharacters(options.bookId, options.characterIds);
+  const rawCharIds = options.characterIds ?? options.character_ids ?? options.participantIds ?? options.participant_ids;
+  const { book, characters } = loadBookAndCharacters(options.bookId, rawCharIds, { skipLifecycleGuard: true });
   const premise = String(options.premise || '').trim();
-  if (!premise) {
-    throw new DomainError('VALIDATION_ERROR', '推演场景前提 premise 不能为空', 400, { field: 'premise' });
-  }
+  const proactiveMode = Boolean(options.proactiveMode ?? options.proactive_mode);
   const turnsRaw = options.turns === undefined ? DEFAULT_TURNS : Number(options.turns);
   const turns = Number.isInteger(turnsRaw) && turnsRaw >= 1 ? Math.min(MAX_TURNS, turnsRaw) : DEFAULT_TURNS;
   const rawChapterId = parsePositiveInt(options.chapterId ?? options.chapter_id);
@@ -1977,6 +2864,49 @@ function startSimulation(options = {}) {
   const branchId = resolvedScopeInfo.branchId;
   const sceneId = resolvedScopeInfo.sceneId;
   const storyTimeOrder = resolvedScopeInfo.storyTimeOrder;
+  const numericBranchId = branchId != null && /^\d+$/.test(String(branchId)) ? Number(branchId) : null;
+
+  // Pre-flight worldbuilding validation (#67 AC2) BEFORE lock acquisition or any LLM call.
+  const validation = validateWorldbuildingSetup(db, book.id, {
+    participantIds: characters.map(c => Number(c.id)),
+    branchId: numericBranchId,
+    asOfChapter: chapterId,
+    storyTimeOrder,
+  });
+  if (!validation.valid) {
+    throw new DomainError(
+      'WORLDBUILDING_VALIDATION_FAILED',
+      `世界观与角色设定预检未通过（发现 ${validation.errors.length} 项阻断错误）`,
+      422,
+      { validation }
+    );
+  }
+
+  if (!premise) {
+    if (!proactiveMode) {
+      throw new DomainError('VALIDATION_ERROR', '推演场景前提 premise 不能为空', 400, { field: 'premise' });
+    }
+    const hasAnyActiveGoal = characters.some(c => {
+      const compiled = compileCharacterDecisionInput(db, book.id, c, {
+        premise: '',
+        chapterId,
+        branchId: numericBranchId,
+        storyTimeOrder,
+        proactiveMode: true,
+      });
+      return (Array.isArray(compiled.compiledInput.goals) && compiled.compiledInput.goals.length > 0)
+        || Boolean(compiled.compiledInput.states && compiled.compiledInput.states.goal);
+    });
+    if (!hasAnyActiveGoal) {
+      throw new DomainError(
+        'VALIDATION_ERROR',
+        '主动议程模式下 premise 为空时，至少需要一名参与角色拥有活跃目标',
+        400,
+        { field: 'premise' }
+      );
+    }
+  }
+
   const rawBeatSheet = options.beatSheet ?? options.beat_sheet ?? options.beats;
   let beatSheet = normalizeBeatSheet(rawBeatSheet);
   if (!beatSheet.length && sceneId) {
@@ -1989,6 +2919,10 @@ function startSimulation(options = {}) {
   const maxTurnRetries = Number.isInteger(Number(rawMaxRetries)) && Number(rawMaxRetries) >= 0 && rawMaxRetries !== undefined && rawMaxRetries !== null && rawMaxRetries !== ''
     ? Math.min(MAX_TURN_RETRIES_CAP, Number(rawMaxRetries))
     : DEFAULT_MAX_TURN_RETRIES;
+  const rawMaxBlocked = options.maxBlockedRetries !== undefined ? options.maxBlockedRetries : options.max_blocked_retries;
+  const maxBlockedRetries = Number.isInteger(Number(rawMaxBlocked)) && Number(rawMaxBlocked) >= 1 && rawMaxBlocked !== undefined && rawMaxBlocked !== null && rawMaxBlocked !== ''
+    ? Math.min(MAX_BLOCKED_RETRIES_CAP, Number(rawMaxBlocked))
+    : DEFAULT_MAX_BLOCKED_RETRIES;
 
   const simId = typeof options.simId === 'string' && options.simId.trim() ? options.simId.trim() : newSimId();
   const modelOverrides = options.modelOverrides && typeof options.modelOverrides === 'object' ? options.modelOverrides : {};
@@ -2014,6 +2948,7 @@ function startSimulation(options = {}) {
     simId, book, characters, premise, turns, chapterId, branchId,
     sceneId, storyTimeOrder, beatSheet, beatState,
     modelOverrides, budgets, includeCritic: options.includeCritic, maxTurnRetries,
+    proactiveMode, maxBlockedRetries,
   });
   sessions.set(simId, session);
   persistSession(session);
@@ -2058,6 +2993,129 @@ function getSimulationCharacterStates(simId, characterId = null) {
       : [];
   }
   return Object.values(session.characterStates || {}).flat().map(s => ({ ...s }));
+}
+
+function getSimulationDecisionInputs(simId, { characterId = null, turn = null } = {}) {
+  const session = getSessionRecord(simId);
+  const states = getSimulationCharacterStates(session.id, characterId);
+  let targetTurn = null;
+  if (turn !== undefined && turn !== null && turn !== '') {
+    const n = Number(turn);
+    if (!Number.isInteger(n) || n < 0) {
+      throw new DomainError('VALIDATION_ERROR', 'turn 必须是非负整数', 400, { field: 'turn' });
+    }
+    targetTurn = n;
+  }
+  const filtered = targetTurn !== null
+    ? states.filter(s => Number(s.turn) === targetTurn)
+    : states;
+  return {
+    simId: session.id,
+    bookId: session.bookId,
+    items: filtered.map(s => ({
+      characterId: s.characterId,
+      turn: s.turn,
+      decisionInput: s.decisionInput || null,
+      planState: s.planState || null,
+      pendingFeedback: Array.isArray(s.pendingFeedback) ? s.pendingFeedback : [],
+      provenance: s.provenance || null,
+      createdAt: s.createdAt || null,
+    })),
+  };
+}
+
+function previewSimulationInputs(bookId, options = {}) {
+  const rawCharIds = options.participantIds ?? options.participant_ids ?? options.characterIds ?? options.character_ids;
+  const { book, characters } = loadBookAndCharacters(bookId, rawCharIds, { skipLifecycleGuard: true });
+  const premise = String(options.premise || '').trim();
+  const proactiveMode = Boolean(options.proactiveMode ?? options.proactive_mode);
+  const chapterId = parsePositiveInt(options.asOfChapter ?? options.as_of_chapter ?? options.chapterId ?? options.chapter_id);
+  const rawBranchId = parseBranchId(options.branchId ?? options.branch_id);
+  const numericBranchId = rawBranchId != null && /^\d+$/.test(String(rawBranchId)) ? Number(rawBranchId) : null;
+  const storyTimeOrder = parseOptionalFiniteNumber(options.storyTimeOrder ?? options.story_time_order);
+  const rawOverrides = options.overrides && typeof options.overrides === 'object' ? options.overrides : null;
+
+  const entries = characters.map(char => {
+    let charOverrides = null;
+    if (rawOverrides) {
+      if (rawOverrides[String(char.id)] && typeof rawOverrides[String(char.id)] === 'object') {
+        charOverrides = rawOverrides[String(char.id)];
+      } else if (characters.length === 1) {
+        charOverrides = rawOverrides;
+      }
+    }
+    const compiled = compileCharacterDecisionInput(db, book.id, char, {
+      premise,
+      chapterId,
+      branchId: numericBranchId,
+      storyTimeOrder,
+      proactiveMode,
+      overrides: charOverrides,
+    });
+    const ci = compiled.compiledInput;
+    return {
+      characterId: Number(char.id),
+      characterName: char.name,
+      compiledInput: ci,
+      systemPrompt: compiled.systemPrompt,
+      secretLeakCheck: compiled.secretLeakCheck,
+      visibleInfo: compiled.visibleInfo,
+      secretBoundaries: compiled.secretBoundaries,
+      motivations: compiled.motivations,
+    };
+  });
+
+  return {
+    generatedAt: new Date().toISOString(),
+    bookId: book.id,
+    branchId: numericBranchId,
+    asOfChapter: chapterId,
+    storyTimeOrder,
+    proactiveMode,
+    characters: entries,
+  };
+}
+
+function diffSimulationInputs(bookId, options = {}) {
+  const bid = parsePositiveInt(bookId);
+  if (!bid) throw new DomainError('VALIDATION_ERROR', 'bookId 必须是正整数', 400, { field: 'bookId' });
+  if (!db.get('SELECT id FROM books WHERE id = ?', [bid])) {
+    throw new DomainError('BOOK_NOT_FOUND', '书籍不存在', 404, { bookId: bid });
+  }
+  const rawA = options.snapshotA ?? options.snapshot_a;
+  const rawB = options.snapshotB ?? options.snapshot_b;
+  if (!rawA || typeof rawA !== 'object') {
+    throw new DomainError('VALIDATION_ERROR', 'snapshotA 不能为空', 400, { field: 'snapshotA' });
+  }
+  if (!rawB || typeof rawB !== 'object') {
+    throw new DomainError('VALIDATION_ERROR', 'snapshotB 不能为空', 400, { field: 'snapshotB' });
+  }
+
+  const resolveSnapshot = (ref, label) => {
+    const refSimId = ref.simId ?? ref.sim_id;
+    if (refSimId) {
+      const sess = getSessionRecord(refSimId);
+      if (Number(sess.bookId) !== bid) {
+        throw new DomainError('SIMULATION_NOT_FOUND', `${label} 对应的推演会话不属于当前书籍`, 404, { bookId: bid, simId: refSimId });
+      }
+      const refCharId = parsePositiveInt(ref.characterId ?? ref.character_id);
+      if (!refCharId) {
+        throw new DomainError('VALIDATION_ERROR', `${label}.characterId 必须是正整数`, 400, { field: `${label}.characterId` });
+      }
+      const refTurn = ref.turn !== undefined && ref.turn !== null ? Number(ref.turn) : 0;
+      const states = getSimulationCharacterStates(sess.id, refCharId);
+      const matched = states.find(s => Number(s.turn) === refTurn);
+      if (!matched || !matched.decisionInput) {
+        throw new DomainError('DECISION_INPUT_NOT_FOUND', `未找到 ${label} 对应的决策输入快照`, 404, { simId: refSimId, characterId: refCharId, turn: refTurn });
+      }
+      return matched.decisionInput.compiledInput || matched.decisionInput;
+    }
+    return ref.compiledInput || ref;
+  };
+
+  const snapA = resolveSnapshot(rawA, 'snapshotA');
+  const snapB = resolveSnapshot(rawB, 'snapshotB');
+  return diffDecisionInputs(snapA, snapB);
 }
 
 function interveneSimulation(simId, options = {}) {
@@ -2211,6 +3269,17 @@ function getSessionRecord(simId) {
     session = hydrateSessionFromDb(key);
   }
   if (!session) throw new DomainError('SIMULATION_NOT_FOUND', '推演会话不存在', 404, { simId });
+  if (session.adoptionStatus === 'proposed' && hasSimulationTables()) {
+    try {
+      syncAdoptedSimulationSessions(db, session.bookId);
+      const row = db.get('SELECT adoption_status FROM simulation_sessions WHERE id = ?', [session.id]);
+      if (row && row.adoption_status) {
+        session.adoptionStatus = row.adoption_status;
+      }
+    } catch (_) {
+      // Ignore sync failures
+    }
+  }
   session.lastAccessedAt = Date.now();
   return session;
 }
@@ -2222,9 +3291,22 @@ function getSimulation(simId) {
 function listSimulations(bookId) {
   evictExpiredSessions();
   const bid = bookId != null ? parsePositiveInt(bookId) : null;
+  if (bid && hasSimulationTables()) {
+    try {
+      syncAdoptedSimulationSessions(db, bid);
+    } catch (_) {
+      // Ignore sync failures
+    }
+  }
   const byId = new Map();
   for (const session of sessions.values()) {
     if (bid && session.bookId !== bid) continue;
+    if (session.adoptionStatus === 'proposed' && hasSimulationTables()) {
+      try {
+        const row = db.get('SELECT adoption_status FROM simulation_sessions WHERE id = ?', [session.id]);
+        if (row && row.adoption_status) session.adoptionStatus = row.adoption_status;
+      } catch (_) { /* ignore */ }
+    }
     byId.set(session.id, session.toJSON());
   }
   if (hasSimulationTables()) {
@@ -2276,6 +3358,9 @@ function promoteSimulationProposals(simId, options = {}) {
     proposalIds: options.proposalIds,
     model: options.model,
   });
+  if (result.promoted.length > 0 && session.adoptionStatus !== 'adopted') {
+    session.adoptionStatus = 'proposed';
+  }
   session.emit('proposals_promoted', {
     promotedCount: result.promoted.length,
     skippedCount: result.skipped.length,
@@ -2306,6 +3391,10 @@ module.exports = {
   interveneSimulation,
   resumeSimulation,
   getSimulationCharacterStates,
+  getSimulationDecisionInputs,
+  previewSimulationInputs,
+  diffSimulationInputs,
+  runCounterfactualDiff,
   promoteSimulationProposals,
   clearSessions,
   evictExpiredSessions,
@@ -2313,9 +3402,12 @@ module.exports = {
   setMaxCachedSessions,
   hasInMemorySession,
   parseCharacterDualChannelOutput,
+  parseGmActionOutcomes,
+  normalizeActionSignature,
   parseBeatVerdict,
   parseCriticVerdict,
   REDACTED_ACTION_TEXT,
+  REDACTED_OBSERVATION_TEXT,
   GM_SYSTEM_PROMPT,
   CRITIC_SYSTEM_PROMPT,
 };
