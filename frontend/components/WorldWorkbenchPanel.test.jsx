@@ -556,4 +556,49 @@ describe("R13 世界面板 D9~D10：守卫/竞态/错误态（legacy :69-108）"
 		expect(rows.length).toBe(1);
 		expect(rows[0].dataset.worldId).toBe("42");
 	});
+
+	it("D14 搜索词按实例隔离且切换 bookId 自动清空，无模块级泄漏", async () => {
+		apiImpl = async (method, path) => {
+			if (method === "GET" && path === "/api/books/7/world") {
+				return { entries: [{ id: 31, title: "甲书设定", content: "内容" }] };
+			}
+			if (method === "GET" && path === "/api/books/8/world") {
+				return { entries: [{ id: 81, title: "乙书设定", content: "内容" }] };
+			}
+			return {};
+		};
+		const { root } = await mountPanel({
+			...ROUTE,
+			bookId: "7",
+			entityId: null,
+		});
+		await act(async () => {
+			setInputValue(byId("world-search"), "甲书");
+		});
+		expect(byId("world-search").value).toBe("甲书");
+
+		// 切换到另一本书（同组件实例更新 route.bookId）：搜索词清空
+		await act(async () => {
+			root.render(
+				<WorldWorkbenchPanel
+					route={{ ...ROUTE, bookId: "8", entityId: null }}
+				/>,
+			);
+		});
+		await flush();
+		expect(byId("world-search").value).toBe("");
+		expect(
+			document.querySelectorAll("#world-entry-list [data-world-id]").length,
+		).toBe(1);
+
+		// 再次输入后卸载并新挂载实例：不应泄漏旧搜索词
+		await act(async () => {
+			setInputValue(byId("world-search"), "残留关键词");
+		});
+		await act(async () => {
+			root.unmount();
+		});
+		await mountPanel({ ...ROUTE, bookId: "8", entityId: null });
+		expect(byId("world-search").value).toBe("");
+	});
 });

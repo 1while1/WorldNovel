@@ -283,17 +283,19 @@ function WorldStateInspector({ world, inspector, onClose }) {
 						{worldEntries.length ? (
 							<ul>
 								{worldEntries.slice(0, 6).map((entry) => {
+									const label = entry.title || entry.name || "";
 									const isHit =
-										focusLower &&
-										String(entry.title || "")
-											.toLowerCase()
-											.includes(focusLower);
+										focusLower && label.toLowerCase().includes(focusLower);
+									const href =
+										entry.href ||
+										`#/book/${bookId}/workbench/world/${encodeURIComponent(entry.id)}`;
 									return (
-										<li key={entry.id} className={isHit ? "is-focus" : ""}>
-											<a
-												href={`#/book/${bookId}/workbench/world/${encodeURIComponent(entry.id)}`}
-											>
-												<strong>{entry.title}</strong>
+										<li
+											key={entry.key || entry.id}
+											className={isHit ? "is-focus" : ""}
+										>
+											<a href={href}>
+												<strong>{label}</strong>
 											</a>
 										</li>
 									);
@@ -406,9 +408,39 @@ export function StartPage() {
 									: Array.isArray(charsRes?.items)
 										? charsRes.items
 										: [],
-								worldEntries: Array.isArray(worldRes?.entries)
-									? worldRes.entries
-									: [],
+								worldEntries: (() => {
+									const entities = Array.isArray(worldRes?.entities)
+										? worldRes.entities.filter((e) => !e?.archived_at)
+										: [];
+									const entries = Array.isArray(worldRes?.entries)
+										? worldRes.entries
+										: [];
+									const mirroredIds = new Set(
+										entities
+											.map((e) => e.legacy_world_entry_id)
+											.filter((id) => id != null)
+											.map((id) => String(id)),
+									);
+									const merged = entities.map((e) => ({
+										id: e.legacy_world_entry_id ?? e.id,
+										key: `entity:${e.id}`,
+										title: e.name || e.title || "",
+										href:
+											e.legacy_world_entry_id != null
+												? `#/book/${bid}/workbench/world/${encodeURIComponent(e.legacy_world_entry_id)}`
+												: `#/book/${bid}/workbench/world?tab=ontology`,
+									}));
+									for (const entry of entries) {
+										if (mirroredIds.has(String(entry.id))) continue;
+										merged.push({
+											id: entry.id,
+											key: `entry:${entry.id}`,
+											title: entry.title || "",
+											href: `#/book/${bid}/workbench/world/${encodeURIComponent(entry.id)}`,
+										});
+									}
+									return merged;
+								})(),
 								events: Array.isArray(eventsRes?.items) ? eventsRes.items : [],
 							}
 						: prev,

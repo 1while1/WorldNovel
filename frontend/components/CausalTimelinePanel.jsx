@@ -104,8 +104,12 @@ export default function CausalTimelinePanel({
 	const causalMap = useMemo(() => {
 		const map = new Map();
 		for (const edge of causalEdges) {
-			const from = String(edge.cause_event_id ?? edge.from_event_id ?? "");
-			const to = String(edge.effect_event_id ?? edge.to_event_id ?? "");
+			const from = String(
+				edge.source_event_id ?? edge.cause_event_id ?? edge.from_event_id ?? "",
+			);
+			const to = String(
+				edge.target_event_id ?? edge.effect_event_id ?? edge.to_event_id ?? "",
+			);
 			if (from) {
 				if (!map.has(from)) map.set(from, { causes: [], effects: [] });
 				map.get(from).effects.push(to);

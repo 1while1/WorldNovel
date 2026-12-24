@@ -154,6 +154,7 @@ export function LedgerWorkbenchPanel({ route }) {
 			eventItems: [],
 			threadItems: [], // 故事线全量缓存：翻页不重拉（:12）
 			issueItems: [],
+			characters: [],
 			charNames: null, // 人物 id↔姓名缓存；show 重置＝重挂新 state（:14）
 			pagers: {
 				proposals: { page: 1, pageSize: 20, total: 0 },
@@ -246,7 +247,9 @@ export function LedgerWorkbenchPanel({ route }) {
 						overview,
 						proposals: loadProposals,
 						events: loadEvents,
-						timeline: async () => {
+						timeline: async (t) => {
+							await loadCharNames();
+							if (!loadCurrent(t)) return;
 							state.error = null;
 							bump();
 						},
@@ -342,12 +345,14 @@ export function LedgerWorkbenchPanel({ route }) {
 				`/api/books/${route.bookId}/characters?limit=200`,
 			);
 			const list = res.characters || res.items || [];
+			state.characters = list;
 			const names = {};
 			list.forEach((c) => {
 				names[String(c.id)] = c.name;
 			});
 			state.charNames = names;
 		} catch {
+			state.characters = [];
 			state.charNames = {};
 		}
 		return state.charNames;
@@ -778,7 +783,7 @@ export function LedgerWorkbenchPanel({ route }) {
 					"GET",
 					`/events/${item.supersedes_event_id}/impact`,
 				);
-				downstream = res?.impact?.downstream || res?.impact?.events || [];
+				downstream = res?.impact?.events || res?.impact?.downstream || [];
 			} catch (_e) {
 				downstream = [];
 			}
@@ -791,28 +796,24 @@ export function LedgerWorkbenchPanel({ route }) {
 		bump();
 	}
 
-	async function batchReviewProposals(action) {
-		const ids = state.proposalItems
-			.filter((p) => state.selectedProposalIds.has(p.id))
-			.map((p) => p.id);
-		if (!ids.length) {
-			getApp().toast("请先勾选至少一条待审提案");
-			return;
-		}
-		const expectedRevisions = {};
-		for (const p of state.proposalItems) {
-			if (state.selectedProposalIds.has(p.id) && p.revision != null) {
-				expectedRevisions[p.id] = p.revision;
-			}
-		}
+	async function executeBatchReview(
+		action,
+		ids,
+		expectedRevisions,
+		reviewNote,
+	) {
 		state.batchBusy = true;
 		bump();
 		try {
-			const res = await api("POST", "/proposals/batch-review", {
+			const payload = {
 				action,
 				proposal_ids: ids,
 				expected_revisions: expectedRevisions,
-			});
+			};
+			if (action === "reject") {
+				payload.review_note = reviewNote;
+			}
+			const res = await api("POST", "/proposals/batch-review", payload);
 			const results = Array.isArray(res?.results) ? res.results : [];
 			const okCount = results.filter((r) => r.ok).length;
 			const failCount = results.length - okCount;
@@ -829,6 +830,44 @@ export function LedgerWorkbenchPanel({ route }) {
 			state.batchBusy = false;
 			bump();
 		}
+	}
+
+	async function batchReviewProposals(action) {
+		const ids = state.proposalItems
+			.filter((p) => state.selectedProposalIds.has(p.id))
+			.map((p) => p.id);
+		if (!ids.length) {
+			getApp().toast("请先勾选至少一条待审提案");
+			return;
+		}
+		const expectedRevisions = {};
+		for (const p of state.proposalItems) {
+			if (state.selectedProposalIds.has(p.id) && p.revision != null) {
+				expectedRevisions[p.id] = p.revision;
+			}
+		}
+		if (action === "reject") {
+			getApp().openModal({
+				title: `批量拒绝 ${ids.length} 条提案`,
+				okText: "确认批量拒绝",
+				bodyHTML:
+					'<label>拒绝理由（必填，会随提案留档）<textarea id="batch-reject-note" rows="3" placeholder="例如：与正文剧情不符"></textarea></label>',
+				onOk: async (body) => {
+					const note = (
+						body.querySelector("#batch-reject-note")?.value || ""
+					).trim();
+					if (!note) {
+						getApp().toast(
+							"拒绝必须填写理由：留档后作者/Agent 才能知道为什么被拒",
+						);
+						return false;
+					}
+					await executeBatchReview("reject", ids, expectedRevisions, note);
+				},
+			});
+			return;
+		}
+		await executeBatchReview(action, ids, expectedRevisions, "");
 	}
 
 	const { conflictsByField, conflictsByProposal } = detectProposalConflicts(
@@ -1171,7 +1210,9 @@ export function LedgerWorkbenchPanel({ route }) {
 	} else if (s.tab === "events") {
 		panelContent = eventsContent;
 	} else if (s.tab === "timeline") {
-		panelContent = <CausalTimelinePanel bookId={route.bookId} />;
+		panelContent = (
+			<CausalTimelinePanel bookId={route.bookId} characters={s.characters} />
+		);
 	} else if (s.tab === "scenes") {
 		panelContent = <ScenesBranchesPanel bookId={route.bookId} />;
 	} else if (s.tab === "epistemic") {

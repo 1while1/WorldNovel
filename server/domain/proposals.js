@@ -807,6 +807,11 @@ function batchReview(bookId, input = {}) {
   if (!['accept', 'reject'].includes(action)) {
     throw new DomainError('VALIDATION_ERROR', '批量动作必须是 accept 或 reject', 400);
   }
+  if (action === 'reject' && !text(input.review_note)) {
+    throw new DomainError('VALIDATION_ERROR', '拒绝提案必须填写理由（review_note），留档后才能追溯', 400, {
+      field: 'review_note',
+    });
+  }
   const ids = Array.isArray(input.proposal_ids)
     ? [...new Set(input.proposal_ids.map(value => positiveId(value, 'proposal_id')))]
     : [];

@@ -881,6 +881,26 @@ function timelineClauses(bid, filters) {
     clauses.push('e.chapter_id = ?');
     params.push(positiveId(filters.chapter_id, 'chapter_id'));
   }
+  if (filters.as_of_chapter !== undefined && filters.as_of_chapter !== null && filters.as_of_chapter !== '') {
+    const asOfChapterId = positiveId(filters.as_of_chapter, 'as_of_chapter');
+    const chapter = db.get(
+      `SELECT c.id,
+         COALESCE(v.sort_order, 2147483647) AS volume_sort_order,
+         COALESCE(c.sort_order, 2147483647) AS chapter_sort_order
+       FROM chapters c
+       LEFT JOIN volumes v ON v.id = c.volume_id
+       WHERE c.id = ? AND c.book_id = ?`,
+      [asOfChapterId, bid]
+    );
+    if (!chapter) {
+      throw new DomainError('CROSS_BOOK_REFERENCE', '快照章节不属于当前书籍', 400, { field: 'as_of_chapter' });
+    }
+    clauses.push(`e.chapter_id IS NOT NULL AND (
+      COALESCE(v.sort_order, 2147483647) < ?
+      OR (COALESCE(v.sort_order, 2147483647) = ? AND COALESCE(c.sort_order, 2147483647) <= ?)
+    )`);
+    params.push(chapter.volume_sort_order, chapter.volume_sort_order, chapter.chapter_sort_order);
+  }
   if (filters.scene_id) {
     clauses.push('e.scene_id = ?');
     params.push(positiveId(filters.scene_id, 'scene_id'));

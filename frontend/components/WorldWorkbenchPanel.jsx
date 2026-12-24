@@ -23,9 +23,6 @@ import { getWorkspaceState } from "../lib/workspace-state.js";
 import ListPager, { slice } from "./ListPager.jsx";
 import WorldOntologyPanel from "./WorldOntologyPanel.jsx";
 
-// 等值 legacy state.query（:4）：搜索词跨 show 保留（外壳重挂不清搜索框内容）
-let worldQuery = "";
-
 export const WORLD_CATEGORIES = [
 	{ key: "all", label: "全部" },
 	{ key: "location", label: "地点" },
@@ -69,13 +66,12 @@ function stripCategoryTag(title) {
 	return String(title || "").replace(/^\[(地点|势力|器物|规则|其他)\]\s*/, "");
 }
 
-// 测试缝：模块级 query 的跨 show 存活语义需在用例间显式复位（产品代码不调用）
-export function resetWorldQueryForTest() {
-	worldQuery = "";
-}
+// 兼容旧测试导入：搜索词已按组件实例隔离并随 bookId 重置，无需模块级状态复位
+export function resetWorldQueryForTest() {}
 
 export default function WorldWorkbenchPanel({ route }) {
 	const routeRef = useRef(route);
+	const lastBookIdRef = useRef(String(route?.bookId ?? ""));
 	const entriesRef = useRef([]);
 	const selectedRef = useRef(null);
 	const trackerRef = useRef(null);
@@ -83,7 +79,7 @@ export default function WorldWorkbenchPanel({ route }) {
 	const [entries, setEntries] = useState([]);
 	const [selected, setSelected] = useState(null);
 	const [missingEntityId, setMissingEntityId] = useState(null);
-	const [query, setQuery] = useState(worldQuery);
+	const [query, setQuery] = useState("");
 	const [categoryFilter, setCategoryFilter] = useState("all");
 	const [viewMode, setViewMode] = useState(() =>
 		route?.tab === "ontology" || route?.tab === "rules"
@@ -233,8 +229,7 @@ export default function WorldWorkbenchPanel({ route }) {
 	}
 
 	function onSearch(event) {
-		worldQuery = event.target.value;
-		setQuery(worldQuery);
+		setQuery(event.target.value);
 		pagerRef.current.page = 1; // legacy :36 搜索后回第 1 页
 	}
 
@@ -249,6 +244,11 @@ export default function WorldWorkbenchPanel({ route }) {
 	// 等值旧 show()（:102-108）：三重置＋守卫先注册后加载；错误态渲染 .workbench-error（:107）
 	// biome-ignore lint/correctness/useExhaustiveDependencies: 外壳以 key 重挂等价旧 show() 每次全量；此处按 route 变化重跑（直渲染/属性变更形态）
 	useEffect(() => {
+		const nextBookId = String(route?.bookId ?? "");
+		if (lastBookIdRef.current !== nextBookId) {
+			lastBookIdRef.current = nextBookId;
+			setQuery("");
+		}
 		routeRef.current = route;
 		setMissingEntityId(null);
 		setSelected(null);

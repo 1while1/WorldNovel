@@ -131,6 +131,40 @@ test('GET /api/start/worlds：卷分区按卷计章、人物按 role 分级排�
   assert.equal(w.worldEntries, 10);
 });
 
+test('GET /api/start/worlds：合并统计活跃 world_entities 与未镜像 legacy world_entries，不重复计数且排除归档', async t => {
+  const { http } = await setup(t);
+  const book = db.run("INSERT INTO books (title) VALUES ('本体群岛')").lastInsertRowid;
+  // 1) 通过世界接口写入传统条目（会自动镜像到 world_entities）
+  const legacyRes = await json(http.baseUrl, 'POST', `/api/books/${book}/world`, {
+    title: '古渡口',
+    content: '雾气弥漫的渡口',
+  });
+  assert.equal(legacyRes.status, 200);
+  // 2) 直接写入结构化 world_entities（仅存在于 world_entities，不在 world_entries）
+  const entityRes = await json(http.baseUrl, 'POST', `/api/books/${book}/world/entities`, {
+    entity_type: 'location',
+    name: '星陨塔',
+    summary: '城北高塔',
+  });
+  assert.equal(entityRes.status, 201);
+  // 3) 再写入一条已归档实体（不应计入）
+  const archivedRes = await json(http.baseUrl, 'POST', `/api/books/${book}/world/entities`, {
+    entity_type: 'faction',
+    name: '已散旧盟',
+    summary: '已解散',
+  });
+  assert.equal(archivedRes.status, 201);
+  await json(http.baseUrl, 'DELETE', `/api/books/${book}/world/entities/${archivedRes.body.entity.id}`);
+  // 4) 再写入一条未镜像的纯 legacy world_entries
+  db.run("INSERT INTO world_entries (book_id, title, content) VALUES (?, '旧志残卷', '')", [book]);
+
+  const res = await json(http.baseUrl, 'GET', '/api/start/worlds');
+  assert.equal(res.status, 200);
+  const w = res.body.worlds.find(x => x.id === book);
+  assert.equal(w.worldEntries, 3, '古渡口(镜像不重复) + 星陨塔(实体) + 旧志残卷(未镜像) = 3，归档实体不计');
+  assert.deepEqual(w.landmarks, ['古渡口', '星陨塔', '旧志残卷']);
+});
+
 test('POST /api/start/guide/stream：非法请求体一律 400 BAD_REQUEST', async t => {
   const { http } = await setup(t);
   const bad = [
