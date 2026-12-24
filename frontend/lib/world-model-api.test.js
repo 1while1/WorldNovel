@@ -10,12 +10,15 @@ import {
 	deleteBelief,
 	deleteWitness,
 	deleteWorldEntityLink,
+	exportSimulationRender,
 	extractChapterProposals,
 	getBackfillStatus,
 	getDramaticIrony,
 	getEpistemicGaps,
 	getEpistemicMatrix,
 	getProposal,
+	getSimulationCharacterStates,
+	interveneSimulation,
 	listBeliefHistory,
 	listBeliefs,
 	listExtractionRuns,
@@ -23,12 +26,15 @@ import {
 	listProposalRevisions,
 	listProposals,
 	listSecondOrderBeliefs,
+	listSimulationRenders,
 	listWitnesses,
 	listWorldEntityLinks,
 	mergeProposal,
 	recordWitness,
 	rejectProposal,
 	rejectProposalsByJob,
+	renderSimulationProse,
+	resumeSimulation,
 	revealFact,
 	startBackfill,
 	testWorldRule,
@@ -417,6 +423,92 @@ describe("world-model-api proposal & backfill wrappers", () => {
 				branch_id: 2,
 				listener_character_ids: [2, 3],
 				enable_llm_check: true,
+			},
+		);
+	});
+
+	it("wires Loop 5 simulation BDI, intervention, resume, and prose renderer/export wrappers", async () => {
+		const bid = "book/9";
+		const enc = encodeURIComponent(bid);
+		const simId = "sim/42#a";
+		const encSim = encodeURIComponent(simId);
+
+		await getSimulationCharacterStates(bid, simId, 17);
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/simulations/${encSim}/characters/17/states`,
+			undefined,
+		);
+
+		await interveneSimulation(bid, simId, {
+			note: "巡防逼近",
+			directorNote: "巡防逼近",
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/simulations/${encSim}/intervene`,
+			{ note: "巡防逼近", directorNote: "巡防逼近" },
+		);
+
+		await resumeSimulation(bid, simId, {
+			note: "继续推进",
+			additionalTurns: 2,
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/simulations/${encSim}/resume`,
+			{ note: "继续推进", additionalTurns: 2 },
+		);
+
+		await resumeSimulation(bid, simId);
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/simulations/${encSim}/resume`,
+			{},
+		);
+
+		await renderSimulationProse(bid, simId, {
+			povCharacterId: 17,
+			turnStart: 1,
+			turnEnd: 3,
+			styleEnabled: true,
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/simulations/${encSim}/render`,
+			{
+				povCharacterId: 17,
+				turnStart: 1,
+				turnEnd: 3,
+				styleEnabled: true,
+			},
+		);
+
+		await listSimulationRenders(bid, simId);
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/simulations/${encSim}/renders`,
+			undefined,
+		);
+
+		await exportSimulationRender(bid, simId, "rnd/7", {
+			mode: "append_chapter",
+			chapterId: 12,
+			expectedRevision: 4,
+			content: "散文草稿正文",
+			createScene: true,
+			sceneMetadata: { title: "渡口夜雨" },
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/simulations/${encSim}/renders/${encodeURIComponent("rnd/7")}/export`,
+			{
+				mode: "append_chapter",
+				chapterId: 12,
+				expectedRevision: 4,
+				content: "散文草稿正文",
+				createScene: true,
+				sceneMetadata: { title: "渡口夜雨" },
 			},
 		);
 	});

@@ -65,6 +65,52 @@ export function promoteSimulationProposals(bookId, simId, payload = {}) {
 	);
 }
 
+export function getSimulationCharacterStates(bookId, simId, characterId) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/characters/${encodeURIComponent(characterId)}/states`,
+	);
+}
+
+export function interveneSimulation(bookId, simId, payload) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/intervene`,
+		payload,
+	);
+}
+
+export function resumeSimulation(bookId, simId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/resume`,
+		payload,
+	);
+}
+
+export function renderSimulationProse(bookId, simId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/render`,
+		payload,
+	);
+}
+
+export function listSimulationRenders(bookId, simId) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/renders`,
+	);
+}
+
+export function exportSimulationRender(bookId, simId, renderId, payload) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/renders/${encodeURIComponent(renderId)}/export`,
+		payload,
+	);
+}
+
 /**
  * 订阅推演 SSE 流（复用 chat-event-hub 的 readSSE 与 createAbort）。
  * 返回 { abort(), done }；调用 abort() 仅断开前端监听，不会中止后端无头推演。

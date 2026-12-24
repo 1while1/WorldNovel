@@ -341,4 +341,764 @@ describe("DirectorSimulationPanel（真实后端推演与 SSE 流）", () => {
 		);
 		expect(host.querySelector("[data-sim-resume]")).not.toBeNull();
 	});
+
+	it("Workflow 1：展示折叠内心独白与泄密警告，并支持打开 BDI 状态抽屉切换回合历史", async () => {
+		setAppForTests({
+			api: vi.fn(async (method, path, body) => {
+				apiCalls.push({ method, path, body });
+				if (method === "GET" && path.includes("/characters?limit=50")) {
+					return {
+						characters: [
+							{ id: 1, name: "沈砚", role: "主角" },
+							{ id: 2, name: "林岚", role: "搭档" },
+						],
+					};
+				}
+				if (method === "GET" && path.endsWith("/branches"))
+					return { items: [] };
+				if (method === "GET" && path.endsWith("/simulations")) {
+					return { simulations: [] };
+				}
+				if (method === "GET" && path.endsWith("/scenes")) return { scenes: [] };
+				if (method === "GET" && path.endsWith("/chapters")) {
+					return { chapters: [] };
+				}
+				if (method === "POST" && path.endsWith("/simulations")) {
+					return {
+						simulation: {
+							id: "sim_bdi_1",
+							bookId: 7,
+							status: "running",
+							characters: [
+								{ id: 1, name: "沈砚", role: "主角" },
+								{ id: 2, name: "林岚", role: "搭档" },
+							],
+							transcript: [],
+							scratchpad: { proposals: [] },
+						},
+					};
+				}
+				if (
+					method === "GET" &&
+					path === "/api/books/7/simulations/sim_bdi_1/characters/1/states"
+				) {
+					return {
+						states: [
+							{
+								characterId: 1,
+								turn: 0,
+								beliefs: [{ factKey: "harbor_ambush", status: "suspected" }],
+								desires: ["保全密信"],
+								intentions: ["试探林岚口风"],
+								emotionalState: "警惕",
+								innerMonologue: "",
+							},
+							{
+								characterId: 1,
+								turn: 1,
+								beliefs: [
+									{
+										factKey: "harbor_ambush",
+										status: "known",
+										claim: "码头有暗哨",
+									},
+								],
+								desires: ["安全撤离渡口"],
+								intentions: ["假意交出空白信封"],
+								emotionalState: "冷静紧绷",
+								innerMonologue: "不能让她察觉密信还在袖中。",
+								disclosureMeta: {
+									monologueBlocked: true,
+									leakedFactIds: ["secret:cipher_key"],
+								},
+							},
+						],
+					};
+				}
+				if (method === "GET" && path === "/api/books/7/simulations/sim_bdi_1") {
+					return {
+						simulation: {
+							id: "sim_bdi_1",
+							bookId: 7,
+							status: "finished",
+							currentTurn: 1,
+							turns: 1,
+							characters: [
+								{ id: 1, name: "沈砚", role: "主角" },
+								{ id: 2, name: "林岚", role: "搭档" },
+							],
+							transcript: [{ turn: 1, resolution: "双方僵持" }],
+							scratchpad: { proposals: [] },
+						},
+						events: [],
+					};
+				}
+				return {};
+			}),
+		});
+
+		globalThis.fetch = vi.fn(async () =>
+			makeSSEResponse([
+				{
+					seq: 1,
+					simId: "sim_bdi_1",
+					type: "simulation_started",
+					payload: {
+						characters: [
+							{ id: 1, name: "沈砚", role: "主角" },
+							{ id: 2, name: "林岚", role: "搭档" },
+						],
+					},
+				},
+				{
+					seq: 2,
+					simId: "sim_bdi_1",
+					type: "character_action",
+					payload: {
+						turn: 1,
+						characterId: 1,
+						characterName: "沈砚",
+						publicAction: "轻轻叩了叩茶盏，语气平和。",
+						innerMonologue: "不能让她察觉密信还在袖中。",
+						disclosureMeta: {
+							monologueBlocked: true,
+							leakedFactIds: ["secret:cipher_key"],
+						},
+					},
+				},
+				{
+					seq: 3,
+					simId: "sim_bdi_1",
+					type: "character_bdi_updated",
+					payload: {
+						turn: 1,
+						characterId: 1,
+						beliefs: [{ factKey: "harbor_ambush", status: "known" }],
+						desires: ["安全撤离渡口"],
+						intentions: ["假意交出空白信封"],
+						emotionalState: "冷静紧绷",
+					},
+				},
+				{
+					seq: 4,
+					simId: "sim_bdi_1",
+					type: "simulation_finished",
+					payload: { turns: 1 },
+				},
+			]),
+		);
+
+		await act(async () => {
+			root.render(<DirectorSimulationPanel bookId="7" store={store} />);
+		});
+		await flush();
+
+		await act(async () => {
+			host.querySelector("[data-sim-start]").click();
+		});
+		await flush(12);
+
+		// 公开行动可见，内心独白默认折叠且带有私密泄密警告徽章
+		expect(host.textContent).toContain("轻轻叩了叩茶盏，语气平和。");
+		expect(host.querySelector('[data-monologue-warning="1"]')).not.toBeNull();
+		expect(host.querySelector('[data-bdi-monologue-body="1-1"]')).toBeNull();
+
+		// 点击展开内心独白
+		await act(async () => {
+			host.querySelector('[data-bdi-monologue-toggle="1-1"]').click();
+		});
+		expect(
+			host.querySelector('[data-bdi-monologue-body="1-1"]')?.textContent,
+		).toContain("不能让她察觉密信还在袖中。");
+
+		// 打开 BDI 状态抽屉，调用 GET .../characters/1/states 并切换回合历史
+		await act(async () => {
+			host.querySelector('[data-open-bdi-drawer="1"]').click();
+		});
+		await flush(8);
+
+		expect(
+			apiCalls.some(
+				(c) =>
+					c.method === "GET" &&
+					c.path === "/api/books/7/simulations/sim_bdi_1/characters/1/states",
+			),
+		).toBe(true);
+		const drawer = host.querySelector('[data-bdi-drawer="1"]');
+		expect(drawer).not.toBeNull();
+		expect(drawer.textContent).toContain("安全撤离渡口");
+		expect(drawer.textContent).toContain("假意交出空白信封");
+		expect(drawer.textContent).toContain("冷静紧绷");
+
+		// 切换到第 0 回合（初始种子）
+		const turnSelect = drawer.querySelector('[data-bdi-turn-select="1"]');
+		await act(async () => {
+			const setter = Object.getOwnPropertyDescriptor(
+				window.HTMLSelectElement.prototype,
+				"value",
+			).set;
+			setter.call(turnSelect, "0");
+			turnSelect.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		expect(drawer.textContent).toContain("保全密信");
+		expect(drawer.textContent).toContain("试探林岚口风");
+	});
+
+	it("Workflow 2：支持从场景只读导入节拍、编辑排序并在启动推演后实时更新节拍进度", async () => {
+		setAppForTests({
+			api: vi.fn(async (method, path, body) => {
+				apiCalls.push({ method, path, body });
+				if (method === "GET" && path.includes("/characters?limit=50")) {
+					return { characters: [{ id: 1, name: "沈砚", role: "主角" }] };
+				}
+				if (method === "GET" && path.endsWith("/branches"))
+					return { items: [] };
+				if (method === "GET" && path.endsWith("/simulations")) {
+					return { simulations: [] };
+				}
+				if (method === "GET" && path.endsWith("/scenes")) {
+					return {
+						scenes: [
+							{
+								id: 31,
+								title: "雨夜渡口",
+								abstract_act: "试探来人身份；交换密信暗号",
+							},
+						],
+					};
+				}
+				if (method === "GET" && path.endsWith("/chapters")) {
+					return { chapters: [] };
+				}
+				if (method === "POST" && path.endsWith("/simulations")) {
+					return {
+						simulation: {
+							id: "sim_beat_1",
+							bookId: 7,
+							status: "running",
+							characters: [{ id: 1, name: "沈砚", role: "主角" }],
+							beatSheet: body.beatSheet,
+							sceneId: body.sceneId,
+							transcript: [],
+							scratchpad: { proposals: [] },
+						},
+					};
+				}
+				if (
+					method === "GET" &&
+					path === "/api/books/7/simulations/sim_beat_1"
+				) {
+					return {
+						simulation: {
+							id: "sim_beat_1",
+							bookId: 7,
+							status: "finished",
+							currentTurn: 2,
+							turns: 2,
+							characters: [{ id: 1, name: "沈砚", role: "主角" }],
+							transcript: [],
+							scratchpad: { proposals: [] },
+						},
+						events: [],
+					};
+				}
+				return {};
+			}),
+		});
+
+		globalThis.fetch = vi.fn(async () =>
+			makeSSEResponse([
+				{
+					seq: 1,
+					simId: "sim_beat_1",
+					type: "beat_started",
+					payload: { beatIndex: 0, title: "雨夜渡口 · 节拍 2" },
+				},
+				{
+					seq: 2,
+					simId: "sim_beat_1",
+					type: "beat_advanced",
+					payload: {
+						fromBeatIndex: 0,
+						nextBeatIndex: 1,
+						reason: "condition_met",
+					},
+				},
+				{
+					seq: 3,
+					simId: "sim_beat_1",
+					type: "beat_advanced",
+					payload: {
+						fromBeatIndex: 1,
+						reason: "max_turns_reached",
+					},
+				},
+				{
+					seq: 4,
+					simId: "sim_beat_1",
+					type: "simulation_finished",
+					payload: { turns: 2 },
+				},
+			]),
+		);
+
+		await act(async () => {
+			root.render(<DirectorSimulationPanel bookId="7" store={store} />);
+		});
+		await flush();
+
+		// 选择场景并导入节拍（仅调用 GET /scenes，不修改 scenes）
+		const sceneSelect = host.querySelector('[data-beat-scene-select="1"]');
+		await act(async () => {
+			const setter = Object.getOwnPropertyDescriptor(
+				window.HTMLSelectElement.prototype,
+				"value",
+			).set;
+			setter.call(sceneSelect, "31");
+			sceneSelect.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		await act(async () => {
+			host.querySelector('[data-beat-import-scene="1"]').click();
+		});
+		expect(host.querySelectorAll("[data-beat-row]").length).toBe(2);
+
+		// 将第 2 个节拍上移，再添加一个新节拍然后删除
+		await act(async () => {
+			host.querySelector('[data-beat-up="1"]').click();
+		});
+		await act(async () => {
+			host.querySelector('[data-beat-add="1"]').click();
+		});
+		expect(host.querySelectorAll("[data-beat-row]").length).toBe(3);
+		await act(async () => {
+			host.querySelector('[data-beat-remove="2"]').click();
+		});
+		expect(host.querySelectorAll("[data-beat-row]").length).toBe(2);
+
+		// 启动推演，校验 payload 包含 beatSheet 和 sceneId
+		await act(async () => {
+			host.querySelector("[data-sim-start]").click();
+		});
+		await flush(12);
+
+		const startCall = apiCalls.find(
+			(c) => c.method === "POST" && c.path === "/api/books/7/simulations",
+		);
+		expect(startCall).toBeDefined();
+		expect(startCall.body.sceneId).toBe(31);
+		expect(startCall.body.beatSheet).toHaveLength(2);
+		expect(startCall.body.beatSheet[0].goal).toBe("交换密信暗号");
+
+		// 验证实时节拍进度条展示 condition_met 与 max_turns_reached
+		const progress = host.querySelector('[data-beat-progress="1"]');
+		expect(progress).not.toBeNull();
+		expect(progress.textContent).toContain("条件达成");
+		expect(progress.textContent).toContain("达到回合上限");
+	});
+
+	it("Workflow 3：渲染 Critic 裁决流、支持实时导演介入并原地恢复已暂停会话", async () => {
+		let streamCount = 0;
+		setAppForTests({
+			api: vi.fn(async (method, path, body) => {
+				apiCalls.push({ method, path, body });
+				if (method === "GET" && path.includes("/characters?limit=50")) {
+					return { characters: [{ id: 1, name: "沈砚", role: "主角" }] };
+				}
+				if (method === "GET" && path.endsWith("/branches"))
+					return { items: [] };
+				if (method === "GET" && path.endsWith("/simulations")) {
+					return { simulations: [] };
+				}
+				if (method === "GET" && path.endsWith("/scenes")) return { scenes: [] };
+				if (method === "GET" && path.endsWith("/chapters")) {
+					return { chapters: [] };
+				}
+				if (method === "POST" && path.endsWith("/simulations")) {
+					return {
+						simulation: {
+							id: "sim_critic_1",
+							bookId: 7,
+							status: "running",
+							currentTurn: 1,
+							turns: 3,
+							characters: [{ id: 1, name: "沈砚", role: "主角" }],
+							transcript: [],
+							scratchpad: { proposals: [] },
+						},
+					};
+				}
+				if (
+					method === "POST" &&
+					path === "/api/books/7/simulations/sim_critic_1/intervene"
+				) {
+					return { ok: true };
+				}
+				if (
+					method === "POST" &&
+					path === "/api/books/7/simulations/sim_critic_1/resume"
+				) {
+					return {
+						simulation: {
+							id: "sim_critic_1",
+							bookId: 7,
+							status: "running",
+							currentTurn: 1,
+							turns: 4,
+							characters: [{ id: 1, name: "沈砚", role: "主角" }],
+							transcript: [],
+							scratchpad: { proposals: [] },
+						},
+					};
+				}
+				if (
+					method === "GET" &&
+					path === "/api/books/7/simulations/sim_critic_1"
+				) {
+					return {
+						simulation: {
+							id: "sim_critic_1",
+							bookId: 7,
+							status: streamCount >= 2 ? "finished" : "paused",
+							currentTurn: streamCount >= 2 ? 2 : 1,
+							turns: 4,
+							characters: [{ id: 1, name: "沈砚", role: "主角" }],
+							transcript: [],
+							scratchpad: { proposals: [] },
+						},
+						events: [],
+					};
+				}
+				return {};
+			}),
+		});
+
+		const fetchMock = vi.fn(async () => {
+			streamCount += 1;
+			if (streamCount === 1) {
+				return makeSSEResponse([
+					{
+						seq: 1,
+						simId: "sim_critic_1",
+						type: "critic_verdict",
+						payload: {
+							turn: 1,
+							action: "pause_for_author",
+							reason: "人物冲突停滞，建议导演介入",
+							directive: "引入巡防队长打破僵局",
+						},
+					},
+					{
+						seq: 2,
+						simId: "sim_critic_1",
+						type: "director_intervention",
+						payload: { turn: 1, note: "巡防鸣锣逼近" },
+					},
+					{
+						seq: 3,
+						simId: "sim_critic_1",
+						type: "simulation_paused",
+						payload: { turn: 1, reason: "critic_pause" },
+					},
+				]);
+			}
+			return makeSSEResponse([
+				{
+					seq: 4,
+					simId: "sim_critic_1",
+					type: "simulation_finished",
+					payload: { turns: 2 },
+				},
+			]);
+		});
+		globalThis.fetch = fetchMock;
+
+		await act(async () => {
+			root.render(<DirectorSimulationPanel bookId="7" store={store} />);
+		});
+		await flush();
+
+		await act(async () => {
+			host.querySelector("[data-sim-start]").click();
+		});
+		await flush(12);
+
+		// 验证 Critic 裁决流与导演介入记录
+		const criticFeed = host.querySelector('[data-critic-feed="1"]');
+		expect(criticFeed).not.toBeNull();
+		expect(criticFeed.textContent).toContain("人物冲突停滞，建议导演介入");
+		expect(criticFeed.textContent).toContain("引入巡防队长打破僵局");
+		expect(criticFeed.textContent).toContain("巡防鸣锣逼近");
+
+		// 发送实时导演介入
+		const interveneInput = host.querySelector(
+			'[data-director-intervene-input="1"]',
+		);
+		await act(async () => {
+			const setter = Object.getOwnPropertyDescriptor(
+				window.HTMLInputElement.prototype,
+				"value",
+			).set;
+			setter.call(interveneInput, "让渡船突然离岸");
+			interveneInput.dispatchEvent(new Event("input", { bubbles: true }));
+		});
+		await act(async () => {
+			host.querySelector('[data-director-intervene-submit="1"]').click();
+		});
+		await flush();
+
+		expect(
+			apiCalls.some(
+				(c) =>
+					c.method === "POST" &&
+					c.path === "/api/books/7/simulations/sim_critic_1/intervene" &&
+					c.body?.note === "让渡船突然离岸",
+			),
+		).toBe(true);
+
+		// 原地继续推演（应调用 POST .../resume 而非 POST /simulations，且以 afterSeq=3 重连 SSE）
+		const startCountBefore = apiCalls.filter(
+			(c) => c.method === "POST" && c.path === "/api/books/7/simulations",
+		).length;
+
+		await act(async () => {
+			host.querySelector("[data-sim-resume]").click();
+		});
+		await flush(12);
+
+		expect(
+			apiCalls.some(
+				(c) =>
+					c.method === "POST" &&
+					c.path === "/api/books/7/simulations/sim_critic_1/resume",
+			),
+		).toBe(true);
+		const startCountAfter = apiCalls.filter(
+			(c) => c.method === "POST" && c.path === "/api/books/7/simulations",
+		).length;
+		expect(startCountAfter).toBe(startCountBefore);
+		expect(fetchMock).toHaveBeenLastCalledWith(
+			"/api/books/7/simulations/sim_critic_1/stream?afterSeq=3",
+			expect.objectContaining({ method: "GET" }),
+		);
+		expect(host.querySelector("[data-sim-status]").dataset.simStatus).toBe(
+			"finished",
+		);
+	});
+
+	it("Workflow 4：散文渲染弹窗支持 POV 预览生成、历史对比、显式导出与 409 冲突错误展示", async () => {
+		let exportCallIndex = 0;
+		setAppForTests({
+			api: vi.fn(async (method, path, body) => {
+				apiCalls.push({ method, path, body });
+				if (method === "GET" && path.includes("/characters?limit=50")) {
+					return {
+						characters: [
+							{ id: 1, name: "沈砚", role: "主角" },
+							{ id: 2, name: "林岚", role: "搭档" },
+						],
+					};
+				}
+				if (method === "GET" && path.endsWith("/branches"))
+					return { items: [] };
+				if (method === "GET" && path.endsWith("/scenes")) return { scenes: [] };
+				if (method === "GET" && path.endsWith("/chapters")) {
+					return {
+						chapters: [
+							{ id: 101, title: "第一章（已锁定）", locked: 1, revision: 5 },
+							{ id: 102, title: "第二章（草稿）", locked: 0, revision: 3 },
+						],
+					};
+				}
+				if (method === "GET" && path.endsWith("/simulations")) {
+					return {
+						simulations: [
+							{
+								id: "sim_done_1",
+								bookId: 7,
+								premise: "雨夜渡口对峙",
+								status: "finished",
+								currentTurn: 2,
+								turns: 2,
+							},
+						],
+					};
+				}
+				if (
+					method === "GET" &&
+					path === "/api/books/7/simulations/sim_done_1"
+				) {
+					return {
+						simulation: {
+							id: "sim_done_1",
+							bookId: 7,
+							premise: "雨夜渡口对峙",
+							status: "finished",
+							currentTurn: 2,
+							turns: 2,
+							characters: [
+								{ id: 1, name: "沈砚", role: "主角" },
+								{ id: 2, name: "林岚", role: "搭档" },
+							],
+							transcript: [{ turn: 1, resolution: "渡口僵持" }],
+							scratchpad: { proposals: [] },
+						},
+						events: [],
+					};
+				}
+				if (
+					method === "GET" &&
+					path === "/api/books/7/simulations/sim_done_1/renders"
+				) {
+					return {
+						renders: [
+							{
+								id: "rnd_1",
+								povCharacterId: null,
+								turnStart: 1,
+								turnEnd: 2,
+								prose: "全知视角初始散文草稿。",
+								stylePackNames: ["冷峻武侠风"],
+								sceneMetadata: {
+									title: "渡口夜雨",
+									abstract_act: "双方试探底牌",
+									location_label: "城南渡口",
+									story_time_label: "亥时三刻",
+								},
+							},
+						],
+					};
+				}
+				if (
+					method === "POST" &&
+					path === "/api/books/7/simulations/sim_done_1/render"
+				) {
+					return {
+						render: {
+							id: "rnd_2",
+							povCharacterId: 1,
+							turnStart: 1,
+							turnEnd: 2,
+							prose: "沈砚按住袖中密信，听着雨声逼近。",
+							stylePackNames: ["冷峻武侠风", "悬疑潜行"],
+							sceneMetadata: {
+								title: "袖中密信",
+								abstract_act: "沈砚暗藏密信与林岚周旋",
+								location_label: "城南渡口",
+								story_time_label: "亥时三刻",
+							},
+						},
+					};
+				}
+				if (
+					method === "POST" &&
+					path === "/api/books/7/simulations/sim_done_1/renders/rnd_2/export"
+				) {
+					exportCallIndex += 1;
+					if (exportCallIndex === 1) {
+						const conflictErr = new Error("Revision mismatch");
+						conflictErr.code = "CHAPTER_CONFLICT";
+						throw conflictErr;
+					}
+					return { chapter: { id: 102 }, scene: { id: 88 } };
+				}
+				return {};
+			}),
+		});
+
+		await act(async () => {
+			root.render(<DirectorSimulationPanel bookId="7" store={store} />);
+		});
+		await flush();
+
+		// 加载历史已完成会话
+		await act(async () => {
+			host.querySelector('[data-sim-history="sim_done_1"]').click();
+		});
+		await flush(8);
+
+		// 点击散文渲染按钮打开弹窗
+		const openBtn = host.querySelector('[data-open-prose-modal="1"]');
+		expect(openBtn).not.toBeNull();
+		await act(async () => {
+			openBtn.click();
+		});
+		await flush(8);
+
+		const modal = host.querySelector('[data-prose-modal="1"]');
+		expect(modal).not.toBeNull();
+		expect(modal.querySelector('[data-prose-content="1"]').value).toBe(
+			"全知视角初始散文草稿。",
+		);
+		expect(modal.textContent).toContain("冷峻武侠风");
+
+		// 切换 POV 为沈砚并生成新预览
+		const povSelect = modal.querySelector('[data-prose-pov="1"]');
+		await act(async () => {
+			const setter = Object.getOwnPropertyDescriptor(
+				window.HTMLSelectElement.prototype,
+				"value",
+			).set;
+			setter.call(povSelect, "1");
+			povSelect.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		await act(async () => {
+			modal.querySelector('[data-prose-generate="1"]').click();
+		});
+		await flush(8);
+
+		expect(modal.querySelector('[data-prose-content="1"]').value).toBe(
+			"沈砚按住袖中密信，听着雨声逼近。",
+		);
+		expect(modal.textContent).toContain("悬疑潜行");
+
+		// 切换导出模式为 append_chapter，验证锁定章节被禁用且传入 expectedRevision
+		const modeSelect = modal.querySelector('[data-prose-export-mode="1"]');
+		await act(async () => {
+			const setter = Object.getOwnPropertyDescriptor(
+				window.HTMLSelectElement.prototype,
+				"value",
+			).set;
+			setter.call(modeSelect, "append_chapter");
+			modeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		const chapterSelect = modal.querySelector(
+			'[data-prose-export-chapter="1"]',
+		);
+		const lockedOpt = Array.from(chapterSelect.options).find(
+			(o) => o.value === "101",
+		);
+		expect(lockedOpt.disabled).toBe(true);
+
+		// 第一次导出返回 409 CHAPTER_CONFLICT，校验错误提示展示且草稿内容保留
+		await act(async () => {
+			modal.querySelector('[data-prose-export-submit="1"]').click();
+		});
+		await flush(8);
+
+		expect(
+			modal.querySelector('[data-prose-error="1"]')?.textContent,
+		).toContain("CHAPTER_CONFLICT");
+		expect(modal.querySelector('[data-prose-content="1"]').value).toBe(
+			"沈砚按住袖中密信，听着雨声逼近。",
+		);
+
+		// 第二次导出成功，校验携带 expectedRevision: 3 与 createScene: true
+		await act(async () => {
+			modal.querySelector('[data-prose-export-submit="1"]').click();
+		});
+		await flush(8);
+
+		const exportCall = apiCalls.find(
+			(c) =>
+				c.method === "POST" &&
+				c.path === "/api/books/7/simulations/sim_done_1/renders/rnd_2/export",
+		);
+		expect(exportCall.body.mode).toBe("append_chapter");
+		expect(exportCall.body.chapterId).toBe(102);
+		expect(exportCall.body.expectedRevision).toBe(3);
+		expect(exportCall.body.createScene).toBe(true);
+		expect(
+			modal.querySelector('[data-prose-notice="1"]')?.textContent,
+		).toContain("导出成功");
+	});
 });

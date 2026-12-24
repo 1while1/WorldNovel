@@ -1,8 +1,10 @@
 // 导演模拟沙盘（Director Simulation Sandbox）：
 // 对接真实无头多角色推演后端（POST /api/books/:bookId/simulations、
-// GET /api/books/:bookId/simulations/:simId/stream SSE、cancel、promote），
+// GET /api/books/:bookId/simulations/:simId/stream SSE、cancel、promote、
+// characters/:characterId/states BDI、intervene、resume、render/renders/export），
 // 复用 chat-event-hub 多路复用事件流存储（按 (runId, actorId) 隔离并发角色通道），
-// 支持 disclosure_gate 视角保密门禁交互决策、simulation_paused 断点续演及沙盒提案采纳/丢弃。
+// 支持 BDI 心智状态检查器与折叠内心独白、节拍表编排与实时进度、每回合 Critic 裁决流与实时介入/原地续演、
+// 以及文风对齐散文渲染预览与零自动写正典显式导出。
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getApp } from "../lib/app-runtime.js";
 import {
@@ -11,10 +13,17 @@ import {
 } from "../lib/chat-event-hub.js";
 import {
 	cancelSimulation,
+	exportSimulationRender,
 	getSimulation,
+	getSimulationCharacterStates,
+	interveneSimulation,
 	listBranches,
+	listScenes,
+	listSimulationRenders,
 	listSimulations,
 	promoteSimulationProposals,
+	renderSimulationProse,
+	resumeSimulation,
 	revealFact,
 	startSimulation,
 	streamSimulation,
@@ -31,6 +40,25 @@ const STATUS_LABELS = {
 	failed: "推演失败",
 };
 
+const BEAT_STATUS_LABELS = {
+	pending: "待开始",
+	active: "进行中",
+	completed: "已完成",
+	skipped: "已跳过",
+};
+
+const BEAT_REASON_LABELS = {
+	condition_met: "条件达成",
+	max_turns_reached: "达到回合上限",
+};
+
+const CRITIC_ACTION_LABELS = {
+	approve: "通过（Approve）",
+	steer_next_turn: "引导下回合（Steer）",
+	retry_turn: "重演本回合（Retry）",
+	pause_for_author: "暂停等待导演（Pause）",
+};
+
 const TERMINAL_SSE_TYPES = new Set([
 	"simulation_finished",
 	"simulation_error",
@@ -40,6 +68,300 @@ const TERMINAL_SSE_TYPES = new Set([
 
 function actorKey(characterId) {
 	return `char-${characterId}`;
+}
+
+function safeJsonParse(raw, fallback) {
+	if (raw == null) return fallback;
+	if (typeof raw !== "string") return raw;
+	try {
+		return JSON.parse(raw);
+	} catch {
+		return fallback;
+	}
+}
+
+function normalizeBdiList(raw) {
+	const parsed = safeJsonParse(raw, []);
+	if (Array.isArray(parsed)) return parsed;
+	if (parsed && typeof parsed === "object") {
+		return Object.entries(parsed).map(([k, v]) =>
+			typeof v === "string" ? `${k}: ${v}` : { key: k, ...v },
+		);
+	}
+	return typeof raw === "string" && raw.trim() ? [raw.trim()] : [];
+}
+
+function formatBdiItem(item) {
+	if (item == null) return "";
+	if (typeof item === "string" || typeof item === "number") return String(item);
+	if (typeof item === "object") {
+		const parts = [
+			item.factKey || item.fact_key || item.key || item.title || item.id,
+			item.status,
+			item.claim ||
+				item.belief_claim ||
+				item.beliefClaim ||
+				item.summary ||
+				item.description ||
+				item.text ||
+				item.goal,
+		].filter(Boolean);
+		return parts.length > 0 ? parts.join(" · ") : JSON.stringify(item);
+	}
+	return String(item);
+}
+
+function hasMonologueSecretWarning(disclosureMeta) {
+	if (!disclosureMeta || typeof disclosureMeta !== "object") return false;
+	if (
+		disclosureMeta.monologueBlocked ||
+		disclosureMeta.privateBlocked ||
+		disclosureMeta.blocked ||
+		disclosureMeta.warning ||
+		disclosureMeta.hasWarning ||
+		disclosureMeta.secretWarning ||
+		disclosureMeta.leaked
+	) {
+		return true;
+	}
+	const leakedLists = [
+		disclosureMeta.monologueLeakedFactIds,
+		disclosureMeta.leakedFactIds,
+		disclosureMeta.leaked_fact_ids,
+		disclosureMeta.violations,
+	];
+	return leakedLists.some((list) => Array.isArray(list) && list.length > 0);
+}
+
+function getDisclosureWarningFacts(disclosureMeta) {
+	if (!disclosureMeta || typeof disclosureMeta !== "object") return [];
+	const candidates = [
+		disclosureMeta.monologueLeakedFactIds,
+		disclosureMeta.leakedFactIds,
+		disclosureMeta.leaked_fact_ids,
+	];
+	for (const list of candidates) {
+		if (Array.isArray(list) && list.length > 0) return list;
+	}
+	if (Array.isArray(disclosureMeta.violations)) {
+		return disclosureMeta.violations
+			.map((v) => v?.factId || v?.fact_id || v?.factKey || v?.message)
+			.filter(Boolean);
+	}
+	return [];
+}
+
+function normalizeBdiState(raw) {
+	if (!raw || typeof raw !== "object") return null;
+	const src =
+		raw.state && typeof raw.state === "object" ? { ...raw, ...raw.state } : raw;
+	const characterId = src.characterId ?? src.character_id;
+	if (characterId == null) return null;
+	const turn = Number(src.turn ?? 0);
+	const disclosureMeta = safeJsonParse(
+		src.disclosureMeta ?? src.disclosure_meta ?? src.disclosure_meta_json,
+		null,
+	);
+	return {
+		characterId: Number(characterId),
+		characterName: src.characterName || src.character_name || "",
+		turn: Number.isFinite(turn) ? turn : 0,
+		beliefs: normalizeBdiList(src.beliefs ?? src.beliefs_json),
+		desires: normalizeBdiList(src.desires ?? src.desires_json),
+		intentions: normalizeBdiList(src.intentions ?? src.intentions_json),
+		emotionalState: String(
+			src.emotionalState ?? src.emotional_state ?? "",
+		).trim(),
+		innerMonologue: String(
+			src.innerMonologue ??
+				src.inner_monologue ??
+				src.privateThought ??
+				src.private_thought ??
+				"",
+		),
+		publicAction: String(
+			src.publicAction ?? src.public_action ?? src.action ?? "",
+		),
+		disclosureMeta,
+	};
+}
+
+function mergeBdiStateMap(prevMap, incomingList) {
+	const next = { ...prevMap };
+	let changed = false;
+	for (const item of incomingList) {
+		const norm = normalizeBdiState(item);
+		if (!norm) continue;
+		const key = String(norm.characterId);
+		const existing = Array.isArray(next[key]) ? [...next[key]] : [];
+		const idx = existing.findIndex((s) => s.turn === norm.turn);
+		if (idx >= 0) {
+			const merged = {
+				...existing[idx],
+				...norm,
+				beliefs: norm.beliefs.length > 0 ? norm.beliefs : existing[idx].beliefs,
+				desires: norm.desires.length > 0 ? norm.desires : existing[idx].desires,
+				intentions:
+					norm.intentions.length > 0
+						? norm.intentions
+						: existing[idx].intentions,
+				emotionalState: norm.emotionalState || existing[idx].emotionalState,
+				innerMonologue: norm.innerMonologue || existing[idx].innerMonologue,
+				publicAction: norm.publicAction || existing[idx].publicAction,
+				disclosureMeta: norm.disclosureMeta || existing[idx].disclosureMeta,
+			};
+			existing[idx] = merged;
+		} else {
+			existing.push(norm);
+		}
+		existing.sort((a, b) => a.turn - b.turn);
+		next[key] = existing;
+		changed = true;
+	}
+	return changed ? next : prevMap;
+}
+
+function extractSimCharacterStates(sim) {
+	const raw = sim?.characterStates ?? sim?.character_states;
+	if (!raw) return [];
+	if (Array.isArray(raw)) return raw;
+	if (typeof raw === "object") {
+		const out = [];
+		for (const [charId, val] of Object.entries(raw)) {
+			if (Array.isArray(val)) {
+				for (const entry of val) {
+					out.push({ characterId: Number(charId), ...entry });
+				}
+			} else if (val && typeof val === "object") {
+				out.push({ characterId: Number(charId), ...val });
+			}
+		}
+		return out;
+	}
+	return [];
+}
+
+function parseAbstractActToBeats(scene) {
+	if (!scene) return [];
+	const rawText = String(scene.abstract_act || scene.abstractAct || "").trim();
+	const sceneTitle = String(scene.title || `场景 #${scene.id}`).trim();
+	if (!rawText) {
+		return [
+			{
+				id: `beat_scene_${scene.id}_1`,
+				title: sceneTitle,
+				goal: sceneTitle,
+				exitCondition: "",
+				maxTurns: 2,
+			},
+		];
+	}
+	const parts = rawText
+		.split(/\r?\n|[；;→]+/)
+		.map((line) => line.replace(/^\s*(?:\d+[.、)）]|[-*•])\s*/, "").trim())
+		.filter(Boolean);
+	const lines = parts.length > 0 ? parts : [rawText];
+	return lines.map((line, idx) => ({
+		id: `beat_scene_${scene.id}_${idx + 1}`,
+		title: lines.length === 1 ? sceneTitle : `${sceneTitle} · 节拍 ${idx + 1}`,
+		goal: line,
+		exitCondition: "",
+		maxTurns: 2,
+	}));
+}
+
+function normalizeBeatItem(beat, idx) {
+	if (!beat || typeof beat !== "object") return null;
+	return {
+		id: String(beat.id || `beat_${idx + 1}`),
+		title: String(beat.title || `节拍 ${idx + 1}`),
+		goal: String(beat.goal || beat.description || ""),
+		exitCondition: String(beat.exitCondition || beat.exit_condition || ""),
+		maxTurns: Math.max(1, Number(beat.maxTurns ?? beat.max_turns ?? 2) || 2),
+	};
+}
+
+function normalizeRenderRecord(raw) {
+	if (!raw || typeof raw !== "object") return null;
+	const id = raw.id ?? raw.renderId ?? raw.render_id;
+	if (id == null) return null;
+	const stylePacksRaw =
+		raw.stylePackNames ??
+		raw.style_pack_names ??
+		raw.resolvedStylePacks ??
+		raw.stylePacks ??
+		raw.style_packs ??
+		safeJsonParse(raw.style_packs_json, []);
+	const stylePacks = Array.isArray(stylePacksRaw)
+		? stylePacksRaw
+				.map((p) => (typeof p === "string" ? p : p?.name || p?.title || p?.id))
+				.filter(Boolean)
+		: [];
+	const sceneMetaRaw = safeJsonParse(
+		raw.sceneMetadata ??
+			raw.scene_metadata ??
+			raw.suggestedSceneMetadata ??
+			raw.suggested_scene_metadata ??
+			raw.scene_metadata_json,
+		{},
+	);
+	return {
+		id,
+		simId: raw.simId ?? raw.sim_id,
+		povCharacterId: raw.povCharacterId ?? raw.pov_character_id ?? null,
+		turnStart: Number(raw.turnStart ?? raw.turn_start ?? 1) || 1,
+		turnEnd: Number(raw.turnEnd ?? raw.turn_end ?? 1) || 1,
+		prose: String(raw.prose ?? raw.content ?? raw.rendered_prose ?? ""),
+		stylePacks,
+		sceneMetadata:
+			sceneMetaRaw && typeof sceneMetaRaw === "object" ? sceneMetaRaw : {},
+		model: raw.model || raw.modelName || raw.model_name || "",
+		createdAt: raw.createdAt || raw.created_at || "",
+		exportedChapterId: raw.exportedChapterId ?? raw.exported_chapter_id ?? null,
+		exportedSceneId: raw.exportedSceneId ?? raw.exported_scene_id ?? null,
+	};
+}
+
+function extractErrorCode(err) {
+	return (
+		err?.code || err?.data?.code || err?.body?.code || err?.error?.code || ""
+	);
+}
+
+function formatExportError(err) {
+	const code = extractErrorCode(err);
+	const rawMsg = err?.message || "";
+	if (code === "CHAPTER_LOCKED" || rawMsg.includes("CHAPTER_LOCKED")) {
+		return {
+			code: "CHAPTER_LOCKED",
+			message:
+				"导出被拒绝（409 CHAPTER_LOCKED）：目标章节已锁定，禁止写入或覆盖。请切换至未锁定草稿章节或选择新建章节。",
+			isConsistencyViolation: false,
+		};
+	}
+	if (code === "CHAPTER_CONFLICT" || rawMsg.includes("CHAPTER_CONFLICT")) {
+		return {
+			code: "CHAPTER_CONFLICT",
+			message:
+				"导出被拒绝（409 CHAPTER_CONFLICT）：目标章节版本（Revision）已发生变更，请刷新章节列表确认最新内容后再试。",
+			isConsistencyViolation: false,
+		};
+	}
+	if (
+		code === "CONSISTENCY_VIOLATION" ||
+		rawMsg.includes("CONSISTENCY_VIOLATION")
+	) {
+		return {
+			code: "CONSISTENCY_VIOLATION",
+			message: `导出被拒绝（409 CONSISTENCY_VIOLATION）：正文触发一致性硬校验冲突${rawMsg ? `（${rawMsg}）` : ""}。请修改散文内容，或显式勾选「允许追溯修订（allowRetcon）」并填写原因后重试。`,
+			isConsistencyViolation: true,
+		};
+	}
+	return {
+		code: code || "EXPORT_FAILED",
+		message: rawMsg || "导出散文失败，请稍后重试。",
+		isConsistencyViolation: false,
+	};
 }
 
 export default function DirectorSimulationPanel({
@@ -64,6 +386,12 @@ export default function DirectorSimulationPanel({
 	);
 	const [branches, setBranches] = useState([]);
 	const [branchId, setBranchId] = useState("");
+	const [scenes, setScenes] = useState([]);
+	const [selectedSceneId, setSelectedSceneId] = useState("");
+	const [beatSheet, setBeatSheet] = useState([]);
+	const [beatProgress, setBeatProgress] = useState([]);
+	const [chapters, setChapters] = useState([]);
+
 	const [premise, setPremise] = useState(
 		"雨夜渡口对峙：各方隐瞒真实目的，在巡防到来前试探彼此底牌。",
 	);
@@ -77,6 +405,44 @@ export default function DirectorSimulationPanel({
 	const [notice, setNotice] = useState(null);
 	const [liveEvents, setLiveEvents] = useState([]);
 	const [disclosureGates, setDisclosureGates] = useState([]);
+	const [criticVerdicts, setCriticVerdicts] = useState([]);
+	const [interventions, setInterventions] = useState([]);
+	const [interventionNote, setInterventionNote] = useState("");
+	const [resumeAdditionalTurns, setResumeAdditionalTurns] = useState(0);
+
+	// Workflow 1: BDI states & collapsible inner monologue
+	const [bdiStatesByChar, setBdiStatesByChar] = useState({});
+	const [expandedMonologues, setExpandedMonologues] = useState({});
+	const [bdiDrawerCharId, setBdiDrawerCharId] = useState(null);
+	const [bdiDrawerTurn, setBdiDrawerTurn] = useState(null);
+	const [bdiDrawerLoading, setBdiDrawerLoading] = useState(false);
+
+	// Workflow 4: Prose Renderer modal & explicit export
+	const [proseModalOpen, setProseModalOpen] = useState(false);
+	const [proseRenders, setProseRenders] = useState([]);
+	const [selectedRenderId, setSelectedRenderId] = useState("");
+	const [prosePovCharId, setProsePovCharId] = useState("");
+	const [proseTurnStart, setProseTurnStart] = useState(1);
+	const [proseTurnEnd, setProseTurnEnd] = useState(1);
+	const [proseStyleEnabled, setProseStyleEnabled] = useState(true);
+	const [proseDraftContent, setProseDraftContent] = useState("");
+	const [proseSceneMeta, setProseSceneMeta] = useState({
+		title: "",
+		abstract_act: "",
+		location_label: "",
+		story_time_label: "",
+	});
+	const [proseBusy, setProseBusy] = useState(false);
+	const [proseError, setProseError] = useState(null);
+	const [proseNotice, setProseNotice] = useState(null);
+	const [exportMode, setExportMode] = useState("new_chapter");
+	const [exportTitle, setExportTitle] = useState("");
+	const [exportChapterId, setExportChapterId] = useState("");
+	const [exportCreateScene, setExportCreateScene] = useState(true);
+	const [exportAllowRetcon, setExportAllowRetcon] = useState(false);
+	const [exportRetconReason, setExportRetconReason] = useState("");
+	const [exportNeedsRetconOption, setExportNeedsRetconOption] = useState(false);
+
 	const [laneTick, setLaneTick] = useState(0);
 	const [busyAction, setBusyAction] = useState(false);
 	const [gateDecisionNote, setGateDecisionNote] = useState("");
@@ -85,6 +451,7 @@ export default function DirectorSimulationPanel({
 	const streamHandleRef = useRef(null);
 	const mountedRef = useRef(true);
 	const seqByActorRef = useRef(new Map());
+	const lastSeqRef = useRef(0);
 
 	const runId = activeSim?.id || `sim-${bookId || "local"}-idle`;
 
@@ -130,7 +497,11 @@ export default function DirectorSimulationPanel({
 			charPromise,
 			listBranches(bookId).catch(() => ({ items: [] })),
 			listSimulations(bookId).catch(() => ({ simulations: [] })),
-		]).then(([charRes, branchRes, simRes]) => {
+			listScenes(bookId).catch(() => ({ scenes: [], items: [] })),
+			app
+				.api("GET", `/api/books/${encodeURIComponent(bookId)}/chapters`)
+				.catch(() => ({ chapters: [] })),
+		]).then(([charRes, branchRes, simRes, sceneRes, chapterRes]) => {
 			if (!alive) return;
 			const charList = charRes?.characters || charRes?.items || [];
 			setCharacters(charList);
@@ -139,6 +510,8 @@ export default function DirectorSimulationPanel({
 			);
 			setBranches(branchRes?.items || []);
 			setSimulations(simRes?.simulations || []);
+			setScenes(sceneRes?.scenes || sceneRes?.items || []);
+			setChapters(chapterRes?.chapters || chapterRes?.items || []);
 		});
 
 		return () => {
@@ -155,9 +528,47 @@ export default function DirectorSimulationPanel({
 		};
 	}, [store, runId]);
 
+	function syncBeatProgressFromSim(sim) {
+		const rawSheet = sim?.beatSheet ?? sim?.beat_sheet;
+		const rawState = sim?.beatState ?? sim?.beat_state;
+		if (!Array.isArray(rawSheet) || rawSheet.length === 0) return;
+		const normalized = rawSheet.map(normalizeBeatItem).filter(Boolean);
+		const statuses =
+			rawState?.beats || rawState?.statuses || rawState?.items || [];
+		const currentIdx = Number(
+			rawState?.currentBeatIndex ?? rawState?.current_beat_index ?? -1,
+		);
+		setBeatProgress((prev) =>
+			normalized.map((beat, idx) => {
+				const stEntry = Array.isArray(statuses)
+					? statuses.find((s) => s?.id === beat.id) || statuses[idx]
+					: statuses?.[beat.id];
+				const prevItem = prev.find((p) => p.id === beat.id);
+				let beatStatus =
+					(typeof stEntry === "string" ? stEntry : stEntry?.status) ||
+					prevItem?.status ||
+					"pending";
+				if (beatStatus === "pending" && idx === currentIdx) {
+					beatStatus = "active";
+				}
+				return {
+					...beat,
+					status: beatStatus,
+					reason:
+						(typeof stEntry === "object" ? stEntry?.reason : "") ||
+						prevItem?.reason ||
+						"",
+				};
+			}),
+		);
+	}
+
 	function ingestSimEvent(simId, evt) {
 		if (!evt || typeof evt !== "object") return;
 		const payload = evt.payload || {};
+		if (evt.seq != null && Number(evt.seq) > lastSeqRef.current) {
+			lastSeqRef.current = Number(evt.seq);
+		}
 		setLiveEvents((prev) => {
 			if (prev.some((e) => e.seq === evt.seq && evt.seq != null)) return prev;
 			return [...prev, evt];
@@ -183,21 +594,191 @@ export default function DirectorSimulationPanel({
 					payload: { status: "streaming" },
 				});
 			}
+			if (Array.isArray(payload.beatSheet) && payload.beatSheet.length > 0) {
+				setBeatProgress(
+					payload.beatSheet
+						.map(normalizeBeatItem)
+						.filter(Boolean)
+						.map((b) => ({ ...b, status: "pending", reason: "" })),
+				);
+			}
 			return;
 		}
 
 		if (evt.type === "character_action") {
-			const aid = actorKey(payload.characterId);
+			const aid = actorKey(payload.characterId ?? payload.character_id);
 			const prefix = payload.turn ? `[第 ${payload.turn} 回合] ` : "";
 			const suffix = payload.redacted ? "\n（已由视角保密门禁拦截脱敏）" : "";
+			const publicText =
+				payload.publicAction ?? payload.public_action ?? payload.action ?? "";
 			store.ingest({
 				runId: simId,
 				actorId: aid,
 				seq: nextActorSeq(aid),
 				type: "content",
 				payload: {
-					text: `${prefix}${payload.action || ""}${suffix}\n`,
+					text: `${prefix}${publicText}${suffix}\n`,
 				},
+			});
+			const innerText =
+				payload.innerMonologue ??
+				payload.inner_monologue ??
+				payload.privateThought ??
+				payload.private_thought ??
+				"";
+			const discMeta =
+				payload.disclosureMeta ?? payload.disclosure_meta ?? null;
+			if (innerText || discMeta) {
+				setBdiStatesByChar((prev) =>
+					mergeBdiStateMap(prev, [
+						{
+							characterId: payload.characterId ?? payload.character_id,
+							characterName: payload.characterName ?? payload.character_name,
+							turn: payload.turn ?? 1,
+							innerMonologue: innerText,
+							publicAction: publicText,
+							disclosureMeta: discMeta,
+						},
+					]),
+				);
+			}
+			return;
+		}
+
+		if (evt.type === "character_bdi_updated") {
+			setBdiStatesByChar((prev) => mergeBdiStateMap(prev, [payload]));
+			return;
+		}
+
+		if (evt.type === "beat_started") {
+			const beatId = payload.beatId ?? payload.beat_id ?? payload.beat?.id;
+			const beatIndex = Number(
+				payload.beatIndex ?? payload.beat_index ?? payload.index ?? -1,
+			);
+			const beatTitle = payload.title ?? payload.beat?.title ?? "";
+			const beatGoal = payload.goal ?? payload.beat?.goal ?? "";
+			setBeatProgress((prev) => {
+				if (prev.length === 0) {
+					return [
+						{
+							id: String(
+								beatId || `beat_${beatIndex >= 0 ? beatIndex + 1 : 1}`,
+							),
+							title: beatTitle || `节拍 ${beatIndex >= 0 ? beatIndex + 1 : 1}`,
+							goal: beatGoal,
+							exitCondition:
+								payload.exitCondition ?? payload.beat?.exitCondition ?? "",
+							maxTurns: Number(payload.maxTurns ?? payload.beat?.maxTurns ?? 2),
+							status: "active",
+							reason: "",
+						},
+					];
+				}
+				return prev.map((b, idx) => {
+					const matched =
+						(beatId != null && String(b.id) === String(beatId)) ||
+						(beatId == null && idx === beatIndex);
+					if (matched) {
+						return {
+							...b,
+							title: beatTitle || b.title,
+							goal: beatGoal || b.goal,
+							status: "active",
+						};
+					}
+					return b;
+				});
+			});
+			return;
+		}
+
+		if (evt.type === "beat_advanced") {
+			const fromId =
+				payload.fromBeatId ??
+				payload.from_beat_id ??
+				payload.beatId ??
+				payload.beat_id;
+			const toId = payload.toBeatId ?? payload.to_beat_id ?? payload.nextBeatId;
+			const fromIndex = Number(
+				payload.fromBeatIndex ??
+					payload.from_beat_index ??
+					payload.beatIndex ??
+					payload.index ??
+					-1,
+			);
+			const nextIndex = Number(
+				payload.nextBeatIndex ??
+					payload.next_beat_index ??
+					payload.currentBeatIndex ??
+					-1,
+			);
+			const reason = String(payload.reason || "");
+			const completedStatus =
+				payload.status === "skipped" ? "skipped" : "completed";
+			setBeatProgress((prev) =>
+				prev.map((b, idx) => {
+					const isFrom =
+						(fromId != null && String(b.id) === String(fromId)) ||
+						(fromId == null && idx === fromIndex);
+					if (isFrom) {
+						return {
+							...b,
+							status: completedStatus,
+							reason: reason || b.reason,
+						};
+					}
+					const isNext =
+						(toId != null && String(b.id) === String(toId)) ||
+						(toId == null && nextIndex >= 0 && idx === nextIndex);
+					if (isNext && b.status === "pending") {
+						return { ...b, status: "active" };
+					}
+					return b;
+				}),
+			);
+			return;
+		}
+
+		if (evt.type === "critic_verdict") {
+			const v =
+				payload.verdict && typeof payload.verdict === "object"
+					? { ...payload, ...payload.verdict }
+					: payload;
+			setCriticVerdicts((prev) => {
+				if (evt.seq != null && prev.some((item) => item.seq === evt.seq)) {
+					return prev;
+				}
+				return [
+					...prev,
+					{
+						seq: evt.seq,
+						turn: v.turn,
+						action: v.action || "approve",
+						reason: v.reason || v.summary || "",
+						directive: v.directive || v.cue || "",
+						retryCount: v.retryCount ?? v.retry_count ?? 0,
+					},
+				];
+			});
+			return;
+		}
+
+		if (evt.type === "director_intervention") {
+			const text = String(
+				payload.note ?? payload.directorNote ?? payload.text ?? "",
+			).trim();
+			setInterventions((prev) => {
+				if (evt.seq != null && prev.some((item) => item.seq === evt.seq)) {
+					return prev;
+				}
+				return [
+					...prev,
+					{
+						seq: evt.seq,
+						turn: payload.turn,
+						note: text,
+					},
+				];
 			});
 			return;
 		}
@@ -243,7 +824,7 @@ export default function DirectorSimulationPanel({
 		if (evt.type === "simulation_paused") {
 			setStatus("paused");
 			setNotice(
-				`推演已在第 ${payload.turn || "?"} 回合暂停（原因：${payload.reason || "checkpoint"}）。你可以调整设定、揭示信息或发起续演。`,
+				`推演已在第 ${payload.turn || "?"} 回合暂停（原因：${payload.reason || "checkpoint"}）。你可以输入导演介入指令并原地继续推演。`,
 			);
 			return;
 		}
@@ -276,6 +857,11 @@ export default function DirectorSimulationPanel({
 					const others = prev.filter((s) => s.id !== res.simulation.id);
 					return [res.simulation, ...others];
 				});
+				const states = extractSimCharacterStates(res.simulation);
+				if (states.length > 0) {
+					setBdiStatesByChar((prev) => mergeBdiStateMap(prev, states));
+				}
+				syncBeatProgressFromSim(res.simulation);
 			}
 		} catch (_err) {
 			// 忽略快照补拉失败，保留流中状态
@@ -330,16 +916,43 @@ export default function DirectorSimulationPanel({
 		setStatus("starting");
 		setLiveEvents([]);
 		setDisclosureGates([]);
+		setCriticVerdicts([]);
+		setInterventions([]);
+		setBdiStatesByChar({});
+		setExpandedMonologues({});
+		setBdiDrawerCharId(null);
 		seqByActorRef.current = new Map();
+		lastSeqRef.current = 0;
+
+		const cleanedBeats = beatSheet
+			.map((b, idx) => ({
+				id: b.id || `beat_${idx + 1}`,
+				title: String(b.title || "").trim() || `节拍 ${idx + 1}`,
+				goal: String(b.goal || "").trim(),
+				exitCondition: String(b.exitCondition || "").trim() || undefined,
+				maxTurns: Math.max(1, Number(b.maxTurns) || 2),
+			}))
+			.filter((b) => b.goal || b.title);
+
+		const startPayload = {
+			premise: finalPremise,
+			characterIds: selectedCharIds,
+			turns: Math.max(1, Math.min(20, Number(turns) || 3)),
+			branchId: branchId || undefined,
+			includeCritic,
+		};
+		if (cleanedBeats.length > 0) {
+			startPayload.beatSheet = cleanedBeats;
+		}
+		if (selectedSceneId) {
+			const parsedSceneId = Number(selectedSceneId);
+			startPayload.sceneId = Number.isFinite(parsedSceneId)
+				? parsedSceneId
+				: selectedSceneId;
+		}
 
 		try {
-			const res = await startSimulation(bookId, {
-				premise: finalPremise,
-				characterIds: selectedCharIds,
-				turns: Math.max(1, Math.min(20, Number(turns) || 3)),
-				branchId: branchId || undefined,
-				includeCritic,
-			});
+			const res = await startSimulation(bookId, startPayload);
 			if (!mountedRef.current) return;
 			const sim = res?.simulation;
 			if (!sim?.id) {
@@ -349,6 +962,18 @@ export default function DirectorSimulationPanel({
 			setActiveSim(sim);
 			setStatus(sim.status || "running");
 			setSimulations((prev) => [sim, ...prev.filter((s) => s.id !== sim.id)]);
+			if (cleanedBeats.length > 0) {
+				setBeatProgress(
+					cleanedBeats.map((b) => ({ ...b, status: "pending", reason: "" })),
+				);
+			} else {
+				setBeatProgress([]);
+			}
+			syncBeatProgressFromSim(sim);
+			const states = extractSimCharacterStates(sim);
+			if (states.length > 0) {
+				setBdiStatesByChar((prev) => mergeBdiStateMap(prev, states));
+			}
 			attachStream(sim.id, 0);
 		} catch (err) {
 			if (!mountedRef.current) return;
@@ -379,23 +1004,62 @@ export default function DirectorSimulationPanel({
 		}
 	}
 
+	async function handleIntervene(e) {
+		if (e && typeof e.preventDefault === "function") e.preventDefault();
+		const note = interventionNote.trim();
+		if (!activeSim?.id || !note) return;
+		setBusyAction(true);
+		setError(null);
+		try {
+			await interveneSimulation(bookId, activeSim.id, {
+				note,
+				directorNote: note,
+			});
+			if (!mountedRef.current) return;
+			setInterventionNote("");
+			setNotice(`已注入导演指令：「${note}」，将在下一回合生效。`);
+		} catch (err) {
+			if (!mountedRef.current) return;
+			setError(err?.message || "发送导演介入指令失败");
+		} finally {
+			if (mountedRef.current) setBusyAction(false);
+		}
+	}
+
 	async function handleResumeContinuation() {
-		if (!activeSim) return;
-		const summary = (activeSim.transcript || [])
-			.map((t) => `第${t.turn}回合：${t.resolution || t.observation || ""}`)
-			.join("\n")
-			.slice(-600);
-		const continuationPremise = [
-			premise.trim(),
-			summary ? `【接续前情】\n${summary}` : "",
-			gateDecisionNote.trim()
-				? `【导演裁定/干预】${gateDecisionNote.trim()}`
-				: "",
-		]
-			.filter(Boolean)
-			.join("\n\n");
-		setGateDecisionNote("");
-		await handleStartSimulation(continuationPremise);
+		if (!activeSim?.id) return;
+		const note = (interventionNote.trim() || gateDecisionNote.trim()).trim();
+		const extra = Math.max(0, Number(resumeAdditionalTurns) || 0);
+		const payload = {};
+		if (note) {
+			payload.note = note;
+			payload.directorNote = note;
+		}
+		if (extra > 0) {
+			payload.additionalTurns = extra;
+		}
+		setBusyAction(true);
+		setError(null);
+		setNotice(null);
+		try {
+			const res = await resumeSimulation(bookId, activeSim.id, payload);
+			if (!mountedRef.current) return;
+			const sim = res?.simulation || { ...activeSim, status: "running" };
+			setActiveSim(sim);
+			setStatus(sim.status || "running");
+			setSimulations((prev) => [sim, ...prev.filter((s) => s.id !== sim.id)]);
+			setInterventionNote("");
+			setGateDecisionNote("");
+			setNotice(
+				`已原地继续推演会话 ${sim.id}${extra > 0 ? `（追加 ${extra} 回合）` : ""}。`,
+			);
+			attachStream(sim.id, lastSeqRef.current);
+		} catch (err) {
+			if (!mountedRef.current) return;
+			setError(err?.message || "继续推演失败");
+		} finally {
+			if (mountedRef.current) setBusyAction(false);
+		}
 	}
 
 	async function handlePromoteProposals() {
@@ -437,6 +1101,14 @@ export default function DirectorSimulationPanel({
 		setActiveSim(null);
 		setLiveEvents([]);
 		setDisclosureGates([]);
+		setCriticVerdicts([]);
+		setInterventions([]);
+		setBdiStatesByChar({});
+		setExpandedMonologues({});
+		setBdiDrawerCharId(null);
+		setBeatProgress([]);
+		setProseModalOpen(false);
+		lastSeqRef.current = 0;
 		setStatus("idle");
 		setError(null);
 		setNotice("已放弃当前沙盒视图（未向正典写入任何提案）。");
@@ -454,19 +1126,27 @@ export default function DirectorSimulationPanel({
 			if (!sim) return;
 			store.clearRun(sim.id);
 			seqByActorRef.current = new Map();
+			lastSeqRef.current = 0;
 			setActiveSim(sim);
 			setStatus(sim.status || "finished");
 			setLiveEvents([]);
 			setDisclosureGates([]);
+			setCriticVerdicts([]);
+			setInterventions([]);
+			setBdiStatesByChar({});
+			setExpandedMonologues({});
+			setBdiDrawerCharId(null);
+			setBeatProgress([]);
+			syncBeatProgressFromSim(sim);
+			const states = extractSimCharacterStates(sim);
+			if (states.length > 0) {
+				setBdiStatesByChar((prev) => mergeBdiStateMap(prev, states));
+			}
 			for (const evt of res?.events || []) {
 				ingestSimEvent(sim.id, evt);
 			}
 			if (sim.status === "running") {
-				const lastSeq = (res?.events || []).reduce(
-					(m, e) => Math.max(m, Number(e.seq) || 0),
-					0,
-				);
-				attachStream(sim.id, lastSeq);
+				attachStream(sim.id, lastSeqRef.current);
 			}
 		} catch (err) {
 			if (!mountedRef.current) return;
@@ -522,6 +1202,303 @@ export default function DirectorSimulationPanel({
 		}
 	}
 
+	// ---- Workflow 1: BDI Drawer & Monologue toggle ----
+
+	function toggleMonologue(charId, turn) {
+		const key = `${charId}:${turn}`;
+		setExpandedMonologues((prev) => ({ ...prev, [key]: !prev[key] }));
+	}
+
+	async function handleOpenBdiDrawer(characterId) {
+		setBdiDrawerCharId(characterId);
+		const existing = bdiStatesByChar[String(characterId)] || [];
+		setBdiDrawerTurn(
+			existing.length > 0 ? existing[existing.length - 1].turn : 0,
+		);
+		if (!activeSim?.id || !bookId) return;
+		setBdiDrawerLoading(true);
+		try {
+			const res = await getSimulationCharacterStates(
+				bookId,
+				activeSim.id,
+				characterId,
+			);
+			if (!mountedRef.current) return;
+			const list = Array.isArray(res) ? res : res?.states || res?.items || [];
+			if (list.length > 0) {
+				setBdiStatesByChar((prev) => {
+					const updated = mergeBdiStateMap(prev, list);
+					const charStates = updated[String(characterId)] || [];
+					if (charStates.length > 0) {
+						setBdiDrawerTurn(charStates[charStates.length - 1].turn);
+					}
+					return updated;
+				});
+			}
+		} catch (_err) {
+			// 保留已通过 SSE 或快照水合的本地 BDI 状态
+		} finally {
+			if (mountedRef.current) setBdiDrawerLoading(false);
+		}
+	}
+
+	// ---- Workflow 2: Beat Sheet Authoring & Scene Import ----
+
+	function handleImportSceneToBeats() {
+		if (!selectedSceneId) return;
+		const scene = scenes.find((s) => String(s.id) === String(selectedSceneId));
+		if (!scene) return;
+		const imported = parseAbstractActToBeats(scene);
+		setBeatSheet(imported);
+		setNotice(
+			`已从场景「${scene.title || `#${scene.id}`}」只读导入 ${imported.length} 个节拍（未修改正典场景）。`,
+		);
+	}
+
+	function handleAddBeat() {
+		setBeatSheet((prev) => [
+			...prev,
+			{
+				id: `beat_${Date.now()}_${prev.length + 1}`,
+				title: `节拍 ${prev.length + 1}`,
+				goal: "",
+				exitCondition: "",
+				maxTurns: 2,
+			},
+		]);
+	}
+
+	function handleUpdateBeat(idx, patch) {
+		setBeatSheet((prev) =>
+			prev.map((item, i) => (i === idx ? { ...item, ...patch } : item)),
+		);
+	}
+
+	function handleMoveBeat(idx, delta) {
+		setBeatSheet((prev) => {
+			const target = idx + delta;
+			if (target < 0 || target >= prev.length) return prev;
+			const copy = [...prev];
+			const [moved] = copy.splice(idx, 1);
+			copy.splice(target, 0, moved);
+			return copy;
+		});
+	}
+
+	function handleRemoveBeat(idx) {
+		setBeatSheet((prev) => prev.filter((_, i) => i !== idx));
+	}
+
+	// ---- Workflow 4: Prose Renderer Modal & Export ----
+
+	function applySelectedRender(renderObj) {
+		if (!renderObj) {
+			setSelectedRenderId("");
+			setProseDraftContent("");
+			setProseSceneMeta({
+				title: "",
+				abstract_act: "",
+				location_label: "",
+				story_time_label: "",
+			});
+			return;
+		}
+		setSelectedRenderId(String(renderObj.id));
+		setProseDraftContent(renderObj.prose || "");
+		const meta = renderObj.sceneMetadata || {};
+		setProseSceneMeta({
+			title: String(meta.title || ""),
+			abstract_act: String(meta.abstract_act || meta.abstractAct || ""),
+			location_label: String(meta.location_label || meta.locationLabel || ""),
+			story_time_label: String(
+				meta.story_time_label || meta.storyTimeLabel || "",
+			),
+		});
+		if (meta.title && !exportTitle) {
+			setExportTitle(String(meta.title));
+		}
+	}
+
+	async function refreshBookChapters() {
+		if (!bookId) return [];
+		try {
+			const res = await getApp().api(
+				"GET",
+				`/api/books/${encodeURIComponent(bookId)}/chapters`,
+			);
+			const list = res?.chapters || res?.items || [];
+			if (mountedRef.current) setChapters(list);
+			return list;
+		} catch {
+			return chapters;
+		}
+	}
+
+	async function handleOpenProseModal() {
+		if (!activeSim?.id) return;
+		const maxTurn = Math.max(
+			1,
+			Number(
+				activeSim.currentTurn ||
+					activeSim.transcript?.length ||
+					activeSim.turns ||
+					1,
+			),
+		);
+		setProseTurnStart(1);
+		setProseTurnEnd(maxTurn);
+		setProseError(null);
+		setProseNotice(null);
+		setExportNeedsRetconOption(false);
+		setExportAllowRetcon(false);
+		setExportRetconReason("");
+		setExportTitle(activeSim.premise?.slice(0, 36) || "推演草稿章节");
+		setProseModalOpen(true);
+
+		setProseBusy(true);
+		try {
+			const [rendersRes, chapterList] = await Promise.all([
+				listSimulationRenders(bookId, activeSim.id).catch(() => ({
+					renders: [],
+				})),
+				refreshBookChapters(),
+			]);
+			if (!mountedRef.current) return;
+			const rawList = Array.isArray(rendersRes)
+				? rendersRes
+				: rendersRes?.renders || rendersRes?.items || [];
+			const normalized = rawList.map(normalizeRenderRecord).filter(Boolean);
+			setProseRenders(normalized);
+			if (normalized.length > 0) {
+				applySelectedRender(normalized[0]);
+			} else {
+				applySelectedRender(null);
+			}
+			const firstUnlocked = chapterList.find((ch) => !ch.locked);
+			if (firstUnlocked) {
+				setExportChapterId(String(firstUnlocked.id));
+			}
+		} finally {
+			if (mountedRef.current) setProseBusy(false);
+		}
+	}
+
+	async function handleGenerateProse() {
+		if (!activeSim?.id) return;
+		setProseBusy(true);
+		setProseError(null);
+		setProseNotice(null);
+		try {
+			const payload = {
+				povCharacterId: prosePovCharId ? Number(prosePovCharId) : undefined,
+				turnStart: Math.max(1, Number(proseTurnStart) || 1),
+				turnEnd: Math.max(
+					Number(proseTurnStart) || 1,
+					Number(proseTurnEnd) || 1,
+				),
+				styleEnabled: proseStyleEnabled,
+			};
+			const res = await renderSimulationProse(bookId, activeSim.id, payload);
+			if (!mountedRef.current) return;
+			const created = normalizeRenderRecord(res?.render || res);
+			if (created) {
+				setProseRenders((prev) => [
+					created,
+					...prev.filter((r) => String(r.id) !== String(created.id)),
+				]);
+				applySelectedRender(created);
+				if (created.sceneMetadata?.title) {
+					setExportTitle(String(created.sceneMetadata.title));
+				}
+				setProseNotice(
+					"已生成散文预览（仅保存于推演渲染记录，尚未写入正典章节或场景）。",
+				);
+			}
+		} catch (err) {
+			if (!mountedRef.current) return;
+			setProseError(err?.message || "生成散文预览失败");
+		} finally {
+			if (mountedRef.current) setProseBusy(false);
+		}
+	}
+
+	async function handleConfirmExport() {
+		if (!activeSim?.id || !selectedRenderId) return;
+		setProseError(null);
+		setProseNotice(null);
+
+		const selectedChapter = chapters.find(
+			(ch) => String(ch.id) === String(exportChapterId),
+		);
+		if (exportMode === "append_chapter") {
+			if (!selectedChapter) {
+				setProseError("请先选择要追加的目标草稿章节。");
+				return;
+			}
+			if (selectedChapter.locked === 1 || selectedChapter.locked === true) {
+				setProseError(
+					"目标章节已锁定（CHAPTER_LOCKED），禁止追加写入。请选择未锁定草稿章节或新建章节。",
+				);
+				return;
+			}
+		}
+
+		const payload = {
+			mode: exportMode,
+			content: proseDraftContent,
+			createScene: exportMode === "scene_only" ? true : exportCreateScene,
+			sceneMetadata: {
+				title: proseSceneMeta.title || exportTitle || undefined,
+				abstract_act: proseSceneMeta.abstract_act || undefined,
+				location_label: proseSceneMeta.location_label || undefined,
+				story_time_label: proseSceneMeta.story_time_label || undefined,
+			},
+		};
+		if (exportMode === "new_chapter") {
+			payload.title = exportTitle.trim() || proseSceneMeta.title || "推演草稿";
+		} else if (exportMode === "append_chapter") {
+			payload.chapterId = Number(selectedChapter.id);
+			payload.expectedRevision = Number(selectedChapter.revision ?? 1);
+		}
+		if (exportAllowRetcon) {
+			payload.allowRetcon = true;
+			payload.retconReason =
+				exportRetconReason.trim() || "导演在散文导出中确认追溯修订";
+		}
+
+		setProseBusy(true);
+		try {
+			const res = await exportSimulationRender(
+				bookId,
+				activeSim.id,
+				selectedRenderId,
+				payload,
+			);
+			if (!mountedRef.current) return;
+			const chapterIdOut = res?.chapter?.id ?? res?.chapterId;
+			const sceneIdOut = res?.scene?.id ?? res?.sceneId;
+			const parts = [];
+			if (chapterIdOut != null) parts.push(`章节 #${chapterIdOut}`);
+			if (sceneIdOut != null) parts.push(`场景 #${sceneIdOut}`);
+			setProseNotice(
+				`导出成功${parts.length > 0 ? `：已写入 ${parts.join("、")}` : ""}。`,
+			);
+			setExportNeedsRetconOption(false);
+			setExportAllowRetcon(false);
+			setExportRetconReason("");
+			await refreshBookChapters();
+		} catch (err) {
+			if (!mountedRef.current) return;
+			const formatted = formatExportError(err);
+			setProseError(formatted.message);
+			if (formatted.isConsistencyViolation) {
+				setExportNeedsRetconOption(true);
+			}
+		} finally {
+			if (mountedRef.current) setProseBusy(false);
+		}
+	}
+
 	function toggleCharacter(charId) {
 		setSelectedCharIds((prev) =>
 			prev.includes(charId)
@@ -567,15 +1544,59 @@ export default function DirectorSimulationPanel({
 		const ids = proposals.filter((p) => p?.id != null).map((p) => p.id);
 		setSelectedProposalIds(ids);
 	}, [proposals]);
+
 	const proposalReviewHref = bookId
 		? `#/book/${encodeURIComponent(bookId)}/workbench/proposals?source_type=simulation`
 		: "#/workbench/proposals";
+
 	const gmEvents = liveEvents.filter(
 		(e) =>
 			e.type === "gm_observation" ||
 			e.type === "gm_resolution" ||
 			e.type === "critic_review" ||
 			e.type === "turn_started",
+	);
+
+	const canOpenProseRenderer = Boolean(
+		activeSim?.id &&
+			(status === "finished" ||
+				status === "paused" ||
+				(activeSim.transcript?.length || 0) >= 1 ||
+				(activeSim.currentTurn || 0) >= 1),
+	);
+
+	const selectedRender = useMemo(
+		() => proseRenders.find((r) => String(r.id) === String(selectedRenderId)),
+		[proseRenders, selectedRenderId],
+	);
+
+	const bdiDrawerActor = useMemo(
+		() =>
+			participatingActors.find(
+				(a) => String(a.characterId) === String(bdiDrawerCharId),
+			) ||
+			characters.find((c) => String(c.id) === String(bdiDrawerCharId)) ||
+			null,
+		[participatingActors, characters, bdiDrawerCharId],
+	);
+
+	const bdiDrawerStates = useMemo(
+		() =>
+			bdiDrawerCharId != null
+				? bdiStatesByChar[String(bdiDrawerCharId)] || []
+				: [],
+		[bdiStatesByChar, bdiDrawerCharId],
+	);
+
+	const activeBdiSnapshot = useMemo(() => {
+		if (!bdiDrawerStates.length) return null;
+		const matched = bdiDrawerStates.find((s) => s.turn === bdiDrawerTurn);
+		return matched || bdiDrawerStates[bdiDrawerStates.length - 1];
+	}, [bdiDrawerStates, bdiDrawerTurn]);
+
+	const selectedAppendChapter = useMemo(
+		() => chapters.find((ch) => String(ch.id) === String(exportChapterId)),
+		[chapters, exportChapterId],
 	);
 
 	return (
@@ -623,6 +1644,17 @@ export default function DirectorSimulationPanel({
 							onClick={handleResumeContinuation}
 						>
 							继续推演
+						</button>
+					) : null}
+					{canOpenProseRenderer ? (
+						<button
+							type="button"
+							className="btn btn-outline btn-small"
+							data-open-prose-modal="1"
+							disabled={busyAction}
+							onClick={handleOpenProseModal}
+						>
+							散文渲染（Prose Renderer）
 						</button>
 					) : null}
 					{activeSim && status !== "running" ? (
@@ -691,6 +1723,7 @@ export default function DirectorSimulationPanel({
 					<label className="director-checkbox">
 						<input
 							type="checkbox"
+							data-sim-include-critic="1"
 							checked={includeCritic}
 							onChange={(e) => setIncludeCritic(e.target.checked)}
 						/>
@@ -698,6 +1731,141 @@ export default function DirectorSimulationPanel({
 					</label>
 				</div>
 			</div>
+
+			{/* Workflow 2: Beat Sheet Authoring & Scene Import */}
+			<section
+				className="director-beat-editor"
+				data-beat-editor="1"
+				aria-label="节拍表编排"
+			>
+				<div className="director-beat-editor-head">
+					<h3>节拍表编排（Beat Sheet，可选）</h3>
+					<div className="director-beat-import-bar">
+						<select
+							aria-label="选择场景导入节拍"
+							data-beat-scene-select="1"
+							value={selectedSceneId}
+							onChange={(e) => setSelectedSceneId(e.target.value)}
+						>
+							<option value="">从已有场景只读导入…</option>
+							{scenes.map((sc) => (
+								<option key={sc.id} value={String(sc.id)}>
+									{sc.title ||
+										sc.abstract_act?.slice(0, 28) ||
+										`场景 #${sc.id}`}
+								</option>
+							))}
+						</select>
+						<button
+							type="button"
+							className="btn btn-outline btn-small"
+							data-beat-import-scene="1"
+							disabled={!selectedSceneId}
+							onClick={handleImportSceneToBeats}
+						>
+							导入场景节拍
+						</button>
+						<button
+							type="button"
+							className="btn btn-outline btn-small"
+							data-beat-add="1"
+							onClick={handleAddBeat}
+						>
+							+ 添加节拍
+						</button>
+					</div>
+				</div>
+				{beatSheet.length > 0 ? (
+					<ol className="director-beat-list">
+						{beatSheet.map((beat, idx) => (
+							<li
+								key={beat.id}
+								className="director-beat-row"
+								data-beat-row={idx}
+							>
+								<span className="director-beat-index">#{idx + 1}</span>
+								<input
+									type="text"
+									aria-label={`节拍 ${idx + 1} 标题`}
+									data-beat-title={idx}
+									value={beat.title}
+									onChange={(e) =>
+										handleUpdateBeat(idx, { title: e.target.value })
+									}
+									placeholder="节拍标题"
+								/>
+								<input
+									type="text"
+									aria-label={`节拍 ${idx + 1} 目标`}
+									data-beat-goal={idx}
+									value={beat.goal}
+									onChange={(e) =>
+										handleUpdateBeat(idx, { goal: e.target.value })
+									}
+									placeholder="节拍目标（Goal）"
+								/>
+								<input
+									type="text"
+									aria-label={`节拍 ${idx + 1} 推进条件`}
+									data-beat-exit={idx}
+									value={beat.exitCondition}
+									onChange={(e) =>
+										handleUpdateBeat(idx, { exitCondition: e.target.value })
+									}
+									placeholder="退出/推进条件（可选）"
+								/>
+								<input
+									type="number"
+									min={1}
+									max={10}
+									aria-label={`节拍 ${idx + 1} 最大回合数`}
+									data-beat-max-turns={idx}
+									value={beat.maxTurns}
+									onChange={(e) =>
+										handleUpdateBeat(idx, {
+											maxTurns: Math.max(1, Number(e.target.value) || 1),
+										})
+									}
+									title="最大回合数"
+								/>
+								<div className="director-beat-row-actions">
+									<button
+										type="button"
+										className="btn btn-ghost btn-small"
+										data-beat-up={idx}
+										disabled={idx === 0}
+										onClick={() => handleMoveBeat(idx, -1)}
+									>
+										↑
+									</button>
+									<button
+										type="button"
+										className="btn btn-ghost btn-small"
+										data-beat-down={idx}
+										disabled={idx === beatSheet.length - 1}
+										onClick={() => handleMoveBeat(idx, 1)}
+									>
+										↓
+									</button>
+									<button
+										type="button"
+										className="btn btn-ghost btn-small"
+										data-beat-remove={idx}
+										onClick={() => handleRemoveBeat(idx)}
+									>
+										删除
+									</button>
+								</div>
+							</li>
+						))}
+					</ol>
+				) : (
+					<p className="field-hint">
+						未配置节拍表时将按默认前提自由推演；可从书籍场景导入 abstract_act
+						或手工添加多段节拍。
+					</p>
+				)}
+			</section>
 
 			<fieldset className="director-char-picker" aria-label="参与角色选择">
 				<span className="director-picker-label">参与角色：</span>
@@ -725,6 +1893,105 @@ export default function DirectorSimulationPanel({
 					})
 				)}
 			</fieldset>
+
+			{/* Workflow 2: Live Beat Sheet Progress Stepper */}
+			{beatProgress.length > 0 ? (
+				<section
+					className="director-beat-progress"
+					data-beat-progress="1"
+					aria-label="节拍实时进度"
+				>
+					<h3>节拍推进进度（Live Beat Stepper）</h3>
+					<ol className="director-beat-stepper">
+						{beatProgress.map((beat, idx) => (
+							<li
+								key={beat.id}
+								data-beat-step={beat.id}
+								data-beat-status={beat.status}
+								className={`director-beat-step is-${beat.status}`}
+							>
+								<div className="director-beat-step-head">
+									<strong>
+										{idx + 1}. {beat.title}
+									</strong>
+									<span className={`studio-badge is-${beat.status}`}>
+										{BEAT_STATUS_LABELS[beat.status] || beat.status}
+									</span>
+									{beat.reason ? (
+										<span
+											className="director-beat-reason"
+											data-beat-reason={beat.reason}
+										>
+											{BEAT_REASON_LABELS[beat.reason] || beat.reason}
+										</span>
+									) : null}
+								</div>
+								{beat.goal ? (
+									<p className="director-beat-goal">{beat.goal}</p>
+								) : null}
+							</li>
+						))}
+					</ol>
+				</section>
+			) : null}
+
+			{/* Workflow 3: Live Director Intervention & In-Place Resume Bar */}
+			{activeSim?.id && (status === "running" || status === "paused") ? (
+				<form
+					className="director-intervene-bar"
+					data-director-intervene-bar="1"
+					onSubmit={handleIntervene}
+				>
+					<label className="director-field director-intervene-field">
+						<span>导演介入指令（实时注入下一回合 / 续演附言）</span>
+						<input
+							type="text"
+							data-director-intervene-input="1"
+							value={interventionNote}
+							onChange={(e) => setInterventionNote(e.target.value)}
+							placeholder="例如：巡防队长突然鸣锣逼近，迫使两人立即摊牌…"
+						/>
+					</label>
+					{status === "paused" ? (
+						<label className="director-field director-intervene-turns">
+							<span>追加回合</span>
+							<input
+								type="number"
+								min={0}
+								max={10}
+								data-resume-additional-turns="1"
+								value={resumeAdditionalTurns}
+								onChange={(e) =>
+									setResumeAdditionalTurns(
+										Math.max(0, Number(e.target.value) || 0),
+									)
+								}
+							/>
+						</label>
+					) : null}
+					<div className="director-intervene-actions">
+						<button
+							type="submit"
+							className="btn btn-outline btn-small"
+							data-director-intervene-submit="1"
+							disabled={busyAction || !interventionNote.trim()}
+						>
+							发送导演介入
+						</button>
+						{status === "paused" ? (
+							<button
+								type="button"
+								className="btn btn-primary btn-small"
+								data-sim-resume-inline="1"
+								disabled={busyAction}
+								onClick={handleResumeContinuation}
+							>
+								原地继续推演
+							</button>
+						) : null}
+					</div>
+				</form>
+			) : null}
 
 			{disclosureGates.length > 0 ? (
 				<section
@@ -802,6 +2069,16 @@ export default function DirectorSimulationPanel({
 				{actorLanes.map(({ actor, lane }) => {
 					const t = lane?.transcript;
 					const cues = t?.cues || [];
+					const charBdiStates =
+						bdiStatesByChar[String(actor.characterId)] || [];
+					const latestBdi =
+						charBdiStates.length > 0
+							? charBdiStates[charBdiStates.length - 1]
+							: null;
+					const monologueTurns = charBdiStates.filter(
+						(s) =>
+							s.innerMonologue || hasMonologueSecretWarning(s.disclosureMeta),
+					);
 					return (
 						<article
 							key={actor.id}
@@ -812,10 +2089,28 @@ export default function DirectorSimulationPanel({
 								<div>
 									<strong>{actor.name}</strong>
 									<span className="director-actor-role">{actor.role}</span>
+									{latestBdi?.emotionalState ? (
+										<span
+											className="director-emotion-chip"
+											data-actor-emotion={actor.characterId}
+										>
+											{latestBdi.emotionalState}
+										</span>
+									) : null}
 								</div>
-								<span className="director-lane-status">
-									{t?.status || status}
-								</span>
+								<div className="director-lane-head-actions">
+									<span className="director-lane-status">
+										{t?.status || status}
+									</span>
+									<button
+										type="button"
+										className="btn btn-ghost btn-small"
+										data-open-bdi-drawer={actor.characterId}
+										onClick={() => handleOpenBdiDrawer(actor.characterId)}
+									>
+										BDI 状态
+									</button>
+								</div>
 							</header>
 							{cues.length > 0 ? (
 								<div className="director-lane-cues">
@@ -831,10 +2126,244 @@ export default function DirectorSimulationPanel({
 								{t?.content ||
 									"点击「开始真实推演」后，此处将实时接收该角色的行动与台词流…"}
 							</div>
+							{monologueTurns.length > 0 ? (
+								<div
+									className="director-monologue-list"
+									data-actor-monologues={actor.characterId}
+								>
+									{monologueTurns.map((entry) => {
+										const toggleKey = `${actor.characterId}:${entry.turn}`;
+										const isOpen = Boolean(expandedMonologues[toggleKey]);
+										const hasWarning = hasMonologueSecretWarning(
+											entry.disclosureMeta,
+										);
+										const warningFacts = getDisclosureWarningFacts(
+											entry.disclosureMeta,
+										);
+										return (
+											<div
+												key={toggleKey}
+												className={`director-monologue-item${hasWarning ? " has-warning" : ""}`}
+											>
+												<button
+													type="button"
+													className="director-monologue-toggle"
+													aria-expanded={isOpen}
+													data-bdi-monologue-toggle={`${actor.characterId}-${entry.turn}`}
+													onClick={() =>
+														toggleMonologue(actor.characterId, entry.turn)
+													}
+												>
+													<span>
+														{isOpen ? "▾" : "▸"} 第 {entry.turn} 回合 · 内心独白
+														/ 私有思考
+													</span>
+													{hasWarning ? (
+														<span
+															className="director-monologue-warning-badge"
+															data-monologue-warning="1"
+														>
+															私密泄密警告
+															{warningFacts.length > 0
+																? `（${warningFacts.join("、")}）`
+																: ""}
+														</span>
+													) : null}
+												</button>
+												{isOpen ? (
+													<div
+														className="director-monologue-body"
+														data-bdi-monologue-body={`${actor.characterId}-${entry.turn}`}
+													>
+														{entry.innerMonologue || "（无私密独白文本）"}
+													</div>
+												) : null}
+											</div>
+										);
+									})}
+								</div>
+							) : null}
 						</article>
 					);
 				})}
 			</div>
+
+			{/* Workflow 1: BDI State Inspector Drawer */}
+			{bdiDrawerCharId != null ? (
+				<aside
+					className="director-bdi-drawer"
+					data-bdi-drawer="1"
+					aria-label="角色 BDI 心智状态检查器"
+				>
+					<div className="director-bdi-drawer-head">
+						<div>
+							<span className="workbench-kicker">BDI INSPECTOR</span>
+							<h3>
+								{bdiDrawerActor?.name || `角色 #${bdiDrawerCharId}`} · BDI
+								状态抽屉
+							</h3>
+						</div>
+						<div className="director-bdi-drawer-controls">
+							{bdiDrawerStates.length > 0 ? (
+								<label className="director-bdi-turn-picker">
+									<span>回合历史：</span>
+									<select
+										aria-label="选择 BDI 回合快照"
+										data-bdi-turn-select="1"
+										value={activeBdiSnapshot?.turn ?? 0}
+										onChange={(e) => setBdiDrawerTurn(Number(e.target.value))}
+									>
+										{bdiDrawerStates.map((st) => (
+											<option key={st.turn} value={st.turn}>
+												{st.turn === 0
+													? "第 0 回合（初始种子）"
+													: `第 ${st.turn} 回合`}
+											</option>
+										))}
+									</select>
+								</label>
+							) : null}
+							<button
+								type="button"
+								className="btn btn-ghost btn-small"
+								data-close-bdi-drawer="1"
+								onClick={() => setBdiDrawerCharId(null)}
+							>
+								关闭
+							</button>
+						</div>
+					</div>
+					{bdiDrawerLoading ? (
+						<p className="field-hint">正在加载该角色的逐回合 BDI 快照…</p>
+					) : !activeBdiSnapshot ? (
+						<p className="field-hint">
+							暂无该角色的 BDI
+							心智快照。运行推演后将自动记录每回合的信念、欲望与意图变化。
+						</p>
+					) : (
+						<div
+							className="director-bdi-grid"
+							data-bdi-turn={activeBdiSnapshot.turn}
+						>
+							<div className="director-bdi-card">
+								<h4>情绪状态（Emotional State）</h4>
+								<p data-bdi-emotion="1">
+									{activeBdiSnapshot.emotionalState || "平稳 / 未记录"}
+								</p>
+							</div>
+							<div className="director-bdi-card">
+								<h4>信念（Beliefs · {activeBdiSnapshot.beliefs.length}）</h4>
+								{activeBdiSnapshot.beliefs.length > 0 ? (
+									<ul data-bdi-beliefs="1">
+										{activeBdiSnapshot.beliefs.map((item, i) => (
+											// biome-ignore lint/suspicious/noArrayIndexKey: 信念快照按序展示
+											<li key={i}>{formatBdiItem(item)}</li>
+										))}
+									</ul>
+								) : (
+									<p className="field-hint">无记录</p>
+								)}
+							</div>
+							<div className="director-bdi-card">
+								<h4>
+									欲望 / 目标（Desires · {activeBdiSnapshot.desires.length}）
+								</h4>
+								{activeBdiSnapshot.desires.length > 0 ? (
+									<ul data-bdi-desires="1">
+										{activeBdiSnapshot.desires.map((item, i) => (
+											// biome-ignore lint/suspicious/noArrayIndexKey: 欲望快照按序展示
+											<li key={i}>{formatBdiItem(item)}</li>
+										))}
+									</ul>
+								) : (
+									<p className="field-hint">无记录</p>
+								)}
+							</div>
+							<div className="director-bdi-card">
+								<h4>
+									意图 / 计划（Intentions ·{" "}
+									{activeBdiSnapshot.intentions.length}）
+								</h4>
+								{activeBdiSnapshot.intentions.length > 0 ? (
+									<ul data-bdi-intentions="1">
+										{activeBdiSnapshot.intentions.map((item, i) => (
+											// biome-ignore lint/suspicious/noArrayIndexKey: 意图快照按序展示
+											<li key={i}>{formatBdiItem(item)}</li>
+										))}
+									</ul>
+								) : (
+									<p className="field-hint">无记录</p>
+								)}
+							</div>
+							{activeBdiSnapshot.innerMonologue ? (
+								<div className="director-bdi-card director-bdi-monologue-card">
+									<h4>
+										本回合内心独白
+										{hasMonologueSecretWarning(
+											activeBdiSnapshot.disclosureMeta,
+										) ? (
+											<span className="director-monologue-warning-badge">
+												私密泄密警告
+											</span>
+										) : null}
+									</h4>
+									<p>{activeBdiSnapshot.innerMonologue}</p>
+								</div>
+							) : null}
+						</div>
+					)}
+				</aside>
+			) : null}
+
+			{/* Workflow 3: Structured Critic Verdict & Director Intervention Feed */}
+			{criticVerdicts.length > 0 || interventions.length > 0 ? (
+				<section
+					className="director-critic-feed"
+					data-critic-feed="1"
+					aria-label="剧情评论员裁决与导演介入记录"
+				>
+					<h3>每回合 Critic 裁决与导演介入流</h3>
+					<ul className="director-critic-list">
+						{criticVerdicts.map((v, idx) => (
+							<li
+								key={`critic-${v.seq ?? idx}`}
+								data-critic-verdict={v.action}
+								className={`director-critic-item is-${v.action}`}
+							>
+								<div className="director-critic-head">
+									<strong>第 {v.turn || "?"} 回合</strong>
+									<span className={`studio-badge is-${v.action}`}>
+										{CRITIC_ACTION_LABELS[v.action] || v.action}
+									</span>
+								</div>
+								{v.reason ? (
+									<p className="director-critic-reason">{v.reason}</p>
+								) : null}
+								{v.directive ? (
+									<p className="director-critic-directive">
+										指令：{v.directive}
+									</p>
+								) : null}
+							</li>
+						))}
+						{interventions.map((iv, idx) => (
+							<li
+								key={`intervene-${iv.seq ?? idx}`}
+								data-director-intervention-item="1"
+								className="director-critic-item is-intervention"
+							>
+								<div className="director-critic-head">
+									<strong>导演实时介入</strong>
+									{iv.turn ? (
+										<span className="studio-badge">第 {iv.turn} 回合</span>
+									) : null}
+								</div>
+								<p>{iv.note}</p>
+							</li>
+						))}
+					</ul>
+				</section>
+			) : null}
 
 			{gmEvents.length > 0 ? (
 				<section className="director-gm-feed" aria-label="主持人裁决时间线">
@@ -950,6 +2479,390 @@ export default function DirectorSimulationPanel({
 						))}
 					</div>
 				</section>
+			) : null}
+
+			{/* Workflow 4: Style-Grounded Prose Renderer Modal & Explicit Export */}
+			{proseModalOpen ? (
+				<div
+					className="director-prose-modal-backdrop"
+					data-prose-modal="1"
+					role="dialog"
+					aria-modal="true"
+					aria-label="散文渲染预览与显式导出"
+				>
+					<div className="director-prose-modal">
+						<header className="director-prose-modal-head">
+							<div>
+								<span className="workbench-kicker">
+									STYLE-GROUNDED PROSE RENDERER
+								</span>
+								<h3>散文渲染预览与显式导出（Zero-Auto-Canon）</h3>
+							</div>
+							<button
+								type="button"
+								className="btn btn-ghost btn-small"
+								data-close-prose-modal="1"
+								onClick={() => setProseModalOpen(false)}
+							>
+								关闭
+							</button>
+						</header>
+
+						{proseError ? (
+							<div
+								className="workbench-error"
+								role="alert"
+								data-prose-error="1"
+							>
+								{proseError}
+							</div>
+						) : null}
+						{proseNotice ? (
+							<div
+								className="studio-notice"
+								role="status"
+								data-prose-notice="1"
+							>
+								{proseNotice}
+							</div>
+						) : null}
+
+						<div className="director-prose-controls">
+							<label className="director-field">
+								<span>POV 叙述视角</span>
+								<select
+									aria-label="POV 叙述视角"
+									data-prose-pov="1"
+									value={prosePovCharId}
+									onChange={(e) => setProsePovCharId(e.target.value)}
+								>
+									<option value="">全知视角（Omniscient）</option>
+									{(participatingActors.length > 0
+										? participatingActors.map((a) => ({
+												id: a.characterId,
+												name: a.name,
+											}))
+										: characters
+									).map((c) => (
+										<option key={c.id} value={String(c.id)}>
+											{c.name}（限知 POV）
+										</option>
+									))}
+								</select>
+							</label>
+							<label className="director-field">
+								<span>起始回合</span>
+								<input
+									type="number"
+									min={1}
+									max={20}
+									data-prose-turn-start="1"
+									value={proseTurnStart}
+									onChange={(e) =>
+										setProseTurnStart(Math.max(1, Number(e.target.value) || 1))
+									}
+								/>
+							</label>
+							<label className="director-field">
+								<span>结束回合</span>
+								<input
+									type="number"
+									min={1}
+									max={20}
+									data-prose-turn-end="1"
+									value={proseTurnEnd}
+									onChange={(e) =>
+										setProseTurnEnd(Math.max(1, Number(e.target.value) || 1))
+									}
+								/>
+							</label>
+							<label className="director-checkbox">
+								<input
+									type="checkbox"
+									data-prose-style-enabled="1"
+									checked={proseStyleEnabled}
+									onChange={(e) => setProseStyleEnabled(e.target.checked)}
+								/>
+								<span>注入书籍文风包</span>
+							</label>
+							<button
+								type="button"
+								className="btn btn-primary btn-small"
+								data-prose-generate="1"
+								disabled={proseBusy}
+								onClick={handleGenerateProse}
+							>
+								{proseBusy ? "渲染中…" : "生成散文预览"}
+							</button>
+						</div>
+
+						{proseRenders.length > 0 ? (
+							<div className="director-prose-history">
+								<label className="director-field">
+									<span>
+										已保存渲染历史（共 {proseRenders.length} 份，可对比不同
+										POV）
+									</span>
+									<select
+										aria-label="选择已保存的散文渲染版本"
+										data-prose-history-select="1"
+										value={selectedRenderId}
+										onChange={(e) => {
+											const found = proseRenders.find(
+												(r) => String(r.id) === e.target.value,
+											);
+											if (found) applySelectedRender(found);
+										}}
+									>
+										{proseRenders.map((r) => {
+											const povName = r.povCharacterId
+												? characters.find(
+														(c) => String(c.id) === String(r.povCharacterId),
+													)?.name || `角色#${r.povCharacterId}`
+												: "全知视角";
+											return (
+												<option key={r.id} value={String(r.id)}>
+													#{r.id} · {povName} · 第 {r.turnStart}-{r.turnEnd}{" "}
+													回合
+													{r.model ? ` · ${r.model}` : ""}
+												</option>
+											);
+										})}
+									</select>
+								</label>
+							</div>
+						) : null}
+
+						{selectedRender ? (
+							<>
+								{selectedRender.stylePacks.length > 0 ? (
+									<div
+										className="director-prose-style-packs"
+										data-prose-style-packs="1"
+									>
+										<span>已应用文风包：</span>
+										{selectedRender.stylePacks.map((pack) => (
+											<span key={pack} className="studio-badge">
+												{pack}
+											</span>
+										))}
+									</div>
+								) : null}
+
+								<label className="director-field">
+									<span>散文草稿预览（可直接在导出前微调）</span>
+									<textarea
+										rows={8}
+										data-prose-content="1"
+										value={proseDraftContent}
+										onChange={(e) => setProseDraftContent(e.target.value)}
+									/>
+								</label>
+
+								<div
+									className="director-prose-scene-meta"
+									data-prose-scene-meta="1"
+								>
+									<h4>建议场景元数据（Suggested Scene Metadata）</h4>
+									<div className="director-prose-meta-grid">
+										<label className="director-field">
+											<span>场景标题（title）</span>
+											<input
+												type="text"
+												data-prose-meta-title="1"
+												value={proseSceneMeta.title}
+												onChange={(e) =>
+													setProseSceneMeta((prev) => ({
+														...prev,
+														title: e.target.value,
+													}))
+												}
+											/>
+										</label>
+										<label className="director-field">
+											<span>地点（location_label）</span>
+											<input
+												type="text"
+												data-prose-meta-location="1"
+												value={proseSceneMeta.location_label}
+												onChange={(e) =>
+													setProseSceneMeta((prev) => ({
+														...prev,
+														location_label: e.target.value,
+													}))
+												}
+											/>
+										</label>
+										<label className="director-field">
+											<span>故事时间（story_time_label）</span>
+											<input
+												type="text"
+												data-prose-meta-time="1"
+												value={proseSceneMeta.story_time_label}
+												onChange={(e) =>
+													setProseSceneMeta((prev) => ({
+														...prev,
+														story_time_label: e.target.value,
+													}))
+												}
+											/>
+										</label>
+										<label className="director-field">
+											<span>场景纲要（abstract_act）</span>
+											<input
+												type="text"
+												data-prose-meta-abstract="1"
+												value={proseSceneMeta.abstract_act}
+												onChange={(e) =>
+													setProseSceneMeta((prev) => ({
+														...prev,
+														abstract_act: e.target.value,
+													}))
+												}
+											/>
+										</label>
+									</div>
+								</div>
+
+								<section
+									className="director-prose-export"
+									data-prose-export-section="1"
+									aria-label="显式导出确认"
+								>
+									<h4>显式导出至正典草稿 / 场景（需手动确认）</h4>
+									<div className="director-prose-export-grid">
+										<label className="director-field">
+											<span>导出方式</span>
+											<select
+												aria-label="散文导出方式"
+												data-prose-export-mode="1"
+												value={exportMode}
+												onChange={(e) => setExportMode(e.target.value)}
+											>
+												<option value="new_chapter">创建新草稿章节</option>
+												<option value="append_chapter">
+													追加至已有未锁定草稿章节
+												</option>
+												<option value="scene_only">仅创建场景记录</option>
+											</select>
+										</label>
+
+										{exportMode === "new_chapter" ? (
+											<label className="director-field">
+												<span>新章节标题</span>
+												<input
+													type="text"
+													data-prose-export-title="1"
+													value={exportTitle}
+													onChange={(e) => setExportTitle(e.target.value)}
+													placeholder="输入新草稿章节标题…"
+												/>
+											</label>
+										) : null}
+
+										{exportMode === "append_chapter" ? (
+											<label className="director-field">
+												<span>目标草稿章节（仅允许未锁定章节）</span>
+												<select
+													aria-label="选择目标草稿章节"
+													data-prose-export-chapter="1"
+													value={exportChapterId}
+													onChange={(e) => setExportChapterId(e.target.value)}
+												>
+													<option value="">请选择草稿章节…</option>
+													{chapters.map((ch) => {
+														const isLocked =
+															ch.locked === 1 || ch.locked === true;
+														return (
+															<option
+																key={ch.id}
+																value={String(ch.id)}
+																disabled={isLocked}
+															>
+																{ch.title || `第 ${ch.id} 章`}
+																{isLocked
+																	? "（已锁定，不可写入）"
+																	: `（rev ${ch.revision ?? 1}）`}
+															</option>
+														);
+													})}
+												</select>
+												{selectedAppendChapter &&
+												(selectedAppendChapter.locked === 1 ||
+													selectedAppendChapter.locked === true) ? (
+													<span className="field-hint">
+														该章节已锁定，无法追加写入。
+													</span>
+												) : null}
+											</label>
+										) : null}
+
+										{exportMode !== "scene_only" ? (
+											<label className="director-checkbox">
+												<input
+													type="checkbox"
+													data-prose-create-scene="1"
+													checked={exportCreateScene}
+													onChange={(e) =>
+														setExportCreateScene(e.target.checked)
+													}
+												/>
+												<span>同时创建场景记录</span>
+											</label>
+										) : null}
+									</div>
+
+									{exportNeedsRetconOption ? (
+										<div className="director-prose-retcon-box">
+											<label className="director-checkbox">
+												<input
+													type="checkbox"
+													data-prose-allow-retcon="1"
+													checked={exportAllowRetcon}
+													onChange={(e) =>
+														setExportAllowRetcon(e.target.checked)
+													}
+												/>
+												<span>允许追溯修订（allowRetcon）</span>
+											</label>
+											{exportAllowRetcon ? (
+												<input
+													type="text"
+													data-prose-retcon-reason="1"
+													value={exportRetconReason}
+													onChange={(e) =>
+														setExportRetconReason(e.target.value)
+													}
+													placeholder="填写允许追溯修订的原因…"
+												/>
+											) : null}
+										</div>
+									) : null}
+
+									<div className="director-prose-export-actions">
+										<button
+											type="button"
+											className="btn btn-primary btn-small"
+											data-prose-export-submit="1"
+											disabled={
+												proseBusy ||
+												!proseDraftContent.trim() ||
+												(exportMode === "append_chapter" && !exportChapterId)
+											}
+											onClick={handleConfirmExport}
+										>
+											确认导出
+										</button>
+									</div>
+								</section>
+							</>
+						) : (
+							<p className="field-hint">
+								尚未生成散文预览。选择视角与回合范围后点击「生成散文预览」。
+							</p>
+						)}
+					</div>
+				</div>
 			) : null}
 		</section>
 	);
