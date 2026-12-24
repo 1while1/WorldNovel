@@ -4,13 +4,12 @@
 // without modifying chapters or scenes until explicit author export.
 const crypto = require('crypto');
 const db = require('../db');
+const llm = require('../llm');
+const contextBudget = require('../contextBudget');
 const runSvc = require('../runtime/run-service');
 const { DomainError } = require('../domain/errors');
 const stylePacks = require('../style/packs');
 const styleProvider = require('../context/providers/style');
-const { getModel, PROVIDER_NAME } = require('../agent/model');
-const { loadSDK } = require('../agent/sdk');
-const { buildModelOptions } = require('../runtime/model-options');
 const chapterCatalog = require('../domain/chapterCatalog');
 const { applyChapterMutationInTransaction } = require('../domain/chapterMutations');
 const disclosureGate = require('../domain/disclosureGate');
@@ -18,8 +17,10 @@ const scenes = require('../domain/scenes');
 const orchestrator = require('./orchestrator');
 const storylinePlanner = require('./storylinePlanner');
 const proseFactVerifier = require('./proseFactVerifier');
+const budgetedAiRunner = require('./budgetedAiRunner');
 
 const VALID_EXPORT_MODES = new Set(['new_chapter', 'append_chapter', 'scene_only']);
+const MAX_PROSE_CONTINUATIONS = 3;
 
 function newRenderId() {
   return `rnd_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
@@ -285,12 +286,33 @@ function normalizeSceneMetadata(rawMeta, defaults = {}) {
   };
 }
 
+function looksLikeRawJsonPayload(rawText) {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) return true;
+  if (/^```json\b/i.test(trimmed)) return true;
+  if (/^```\s*[\[{]/.test(trimmed)) return true;
+  return false;
+}
+
 function parseRendererOutput(rawResult, defaults = {}) {
   if (rawResult && typeof rawResult === 'object' && typeof rawResult.prose === 'string') {
+    const trimmedProse = rawResult.prose.trim();
+    if (looksLikeRawJsonPayload(trimmedProse) && !extractJsonObject(trimmedProse)) {
+      return {
+        prose: '',
+        sceneMetadata: normalizeSceneMetadata(rawResult.sceneMetadata || rawResult.scene_metadata, defaults),
+        modelName: rawResult.modelName || rawResult.model_name || null,
+        hasExplicitMetadata: Boolean(rawResult.sceneMetadata || rawResult.scene_metadata),
+        rejectedRawJson: true,
+      };
+    }
     return {
-      prose: rawResult.prose.trim(),
+      prose: trimmedProse,
       sceneMetadata: normalizeSceneMetadata(rawResult.sceneMetadata || rawResult.scene_metadata, defaults),
       modelName: rawResult.modelName || rawResult.model_name || null,
+      hasExplicitMetadata: Boolean(rawResult.sceneMetadata || rawResult.scene_metadata),
+      rejectedRawJson: false,
     };
   }
   const rawText = typeof rawResult === 'string'
@@ -305,13 +327,35 @@ function parseRendererOutput(rawResult, defaults = {}) {
       prose: parsed.prose.trim(),
       sceneMetadata: normalizeSceneMetadata(parsed.sceneMetadata || parsed.scene_metadata, defaults),
       modelName,
+      hasExplicitMetadata: Boolean(parsed.sceneMetadata || parsed.scene_metadata),
+      rejectedRawJson: false,
+    };
+  }
+  if (looksLikeRawJsonPayload(rawText)) {
+    return {
+      prose: '',
+      sceneMetadata: normalizeSceneMetadata(null, defaults),
+      modelName,
+      hasExplicitMetadata: false,
+      rejectedRawJson: true,
     };
   }
   return {
     prose: rawText.trim(),
     sceneMetadata: normalizeSceneMetadata(null, defaults),
     modelName,
+    hasExplicitMetadata: false,
+    rejectedRawJson: false,
   };
+}
+
+function joinProseContinuation(accumulated, continuation) {
+  const prev = String(accumulated || '').trimEnd();
+  const next = String(continuation || '').trim();
+  if (!prev) return next;
+  if (!next) return prev;
+  const endsCleanly = /[。！？.!?\n」』”"]$/.test(prev);
+  return endsCleanly ? `${prev}\n\n${next}` : `${prev}${next}`;
 }
 
 async function renderSimulationProse(simId, options = {}) {
@@ -430,13 +474,12 @@ async function renderSimulationProse(simId, options = {}) {
 
     const systemPrompt = [
       '你是小说正文的「风格化渲染器（Prose Renderer）」。',
-      '你的任务是将多智能体故事推演的回合记录改写为流畅、连贯、符合本书文风的小说正文草稿，并提炼结构化场景元数据。',
+      '你的任务是将多智能体故事推演的回合记录改写为流畅、连贯、符合本书文风的小说正文草稿。',
       povCharacter
         ? `【严格视角约束】本段正文必须严格采用「${povCharacter.name}」(id=${povCharacter.id}) 的有限第三人称/贴身视角；允许融入下方提供的「${povCharacter.name}」内心独白与情绪，绝不得写入其他任何角色的内心独白或视角外隐秘心理。`
         : '【视角约束】采用客观第三人称叙事，仅描写公开可见的动作、对话与环境变化，不得捏造未在记录中出现的私密心理。',
       styleText ? styleText : '',
-      '请严格输出一个 JSON 对象，格式如下：',
-      '{"prose":"完整小说正文（Markdown 段落）","sceneMetadata":{"title":"场景标题","abstract_act":"本场核心戏剧动作摘要","pov_character_id":null,"location_label":"地点","story_time_label":"时间标签"}}',
+      '请直接输出完整的 Markdown 小说正文段落，不要包裹 JSON、不要输出额外元信息或代码块标记。',
     ].filter(Boolean).join('\n\n');
 
     const buildTurnBlock = (t) => {
@@ -528,18 +571,43 @@ async function renderSimulationProse(simId, options = {}) {
       gatedSecrets,
     });
 
-    const userPrompt = [
+    const modelOverride = options.modelOverride ?? options.model_override;
+    const activeModelHint = typeof modelOverride === 'string' && modelOverride.trim()
+      ? modelOverride.trim()
+      : (modelOverride && typeof modelOverride === 'object' && modelOverride.model
+        ? String(modelOverride.model)
+        : llm.llmConfig().model);
+    const headerLines = [
       `【书名】${sim.bookTitle || ''}`,
       safePremise ? `【推演前提】${safePremise}` : '',
       `【回合范围】第 ${turnStart} 回合至第 ${turnEnd} 回合`,
       povCharacter ? `【指定 POV 角色】${povCharacter.name} (id=${povCharacter.id})` : '【指定 POV 角色】无（客观第三人称）',
-      narrativeContentBlock,
-      '请基于以上推演记录输出 JSON（包含 prose 与 sceneMetadata）。',
+    ].filter(Boolean);
+    const footerLine = '请基于以上推演记录直接输出流畅连贯的 Markdown 小说正文。';
+    const headerAndFooterTokens = contextBudget.estimateTokens([...headerLines, footerLine].join('\n\n'));
+    const inputTokenBudget = budgetedAiRunner.resolveInputTokenBudget(activeModelHint, 6000, {
+      systemTokens: contextBudget.estimateTokens(systemPrompt),
+      minTokens: 1024,
+    });
+    const narrativeBudget = Math.max(512, inputTokenBudget - headerAndFooterTokens - 128);
+    const boundedNarrativeBlock = contextBudget.estimateTokens(narrativeContentBlock) > narrativeBudget
+      ? llm.fitTextToTokenBudget(narrativeContentBlock, narrativeBudget, {
+          mode: 'head',
+          suffix: '\n\n……（部分回合细节已按模型上下文预算裁剪）',
+        })
+      : narrativeContentBlock;
+
+    const userPrompt = [
+      ...headerLines,
+      boundedNarrativeBlock,
+      footerLine,
     ].filter(Boolean).join('\n\n');
 
-    const modelOverride = options.modelOverride ?? options.model_override;
     let rawOutput;
     let resolvedModelName = null;
+    let continuationsUsed = 0;
+    let proseTruncated = false;
+    const abortSignal = options.abortSignal || options.signal || undefined;
 
     if (typeof options.proseRunner === 'function') {
       rawOutput = await options.proseRunner({
@@ -561,23 +629,70 @@ async function renderSimulationProse(simId, options = {}) {
         resolvedModelName = rawOutput.modelName;
       }
     } else {
-      const [{ model, modelName }, { generateText }] = await Promise.all([
-        getModel({ role: 'prose_renderer', modelOverride }),
-        loadSDK(),
-      ]);
-      resolvedModelName = modelName;
-      const modelOptions = buildModelOptions({ model: modelName, operation: 'chat' });
-      const generateOpts = {
-        model,
+      const firstRun = await budgetedAiRunner.runBudgetedGenerateText({
+        role: 'creative_prose',
+        modelRole: 'prose_renderer',
+        modelOverride,
+        operation: 'chat',
+        minOutputTokens: 6000,
         system: systemPrompt,
         prompt: userPrompt,
-        maxOutputTokens: Math.max(6000, modelOptions.maxOutputTokens || 0),
-      };
-      if (Object.keys(modelOptions.requestOverrides).length) {
-        generateOpts.providerOptions = { [PROVIDER_NAME]: { ...modelOptions.requestOverrides } };
+        abortSignal,
+        bookId,
+        simulationId: simKey,
+        scope: 'prose_render',
+        generateTextImpl: options.generateTextImpl,
+        getModelImpl: options.getModelImpl,
+      });
+      resolvedModelName = firstRun.modelName;
+      let accumulatedText = firstRun.text;
+      let lastTruncated = firstRun.truncated;
+
+      while (
+        lastTruncated
+        && continuationsUsed < MAX_PROSE_CONTINUATIONS
+        && accumulatedText.trim()
+        && !looksLikeRawJsonPayload(accumulatedText)
+      ) {
+        continuationsUsed += 1;
+        const tailBudget = Math.min(2000, Math.max(400, Math.floor(inputTokenBudget * 0.35)));
+        const proseTail = llm.fitTextToTokenBudget(accumulatedText, tailBudget, {
+          mode: 'tail',
+          suffix: '……（前文已生成）\n',
+        });
+        const continuePrompt = [
+          `【书名】${sim.bookTitle || ''}`,
+          `【回合范围】第 ${turnStart} 回合至第 ${turnEnd} 回合`,
+          '【已生成正文结尾】',
+          proseTail,
+          '上一段正文因长度限制尚未写完。请紧接上文自然续写剩余情节与收尾，直接输出 Markdown 正文，不要重复前文内容，也不要输出 JSON 或解释。',
+        ].join('\n\n');
+        const nextRun = await budgetedAiRunner.runBudgetedGenerateText({
+          role: 'creative_prose',
+          modelRole: 'prose_renderer',
+          modelOverride,
+          operation: 'chat',
+          minOutputTokens: 4096,
+          system: systemPrompt,
+          prompt: continuePrompt,
+          abortSignal,
+          bookId,
+          simulationId: simKey,
+          scope: 'prose_render_continue',
+          generateTextImpl: options.generateTextImpl,
+          getModelImpl: options.getModelImpl,
+        });
+        const nextChunk = String(nextRun.text || '').trim();
+        if (!nextChunk) {
+          lastTruncated = nextRun.truncated;
+          break;
+        }
+        accumulatedText = joinProseContinuation(accumulatedText, nextChunk);
+        lastTruncated = nextRun.truncated;
       }
-      const result = await generateText(generateOpts);
-      rawOutput = { text: result?.text || '', modelName };
+
+      proseTruncated = Boolean(lastTruncated);
+      rawOutput = { text: accumulatedText, modelName: resolvedModelName };
     }
 
     const defaults = {
@@ -589,7 +704,56 @@ async function renderSimulationProse(simId, options = {}) {
     };
     const parsed = parseRendererOutput(rawOutput, defaults);
     if (!parsed.prose) {
-      throw new DomainError('PROSE_RENDER_EMPTY', '正文渲染结果为空', 502, { simId: simKey });
+      throw new DomainError(
+        'PROSE_RENDER_EMPTY',
+        parsed.rejectedRawJson ? '正文渲染返回了未闭合的原始 JSON，已拒绝写入草稿' : '正文渲染结果为空',
+        502,
+        { simId: simKey, rejectedRawJson: Boolean(parsed.rejectedRawJson) }
+      );
+    }
+
+    let finalSceneMetadata = parsed.sceneMetadata;
+    if (
+      !parsed.hasExplicitMetadata
+      && typeof options.proseRunner !== 'function'
+      && options.skipMetadataExtraction !== true
+    ) {
+      try {
+        const excerpt = llm.fitTextToTokenBudget(parsed.prose, 1200, { mode: 'head' });
+        const metaSystemPrompt = [
+          '你是小说场景元数据提取器。',
+          '请根据下方小说正文草稿提炼简短的结构化场景元数据，严格输出单个 JSON 对象：',
+          '{"title":"场景标题","abstract_act":"本场核心戏剧动作摘要","pov_character_id":null,"location_label":"地点","story_time_label":"时间标签"}',
+        ].join('\n');
+        const metaUserPrompt = JSON.stringify({
+          bookTitle: sim.bookTitle || '',
+          turnRange: [turnStart, turnEnd],
+          povCharacter: povCharacter ? { id: povCharacter.id, name: povCharacter.name } : null,
+          premise: safePremise || '',
+          proseExcerpt: excerpt,
+        });
+        const metaRun = await budgetedAiRunner.runBudgetedGenerateText({
+          role: 'utility_json',
+          modelRole: 'prose_renderer',
+          modelOverride,
+          operation: 'chat',
+          maxTokens: 512,
+          system: metaSystemPrompt,
+          prompt: metaUserPrompt,
+          abortSignal,
+          bookId,
+          simulationId: simKey,
+          scope: 'prose_render_metadata',
+          generateTextImpl: options.generateTextImpl,
+          getModelImpl: options.getModelImpl,
+        });
+        const extractedMeta = extractJsonObject(metaRun.text);
+        if (extractedMeta) {
+          finalSceneMetadata = normalizeSceneMetadata(extractedMeta, defaults);
+        }
+      } catch (_) {
+        // Metadata extraction is best-effort; preserve rendered prose with deterministic defaults.
+      }
     }
 
     const renderId = newRenderId();
@@ -613,14 +777,19 @@ async function renderSimulationProse(simId, options = {}) {
         turnEnd,
         JSON.stringify(resolvedStylePacks),
         parsed.prose,
-        JSON.stringify(parsed.sceneMetadata),
+        JSON.stringify(finalSceneMetadata),
         finalModelName,
         now,
       ]
     );
 
     const row = db.get('SELECT * FROM simulation_renders WHERE id = ?', [renderId]);
-    return formatRenderRow(row);
+    const formatted = formatRenderRow(row);
+    formatted.diagnostics = {
+      continuationsUsed,
+      truncated: proseTruncated,
+    };
+    return formatted;
   } finally {
     runSvc.releaseScopes(scopes, ownerId);
   }
@@ -876,4 +1045,6 @@ module.exports = {
   getSimulationRender,
   exportSimulationRender,
   parseRendererOutput,
+  looksLikeRawJsonPayload,
+  MAX_PROSE_CONTINUATIONS,
 };
