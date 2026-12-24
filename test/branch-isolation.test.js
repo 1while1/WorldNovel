@@ -438,16 +438,22 @@ test('Requirement 7: worldRules.listRules and GET /:bookId/world/rules?enabled=f
   const { bookId } = await setupBook(t);
   const baseUrl = await startServer(t);
 
+  const validGuardConfig = {
+    when: { op: 'exists', path: 'change.field_key' },
+    assert: { op: 'exists', path: 'change.field_key' },
+  };
   const disabledRule = worldRules.createRule(bookId, {
     rule_key: 'disabled_custom_rule',
     name: '已禁用规则',
     rule_type: 'custom_guard',
+    config: validGuardConfig,
     enabled: false,
   });
   const enabledRule = worldRules.createRule(bookId, {
     rule_key: 'enabled_custom_rule',
     name: '已启用规则',
     rule_type: 'custom_guard',
+    config: validGuardConfig,
     enabled: true,
   });
 

@@ -48,6 +48,7 @@ const TABLES = [
   { table: 'chapter_versions', parent: 'chapters', fk: 'chapter_id' },
   { table: 'world_entries' },
   { table: 'world_entities' },
+  { table: 'world_entity_links' },
   { table: 'scenes' },
   { table: 'timeline_branches' },
   { table: 'story_events' },
@@ -84,6 +85,7 @@ const TABLES = [
 // 同表自引用（story_events.supersedes_event_id / replaces_canonical_event_id）的列：
 // 第一遍先置 NULL 插入全部行，同一事务内第二遍再 UPDATE 回填非空外键。
 const DEFERRED_FK_COLUMNS = {
+  world_entity_links: ['valid_from_event_id', 'valid_to_event_id', 'branch_id'],
   timeline_branches: ['fork_event_id'],
   story_events: ['supersedes_event_id', 'replaces_canonical_event_id'],
 };

@@ -253,6 +253,25 @@ function computeBookGroupSignatures(bookId, branchId = null) {
       [bookId]
     ))
     : '0';
+  sigs.world_entity_links = [
+    hasTable('world_entity_links')
+      ? (branchId != null
+        ? formatSigRow(db.get(
+          'SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(symmetric) AS sym FROM world_entity_links WHERE book_id = ? AND (branch_id IS NULL OR branch_id = ?)',
+          [bookId, branchId]
+        ))
+        : formatSigRow(db.get(
+          'SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(symmetric) AS sym FROM world_entity_links WHERE book_id = ? AND branch_id IS NULL',
+          [bookId]
+        )))
+      : '0',
+    hasTable('world_entities')
+      ? formatSigRow(db.get(
+        'SELECT COUNT(*) AS n, MAX(updated_at) AS u, SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END) AS act FROM world_entities WHERE book_id = ?',
+        [bookId]
+      ))
+      : '0',
+  ].join(';');
   return sigs;
 }
 
@@ -645,12 +664,64 @@ function collectGroupDocuments(bookId, groupName, branchId = null) {
         source_type: 'world_rule',
         source_id: String(wr.id),
         chapter_id: 0,
-        anchor: `world_rule:${wr.id}`,
+        anchor: anchors.worldRule(wr.id),
         title: `世界规则 · ${wr.name}`,
         body,
         meta: {
           quote: wr.description || wr.name,
           context: `${wr.rule_type} / ${wr.enforcement} / ${wr.severity}`,
+        },
+      });
+    }
+    return docs;
+  }
+
+  if (groupName === 'world_entity_links') {
+    if (!hasTable('world_entity_links') || !hasTable('world_entities')) return docs;
+    const links = branchId != null
+      ? db.all(
+        `SELECT l.*,
+           se.name AS source_name, se.entity_type AS source_entity_type,
+           te.name AS target_name, te.entity_type AS target_entity_type
+         FROM world_entity_links l
+         JOIN world_entities se ON se.id = l.source_entity_id AND se.book_id = l.book_id AND se.archived_at IS NULL
+         JOIN world_entities te ON te.id = l.target_entity_id AND te.book_id = l.book_id AND te.archived_at IS NULL
+         WHERE l.book_id = ? AND (l.branch_id IS NULL OR l.branch_id = ?)
+         ORDER BY l.id`,
+        [bookId, branchId]
+      )
+      : db.all(
+        `SELECT l.*,
+           se.name AS source_name, se.entity_type AS source_entity_type,
+           te.name AS target_name, te.entity_type AS target_entity_type
+         FROM world_entity_links l
+         JOIN world_entities se ON se.id = l.source_entity_id AND se.book_id = l.book_id AND se.archived_at IS NULL
+         JOIN world_entities te ON te.id = l.target_entity_id AND te.book_id = l.book_id AND te.archived_at IS NULL
+         WHERE l.book_id = ? AND l.branch_id IS NULL
+         ORDER BY l.id`,
+        [bookId]
+      );
+    for (const link of links) {
+      const relationLabel = link.label || link.link_type;
+      const arrow = Number(link.symmetric) === 1 ? '↔' : '→';
+      const body = [
+        link.source_name,
+        link.target_name,
+        link.link_type,
+        link.label,
+        link.note,
+      ].filter(Boolean).join(' ');
+      docs.push({
+        book_id: bookId,
+        source_type: 'world_entity_link',
+        source_id: String(link.id),
+        chapter_id: 0,
+        anchor: anchors.worldEntityLink(link.id),
+        title: `实体关联 · ${link.source_name} ${arrow} ${link.target_name} (${relationLabel})`,
+        body,
+        meta: {
+          quote: link.note || `${link.source_name} ${arrow} ${link.target_name} [${relationLabel}]`,
+          context: `${link.link_type}${link.label ? ` / ${link.label}` : ''}`,
         },
       });
     }
@@ -670,6 +741,7 @@ const GROUP_SOURCE_TYPES = {
   worlds: ['world'],
   world_entities: ['world_entity'],
   world_rules: ['world_rule'],
+  world_entity_links: ['world_entity_link'],
 };
 
 const ALL_GROUPS = Object.keys(GROUP_SOURCE_TYPES);

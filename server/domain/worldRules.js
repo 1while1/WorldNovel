@@ -1,4 +1,6 @@
 const db = require('../db');
+const anchors = require('../evidence/anchors');
+const { validateCustomGuardConfig, evaluateCustomGuard } = require('./customGuardEvaluator');
 const { DomainError } = require('./errors');
 
 const RULE_TYPES = new Set([
@@ -104,7 +106,19 @@ function createRule(bookId, input = {}) {
   if (!SEVERITIES.has(severity)) {
     throw new DomainError('VALIDATION_ERROR', 'severity 无效', 400, { field: 'severity' });
   }
-  const config = input.config && typeof input.config === 'object' ? input.config : {};
+  let config = input.config && typeof input.config === 'object' && !Array.isArray(input.config) ? input.config : {};
+  if (ruleType === 'custom_guard') {
+    const check = validateCustomGuardConfig(input.config);
+    if (!check.valid) {
+      throw new DomainError(
+        'VALIDATION_ERROR',
+        `custom_guard 配置无效：${check.errors[0]}`,
+        400,
+        { field: 'config', errors: check.errors }
+      );
+    }
+    config = check.normalized;
+  }
   const time = new Date().toISOString();
   try {
     const res = db.run(
@@ -149,11 +163,24 @@ function updateRule(bookId, ruleId, patch = {}) {
     params.push(text(patch.description));
   }
   if (patch.config !== undefined) {
-    if (!patch.config || typeof patch.config !== 'object') {
+    if (!patch.config || typeof patch.config !== 'object' || Array.isArray(patch.config)) {
       throw new DomainError('VALIDATION_ERROR', 'config 必须是对象', 400, { field: 'config' });
     }
+    let nextConfig = patch.config;
+    if (existing.rule_type === 'custom_guard') {
+      const check = validateCustomGuardConfig(patch.config);
+      if (!check.valid) {
+        throw new DomainError(
+          'VALIDATION_ERROR',
+          `custom_guard 配置无效：${check.errors[0]}`,
+          400,
+          { field: 'config', errors: check.errors }
+        );
+      }
+      nextConfig = check.normalized;
+    }
     fields.push('config_json = ?');
-    params.push(JSON.stringify(patch.config));
+    params.push(JSON.stringify(nextConfig));
   }
   if (patch.enforcement !== undefined) {
     const enforcement = text(patch.enforcement);
@@ -264,169 +291,437 @@ function itemMatchesPossessionEntry(item, entry) {
   return s === item.name || s === String(item.id) || s === `item:${item.id}` || s === `entity:${item.id}`;
 }
 
-// ---- Commit-time rule evaluation ----
+// ---- Commit-time & preview rule evaluation ----
 
-function validateEventRules(bookId, event, changes) {
-  const exists = db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'world_rules'");
-  if (!exists) return [];
-  const rules = db.all(
-    'SELECT * FROM world_rules WHERE book_id = ? AND enabled = 1 ORDER BY id',
-    [bookId]
-  ).map(hydrateRule);
-  if (!rules.length) return [];
-
-  const violations = [];
-
-  // 1) entity_ref_exists
-  const refRules = rules.filter(r => r.rule_type === 'entity_ref_exists');
-  if (refRules.length) {
-    for (const change of changes) {
-      if (change.new_value === null || change.new_value === undefined) continue;
-      if (change.change_kind === 'world_entity_state') {
-        const entity = db.get('SELECT entity_type FROM world_entities WHERE id = ? AND book_id = ?', [Number(change.subject_ref), bookId]);
-        if (!entity) continue;
-        const def = db.get(
-          'SELECT value_type, ref_target_type FROM entity_field_definitions WHERE book_id = ? AND entity_type = ? AND field_key = ?',
-          [bookId, entity.entity_type, change.field_key]
-        );
-        if (def && def.value_type === 'entity_ref') {
-          const check = checkEntityRefTarget(bookId, def.ref_target_type || '', change.new_value);
-          if (!check.ok) {
-            for (const rule of refRules) {
-              violations.push({
-                rule_key: rule.rule_key,
-                rule_type: rule.rule_type,
-                enforcement: rule.enforcement,
-                severity: rule.severity,
-                message: `实体 #${change.subject_ref} 字段「${change.field_key}」引用目标无效（${check.reason}）`,
-                details: { entity_id: Number(change.subject_ref), field_key: change.field_key, ...check },
-              });
-            }
-          }
-        }
-      } else if (change.change_kind === 'character_state') {
-        const def = db.get(
-          'SELECT value_type, ref_target_type FROM state_field_definitions WHERE book_id = ? AND field_key = ?',
-          [bookId, change.field_key]
-        );
-        if (def && def.value_type === 'entity_ref') {
-          const check = checkEntityRefTarget(bookId, def.ref_target_type || '', change.new_value);
-          if (!check.ok) {
-            for (const rule of refRules) {
-              violations.push({
-                rule_key: rule.rule_key,
-                rule_type: rule.rule_type,
-                enforcement: rule.enforcement,
-                severity: rule.severity,
-                message: `人物 #${change.subject_ref} 字段「${change.field_key}」引用目标无效（${check.reason}）`,
-                details: { character_id: Number(change.subject_ref), field_key: change.field_key, ...check },
-              });
-            }
-          }
-        }
-      }
-    }
+function hasTable(name) {
+  try {
+    return Boolean(db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [name]));
+  } catch (_) {
+    return false;
   }
+}
 
-  // 2) life_status_guard: dead characters cannot mutate guarded fields unless resurrected in same event
-  const lifeRules = rules.filter(r => r.rule_type === 'life_status_guard');
-  if (lifeRules.length) {
-    const charChanges = changes.filter(c => c.change_kind === 'character_state');
-    const byChar = new Map();
-    for (const c of charChanges) {
-      const cid = Number(c.subject_ref);
-      if (!byChar.has(cid)) byChar.set(cid, []);
-      byChar.get(cid).push(c);
-    }
-    for (const [cid, list] of byChar) {
-      const currentRow = db.get(
-        "SELECT value_json FROM character_state_values WHERE book_id = ? AND character_id = ? AND field_key = 'life_status'",
-        [bookId, cid]
-      );
-      const currentLife = currentRow ? parseJson(currentRow.value_json) : null;
-      const nextLifeChange = list.find(c => c.field_key === 'life_status');
-      const nextLife = nextLifeChange ? nextLifeChange.new_value : currentLife;
-      for (const rule of lifeRules) {
-        const deadValues = new Set(Array.isArray(rule.config.dead_values) ? rule.config.dead_values : ['死亡', 'dead']);
-        const blockedFields = new Set(Array.isArray(rule.config.blocked_fields) ? rule.config.blocked_fields : ['location', 'goal', 'possession']);
-        if (!deadValues.has(currentLife)) continue;
-        // If resurrected in the same event, allow
-        if (nextLifeChange && !deadValues.has(nextLife)) continue;
-        for (const c of list) {
-          if (blockedFields.has(c.field_key)) {
-            violations.push({
-              rule_key: rule.rule_key,
-              rule_type: rule.rule_type,
-              enforcement: rule.enforcement,
-              severity: rule.severity,
-              message: `人物 #${cid} 当前生存状态为「${currentLife}」，违反规则「${rule.name}」：禁止变更字段「${c.field_key}」`,
-              details: { character_id: cid, field_key: c.field_key, current_life_status: currentLife },
-            });
-          }
-        }
-      }
-    }
-  }
-
-  // 3) unique_item_owner: compute post-event possessions & item holders across all changes atomically
-  const uniqueRules = rules.filter(r => r.rule_type === 'unique_item_owner');
-  if (uniqueRules.length) {
-    const uniqueItems = db.all(
-      "SELECT id, name FROM world_entities WHERE book_id = ? AND entity_type = 'item' AND is_unique = 1 AND archived_at IS NULL",
+function loadActiveBookLinks(bookId, branchId = null) {
+  if (!hasTable('world_entity_links') || !hasTable('world_entities')) return [];
+  const rows = branchId != null
+    ? db.all(
+      `SELECT l.id, l.source_entity_id, l.target_entity_id, l.link_type, l.label, l.symmetric, l.note, l.branch_id,
+         se.name AS source_entity_name, se.entity_type AS source_entity_type, se.archived_at AS source_archived_at,
+         te.name AS target_entity_name, te.entity_type AS target_entity_type, te.archived_at AS target_archived_at
+       FROM world_entity_links l
+       LEFT JOIN world_entities se ON se.id = l.source_entity_id AND se.book_id = l.book_id
+       LEFT JOIN world_entities te ON te.id = l.target_entity_id AND te.book_id = l.book_id
+       WHERE l.book_id = ? AND (l.branch_id IS NULL OR l.branch_id = ?)
+       ORDER BY l.id`,
+      [bookId, branchId]
+    )
+    : db.all(
+      `SELECT l.id, l.source_entity_id, l.target_entity_id, l.link_type, l.label, l.symmetric, l.note, l.branch_id,
+         se.name AS source_entity_name, se.entity_type AS source_entity_type, se.archived_at AS source_archived_at,
+         te.name AS target_entity_name, te.entity_type AS target_entity_type, te.archived_at AS target_archived_at
+       FROM world_entity_links l
+       LEFT JOIN world_entities se ON se.id = l.source_entity_id AND se.book_id = l.book_id
+       LEFT JOIN world_entities te ON te.id = l.target_entity_id AND te.book_id = l.book_id
+       WHERE l.book_id = ? AND l.branch_id IS NULL
+       ORDER BY l.id`,
       [bookId]
     );
-    if (uniqueItems.length) {
-      // Build post-event character possessions map: characterId -> array
-      const possMap = new Map();
-      for (const row of db.all(
-        "SELECT character_id, value_json FROM character_state_values WHERE book_id = ? AND field_key = 'possession'",
-        [bookId]
-      )) {
-        const val = parseJson(row.value_json, []);
-        possMap.set(Number(row.character_id), Array.isArray(val) ? val : []);
-      }
-      for (const c of changes) {
-        if (c.change_kind === 'character_state' && c.field_key === 'possession') {
-          possMap.set(Number(c.subject_ref), Array.isArray(c.new_value) ? c.new_value : []);
-        }
-      }
-      // Build post-event item holder map: entityId -> characterId | null
-      const holderMap = new Map();
-      for (const row of db.all(
-        "SELECT entity_id, value_json FROM entity_state_values WHERE book_id = ? AND field_key = 'holder'",
-        [bookId]
-      )) {
-        const id = parseRefTargetId(parseJson(row.value_json));
-        if (Number.isInteger(id) && id > 0) holderMap.set(Number(row.entity_id), id);
-      }
-      for (const c of changes) {
-        if (c.change_kind === 'world_entity_state' && c.field_key === 'holder') {
-          const eid = Number(c.subject_ref);
-          const id = parseRefTargetId(c.new_value);
-          if (Number.isInteger(id) && id > 0) holderMap.set(eid, id);
-          else holderMap.delete(eid);
-        }
-      }
+  return rows.map(r => ({
+    id: r.id,
+    source_entity_id: r.source_entity_id,
+    target_entity_id: r.target_entity_id,
+    link_type: r.link_type,
+    label: r.label || '',
+    symmetric: Boolean(r.symmetric),
+    note: r.note || '',
+    branch_id: r.branch_id ?? null,
+    source_entity_name: r.source_entity_name || '',
+    source_entity_type: r.source_entity_type || '',
+    source_archived: Boolean(r.source_archived_at),
+    target_entity_name: r.target_entity_name || '',
+    target_entity_type: r.target_entity_type || '',
+    target_archived: Boolean(r.target_archived_at),
+  }));
+}
 
-      for (const item of uniqueItems) {
-        const owners = new Set();
-        for (const [cid, list] of possMap) {
-          if (list.some(entry => itemMatchesPossessionEntry(item, entry))) {
-            owners.add(cid);
+function loadCharacterStateMap(bookId, characterId) {
+  const map = {};
+  if (!hasTable('character_state_values')) return map;
+  for (const row of db.all(
+    'SELECT field_key, value_json FROM character_state_values WHERE book_id = ? AND character_id = ?',
+    [bookId, characterId]
+  )) {
+    map[row.field_key] = parseJson(row.value_json);
+  }
+  return map;
+}
+
+function loadEntityStateMap(bookId, entityId) {
+  const map = {};
+  if (!hasTable('entity_state_values')) return map;
+  for (const row of db.all(
+    'SELECT field_key, value_json FROM entity_state_values WHERE book_id = ? AND entity_id = ?',
+    [bookId, entityId]
+  )) {
+    map[row.field_key] = parseJson(row.value_json);
+  }
+  return map;
+}
+
+function buildEventGuardContexts(bookId, event, changes, activeLinks) {
+  const safeEvent = event && typeof event === 'object'
+    ? {
+      id: event.id ?? null,
+      title: event.title || '',
+      summary: event.summary || '',
+      chapter_id: event.chapter_id ?? null,
+      scene_id: event.scene_id ?? null,
+      branch_id: event.branch_id ?? null,
+      importance: event.importance || '',
+      origin: event.origin || '',
+      story_time_order: event.story_time_order ?? null,
+      story_time_label: event.story_time_label || '',
+    }
+    : {};
+
+  const charStatesCache = new Map();
+  const entityStatesCache = new Map();
+  const charMetaCache = new Map();
+  const entityMetaCache = new Map();
+
+  // Pre-apply batch changes per subject so compound predicates see post-event state
+  const pendingCharChanges = new Map();
+  const pendingEntityChanges = new Map();
+  for (const c of changes) {
+    if (c.change_kind === 'character_state') {
+      const cid = Number(c.subject_ref);
+      if (Number.isInteger(cid) && cid > 0) {
+        if (!pendingCharChanges.has(cid)) pendingCharChanges.set(cid, {});
+        pendingCharChanges.get(cid)[c.field_key] = c.new_value;
+      }
+    } else if (c.change_kind === 'world_entity_state') {
+      const eid = Number(c.subject_ref);
+      if (Number.isInteger(eid) && eid > 0) {
+        if (!pendingEntityChanges.has(eid)) pendingEntityChanges.set(eid, {});
+        pendingEntityChanges.get(eid)[c.field_key] = c.new_value;
+      }
+    }
+  }
+
+  const contexts = [];
+  for (const change of changes) {
+    let subject = { id: null, type: 'unknown', entity_type: 'unknown', name: '' };
+    let state = {};
+    if (change.change_kind === 'character_state') {
+      const cid = Number(change.subject_ref);
+      if (Number.isInteger(cid) && cid > 0) {
+        if (!charMetaCache.has(cid)) {
+          charMetaCache.set(cid, db.get('SELECT id, name, role FROM characters WHERE id = ? AND book_id = ?', [cid, bookId]) || null);
+        }
+        const meta = charMetaCache.get(cid);
+        subject = {
+          id: cid,
+          type: 'character',
+          entity_type: 'character',
+          name: meta ? meta.name : '',
+          role: meta ? (meta.role || '') : '',
+        };
+        if (!charStatesCache.has(cid)) {
+          charStatesCache.set(cid, { ...loadCharacterStateMap(bookId, cid), ...(pendingCharChanges.get(cid) || {}) });
+        }
+        state = charStatesCache.get(cid);
+      }
+    } else if (change.change_kind === 'world_entity_state') {
+      const eid = Number(change.subject_ref);
+      if (Number.isInteger(eid) && eid > 0) {
+        if (!entityMetaCache.has(eid)) {
+          entityMetaCache.set(eid, db.get('SELECT id, name, entity_type, is_unique, parent_entity_id FROM world_entities WHERE id = ? AND book_id = ?', [eid, bookId]) || null);
+        }
+        const meta = entityMetaCache.get(eid);
+        subject = {
+          id: eid,
+          type: meta ? meta.entity_type : 'world_entity',
+          entity_type: meta ? meta.entity_type : 'world_entity',
+          name: meta ? meta.name : '',
+          is_unique: meta ? Boolean(meta.is_unique) : false,
+          parent_entity_id: meta ? (meta.parent_entity_id ?? null) : null,
+        };
+        if (!entityStatesCache.has(eid)) {
+          entityStatesCache.set(eid, { ...loadEntityStateMap(bookId, eid), ...(pendingEntityChanges.get(eid) || {}) });
+        }
+        state = entityStatesCache.get(eid);
+      }
+    }
+    contexts.push({
+      change: {
+        change_kind: change.change_kind,
+        subject_ref: change.subject_ref,
+        field_key: change.field_key,
+        old_value: change.old_value ?? null,
+        new_value: change.new_value ?? null,
+      },
+      event: safeEvent,
+      subject,
+      state,
+      links: activeLinks,
+    });
+  }
+  return contexts;
+}
+
+function evaluateEventRules(bookId, event, changes = [], options = {}) {
+  const safeChanges = Array.isArray(changes) ? changes : [];
+  const violations = [];
+  const branchId = options.branchId !== undefined ? options.branchId : (event?.branch_id ?? null);
+  const allLinks = loadActiveBookLinks(bookId, branchId);
+  const activeLinks = allLinks.filter(l => !l.source_archived && !l.target_archived && l.source_entity_name && l.target_entity_name);
+
+  if (hasTable('world_rules')) {
+    const rules = db.all(
+      'SELECT * FROM world_rules WHERE book_id = ? AND enabled = 1 ORDER BY id',
+      [bookId]
+    ).map(hydrateRule);
+
+    // 1) entity_ref_exists
+    const refRules = rules.filter(r => r.rule_type === 'entity_ref_exists');
+    if (refRules.length) {
+      for (const change of safeChanges) {
+        if (change.new_value === null || change.new_value === undefined) continue;
+        if (change.change_kind === 'world_entity_state') {
+          const entity = db.get('SELECT entity_type FROM world_entities WHERE id = ? AND book_id = ?', [Number(change.subject_ref), bookId]);
+          if (!entity) continue;
+          const def = db.get(
+            'SELECT value_type, ref_target_type FROM entity_field_definitions WHERE book_id = ? AND entity_type = ? AND field_key = ?',
+            [bookId, entity.entity_type, change.field_key]
+          );
+          if (def && def.value_type === 'entity_ref') {
+            const check = checkEntityRefTarget(bookId, def.ref_target_type || '', change.new_value);
+            if (!check.ok) {
+              for (const rule of refRules) {
+                violations.push({
+                  rule_id: rule.id,
+                  rule_key: rule.rule_key,
+                  rule_type: rule.rule_type,
+                  enforcement: rule.enforcement,
+                  severity: rule.severity,
+                  message: `实体 #${change.subject_ref} 字段「${change.field_key}」引用目标无效（${check.reason}）`,
+                  source_anchor: anchors.worldRule(rule.id),
+                  details: { entity_id: Number(change.subject_ref), field_key: change.field_key, ...check },
+                });
+              }
+            }
+          }
+        } else if (change.change_kind === 'character_state') {
+          const def = db.get(
+            'SELECT value_type, ref_target_type FROM state_field_definitions WHERE book_id = ? AND field_key = ?',
+            [bookId, change.field_key]
+          );
+          if (def && def.value_type === 'entity_ref') {
+            const check = checkEntityRefTarget(bookId, def.ref_target_type || '', change.new_value);
+            if (!check.ok) {
+              for (const rule of refRules) {
+                violations.push({
+                  rule_id: rule.id,
+                  rule_key: rule.rule_key,
+                  rule_type: rule.rule_type,
+                  enforcement: rule.enforcement,
+                  severity: rule.severity,
+                  message: `人物 #${change.subject_ref} 字段「${change.field_key}」引用目标无效（${check.reason}）`,
+                  source_anchor: anchors.worldRule(rule.id),
+                  details: { character_id: Number(change.subject_ref), field_key: change.field_key, ...check },
+                });
+              }
+            }
           }
         }
-        const explicitHolder = holderMap.get(Number(item.id));
-        if (explicitHolder != null) owners.add(explicitHolder);
-        if (owners.size > 1) {
-          const ownerIds = [...owners].sort((a, b) => a - b);
-          for (const rule of uniqueRules) {
+      }
+    }
+
+    // 2) enum_membership
+    const enumRules = rules.filter(r => r.rule_type === 'enum_membership');
+    if (enumRules.length) {
+      for (const change of safeChanges) {
+        if (change.new_value === null || change.new_value === undefined || change.new_value === '') continue;
+        if (change.change_kind === 'character_state') {
+          const def = db.get(
+            'SELECT value_type, options_json FROM state_field_definitions WHERE book_id = ? AND field_key = ?',
+            [bookId, change.field_key]
+          );
+          const opts = def ? (parseJson(def.options_json, []) || []) : [];
+          if (def && (def.value_type === 'enum' || def.value_type === 'level') && opts.length > 0 && !opts.includes(change.new_value)) {
+            for (const rule of enumRules) {
+              violations.push({
+                rule_id: rule.id,
+                rule_key: rule.rule_key,
+                rule_type: rule.rule_type,
+                enforcement: rule.enforcement,
+                severity: rule.severity,
+                message: `人物 #${change.subject_ref} 字段「${change.field_key}」值「${change.new_value}」不在允许枚举选项内`,
+                source_anchor: anchors.worldRule(rule.id),
+                details: { character_id: Number(change.subject_ref), field_key: change.field_key, value: change.new_value, allowed_options: opts },
+              });
+            }
+          }
+        } else if (change.change_kind === 'world_entity_state') {
+          const entity = db.get('SELECT entity_type FROM world_entities WHERE id = ? AND book_id = ?', [Number(change.subject_ref), bookId]);
+          if (!entity) continue;
+          const def = db.get(
+            'SELECT value_type, options_json FROM entity_field_definitions WHERE book_id = ? AND entity_type = ? AND field_key = ?',
+            [bookId, entity.entity_type, change.field_key]
+          );
+          const opts = def ? (parseJson(def.options_json, []) || []) : [];
+          if (def && (def.value_type === 'enum' || def.value_type === 'level') && opts.length > 0 && !opts.includes(change.new_value)) {
+            for (const rule of enumRules) {
+              violations.push({
+                rule_id: rule.id,
+                rule_key: rule.rule_key,
+                rule_type: rule.rule_type,
+                enforcement: rule.enforcement,
+                severity: rule.severity,
+                message: `实体 #${change.subject_ref} 字段「${change.field_key}」值「${change.new_value}」不在允许枚举选项内`,
+                source_anchor: anchors.worldRule(rule.id),
+                details: { entity_id: Number(change.subject_ref), field_key: change.field_key, value: change.new_value, allowed_options: opts },
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // 3) life_status_guard: dead characters cannot mutate guarded fields unless resurrected in same event
+    const lifeRules = rules.filter(r => r.rule_type === 'life_status_guard');
+    if (lifeRules.length) {
+      const charChanges = safeChanges.filter(c => c.change_kind === 'character_state');
+      const byChar = new Map();
+      for (const c of charChanges) {
+        const cid = Number(c.subject_ref);
+        if (!byChar.has(cid)) byChar.set(cid, []);
+        byChar.get(cid).push(c);
+      }
+      for (const [cid, list] of byChar) {
+        const currentRow = db.get(
+          "SELECT value_json FROM character_state_values WHERE book_id = ? AND character_id = ? AND field_key = 'life_status'",
+          [bookId, cid]
+        );
+        const currentLife = currentRow ? parseJson(currentRow.value_json) : null;
+        const nextLifeChange = list.find(c => c.field_key === 'life_status');
+        const nextLife = nextLifeChange ? nextLifeChange.new_value : currentLife;
+        for (const rule of lifeRules) {
+          const deadValues = new Set(Array.isArray(rule.config.dead_values) ? rule.config.dead_values : ['死亡', 'dead']);
+          const blockedFields = new Set(Array.isArray(rule.config.blocked_fields) ? rule.config.blocked_fields : ['location', 'goal', 'possession']);
+          if (!deadValues.has(currentLife)) continue;
+          if (nextLifeChange && !deadValues.has(nextLife)) continue;
+          for (const c of list) {
+            if (blockedFields.has(c.field_key)) {
+              violations.push({
+                rule_id: rule.id,
+                rule_key: rule.rule_key,
+                rule_type: rule.rule_type,
+                enforcement: rule.enforcement,
+                severity: rule.severity,
+                message: `人物 #${cid} 当前生存状态为「${currentLife}」，违反规则「${rule.name}」：禁止变更字段「${c.field_key}」`,
+                source_anchor: anchors.worldRule(rule.id),
+                details: { character_id: cid, field_key: c.field_key, current_life_status: currentLife },
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // 4) unique_item_owner: compute post-event possessions & item holders across all changes atomically
+    const uniqueRules = rules.filter(r => r.rule_type === 'unique_item_owner');
+    if (uniqueRules.length && hasTable('world_entities')) {
+      const uniqueItems = db.all(
+        "SELECT id, name FROM world_entities WHERE book_id = ? AND entity_type = 'item' AND is_unique = 1 AND archived_at IS NULL",
+        [bookId]
+      );
+      if (uniqueItems.length) {
+        const possMap = new Map();
+        for (const row of db.all(
+          "SELECT character_id, value_json FROM character_state_values WHERE book_id = ? AND field_key = 'possession'",
+          [bookId]
+        )) {
+          const val = parseJson(row.value_json, []);
+          possMap.set(Number(row.character_id), Array.isArray(val) ? val : []);
+        }
+        for (const c of safeChanges) {
+          if (c.change_kind === 'character_state' && c.field_key === 'possession') {
+            possMap.set(Number(c.subject_ref), Array.isArray(c.new_value) ? c.new_value : []);
+          }
+        }
+        const holderMap = new Map();
+        for (const row of db.all(
+          "SELECT entity_id, value_json FROM entity_state_values WHERE book_id = ? AND field_key = 'holder'",
+          [bookId]
+        )) {
+          const id = parseRefTargetId(parseJson(row.value_json));
+          if (Number.isInteger(id) && id > 0) holderMap.set(Number(row.entity_id), id);
+        }
+        for (const c of safeChanges) {
+          if (c.change_kind === 'world_entity_state' && c.field_key === 'holder') {
+            const eid = Number(c.subject_ref);
+            const id = parseRefTargetId(c.new_value);
+            if (Number.isInteger(id) && id > 0) holderMap.set(eid, id);
+            else holderMap.delete(eid);
+          }
+        }
+
+        for (const item of uniqueItems) {
+          const owners = new Set();
+          for (const [cid, list] of possMap) {
+            if (list.some(entry => itemMatchesPossessionEntry(item, entry))) {
+              owners.add(cid);
+            }
+          }
+          const explicitHolder = holderMap.get(Number(item.id));
+          if (explicitHolder != null) owners.add(explicitHolder);
+          if (owners.size > 1) {
+            const ownerIds = [...owners].sort((a, b) => a - b);
+            for (const rule of uniqueRules) {
+              violations.push({
+                rule_id: rule.id,
+                rule_key: rule.rule_key,
+                rule_type: rule.rule_type,
+                enforcement: rule.enforcement,
+                severity: rule.severity,
+                message: `唯一物品「${item.name}」(#${item.id}) 同时归属多位人物 (${ownerIds.join(', ')})`,
+                source_anchor: anchors.worldRule(rule.id),
+                details: { entity_id: Number(item.id), item_name: item.name, owner_character_ids: ownerIds },
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // 5) custom_guard rules (event / both scope)
+    const customRules = rules.filter(r => r.rule_type === 'custom_guard');
+    if (customRules.length && safeChanges.length) {
+      const contexts = buildEventGuardContexts(bookId, event, safeChanges, activeLinks);
+      for (const rule of customRules) {
+        const checked = validateCustomGuardConfig(rule.config);
+        if (!checked.valid) continue;
+        const cfg = checked.normalized;
+        if (cfg.scope === 'audit') continue;
+        for (const ctx of contexts) {
+          const outcome = evaluateCustomGuard(cfg, ctx);
+          if (outcome.violated) {
             violations.push({
+              rule_id: rule.id,
               rule_key: rule.rule_key,
               rule_type: rule.rule_type,
               enforcement: rule.enforcement,
               severity: rule.severity,
-              message: `唯一物品「${item.name}」(#${item.id}) 同时归属多位人物 (${ownerIds.join(', ')})`,
-              details: { entity_id: Number(item.id), item_name: item.name, owner_character_ids: ownerIds },
+              message: outcome.message || `触发自定义规则「${rule.name}」(${rule.rule_key})`,
+              source_anchor: anchors.worldRule(rule.id),
+              details: {
+                change_kind: ctx.change.change_kind,
+                subject_ref: ctx.change.subject_ref,
+                field_key: ctx.change.field_key,
+                character_id: ctx.change.change_kind === 'character_state' ? ctx.subject.id : null,
+                entity_id: ctx.change.change_kind === 'world_entity_state' ? ctx.subject.id : null,
+              },
             });
           }
         }
@@ -434,16 +729,158 @@ function validateEventRules(bookId, event, changes) {
     }
   }
 
+  // 6) Entity-link invariants for entities touched by this event
+  if (allLinks.length && safeChanges.length) {
+    const touchedEntityIds = new Set(
+      safeChanges
+        .filter(c => c.change_kind === 'world_entity_state')
+        .map(c => Number(c.subject_ref))
+        .filter(id => Number.isInteger(id) && id > 0)
+    );
+    if (touchedEntityIds.size > 0) {
+      for (const link of allLinks) {
+        if (!touchedEntityIds.has(Number(link.source_entity_id)) && !touchedEntityIds.has(Number(link.target_entity_id))) {
+          continue;
+        }
+        if (link.source_archived || link.target_archived || !link.source_entity_name || !link.target_entity_name) {
+          violations.push({
+            rule_id: null,
+            rule_key: 'entity_link_integrity',
+            rule_type: 'entity_link_integrity',
+            enforcement: 'warn',
+            severity: 'medium',
+            message: `受影响实体的关联 #${link.id} (${link.link_type}) 引用了已归档或缺失的实体`,
+            source_anchor: anchors.worldEntityLink(link.id),
+            details: {
+              link_id: link.id,
+              source_entity_id: link.source_entity_id,
+              target_entity_id: link.target_entity_id,
+              link_type: link.link_type,
+              source_archived: link.source_archived,
+              target_archived: link.target_archived,
+            },
+          });
+        }
+      }
+    }
+  }
+
+  return violations;
+}
+
+function validateEventRules(bookId, event, changes, options = {}) {
+  const violations = evaluateEventRules(bookId, event, changes, options);
+  const skipBlocking = Boolean(options.allow_retcon || options.allowRetcon || options.skipBlocking);
+  if (skipBlocking) {
+    return violations;
+  }
   const blocking = violations.filter(v => v.enforcement === 'block');
   if (blocking.length) {
     throw new DomainError(
       'WORLD_RULE_VIOLATION',
       blocking[0].message,
       400,
-      { rule_key: blocking[0].rule_key, rule_type: blocking[0].rule_type, violations: blocking }
+      { rule_id: blocking[0].rule_id, rule_key: blocking[0].rule_key, rule_type: blocking[0].rule_type, violations: blocking }
     );
   }
   return violations;
+}
+
+function testCustomGuardRule(bookId, payload = {}) {
+  const bid = ensureBook(bookId);
+  const rawConfig = payload.config;
+  const check = validateCustomGuardConfig(rawConfig);
+  if (!check.valid) {
+    throw new DomainError(
+      'VALIDATION_ERROR',
+      `custom_guard 配置无效：${check.errors[0]}`,
+      400,
+      { field: 'config', errors: check.errors }
+    );
+  }
+  const cfg = check.normalized;
+  const ruleName = text(payload.name) || text(payload.rule_key) || 'custom_guard_preview';
+  const ruleKey = text(payload.rule_key) || 'custom_guard_preview';
+  const enforcement = ENFORCEMENTS.has(text(payload.enforcement)) ? text(payload.enforcement) : 'block';
+  const severity = SEVERITIES.has(text(payload.severity)) ? text(payload.severity) : 'high';
+  const branchId = payload.branch_id !== undefined && payload.branch_id !== null && payload.branch_id !== ''
+    ? Number(payload.branch_id)
+    : null;
+  const activeLinks = loadActiveBookLinks(bid, branchId).filter(
+    l => !l.source_archived && !l.target_archived && l.source_entity_name && l.target_entity_name
+  );
+
+  let contexts = [];
+  if (payload.context && typeof payload.context === 'object' && !Array.isArray(payload.context)) {
+    contexts = [{
+      change: payload.context.change || {},
+      event: payload.context.event || {},
+      subject: payload.context.subject || {},
+      state: payload.context.state || {},
+      links: Array.isArray(payload.context.links) ? payload.context.links : activeLinks,
+    }];
+  } else if (Array.isArray(payload.changes) && payload.changes.length > 0) {
+    contexts = buildEventGuardContexts(bid, payload.event || {}, payload.changes, activeLinks);
+  } else {
+    // Audit dry-run against current book characters & active world entities
+    const chars = db.all('SELECT id, name, role FROM characters WHERE book_id = ? AND archived_at IS NULL ORDER BY id', [bid]);
+    for (const ch of chars) {
+      contexts.push({
+        change: {},
+        event: {},
+        subject: { id: ch.id, type: 'character', entity_type: 'character', name: ch.name, role: ch.role || '' },
+        state: loadCharacterStateMap(bid, ch.id),
+        links: activeLinks,
+      });
+    }
+    if (hasTable('world_entities')) {
+      const entities = db.all('SELECT * FROM world_entities WHERE book_id = ? AND archived_at IS NULL ORDER BY id', [bid]);
+      for (const ent of entities) {
+        contexts.push({
+          change: {},
+          event: {},
+          subject: {
+            id: ent.id,
+            type: ent.entity_type,
+            entity_type: ent.entity_type,
+            name: ent.name,
+            is_unique: Boolean(ent.is_unique),
+            parent_entity_id: ent.parent_entity_id ?? null,
+          },
+          state: loadEntityStateMap(bid, ent.id),
+          links: activeLinks,
+        });
+      }
+    }
+  }
+
+  let matched = false;
+  const violations = [];
+  for (const ctx of contexts) {
+    const outcome = evaluateCustomGuard(cfg, ctx);
+    if (outcome.matched) matched = true;
+    if (outcome.violated) {
+      violations.push({
+        rule_id: null,
+        rule_key: ruleKey,
+        rule_type: 'custom_guard',
+        enforcement,
+        severity,
+        message: outcome.message || `触发自定义规则「${ruleName}」(${ruleKey})`,
+        source_anchor: null,
+        details: {
+          subject: ctx.subject,
+          change: ctx.change,
+        },
+      });
+    }
+  }
+
+  return {
+    valid: true,
+    matched,
+    violations,
+  };
 }
 
 // ---- Deterministic audit scan for stateAudit.js ----
@@ -639,6 +1076,113 @@ function collectWorldRuleAuditIssues(bookId, issues, mk) {
       }
     }
   }
+
+  // 5) Active custom_guard rules (audit / both scope) against current character & entity states
+  const customRules = activeRulesByType(bookId, 'custom_guard');
+  if (customRules.length) {
+    const activeLinks = loadActiveBookLinks(bookId, null).filter(
+      l => !l.source_archived && !l.target_archived && l.source_entity_name && l.target_entity_name
+    );
+    const activeChars = db.all(
+      'SELECT id, name, role FROM characters WHERE book_id = ? AND archived_at IS NULL ORDER BY id',
+      [bookId]
+    );
+    const charStatesById = new Map();
+    for (const row of charStates) {
+      const cid = Number(row.character_id);
+      if (!charStatesById.has(cid)) charStatesById.set(cid, {});
+      charStatesById.get(cid)[row.field_key] = parseJson(row.value_json);
+    }
+    const entityStatesById = new Map();
+    for (const row of entityProjRows) {
+      const eid = Number(row.entity_id);
+      if (!entityStatesById.has(eid)) entityStatesById.set(eid, {});
+      entityStatesById.get(eid)[row.field_key] = parseJson(row.value_json);
+    }
+    const activeEntities = [...entitiesById.values()].filter(e => !e.archived_at);
+
+    for (const rule of customRules) {
+      const checked = validateCustomGuardConfig(rule.config);
+      if (!checked.valid) {
+        issues.push(mk('world_rule_violation', {
+          severity: 'medium',
+          source_anchor: anchors.worldRule(rule.id),
+          message: `自定义规则「${rule.name}」(${rule.rule_key}) 配置无效，无法执行体检：${checked.errors[0]}`,
+          details: {
+            reason: 'invalid_custom_guard_config',
+            rule_id: rule.id,
+            rule_key: rule.rule_key,
+            rule_type: rule.rule_type,
+            errors: checked.errors,
+          },
+        }));
+        continue;
+      }
+      const cfg = checked.normalized;
+      if (cfg.scope === 'event') continue;
+
+      for (const ch of activeChars) {
+        const ctx = {
+          change: {},
+          event: {},
+          subject: { id: ch.id, type: 'character', entity_type: 'character', name: ch.name, role: ch.role || '' },
+          state: charStatesById.get(Number(ch.id)) || {},
+          links: activeLinks,
+        };
+        const outcome = evaluateCustomGuard(cfg, ctx);
+        if (outcome.violated) {
+          issues.push(mk('world_rule_violation', {
+            character_id: ch.id,
+            severity: rule.severity || 'high',
+            source_anchor: anchors.worldRule(rule.id),
+            message: outcome.message || `人物「${ch.name}」(#${ch.id}) 违反自定义规则「${rule.name}」`,
+            details: {
+              rule_id: rule.id,
+              rule_key: rule.rule_key,
+              rule_type: rule.rule_type,
+              enforcement: rule.enforcement,
+              character_id: ch.id,
+              scope: 'character',
+            },
+          }));
+        }
+      }
+
+      for (const ent of activeEntities) {
+        const ctx = {
+          change: {},
+          event: {},
+          subject: {
+            id: ent.id,
+            type: ent.entity_type,
+            entity_type: ent.entity_type,
+            name: ent.name,
+            is_unique: Boolean(ent.is_unique),
+            parent_entity_id: ent.parent_entity_id ?? null,
+          },
+          state: entityStatesById.get(Number(ent.id)) || {},
+          links: activeLinks,
+        };
+        const outcome = evaluateCustomGuard(cfg, ctx);
+        if (outcome.violated) {
+          issues.push(mk('world_rule_violation', {
+            severity: rule.severity || 'high',
+            source_anchor: anchors.worldRule(rule.id),
+            message: outcome.message || `世界实体「${ent.name}」(#${ent.id}) 违反自定义规则「${rule.name}」`,
+            details: {
+              rule_id: rule.id,
+              rule_key: rule.rule_key,
+              rule_type: rule.rule_type,
+              enforcement: rule.enforcement,
+              entity_id: ent.id,
+              entity_type: ent.entity_type,
+              scope: 'world_entity',
+            },
+          }));
+        }
+      }
+    }
+  }
 }
 
 module.exports = {
@@ -652,6 +1196,8 @@ module.exports = {
   deleteRule,
   isRuleBlocking,
   checkEntityRefTarget,
+  evaluateEventRules,
   validateEventRules,
+  testCustomGuardRule,
   collectWorldRuleAuditIssues,
 };

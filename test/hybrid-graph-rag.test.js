@@ -439,11 +439,16 @@ test('FTS5 and Graph RAG index world_entities and world_rules alongside legacy w
     parent_entity_id: palace.id,
     summary: '可以倒转三息时间的秘银怀表。',
   });
+  const validGuardConfig = {
+    when: { op: 'exists', path: 'change.field_key' },
+    assert: { op: 'exists', path: 'change.field_key' },
+  };
   const rule = worldRules.createRule(bookId, {
     rule_key: 'mana_conservation',
     name: '灵力守恒戒律',
     description: '凡在云海圣所施展高阶星术，必以等量记忆为代价。',
     rule_type: 'custom_guard',
+    config: validGuardConfig,
     enforcement: 'warn',
     severity: 'high',
     enabled: true,
@@ -453,6 +458,7 @@ test('FTS5 and Graph RAG index world_entities and world_rules alongside legacy w
     name: '已停用废案规则',
     description: '此规则已停用不应被检索。',
     rule_type: 'custom_guard',
+    config: validGuardConfig,
     enforcement: 'warn',
     severity: 'low',
     enabled: false,

@@ -9,6 +9,8 @@ const PATTERNS = [
   ['belief', /^belief:(\d+)$/],
   ['character_state', /^character_state:(\d+):([a-z][a-z0-9_]*)$/],
   ['world_entity', /^world_entity:(\d+)(?::([a-z][a-z0-9_]*))?$/],
+  ['world_rule', /^world_rule:(\d+)$/],
+  ['world_entity_link', /^world_entity_link:(\d+)$/],
   ['ledger_audit', /^ledger_audit:([a-z][a-z0-9_]*)$/],
 ];
 
@@ -49,5 +51,7 @@ module.exports = {
   belief: id => `belief:${id}`,
   characterState: (id, field) => `character_state:${id}:${field}`,
   worldEntity: (id, field) => (field ? `world_entity:${id}:${field}` : `world_entity:${id}`),
+  worldRule: id => `world_rule:${id}`,
+  worldEntityLink: id => `world_entity_link:${id}`,
   ledgerAudit: kind => `ledger_audit:${kind}`,
 };
