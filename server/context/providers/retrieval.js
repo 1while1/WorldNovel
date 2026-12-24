@@ -80,6 +80,24 @@ function buildRetrievalQuery(query, anchors) {
   return assembleQuery(query, anchors).text;
 }
 
+function interleaveBuckets(buckets) {
+  const queues = buckets.filter(b => Array.isArray(b) && b.length > 0);
+  const out = [];
+  let idx = 0;
+  for (;;) {
+    let added = false;
+    for (const q of queues) {
+      if (idx < q.length) {
+        out.push(q[idx]);
+        added = true;
+      }
+    }
+    if (!added) break;
+    idx += 1;
+  }
+  return out;
+}
+
 module.exports = {
   name: 'retrieval',
   title: '相关证据（正典资料、定稿正文与草稿命中）',
@@ -115,12 +133,19 @@ module.exports = {
       query_budget: assembled.budget,
       dropped: assembled.dropped,
     } : undefined;
-    const finalHits = result.hits.filter(hit => hit.sourceType === 'chapter_final').slice(0, 3);
-    const draftHits = result.hits.filter(hit => hit.sourceType === 'chapter_draft').slice(0, 2);
+    const budgets = (result && result.budgets && typeof result.budgets === 'object')
+      ? result.budgets
+      : { structured: 5, final: 5, draft: 2 };
+    const structuredCap = Number.isInteger(budgets.structured) && budgets.structured > 0 ? budgets.structured : 5;
+    const finalCap = Number.isInteger(budgets.final) && budgets.final > 0 ? budgets.final : 5;
+    const draftCap = Number.isInteger(budgets.draft) && budgets.draft > 0 ? budgets.draft : 2;
+    const finalHits = result.hits.filter(hit => hit.sourceType === 'chapter_final').slice(0, finalCap);
+    const draftHits = result.hits.filter(hit => hit.sourceType === 'chapter_draft').slice(0, draftCap);
     const structured = result.hits
       .filter(hit => !['chapter_final', 'chapter_draft'].includes(hit.sourceType))
-      .slice(0, 12);
-    const selected = [...structured, ...finalHits, ...draftHits];
+      .slice(0, structuredCap);
+    // 轮询交错排布（structured / chapter_final / chapter_draft），确保紧预算下正文与草稿证据不被结构化命中挤掉
+    const selected = interleaveBuckets([structured, finalHits, draftHits]);
     ctx.retrievalHits = selected.map(hit => ({
       anchor: hit.anchor,
       chapter: hit.title,
@@ -146,4 +171,4 @@ module.exports = {
 };
 
 // 供测试直接校验识别与锚点构造（不走网络检索）
-module.exports._internals = { CONTINUE_RE, narrativeAnchors, buildRetrievalQuery, assembleQuery, fitQueryText };
+module.exports._internals = { CONTINUE_RE, narrativeAnchors, buildRetrievalQuery, assembleQuery, fitQueryText, interleaveBuckets };

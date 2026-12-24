@@ -4,24 +4,77 @@ const db = require('../db');
 const llm = require('../llm');
 const urlGuard = require('../urlGuard');
 const { loadSDK } = require('./sdk');
-const { detectModelCapabilities, applyModelCapabilitiesToBody } = require('../runtime/model-options');
+const { detectModelCapabilities, applyModelCapabilitiesToBody, ROLE_PROFILES } = require('../runtime/model-options');
+const {
+  applyThinkingMode,
+  thinkingDisabledModel,
+  matchesList,
+  listFromRaw,
+  THINKING_OFF_SETTING,
+} = require('../runtime/thinking-mode');
 
 // provider 名即 AI SDK 的 providerOptions 命名空间键（SDK 读 providerOptions[name] 与
 // 驼峰 providerOptions[toCamelCase(name)]）；写成别的名字（如 openaiCompatible）会被静默
 // 丢弃——渠道字段从未出网（G2 独立审查 P1 实证：构造器测试全绿而出网体无字段）。
 const PROVIDER_NAME = 'novel-agent';
 
-function resolveCapabilitiesForRequest(explicitModel, body) {
-  if (explicitModel) return detectModelCapabilities(explicitModel);
+function resolveModelNameForRequest(explicitModel, body) {
+  if (explicitModel) return String(explicitModel);
   if (typeof body === 'string') {
     try {
       const parsed = JSON.parse(body);
       if (parsed && typeof parsed === 'object' && parsed.model) {
-        return detectModelCapabilities(parsed.model);
+        return String(parsed.model);
       }
     } catch { /* 非 JSON 请求体保持原样 */ }
   }
-  return detectModelCapabilities('');
+  return '';
+}
+
+function rewriteAgentRequestBody(body, { model, role, disableThinking, settings } = {}) {
+  if (body === undefined) return undefined;
+  const resolvedModel = resolveModelNameForRequest(model, body);
+  const caps = detectModelCapabilities(resolvedModel);
+  const roleProfile = role && Object.hasOwn(ROLE_PROFILES, role) ? ROLE_PROFILES[role] : null;
+  const roleDisablesThinking = Boolean(
+    roleProfile
+    && roleProfile.preferDisableThinking
+    && caps.supportsThinkingToggle
+    && disableThinking !== false
+  );
+  const disabledBySettings = settings && typeof settings === 'object'
+    ? matchesList(resolvedModel, listFromRaw(settings[THINKING_OFF_SETTING]))
+    : thinkingDisabledModel(resolvedModel);
+  const shouldDisableThinking = disableThinking === true
+    || roleDisablesThinking
+    || (disableThinking !== false && disabledBySettings);
+  const needsCapRewrite = caps.omitTemperature || caps.useMaxCompletionTokens;
+  if (!shouldDisableThinking && !needsCapRewrite) return body;
+
+  if (typeof body === 'string') {
+    let parsed;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      return body;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return body;
+    if (shouldDisableThinking) {
+      applyThinkingMode(parsed, { disableThinking: true });
+    }
+    const rewritten = needsCapRewrite ? applyModelCapabilitiesToBody(parsed, caps) : parsed;
+    return JSON.stringify(rewritten);
+  }
+
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    const out = { ...body };
+    if (shouldDisableThinking) {
+      applyThinkingMode(out, { disableThinking: true });
+    }
+    return needsCapRewrite ? applyModelCapabilitiesToBody(out, caps) : out;
+  }
+
+  return body;
 }
 
 function buildSafeUpstreamStatusError(res, bodyText) {
@@ -180,6 +233,9 @@ function wrapStallGuardedResponse(res, { stallTimeoutMs, attemptAc, externalSign
 //   5. 始终经 urlGuard.guardedFetch 保留 SSRF 与重定向防护。
 function createAgentFetch({
   model,
+  role,
+  disableThinking,
+  settings,
   firstByteTimeoutMs = llm.STREAM_FIRST_BYTE_TIMEOUT_MS,
   stallTimeoutMs = llm.STREAM_STALL_TIMEOUT_MS,
   maxAttempts = llm.RETRY_MAX_ATTEMPTS,
@@ -194,10 +250,9 @@ function createAgentFetch({
 
   return async function agentFetch(url, init = {}) {
     const externalSignal = init && init.signal ? init.signal : undefined;
-    const caps = resolveCapabilitiesForRequest(model, init && init.body);
-    const rewrittenBody = (caps.omitTemperature || caps.useMaxCompletionTokens) && init && init.body !== undefined
-      ? applyModelCapabilitiesToBody(init.body, caps)
-      : (init ? init.body : undefined);
+    const rewrittenBody = init && init.body !== undefined
+      ? rewriteAgentRequestBody(init.body, { model, role, disableThinking, settings })
+      : undefined;
     const baseInit = init ? { ...init } : {};
     if (rewrittenBody !== undefined) baseInit.body = rewrittenBody;
 

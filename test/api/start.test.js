@@ -213,7 +213,9 @@ test('POST /api/start/guide/stream：逐增量下发 content、done 携带全文
 
   const sent = stub.calls[0].body;
   assert.equal(sent.stream, true);
-  assert.equal(sent.max_tokens, 900);
+  const { buildModelOptions } = require('../../server/runtime/model-options');
+  assert.equal(sent.max_tokens, buildModelOptions({ model: sent.model, role: 'summarization' }).maxOutputTokens);
+  assert.ok(sent.max_tokens >= 4096);
   assert.deepEqual(sent.stream_options, { include_usage: true });
   assert.equal(sent.tools, undefined, '砚灵不挂工具');
   assert.equal(sent.messages.length, 13, 'system + 最近 12 条');

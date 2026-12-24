@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router({ mergeParams: true });
 
 const db = require('../db');
-const { callLLM } = require('../llm');
+const { callLLMFull, resolveContextWindow, outputTokenBudget, estimateTokens } = require('../llm');
 
 function buildSystemPrompt(requirement) {
   let system = '你是中文网络小说的文字润色编辑。润色给定的小说文字，要求：1. 严格保持原有剧情、人物、设定、对话含义不变；2. 只优化文字表达：句式节奏、画面感、用词精准度、删减冗余；3. 保持原文篇幅大致相当（浮动不超过20%）；4. 只输出润色后的正文，不要任何解释。';
@@ -55,13 +55,24 @@ router.post('/:bookId/chapters/:id/polish', async (req, res, next) => {
     }
 
     const systemPrompt = buildSystemPrompt(requirement);
-    const polished = await callLLM(
+    const maxInputTokens = Math.max(
+      512,
+      resolveContextWindow() - outputTokenBudget() - estimateTokens(systemPrompt) - 256
+    );
+    if (estimateTokens(original) > maxInputTokens) {
+      return res.status(400).json({
+        error: `本次润色内容超过当前模型上下文预算上限（约 ${maxInputTokens} token）。为避免采纳时静默丢失后文，已拒绝执行：请缩短选区分次润色`,
+      });
+    }
+
+    const polishResult = await callLLMFull(
       [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: original }
       ],
-      { maxTokens: 6000, temperature: 0.5, meta: { bookId, scope: 'polish' } }
+      { role: 'creative_prose', temperature: 0.5, rejectTruncated: true, meta: { bookId, scope: 'polish' } }
     );
+    const polished = polishResult.content;
 
     db.run(
       'INSERT INTO polish_history (chapter_id, scope, original, polished, requirement) VALUES (?, ?, ?, ?, ?)',

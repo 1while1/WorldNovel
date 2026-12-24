@@ -1,6 +1,6 @@
 # Phased World-Model Architecture & Migration Blueprint
 
-> **Status**: Shipped (Phases 1–8 implemented on `dev`, migrations `034-entity-event-ontology.js` through `049-simulation-storylines-and-verifications.js`).  
+> **Status**: Shipped (Phases 1–8 implemented on `dev`, migrations `034-entity-event-ontology.js` through `050-token-budget-observability.js`).  
 > **Scope**: Author-directed story world model and bounded multi-agent simulation built on WorldNovel's local-first React 19 + Express 5 + built-in `node:sqlite` (`DatabaseSync` with `PRAGMA journal_mode = WAL`) stack.  
 > **Current baseline**: See [Architecture](architecture.md) and [Project history](project-history.md) for system overview and governance boundaries. All canonical story mutations continue to flow exclusively through author-confirmed `event_proposals`.
 

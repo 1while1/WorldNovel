@@ -101,8 +101,8 @@ test('buildModelOptions flags reasoning models to omit temperature, use max_comp
 
 test('buildModelOptions leaves standard models with default temperature, max_tokens, and 180s watchdog', () => {
   const standardModels = [
-    'agnes-2.5-flash', 'audit-model', 'gpt-4o', 'gpt-4.1',
-    'deepseek-v4-flash', 'deepseek-chat', 'claude-3-5-sonnet',
+    'audit-model', 'gpt-4o', 'gpt-4.1',
+    'deepseek-chat', 'claude-3-5-sonnet',
   ];
   for (const model of standardModels) {
     const opts = buildModelOptions({ model, settings: {}, operation: 'agent' });
@@ -111,6 +111,16 @@ test('buildModelOptions leaves standard models with default temperature, max_tok
     assert.equal(opts.capabilities.isReasoning, false, `${model} should not be marked isReasoning`);
     assert.equal(opts.watchdogMs, runPolicy.DEFAULT_MAX_DURATION_MS);
     assert.equal(opts.timeoutMs, runPolicy.DEFAULT_MAX_DURATION_MS);
+  }
+});
+
+test('buildModelOptions classifies built-in thinking models as reasoning with 540s watchdog without wire-format rewrites', () => {
+  for (const model of ['agnes-2.5-flash', 'deepseek-v4-flash']) {
+    const opts = buildModelOptions({ model, settings: {}, operation: 'agent' });
+    assert.equal(opts.omitTemperature, false, `${model} should keep temperature`);
+    assert.equal(opts.useMaxCompletionTokens, false, `${model} should keep max_tokens`);
+    assert.equal(opts.capabilities.isReasoning, true, `${model} should be marked isReasoning`);
+    assert.equal(opts.watchdogMs, REASONING_WATCHDOG_MS);
   }
 });
 

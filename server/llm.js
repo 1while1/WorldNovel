@@ -66,6 +66,7 @@ const RETRY_MAX_DELAY_MS = 8000;       // 退避上限
 // 只睡 8s 就硬撞（旧实现把 retry-after 夹进 maxDelay，等于无视服务端节奏）。
 const RETRY_AFTER_CEILING_MS = 60000;
 const REQUEST_TIMEOUT_MS = 120000;     // 请求超时：覆盖到「响应头到达」（非流式此时响应体已就绪；流式随后由 stall 检测接管）
+const POST_BODY_TIMEOUT_MS = 60000;    // 非流式 res.json() 响应体读取独立超时（防止头 200 后体卡死）
 // A16（第二轮重审查）：流式请求的响应头必须很快到达（服务端只发 ack 不生成内容），
 // 120s 的通用超时对流式首字节毫无意义。曾收紧到 20s，但会误杀推理模型
 //（agnes-2.5-flash/deepseek-reasoner）的长思考期——首字节前模型在推理、不发任何数据。
@@ -262,13 +263,28 @@ async function fetchChatCompletion({ baseUrl, apiKey, body, signal, timeoutMs = 
 // 且这次失败不享受任何重试。本函数：非 2xx 处理沿用 fetchChatCompletion 的 !res.ok 分支（安全状态错误、
 // status、retryAfter）；res.json() 抛错（下载中断）打 e.__transport = true 再抛，
 // 由 isRetryableError 的 __transport 分支判可重试。台账语义不变：网关内重试不加行（每次逻辑调用一行）。
-async function postChatJson({ baseUrl, apiKey, body, signal, timeoutMs = REQUEST_TIMEOUT_MS, disableThinking = false }) {
+async function postChatJson({
+  baseUrl,
+  apiKey,
+  body,
+  signal,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  bodyTimeoutMs = POST_BODY_TIMEOUT_MS,
+  disableThinking = false,
+  retries = RETRY_MAX_ATTEMPTS - 1,
+  baseDelay = RETRY_BASE_DELAY_MS,
+  maxDelay = RETRY_MAX_DELAY_MS,
+  sleep,
+} = {}) {
   urlGuard.assertPublicBaseUrl(baseUrl, { label: 'base_url' });
   const headers = { 'Content-Type': 'application/json' };
   if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`; // 免费渠道（无 Key）不携带 Authorization 头
+  const effectiveBodyTimeoutMs = Number(bodyTimeoutMs) > 0 ? Number(bodyTimeoutMs) : POST_BODY_TIMEOUT_MS;
   return withRetry(async () => {
     const ac = new AbortController();
     let timedOut = false;
+    let bodyTimedOut = false;
+    let bodyTimer = null;
     const timer = setTimeout(() => { timedOut = true; const e = new Error('request timeout'); e.__timeout = true; ac.abort(e); }, timeoutMs);
     // 外部 signal 全程桥接到内部 ac；透传 reason
     const onExternalAbort = () => ac.abort(signal && signal.reason);
@@ -280,29 +296,61 @@ async function postChatJson({ baseUrl, apiKey, body, signal, timeoutMs = REQUEST
       const res = await urlGuard.guardedFetch(`${baseUrl}/chat/completions`, {
         method: 'POST', headers, body: JSON.stringify(prepareChatRequestBody(body, { disableThinking })), signal: ac.signal,
       }, { label: 'base_url' });
-      clearTimeout(timer); // 响应头到达：清除超时
+      clearTimeout(timer); // 响应头到达：清除建连/首字节超时，切换至独立响应体读取超时
       if (!res.ok) {
-        if (signal) signal.removeEventListener('abort', onExternalAbort);
         const text = await res.text().catch(() => '');
         throw buildUpstreamStatusError(res, text);
       }
-      // 响应体读取也在重试圈内：下载中断（通常 TypeError）标注 __transport（传输类，可重试）
+      // 响应体读取也在重试圈内，并带独立 bodyTimeoutMs：下载中断或响应体卡死均标注 __transport（可重试）
       let data;
       try {
-        data = await res.json();
+        data = await new Promise((resolve, reject) => {
+          let settled = false;
+          const finish = (fn, val) => {
+            if (settled) return;
+            settled = true;
+            if (bodyTimer) { clearTimeout(bodyTimer); bodyTimer = null; }
+            fn(val);
+          };
+          bodyTimer = setTimeout(() => {
+            bodyTimedOut = true;
+            const e = new Error(`response body timeout (${effectiveBodyTimeoutMs}ms)`);
+            e.__timeout = true;
+            e.__transport = true;
+            try { ac.abort(e); } catch { /* ignore */ }
+            finish(reject, e);
+          }, effectiveBodyTimeoutMs);
+          Promise.resolve(res.json()).then(
+            (val) => finish(resolve, val),
+            (err) => finish(reject, err),
+          );
+        });
       } catch (e) {
-        if (e && typeof e === 'object') e.__transport = true;
+        if (e && typeof e === 'object') {
+          if (bodyTimedOut) {
+            e.__timeout = true;
+            e.__transport = true;
+          } else if (!(signal && signal.aborted)) {
+            e.__transport = true;
+          }
+        }
         throw e;
       }
       return data;
     } catch (err) {
-      clearTimeout(timer);
-      if (signal) signal.removeEventListener('abort', onExternalAbort);
-      if (timedOut && err && typeof err === 'object') err.__timeout = true;
-      else if (signal && signal.aborted && err && typeof err === 'object') err.__userAbort = true;
+      if ((timedOut || bodyTimedOut) && err && typeof err === 'object') {
+        err.__timeout = true;
+        if (bodyTimedOut) err.__transport = true;
+      } else if (signal && signal.aborted && err && typeof err === 'object') {
+        err.__userAbort = true;
+      }
       throw err;
+    } finally {
+      clearTimeout(timer);
+      if (bodyTimer) clearTimeout(bodyTimer);
+      if (signal) signal.removeEventListener('abort', onExternalAbort);
     }
-  }, { retries: RETRY_MAX_ATTEMPTS - 1, baseDelay: RETRY_BASE_DELAY_MS, maxDelay: RETRY_MAX_DELAY_MS, signal });
+  }, { retries, baseDelay, maxDelay, signal, ...(sleep ? { sleep } : {}) });
 }
 
 // ---------------- 流式 SSE 终结校验（M1：对齐 pi openai-completions.ts:680-688） ----------------
@@ -401,20 +449,37 @@ async function readChatSSEStream(res, onEvent, { stallMs = STREAM_STALL_TIMEOUT_
 //   · 「推理占用预算」只在 finish_reason=length 且有 reasoning_tokens 证据时作为 hypothesis 暴露，
 //     永不当成已确认根因；没有证据就不给成因定性。
 const EMPTY_OUTPUT_CODE = 'LLM_EMPTY_OUTPUT';
+const TRUNCATED_OUTPUT_CODE = 'LLM_TRUNCATED_OUTPUT';
 
 function isEmptyModelOutput(content) {
   return !String(content == null ? '' : content).trim();
 }
 
+function extractReasoningText(msg) {
+  if (!msg || typeof msg !== 'object') return '';
+  if (typeof msg.reasoning_content === 'string' && msg.reasoning_content) return msg.reasoning_content;
+  if (typeof msg.reasoning === 'string' && msg.reasoning) return msg.reasoning;
+  return '';
+}
+
+function extractReasoningTokens(usage) {
+  const u = usage || {};
+  const details = u.completion_tokens_details || {};
+  const fromDetails = Number(details.reasoning_tokens);
+  if (Number.isFinite(fromDetails) && fromDetails > 0) return fromDetails;
+  const direct = Number(u.reasoning_tokens);
+  if (Number.isFinite(direct) && direct > 0) return direct;
+  return 0;
+}
+
 // 上游证据（原样，不含凭证）
 function collectOutputEvidence({ content, reasoning, finishReason, usage }) {
   const u = usage || {};
-  const details = u.completion_tokens_details || {};
   return {
     finishReason: llmCallLog.sanitizeFinishReason(finishReason),
     promptTokens: Number(u.prompt_tokens) || 0,
     completionTokens: Number(u.completion_tokens) || 0,
-    reasoningTokens: Number(details.reasoning_tokens) || 0,
+    reasoningTokens: extractReasoningTokens(u),
     contentChars: String(content == null ? '' : content).length,
     reasoningChars: String(reasoning == null ? '' : reasoning).length,
   };
@@ -439,57 +504,188 @@ function emptyOutputError(evidence) {
   return err;
 }
 
+function truncatedOutputError(evidence) {
+  const ev = evidence;
+  const err = new Error(
+    `LLM 输出被长度截断（${TRUNCATED_OUTPUT_CODE}：finish_reason=${ev.finishReason || 'length'}，`
+    + `completion_tokens=${ev.completionTokens}，reasoning_tokens=${ev.reasoningTokens}）`
+  );
+  err.code = TRUNCATED_OUTPUT_CODE;
+  err.evidence = ev;
+  return err;
+}
+
 // ---------------- usage 锚点估算（M1：收敛 W17 双轨制） ----------------
 // 会话占用的 usage 锚点估算（DB 感知包装）：优先取台账中该书最近一次带真实 usage 的调用做锚点
-//（pi estimate.ts:63-103——前段用 provider 真实计费，仅锚点后增量走 chars/4）；
-// 无台账记录 / 无有效 usage 时 anchored:false，由 contextBudget 退化为 CJK 全量估算（现状兜底行为）。
+//（pi estimate.ts:63-103——前段用 provider 真实计费，仅锚点后增量走 CJK 估算）；
+// 扣除不会重新进入下轮提示词的 reasoning_tokens，避免推理模型虚高上下文占用。
 function sessionUsageEstimate(bookId, messages) {
   const row = llmCallLog.lastWithUsage(bookId);
   return contextBudget.estimateContextUsage(messages, row && {
     promptTokens: row.prompt_tokens,
     completionTokens: row.completion_tokens,
+    reasoningTokens: row.reasoning_tokens,
   });
 }
 
-// 完整调用：返回 { content, reasoning }；opts.meta = { bookId, scope } 供调用台账落库（对齐 Codex CLI 每次调用记 token_count 事件）
-async function callLLMFull(messages, { maxTokens = 4000, temperature = 0.7, signal, meta, disableThinking = false } = {}) {
+// 完整调用：返回 { content, reasoning, finishReason, truncated, usage, reasoningTokens }；
+// 支持 role（角色思考路由 + 推理预算隔离）与 opt-in rejectTruncated:true（截断升级重试，仍截断抛 LLM_TRUNCATED_OUTPUT）。
+async function callLLMFull(messages, opts = {}) {
+  const {
+    maxTokens,
+    temperature = 0.7,
+    signal,
+    meta,
+    disableThinking,
+    role = null,
+    rejectTruncated = false,
+    retryOnEmpty = false,
+    retryMaxTokens = null,
+    maxDurationMs = REQUEST_TIMEOUT_MS,
+  } = opts || {};
   const { baseUrl, apiKey, model } = llmConfig();
-  const t0 = Date.now();
-  const logBase = { bookId: meta && meta.bookId, conversationId: meta && meta.conversationId, scope: (meta && meta.scope) || 'llm', model, baseUrl, outputReserve: maxTokens };
-  try {
-    // 传输抖动/超时由 postChatJson 统一重试（2026-09-30 抗短连：res.json() 响应体读取一并入圈）；
-    // 空正文按 R02 空输出契约显式失败（不在这里重发）
-    const data = await postChatJson({
-      baseUrl, apiKey, signal, timeoutMs: REQUEST_TIMEOUT_MS, disableThinking,
-      body: { model, messages, max_tokens: maxTokens, temperature },
-    });
-    const choice = (data.choices && data.choices[0]) || {};
-    const msg = choice.message || {};
-    const usage = data.usage || {};
-    const finishReason = llmCallLog.sanitizeFinishReason(choice.finish_reason);
-    if (isEmptyModelOutput(msg.content)) {
-      throw emptyOutputError(collectOutputEvidence({
-        content: msg.content, reasoning: msg.reasoning_content, finishReason, usage,
-      }));
+  const { buildModelOptions, detectModelCapabilities, ROLE_PROFILES } = require('./runtime/model-options');
+  const capabilities = detectModelCapabilities(model);
+  const roleProfile = role && Object.hasOwn(ROLE_PROFILES, role) ? ROLE_PROFILES[role] : null;
+  const modelOpts = roleProfile
+    ? buildModelOptions({ model, role, maxTokens, disableThinking })
+    : null;
+  const cachedOutputCap = modelInfo.getCachedMaxOutputTokens(model);
+  const outputCap = cachedOutputCap ? Math.min(OUTPUT_TOKEN_CEIL, cachedOutputCap) : OUTPUT_TOKEN_CEIL;
+
+  let currentMaxTokens = modelOpts
+    ? modelOpts.maxOutputTokens
+    : (Number(maxTokens) > 0 ? Math.floor(Number(maxTokens)) : 4000);
+  if (cachedOutputCap && currentMaxTokens > cachedOutputCap) {
+    currentMaxTokens = cachedOutputCap;
+  }
+  let currentDisableThinking = disableThinking === true
+    || Boolean(modelOpts && modelOpts.requestOverrides && modelOpts.requestOverrides.enable_thinking === false);
+
+  const allowEscalation = Boolean(roleProfile || rejectTruncated || retryOnEmpty);
+  const maxAttempts = allowEscalation ? 2 : 1;
+  const startedAt = Date.now();
+  const attempts = [];
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const t0 = Date.now();
+    const logBase = {
+      bookId: meta && meta.bookId,
+      conversationId: meta && meta.conversationId,
+      scope: (meta && meta.scope) || 'llm',
+      model,
+      baseUrl,
+      outputReserve: currentMaxTokens,
+    };
+    try {
+      const data = await postChatJson({
+        baseUrl,
+        apiKey,
+        signal,
+        timeoutMs: REQUEST_TIMEOUT_MS,
+        disableThinking: currentDisableThinking,
+        body: { model, messages, max_tokens: currentMaxTokens, temperature },
+      });
+      const choice = (data.choices && data.choices[0]) || {};
+      const msg = choice.message || {};
+      const usage = data.usage || {};
+      const reasoning = extractReasoningText(msg);
+      const finishReason = llmCallLog.sanitizeFinishReason(choice.finish_reason);
+      const reasoningTokens = extractReasoningTokens(usage);
+      const truncated = finishReason === 'length';
+      const ev = collectOutputEvidence({ content: msg.content, reasoning, finishReason, usage });
+
+      if (isEmptyModelOutput(msg.content)) {
+        throw emptyOutputError(ev);
+      }
+      if (rejectTruncated && truncated) {
+        throw truncatedOutputError(ev);
+      }
+
+      llmCallLog.record({
+        ...logBase,
+        promptTokens: usage.prompt_tokens,
+        completionTokens: usage.completion_tokens,
+        cacheHitTokens: usage.prompt_cache_hit_tokens,
+        cacheMissTokens: usage.prompt_cache_miss_tokens,
+        reasoningTokens,
+        finishReason,
+        truncated,
+        status: 'ok',
+        durationMs: Date.now() - t0,
+      });
+      return {
+        content: msg.content,
+        reasoning,
+        finishReason,
+        truncated,
+        usage,
+        reasoningTokens,
+      };
+    } catch (e) {
+      const ev = (e && e.evidence) || null;
+      const errCode = (e && e.code) || '';
+      const isTruncatedErr = errCode === TRUNCATED_OUTPUT_CODE || (ev && ev.finishReason === 'length');
+      llmCallLog.record({
+        ...logBase,
+        promptTokens: ev && ev.promptTokens,
+        completionTokens: ev && ev.completionTokens,
+        reasoningTokens: ev && ev.reasoningTokens,
+        finishReason: llmCallLog.sanitizeFinishReason(ev && ev.finishReason),
+        truncated: Boolean(isTruncatedErr),
+        status: 'error',
+        error: String((e && e.message) || e).slice(0, 300),
+        errorCode: errCode,
+        durationMs: Date.now() - t0,
+      });
+
+      attempts.push({
+        attempt,
+        maxTokens: currentMaxTokens,
+        finishReason: (ev && ev.finishReason) || '',
+        usage: {
+          promptTokens: Number(ev && ev.promptTokens) || 0,
+          completionTokens: Number(ev && ev.completionTokens) || 0,
+          reasoningTokens: Number(ev && ev.reasoningTokens) || 0,
+        },
+        hypothesis: emptyOutputHypothesis(ev),
+      });
+
+      const isEscalatable = errCode === EMPTY_OUTPUT_CODE || errCode === TRUNCATED_OUTPUT_CODE;
+      const canEscalate = attempt < maxAttempts
+        && isEscalatable
+        && !(signal && signal.aborted)
+        && !e.__userAbort
+        && !e.__watchdog
+        && !e.__nonRetryableLimit
+        && (Date.now() - startedAt) < maxDurationMs;
+
+      if (!canEscalate) {
+        if (attempts.length > 0 && e && typeof e === 'object' && e.attempts === undefined) {
+          e.attempts = attempts;
+        }
+        throw e;
+      }
+
+      // 受控升级：提升输出预算至上限，且工具/校验类角色在模型支持关思考时降级关闭思考一次
+      const escalatedTokens = Number(retryMaxTokens) > 0
+        ? Math.min(outputCap, Math.floor(Number(retryMaxTokens)))
+        : Math.min(outputCap, Math.max(currentMaxTokens * 2, currentMaxTokens + 2048));
+      const shouldToggleOffThinking = Boolean(
+        !currentDisableThinking
+        && roleProfile
+        && roleProfile.preferDisableThinking
+        && capabilities.supportsThinkingToggle
+      );
+      if (escalatedTokens <= currentMaxTokens && !shouldToggleOffThinking) {
+        if (attempts.length > 0 && e && typeof e === 'object' && e.attempts === undefined) {
+          e.attempts = attempts;
+        }
+        throw e;
+      }
+      currentMaxTokens = Math.max(currentMaxTokens, escalatedTokens);
+      if (shouldToggleOffThinking) currentDisableThinking = true;
     }
-    llmCallLog.record({
-      ...logBase,
-      promptTokens: usage.prompt_tokens, completionTokens: usage.completion_tokens,
-      cacheHitTokens: usage.prompt_cache_hit_tokens, cacheMissTokens: usage.prompt_cache_miss_tokens,
-      reasoningTokens: usage.completion_tokens_details && usage.completion_tokens_details.reasoning_tokens,
-      finishReason, status: 'ok', durationMs: Date.now() - t0,
-    });
-    return { content: msg.content, reasoning: msg.reasoning_content || '' };
-  } catch (e) {
-    // 失败也落台账：空输出带上游证据（旧实现只记错误文本，事后无法区分成因）
-    const ev = (e && e.evidence) || null;
-    llmCallLog.record({
-      ...logBase,
-      promptTokens: ev && ev.promptTokens, completionTokens: ev && ev.completionTokens,
-      reasoningTokens: ev && ev.reasoningTokens, finishReason: llmCallLog.sanitizeFinishReason(ev && ev.finishReason),
-      status: 'error', error: String((e && e.message) || e).slice(0, 300), durationMs: Date.now() - t0,
-    });
-    throw e;
   }
 }
 
@@ -499,9 +695,55 @@ async function callLLM(messages, opts) {
   return content;
 }
 
+const { truncateChars } = require('./utils/truncate');
+
 function truncate(text, max) {
   if (!text) return '';
-  return text.length > max ? text.slice(0, max) + '\n……（后文略）' : text;
+  return truncateChars(text, max, { suffix: '\n……（后文略）', reserveSuffix: true }).content;
+}
+
+// 码点安全 + CJK 感知 token 裁剪（供 summarizeChapter / updateStoryState / checkDrift / routes 共用）
+function fitTextToTokenBudget(text, maxTokens, { mode = 'head', suffix } = {}) {
+  const s = typeof text === 'string' ? text : String(text == null ? '' : text);
+  const limit = Math.floor(Number(maxTokens) || 0);
+  if (!s || limit <= 0) return '';
+  if (contextBudget.estimateTokens(s) <= limit) return s;
+  const chars = Array.from(s);
+  if (mode === 'tail') {
+    const marker = suffix !== undefined ? suffix : '……（前文略）\n';
+    const markerTokens = contextBudget.estimateTokens(marker);
+    if (limit <= markerTokens) return '';
+    let lo = 1;
+    let hi = chars.length;
+    let best = '';
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const candidate = marker + chars.slice(chars.length - mid).join('');
+      if (contextBudget.estimateTokens(candidate) <= limit) {
+        best = candidate;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return best;
+  }
+  const marker = suffix !== undefined ? suffix : '\n……（后文略）';
+  const markerLen = Array.from(marker).length;
+  let lo = 0;
+  let hi = chars.length;
+  let best = '';
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = truncateChars(s, mid + markerLen, { suffix: marker, reserveSuffix: true }).content;
+    if (contextBudget.estimateTokens(candidate) <= limit) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
 }
 
 // 默认上下文窗口 256K：仅当「渠道官方报告」与「用户设置」都缺失时作为系统默认值（UI 明示为默认，绝不冒充官方）
@@ -585,22 +827,26 @@ const SYSTEM_PROMPT_RESERVE_TOKENS = 4096;
 const SYSTEM_PROMPT_BUDGET_FLOOR = 12000;
 const SYSTEM_PROMPT_WINDOW_GUARD = 1024;
 function systemPromptTokenBudget() {
-  const win = resolveContextWindow(llmConfig().model);
+  const model = llmConfig().model;
+  const win = resolveContextWindow(model);
+  const reserve = Math.max(SYSTEM_PROMPT_RESERVE_TOKENS, outputTokenBudget(model));
   return Math.min(
     win - SYSTEM_PROMPT_WINDOW_GUARD,
-    Math.max(SYSTEM_PROMPT_BUDGET_FLOOR, win - SYSTEM_PROMPT_RESERVE_TOKENS)
+    Math.max(SYSTEM_PROMPT_BUDGET_FLOOR, win - reserve)
   );
 }
 
 // 单次回复的输出 token 上限（max_tokens）：
 // 推理模型（如 agnes-2.5-flash）的 max_tokens 需同时覆盖 reasoning_content + content，
-// 写「3000 字章节」时正文(≈2.3k tokens)+推理(可达数千)会突破旧的固定 4000 上限而被 length 截断。
-// 按模型窗口给足输出空间，夹在 [4096, 16000]（16000 为各网关普遍接受的安全输出上限）。
+// 按模型窗口给足输出空间，夹在 [4096, 16000]，并受渠道 /models 缓存的 max_output_tokens 钳制。
 const OUTPUT_TOKEN_FLOOR = 4096;
 const OUTPUT_TOKEN_CEIL = 16000;
 function outputTokenBudget(model) {
-  const win = resolveContextWindow(model);
-  return Math.min(OUTPUT_TOKEN_CEIL, Math.max(OUTPUT_TOKEN_FLOOR, Math.floor(win / 8)));
+  const targetModel = model || llmConfig().model;
+  const win = resolveContextWindow(targetModel);
+  const base = Math.min(OUTPUT_TOKEN_CEIL, Math.max(OUTPUT_TOKEN_FLOOR, Math.floor(win / 8)));
+  const cachedCap = modelInfo.getCachedMaxOutputTokens(targetModel);
+  return cachedCap ? Math.min(base, cachedCap) : base;
 }
 
 // 组装防漂移系统提示词（管道式 Provider 架构）；query 供语义召回 Provider 使用
@@ -635,20 +881,23 @@ async function buildSystemPrompt(book, chapterId, query, options = {}) {
 // 注意：llm.js 与 routes/chat.js 的估算口径必须一致（A-13），两边共用本函数，勿各写各的。
 const {
   HISTORY_MESSAGE_LIMIT, HISTORY_RECENT_FULL_COUNT, HISTORY_OLD_MAX_CHARS,
+  resolveHistoryBudget, trimHistoryTextToTokens,
 } = require('./context/history-budget');
 function trimHistoryText(text, maxChars = HISTORY_OLD_MAX_CHARS) {
   const s = typeof text === 'string' ? text : '';
-  if (s.length <= maxChars) return s;
-  return s.slice(0, maxChars) + `\n[... 前文另有 ${s.length - maxChars} 字已省略]`;
+  const chars = Array.from(s);
+  if (chars.length <= maxChars) return s;
+  const head = truncateChars(s, maxChars, { suffix: '', reserveSuffix: false }).content;
+  const omitted = Math.max(0, chars.length - Array.from(head).length);
+  return head + `\n[... 前文另有 ${omitted} 字已省略]`;
 }
 
 // S3-03：历史与工具事实按会话取（conversationId 由 chat 路由解析后传入）；null 为
 // 防御兜底（按书取，等价旧行为）——生产路径的列表/stream/压缩估算全部先解析会话再进来，
 // 避免「压缩估算与实际发送用两份历史口径」（A-13 原则在会话维度延续）。
-async function buildChatMessages(book, userContent, chapterId, historyLimit = HISTORY_MESSAGE_LIMIT, conversationId = null, options = {}) {
+async function buildChatMessages(book, userContent, chapterId, historyLimit = undefined, conversationId = null, options = {}) {
   const { extractScopeOptions } = require('./domain/narrativeScope');
   const scopeOpts = extractScopeOptions(options);
-  const history = require('./conversations/history-selection').selectHistory({ conversationId, bookId: book.id, limit: historyLimit });
   const ctx = {
     book,
     chapterId,
@@ -657,11 +906,18 @@ async function buildChatMessages(book, userContent, chapterId, historyLimit = HI
     systemTokenBudget: systemPromptTokenBudget(),
     ...scopeOpts,
   };
-  // 用 assembleDetailed：逐 Provider 组装层计量随请求返回，供调用台账落库（parts_json）与校准细分
+  // 用 assembleDetailed：逐 Provider 组装层计量随请求返回，供调用台账落库（parts_json）与校准细分，
+  // 同时将未用完的系统提示预算余量（remainingTokens）让渡给写作对话历史。
   const assembled = await context.assembleDetailed(ctx);
+  const activeWindow = resolveContextWindow(llmConfig().model);
+  const historyBudget = resolveHistoryBudget(activeWindow, assembled.remainingTokens || 0);
+  const effectiveLimit = Number.isInteger(historyLimit) && historyLimit > 0
+    ? historyLimit
+    : historyBudget.messageLimit;
+  const history = require('./conversations/history-selection').selectHistory({ conversationId, bookId: book.id, limit: effectiveLimit });
   const factRows = conversationId
-    ? db.all('SELECT tools_json FROM messages WHERE conversation_id = ? AND tools_json IS NOT NULL ORDER BY id DESC LIMIT ?', [conversationId, HISTORY_MESSAGE_LIMIT]).reverse()
-    : db.all('SELECT tools_json FROM messages WHERE book_id = ? AND tools_json IS NOT NULL ORDER BY id DESC LIMIT ?', [book.id, HISTORY_MESSAGE_LIMIT]).reverse();
+    ? db.all('SELECT tools_json FROM messages WHERE conversation_id = ? AND tools_json IS NOT NULL ORDER BY id DESC LIMIT ?', [conversationId, effectiveLimit]).reverse()
+    : db.all('SELECT tools_json FROM messages WHERE book_id = ? AND tools_json IS NOT NULL ORDER BY id DESC LIMIT ?', [book.id, effectiveLimit]).reverse();
   const toolHistory = require('./chat/tool-history').historyFacts(factRows, book.id, ctx.narrativeScope);
   const summaryBlocks = [];
   const conversationalHistory = [];
@@ -680,11 +936,13 @@ async function buildChatMessages(book, userContent, chapterId, historyLimit = HI
     ...summaryBlocks,
   ].filter(Boolean).join('\n');
 
-  // 最近的消息保留全文，更早的长消息截断（标记样式见 trimHistoryText）
-  const recentStart = conversationalHistory.length - HISTORY_RECENT_FULL_COUNT;
+  // 最近的消息保留全文（随窗口与系统剩余预算缩放），更早的长消息按码点安全 + token 感知裁剪
+  const recentStart = conversationalHistory.length - historyBudget.recentFullCount;
   const trimmed = conversationalHistory.map((m, i) => {
     const isRecent = i >= recentStart;
-    const content = (m.summary || isRecent) ? m.content : trimHistoryText(m.content);
+    const content = (m.summary || isRecent)
+      ? m.content
+      : trimHistoryTextToTokens(m.content, historyBudget.oldMaxTokens);
     return { role: m.role, content };
   });
 
@@ -703,15 +961,31 @@ async function buildChatMessages(book, userContent, chapterId, historyLimit = HI
     parts: assembled.parts || [],
     writingTarget: ctx.writingTarget,
     narrativeScope: ctx.narrativeScope || null,
+    historyBudget,
+    unusedSystemTokens: assembled.remainingTokens || 0,
   };
 }
 
-// 生成章节总结
+// 生成章节总结（窗口感知 CJK token 裁剪 + 角色预算 + 截断安全）
 async function summarizeChapter(chapter) {
-  return callLLM([
-    { role: 'system', content: '你是小说编辑。为给定章节写剧情总结，要求：150字以内，涵盖关键事件、人物状态变化、未解决的悬念；只输出总结正文。' },
-    { role: 'user', content: `章节标题：《${chapter.title}》\n\n章节内容：\n${truncate(chapter.content, 8000)}` },
-  ], { maxTokens: 1000, temperature: 0.3, meta: { bookId: chapter.book_id, scope: 'summarize' } });
+  const model = llmConfig().model;
+  const { buildModelOptions } = require('./runtime/model-options');
+  const modelOpts = buildModelOptions({ model, role: 'summarization' });
+  const win = resolveContextWindow(model);
+  const systemMsg = '你是小说编辑。为给定章节写剧情总结，要求：150字以内，涵盖关键事件、人物状态变化、未解决的悬念；只输出总结正文。';
+  const header = `章节标题：《${chapter.title}》\n\n章节内容：\n`;
+  const inputBudget = Math.max(512, win - modelOpts.maxOutputTokens - contextBudget.estimateTokens(systemMsg) - contextBudget.estimateTokens(header) - 256);
+  const boundedContent = fitTextToTokenBudget(String(chapter.content || ''), inputBudget, { mode: 'head' });
+  const result = await callLLMFull([
+    { role: 'system', content: systemMsg },
+    { role: 'user', content: header + boundedContent },
+  ], {
+    role: 'summarization',
+    rejectTruncated: true,
+    temperature: 0.3,
+    meta: { bookId: chapter.book_id, scope: 'summarize' },
+  });
+  return result.content;
 }
 
 // 章总结后自动维护状态簿：人物状态 / 未回收伏笔 / 全书进展摘要
@@ -728,17 +1002,38 @@ async function updateStoryState(book, chapter, summary) {
   for (const row of db.all('SELECT kind, content FROM story_state WHERE book_id = ?', [book.id])) {
     prev[row.kind] = row.content;
   }
-  const reply = await callLLM([
-    { role: 'system', content: `你是长篇小说的设定管理员。根据旧状态簿和最新章节，输出更新后的状态簿。严格按以下三个板块输出（每个板块单独一段，标题用【】括起）：
+  const model = llmConfig().model;
+  const { buildModelOptions } = require('./runtime/model-options');
+  const modelOpts = buildModelOptions({ model, role: 'summarization', maxTokens: 3000 });
+  const win = resolveContextWindow(model);
+  const systemMsg = `你是长篇小说的设定管理员。根据旧状态簿和最新章节，输出更新后的状态簿。严格按以下三个板块输出（每个板块单独一段，标题用【】括起）：
 【人物状态】主要人物的当前位置/身体状态/关系变化/关键持有物，每人一行；无变化的人物保留原描述。
 【未回收伏笔】已埋下但尚未回收的伏笔/悬念列表，每条一行；本章已回收的删除，新增的补上。
 【全书进展摘要】用不超过300字概括故事到目前为止的整体进展（滚动更新，不是本章总结）。
-只输出这三个板块，不要其他内容。` },
-    { role: 'user', content:
-      `【旧·人物状态】\n${prev.characters || '（空）'}\n\n【旧·未回收伏笔】\n${prev.foreshadowing || '（空）'}\n\n【旧·全书进展摘要】\n${prev.book_summary || '（空）'}\n\n【最新章节】\n《${chapter.title}》\n总结：${summary}\n\n章节内容（节选）：\n${truncate(chapter.content, 3000)}` },
-  ], { maxTokens: 3000, temperature: 0.3, meta: { bookId: book.id, scope: 'story-state' } });
+只输出这三个板块，不要其他内容。`;
+  const totalInputBudget = Math.max(1024, win - modelOpts.maxOutputTokens - contextBudget.estimateTokens(systemMsg) - 384);
+  const stateBudget = Math.floor(totalInputBudget * 0.5);
+  const eachStateBudget = Math.max(128, Math.floor(stateBudget / 3));
+  const prevChars = fitTextToTokenBudget(prev.characters || '（空）', eachStateBudget);
+  const prevForeshadow = fitTextToTokenBudget(prev.foreshadowing || '（空）', eachStateBudget);
+  const prevSummary = fitTextToTokenBudget(prev.book_summary || '（空）', eachStateBudget);
+  const baseUser = `【旧·人物状态】\n${prevChars}\n\n【旧·未回收伏笔】\n${prevForeshadow}\n\n【旧·全书进展摘要】\n${prevSummary}\n\n【最新章节】\n《${chapter.title}》\n总结：${summary || ''}\n\n章节内容（节选）：\n`;
+  const chapterBudget = Math.max(256, totalInputBudget - contextBudget.estimateTokens(baseUser));
+  const boundedChapter = fitTextToTokenBudget(String(chapter.content || ''), chapterBudget, { mode: 'head' });
 
-  const sections = parseSections(reply);
+  // 严格截断防护：若上游发生长度截断，callLLMFull 抛 LLM_TRUNCATED_OUTPUT，绝不将残缺状态簿写入数据库
+  const result = await callLLMFull([
+    { role: 'system', content: systemMsg },
+    { role: 'user', content: baseUser + boundedChapter },
+  ], {
+    role: 'summarization',
+    maxTokens: 3000,
+    rejectTruncated: true,
+    temperature: 0.3,
+    meta: { bookId: book.id, scope: 'story-state' },
+  });
+
+  const sections = parseSections(result.content);
   const KIND_MAP = { '人物状态': 'characters', '未回收伏笔': 'foreshadowing', '全书进展摘要': 'book_summary' };
   // A10：story_state.updated_at 用 SQL localtime（与 DDL 默认、chapters/books 同格式），
   // 不再用 toISOString()（UTC 带 T/Z），避免同列混排两种格式导致字符串排序错序。
@@ -757,13 +1052,6 @@ async function updateStoryState(book, chapter, summary) {
 
 // 偏离检测：章节总结 vs 大纲 → { status: 'ok'|'minor'|'major', note }
 // 无大纲返回 null（未检测）；失败抛错（由 checkDriftResult 分类，见下）。
-//
-// S5-03 / R02：空输出允许**最多一次**受控重试——唯一的策略变化是把分析输出预算加倍
-// （800 → 1600；非思考设置在 settings.disable_thinking_models 命中时由 applyThinkingMode
-// 对两次调用一致下发）。不换模型、不改温度与提示词、不无上限重发；解析类失败与传输类
-// 失败（后者已由 fetchChatCompletion 的网关重试覆盖）都不在这里再发。重试还受两层约束：
-//   · 调用方 signal（run 取消/断连）——透传到 fetchChatCompletion，取消后一次都不发；
-//   · maxDurationMs 单次分析总时限——首次调用耗时已超上限就不再重试。
 const DRIFT_OUTPUT_BUDGET = 800;
 const DRIFT_RETRY_OUTPUT_BUDGET = 1600;
 const DRIFT_MAX_DURATION_MS = 120000;
@@ -783,51 +1071,63 @@ async function checkDrift(book, chapter, opts = {}) {
   if (vol && vol.outline && vol.outline.trim()) outlines.push(`【本卷《${vol.title}》大纲】\n` + vol.outline.trim());
   if (!outlines.length) return null; // 没有大纲不检测
 
-  const messages = [
-    { role: 'system', content: `你是小说大纲监督员。对照大纲检查章节剧情是否偏离。
+  const model = llmConfig().model;
+  const { detectModelCapabilities, buildModelOptions } = require('./runtime/model-options');
+  const caps = detectModelCapabilities(model);
+  const win = resolveContextWindow(model);
+  const systemMsg = `你是小说大纲监督员。对照大纲检查章节剧情是否偏离。
 只判断当前章节是否与大纲已有约束冲突；尚未发生的后续卷内事件不等于偏离。
 第一行必须精确输出以下三个词之一：符合 / 轻度偏离 / 严重偏离，不要使用“不符合”或其他说法。
-第二行起输出100字以内说明：偏离点+修正建议；若符合则简述与大纲的对应关系。` },
-    { role: 'user', content: `${outlines.join('\n\n')}\n\n【待检章节】\n《${chapter.title}》\n总结：${chapter.summary}\n\n章节正文：\n${String(chapter.content || '')}` },
+第二行起输出100字以内说明：偏离点+修正建议；若符合则简述与大纲的对应关系。`;
+
+  const outputReserve = caps.isReasoning
+    ? buildModelOptions({ model, role: 'verification', maxTokens: DRIFT_OUTPUT_BUDGET }).maxOutputTokens
+    : DRIFT_RETRY_OUTPUT_BUDGET;
+  const totalInputBudget = Math.max(1024, win - outputReserve - contextBudget.estimateTokens(systemMsg) - 256);
+  const outlineBudget = Math.floor(totalInputBudget * 0.45);
+  const boundedOutlines = fitTextToTokenBudget(outlines.join('\n\n'), outlineBudget);
+  const prefix = `${boundedOutlines}\n\n【待检章节】\n《${chapter.title}》\n总结：${chapter.summary}\n\n章节正文：\n`;
+  const contentBudget = Math.max(256, totalInputBudget - contextBudget.estimateTokens(prefix));
+  const boundedContent = fitTextToTokenBudget(String(chapter.content || ''), contentBudget);
+
+  const messages = [
+    { role: 'system', content: systemMsg },
+    { role: 'user', content: prefix + boundedContent },
   ];
 
-  const t0 = Date.now();
-  const attempts = [];   // 每次调用的原始证据（含受控重试的预算变化），随失败结果一并暴露
-  let attempt = 0;
-  let reply = '';
-  for (;;) {
-    attempt++;
-    const maxTokens = attempt === 1 ? DRIFT_OUTPUT_BUDGET : DRIFT_RETRY_OUTPUT_BUDGET;
-    try {
-      reply = await callLLM(messages, { maxTokens, temperature: 0.2, signal, meta: { bookId: book.id, scope: 'drift-check' } });
-      break;
-    } catch (err) {
-      const ev = (err && err.evidence) || null;
-      attempts.push({
-        attempt,
-        maxTokens,
-        finishReason: (ev && ev.finishReason) || '',
-        usage: {
-          promptTokens: Number(ev && ev.promptTokens) || 0,
-          completionTokens: Number(ev && ev.completionTokens) || 0,
-          reasoningTokens: Number(ev && ev.reasoningTokens) || 0,
-        },
-        hypothesis: emptyOutputHypothesis(ev),
-      });
-      const canRetry = attempt === 1
-        && err && err.code === EMPTY_OUTPUT_CODE
-        && !(signal && signal.aborted)
-        && (Date.now() - t0) < maxDurationMs;
-      if (!canRetry) throw attachAttempts(err, attempts);
+  // 推理模型走 verification 角色（关思考或预留推理空间 + 集中升级重试）；
+  // 非推理模型保留 DRIFT_OUTPUT_BUDGET(800) → DRIFT_RETRY_OUTPUT_BUDGET(1600) 契约。
+  const callOpts = caps.isReasoning
+    ? {
+      role: 'verification',
+      maxTokens: DRIFT_OUTPUT_BUDGET,
+      rejectTruncated: true,
+      retryOnEmpty: true,
+      temperature: 0.2,
+      signal,
+      maxDurationMs,
+      meta: { bookId: book.id, scope: 'drift-check' },
     }
-  }
+    : {
+      maxTokens: DRIFT_OUTPUT_BUDGET,
+      retryMaxTokens: DRIFT_RETRY_OUTPUT_BUDGET,
+      rejectTruncated: true,
+      retryOnEmpty: true,
+      temperature: 0.2,
+      signal,
+      maxDurationMs,
+      meta: { bookId: book.id, scope: 'drift-check' },
+    };
+
+  const result = await callLLMFull(messages, callOpts);
+  const reply = result.content;
 
   const firstLine = reply.split('\n')[0].trim();
   const status = new Map([['符合', 'ok'], ['轻度偏离', 'minor'], ['严重偏离', 'major']]).get(firstLine);
   if (!status) {
     const error = new Error('偏离检测未返回有效结论，不能判定为符合，请重试');
     error.code = 'DRIFT_VERDICT_INVALID';
-    throw attachAttempts(error, attempts);
+    throw attachAttempts(error, []);
   }
   const note = reply.split('\n').slice(1).join('\n').trim() || firstLine;
   return { status, note };
@@ -895,8 +1195,10 @@ async function consult(book, question, chapterId, options = {}) {
 module.exports = {
   callLLM, callLLMFull, buildChatMessages, buildSystemPrompt, summarizeChapter, updateStoryState,
   checkDrift, checkDriftResult, consult,
-  // S5-03/R02：空输出契约（code 单一事实源；调用方/测试按此断言，不另写字面量）
-  EMPTY_OUTPUT_CODE, DRIFT_OUTPUT_BUDGET, DRIFT_RETRY_OUTPUT_BUDGET, DRIFT_MAX_DURATION_MS,
+  // S5-03/R02：空输出与截断契约（code 单一事实源；调用方/测试按此断言，不另写字面量）
+  EMPTY_OUTPUT_CODE, TRUNCATED_OUTPUT_CODE, DRIFT_OUTPUT_BUDGET, DRIFT_RETRY_OUTPUT_BUDGET, DRIFT_MAX_DURATION_MS,
+  fitTextToTokenBudget, POST_BODY_TIMEOUT_MS,
+  estimateTokens: contextBudget.estimateTokens,
   // 历史裁剪口径（chat.js 的 token 估算与真实发送必须同源）
   trimHistoryText, HISTORY_OLD_MAX_CHARS,
   llmConfig, DEFAULT_SYSTEM_PROMPT, DEFAULT_BASE_URL, DEFAULT_MODEL, contextWindowInfo,

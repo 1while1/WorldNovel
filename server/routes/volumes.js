@@ -1,6 +1,6 @@
 const express = require('express');
 const db = require('../db');
-const { callLLM } = require('../llm');
+const { callLLMFull, resolveContextWindow, outputTokenBudget, estimateTokens, fitTextToTokenBudget } = require('../llm');
 const ledger = require('../domain/storyLedger');
 const lifecycle = require('../domain/chapterLifecycle');
 const sourceGuard = require('../domain/sourceGuard');
@@ -245,18 +245,22 @@ router.post('/:bookId/volumes/:id/summary', async (req, res, next) => {
       .map(ch => `《${ch.title}》：${ch.summary}`)
       .join('\n');
 
-    if (chapterSummaryText.length > 6000) {
-      // 保尾：章总结按叙事正序拼接，卷末章的状态与悬念对卷概要最重要（系统提示也
-      // 要求涵盖「卷末状态与悬念」）——此前保头截断会把卷末内容静默舍弃
-      chapterSummaryText = '……（前面章节总结略）\n' + chapterSummaryText.slice(chapterSummaryText.length - 6000);
-    }
+    const systemPrompt = '你是小说编辑。把一卷小说的各章总结压缩成一段卷级概要，300字以内，涵盖主线进展、关键转折、卷末状态与悬念。只输出概要正文。';
+    const framingTokens = estimateTokens(systemPrompt) + estimateTokens(`卷名：《${volume.title}》\n各章总结：\n`) + 128;
+    const maxInputTokens = Math.max(512, resolveContextWindow() - outputTokenBudget() - framingTokens);
+    // 保尾：章总结按叙事正序拼接，卷末章的状态与悬念对卷概要最重要（系统提示也
+    // 要求涵盖「卷末状态与悬念」），按 token 预算保尾裁剪并兼容 CJK 字符密度。
+    chapterSummaryText = fitTextToTokenBudget(chapterSummaryText, maxInputTokens, {
+      mode: 'tail',
+      suffix: '……（前面章节总结略）\n',
+    });
 
     const userContent = `卷名：《${volume.title}》\n各章总结：\n${chapterSummaryText}`;
 
     const messages = [
       {
         role: 'system',
-        content: '你是小说编辑。把一卷小说的各章总结压缩成一段卷级概要，300字以内，涵盖主线进展、关键转折、卷末状态与悬念。只输出概要正文。'
+        content: systemPrompt
       },
       {
         role: 'user',
@@ -267,15 +271,14 @@ router.post('/:bookId/volumes/:id/summary', async (req, res, next) => {
     // S5-01/C06：来源快照必须在 await 模型之前捕获（指纹含卷标题 + 卷内有总结章的有序
     // title/summary + 结构位置 + 配置摘要；不含卷总结自身，保存后不会立刻自判过期）。
     const sourceSnapshot = sourceGuard.captureSource({ bookId, kind: 'volume', entityId: id });
-    // 思考模型会把推理 token 一并计入 max_tokens：500 的预算实测被推理吃光后只剩
-    // 一句残句（甚至空正文报错）。300 字正文 ~600 token，预算放宽到 10000 以容纳
-    // 长卷多章摘要汇总时的推理开销。
-    const summary = await callLLM(messages, {
-      maxTokens: 10000,
-      temperature: 0.5
+    const summaryResult = await callLLMFull(messages, {
+      role: 'summarization',
+      temperature: 0.5,
+      rejectTruncated: true,
+      meta: { bookId, scope: 'summarize' },
     });
 
-    const trimmedSummary = summary.trim();
+    const trimmedSummary = summaryResult.content.trim();
 
     // 最终核验与写回在同一个同步事务内（核验与写回之间无 await；生成期间不持有事务）
     const bookSummaryStale = db.transaction(() => {

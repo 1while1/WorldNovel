@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db');
 const urlGuard = require('../urlGuard');
-const { callLLM, llmConfig, DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_SYSTEM_PROMPT, resolveContextWindow, contextWindowInfo } = require('../llm');
+const { callLLM, callLLMFull, llmConfig, DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_SYSTEM_PROMPT, resolveContextWindow, contextWindowInfo } = require('../llm');
 
 function isBaseUrlOriginChanged(previousUrl, nextUrl) {
   return urlGuard.hasBaseUrlOriginChanged(previousUrl, nextUrl, DEFAULT_BASE_URL);
@@ -140,12 +140,12 @@ router.put('/', (req, res) => {
 
 router.post('/test', async (req, res) => {
   try {
-    const reply = await callLLM(
+    const result = await callLLMFull(
       [{ role: 'user', content: '只回复两个字：在线' }],
-      { maxTokens: 256, temperature: 0 }
+      { role: 'utility_json', temperature: 0, rejectTruncated: true, meta: { scope: 'settings-test' } }
     );
     const current = llmConfig();
-    res.json({ ok: true, reply, model: current.model });
+    res.json({ ok: true, reply: result.content, model: current.model });
   } catch (err) {
     res.status(502).json({ ok: false, error: err.message || String(err) });
   }
