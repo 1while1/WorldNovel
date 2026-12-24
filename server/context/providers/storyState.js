@@ -9,6 +9,8 @@ module.exports = {
   budget: 2500,
   build({ book, db, narrativeScope }) {
     if (narrativeScope?.epistemicMode === 'pov') return null;
+    if (narrativeScope?.branchId != null) return '分支写作：未注入主干全书状态草稿，请以当前分支的事件状态为准。';
+    if (narrativeScope?.isFlashback) return '倒叙/闪回写作：未注入缺少故事时间戳的全书状态草稿，请以当前故事时间点之前的事件为准。';
     if (narrativeScope?.historical) return '历史写作：未注入缺少叙事时间戳的全书状态草稿，请以截至目标章的事件和正文为准。';
     const rows = db.all(
       `SELECT kind, content, updated_at FROM story_state

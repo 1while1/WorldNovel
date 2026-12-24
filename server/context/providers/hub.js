@@ -9,7 +9,9 @@ module.exports = {
   build({ book, db, query, chapterId, narrativeScope }) {
     const { historicalStateText, containsSecretKeyword } = require('../../domain/narrativeScope');
     const { isRelationVisibleToViewer } = require('../../domain/epistemic');
-    if (narrativeScope?.historical) return historicalStateText(book.id, narrativeScope);
+    if (narrativeScope?.historical || narrativeScope?.branchId != null || narrativeScope?.isFlashback) {
+      return historicalStateText(book.id, narrativeScope);
+    }
     const isPov = narrativeScope?.epistemicMode === 'pov' && Boolean(narrativeScope?.viewerCharacterId);
     const viewerId = isPov ? Number(narrativeScope.viewerCharacterId) : null;
     const viewerState = isPov ? (narrativeScope.epistemic || null) : null;
