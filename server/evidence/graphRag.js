@@ -174,6 +174,13 @@ function computeBackboneFingerprint(bookId, branchId = null) {
   if (hasTable('world_entities')) {
     parts.push(formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END) AS act FROM world_entities WHERE book_id = ?', [bookId])));
   }
+  if (hasTable('world_entity_links')) {
+    parts.push(
+      branchId != null
+        ? formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(symmetric) AS sym FROM world_entity_links WHERE book_id = ? AND (branch_id IS NULL OR branch_id = ?)', [bookId, branchId]))
+        : formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(symmetric) AS sym FROM world_entity_links WHERE book_id = ? AND branch_id IS NULL', [bookId]))
+    );
+  }
   if (hasTable('entity_state_values')) {
     parts.push(formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(last_event_id) AS mx, MAX(updated_at) AS u, SUM(length(CAST(value_json AS BLOB))) AS bl FROM entity_state_values WHERE book_id = ?', [bookId])));
   }
@@ -207,6 +214,13 @@ function addEdge(graph, a, b, weight = 1.0) {
   const mb = graph.adj.get(b);
   ma.set(b, (ma.get(b) || 0) + weight);
   mb.set(a, (mb.get(a) || 0) + weight);
+}
+
+function addDirectedEdge(graph, a, b, weight = 1.0) {
+  if (a === b) return;
+  if (!graph.adj.has(a) || !graph.adj.has(b)) return;
+  const ma = graph.adj.get(a);
+  ma.set(b, (ma.get(b) || 0) + weight);
 }
 
 function buildEntityBackbone(bookId, scope, branchId, maxNodes) {
@@ -370,6 +384,36 @@ function buildEntityBackbone(bookId, scope, branchId, maxNodes) {
         }
       }
     }
+    if (worldEntityAnchorById.size > 0 && hasTable('world_entity_links')) {
+      const links = branchId != null
+        ? db.all(
+          `SELECT id, source_entity_id, target_entity_id, link_type, label, symmetric, note
+           FROM world_entity_links
+           WHERE book_id = ? AND (branch_id IS NULL OR branch_id = ?)
+           ORDER BY id`,
+          [bookId, branchId]
+        )
+        : db.all(
+          `SELECT id, source_entity_id, target_entity_id, link_type, label, symmetric, note
+           FROM world_entity_links
+           WHERE book_id = ? AND branch_id IS NULL
+           ORDER BY id`,
+          [bookId]
+        );
+      for (const link of links) {
+        if (hiddenKeywords.length && hiddenKeywords.some(kw => `${link.link_type} ${link.label} ${link.note}`.includes(kw))) {
+          continue;
+        }
+        const sourceKey = worldEntityAnchorById.get(Number(link.source_entity_id));
+        const targetKey = worldEntityAnchorById.get(Number(link.target_entity_id));
+        if (!sourceKey || !targetKey) continue;
+        if (Number(link.symmetric) === 1) {
+          addEdge(graph, sourceKey, targetKey, 1.0);
+        } else {
+          addDirectedEdge(graph, sourceKey, targetKey, 1.0);
+        }
+      }
+    }
   }
 
   // 2c. Ontology world_rules (enabled)
@@ -380,7 +424,7 @@ function buildEntityBackbone(bookId, scope, branchId, maxNodes) {
     );
     for (const wr of rules) {
       if (hiddenKeywords.length && hiddenKeywords.some(kw => `${wr.name} ${wr.description}`.includes(kw))) continue;
-      const key = `world_rule:${wr.id}`;
+      const key = anchors.worldRule(wr.id);
       const hit = {
         anchor: key,
         sourceType: 'world_rule',
@@ -782,8 +826,8 @@ function resolveSeedAnchor(graph, hit) {
   if (key && graph.nodes.has(key)) return key;
   if (hit.sourceType === 'character') key = anchors.character(hit.sourceId, 'name');
   else if (hit.sourceType === 'world') key = anchors.world(hit.sourceId);
-  else if (hit.sourceType === 'world_entity') key = `world_entity:${hit.sourceId}`;
-  else if (hit.sourceType === 'world_rule') key = `world_rule:${hit.sourceId}`;
+  else if (hit.sourceType === 'world_entity') key = anchors.worldEntity(hit.sourceId);
+  else if (hit.sourceType === 'world_rule') key = anchors.worldRule(hit.sourceId);
   else if (hit.sourceType === 'event') key = anchors.event(hit.sourceId);
   else if (hit.sourceType === 'relation') key = anchors.relation(hit.sourceId);
   else if (hit.sourceType === 'thread') key = anchors.thread(hit.sourceId);
@@ -1035,8 +1079,8 @@ function expandWithGraphPpr(bookId, seedHits, options = {}) {
     if (!graph.nodes.has(key)) {
       if (hit.sourceType === 'character') key = anchors.character(hit.sourceId, 'name');
       else if (hit.sourceType === 'world') key = anchors.world(hit.sourceId);
-      else if (hit.sourceType === 'world_entity') key = `world_entity:${hit.sourceId}`;
-      else if (hit.sourceType === 'world_rule') key = `world_rule:${hit.sourceId}`;
+      else if (hit.sourceType === 'world_entity') key = anchors.worldEntity(hit.sourceId);
+      else if (hit.sourceType === 'world_rule') key = anchors.worldRule(hit.sourceId);
       else if (hit.sourceType === 'event') key = anchors.event(hit.sourceId);
       else if (hit.sourceType === 'relation') key = anchors.relation(hit.sourceId);
       else if (hit.sourceType === 'thread') key = anchors.thread(hit.sourceId);

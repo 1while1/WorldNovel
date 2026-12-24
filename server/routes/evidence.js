@@ -48,6 +48,14 @@ function hasSecretLeak(scope, text) {
   return containsSecretKeyword(text, scope.epistemic.secretKeywords);
 }
 
+function hasTable(name) {
+  try {
+    return Boolean(db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [name]));
+  } catch (_) {
+    return false;
+  }
+}
+
 router.post('/:bookId/evidence/search', async (req, res, next) => {
   try {
     const bookId = Number(req.params.bookId);
@@ -548,6 +556,88 @@ router.get('/:bookId/evidence/anchors/:anchor', (req, res, next) => {
           parentEntityId: entity.parent_entity_id || null,
           isUnique: Boolean(entity.is_unique),
           updatedAt: entity.updated_at || null,
+        },
+        location: null,
+        stale: false,
+      });
+    }
+
+    if (value.type === 'world_rule') {
+      if (!hasTable('world_rules')) return notFound(res);
+      const rule = db.get(
+        'SELECT * FROM world_rules WHERE id = ? AND book_id = ? AND enabled = 1',
+        [value.id, bookId]
+      );
+      if (!rule) return notFound(res);
+      if (hasSecretLeak(scope, `${rule.name || ''} ${rule.rule_key || ''} ${rule.description || ''}`)) {
+        return notFound(res);
+      }
+      return res.json({
+        anchor: rawAnchor,
+        type: 'world_rule',
+        title: `世界规则 · ${rule.name}`,
+        quote: rule.description || rule.name,
+        metadata: {
+          ruleId: rule.id,
+          ruleKey: rule.rule_key,
+          name: rule.name,
+          ruleType: rule.rule_type,
+          enforcement: rule.enforcement,
+          severity: rule.severity,
+          enabled: Boolean(rule.enabled),
+          updatedAt: rule.updated_at || null,
+        },
+        location: null,
+        stale: false,
+      });
+    }
+
+    if (value.type === 'world_entity_link') {
+      if (!hasTable('world_entity_links') || !hasTable('world_entities')) return notFound(res);
+      const link = db.get(
+        `SELECT l.*,
+           se.name AS source_name, se.entity_type AS source_entity_type, se.summary AS source_summary, se.archived_at AS source_archived_at,
+           te.name AS target_name, te.entity_type AS target_entity_type, te.summary AS target_summary, te.archived_at AS target_archived_at
+         FROM world_entity_links l
+         JOIN world_entities se ON se.id = l.source_entity_id AND se.book_id = l.book_id
+         JOIN world_entities te ON te.id = l.target_entity_id AND te.book_id = l.book_id
+         WHERE l.id = ? AND l.book_id = ?`,
+        [value.id, bookId]
+      );
+      if (!link || link.source_archived_at || link.target_archived_at) return notFound(res);
+      const leakText = [
+        link.link_type,
+        link.label,
+        link.note,
+        link.source_name,
+        link.source_summary,
+        link.target_name,
+        link.target_summary,
+      ].filter(Boolean).join(' ');
+      if (hasSecretLeak(scope, leakText)) {
+        return notFound(res);
+      }
+      const relationLabel = link.label || link.link_type;
+      const arrow = link.symmetric ? '↔' : '→';
+      return res.json({
+        anchor: rawAnchor,
+        type: 'world_entity_link',
+        title: `实体关联 · ${link.source_name} ${arrow} ${link.target_name} (${relationLabel})`,
+        quote: link.note || `${link.source_name} ${arrow} ${link.target_name} [${relationLabel}]`,
+        metadata: {
+          linkId: link.id,
+          sourceEntityId: link.source_entity_id,
+          sourceEntityName: link.source_name,
+          sourceEntityType: link.source_entity_type,
+          targetEntityId: link.target_entity_id,
+          targetEntityName: link.target_name,
+          targetEntityType: link.target_entity_type,
+          linkType: link.link_type,
+          label: link.label || '',
+          symmetric: Boolean(link.symmetric),
+          note: link.note || '',
+          branchId: link.branch_id ?? null,
+          updatedAt: link.updated_at || null,
         },
         location: null,
         stale: false,

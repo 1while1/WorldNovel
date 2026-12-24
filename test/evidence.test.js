@@ -132,6 +132,12 @@ test('parseAnchor and anchor builders support all world-model prefixes and rejec
   });
   assert.equal(anchors.ledgerAudit('projection_mismatch'), 'ledger_audit:projection_mismatch');
 
+  assert.deepEqual(parseAnchor('world_rule:11'), { type: 'world_rule', id: 11 });
+  assert.equal(anchors.worldRule(11), 'world_rule:11');
+
+  assert.deepEqual(parseAnchor('world_entity_link:7'), { type: 'world_entity_link', id: 7 });
+  assert.equal(anchors.worldEntityLink(7), 'world_entity_link:7');
+
   for (const invalid of [
     '',
     'belief:',
@@ -140,6 +146,10 @@ test('parseAnchor and anchor builders support all world-model prefixes and rejec
     'character_state:7:INVALID',
     'world_entity:',
     'world_entity:abc',
+    'world_rule:',
+    'world_rule:abc',
+    'world_entity_link:',
+    'world_entity_link:abc',
     'relation:',
     'relation:bad space',
     'ledger_audit:',
@@ -219,5 +229,103 @@ test('extracted proposal evidence_anchor resolves via GET /api/books/:bookId/evi
   assert.equal(res.body.anchor, anchor);
   assert.equal(res.body.stale, false);
   assert.match(String(res.body.quote || ''), /旧铜印/);
+});
+
+test('GET /:bookId/evidence/anchors resolves world_rule and world_entity_link with cross-book 404, POV redaction, and missing-table guard', async t => {
+  const { createApp } = require('../server/app');
+  const { listen, json } = require('./helpers/http');
+  const worldEntities = require('../server/domain/worldEntities');
+  const worldRules = require('../server/domain/worldRules');
+  const epistemic = require('../server/domain/epistemic');
+  const anchors = require('../server/evidence/anchors');
+  const location = createTempLocation();
+  await db.init({ filePath: location.filePath });
+  const server = await listen(createApp());
+  t.after(async () => {
+    await server.close();
+    cleanup(location);
+  });
+
+  const bookId = createBook('世界锚点书A');
+  const otherBookId = createBook('世界锚点书B');
+  const viewer = characters.createCharacter(bookId, { name: '林栖' }).character;
+
+  // Create world rule & entity link
+  const rule = worldRules.createRule(bookId, {
+    rule_key: 'secret_seal_guard',
+    name: '赤印封禁律',
+    description: '只有持有赤印者方可开启暗门。',
+    rule_type: 'custom_guard',
+    enforcement: 'warn',
+    severity: 'medium',
+    config: {
+      when: { op: 'eq', path: 'change.field_key', value: 'location' },
+      assert: { op: 'exists', path: 'state.location' },
+    },
+  });
+  const facA = worldEntities.createEntity(bookId, { entity_type: 'faction', name: '赤印司', summary: '掌管旧都密库' });
+  const locB = worldEntities.createEntity(bookId, { entity_type: 'location', name: '玄机阁', summary: '北境藏书阁' });
+  const link = worldEntities.createEntityLink(bookId, {
+    source_entity_id: facA.id,
+    target_entity_id: locB.id,
+    link_type: 'controls',
+    label: '暗中控制',
+    note: '赤印司暗中控制玄机阁密室',
+  });
+
+  const ruleAnchor = anchors.worldRule(rule.id);
+  const linkAnchor = anchors.worldEntityLink(link.id);
+
+  // Omniscient resolution succeeds
+  const r1 = await json(server.baseUrl, 'GET', `/api/books/${bookId}/evidence/anchors/${encodeURIComponent(ruleAnchor)}`);
+  assert.equal(r1.status, 200);
+  assert.equal(r1.body.type, 'world_rule');
+  assert.equal(r1.body.metadata.ruleId, rule.id);
+  assert.equal(r1.body.metadata.ruleKey, 'secret_seal_guard');
+
+  const r2 = await json(server.baseUrl, 'GET', `/api/books/${bookId}/evidence/anchors/${encodeURIComponent(linkAnchor)}`);
+  assert.equal(r2.status, 200);
+  assert.equal(r2.body.type, 'world_entity_link');
+  assert.equal(r2.body.metadata.linkId, link.id);
+  assert.equal(r2.body.metadata.sourceEntityName, '赤印司');
+  assert.equal(r2.body.metadata.targetEntityName, '玄机阁');
+
+  // Cross-book returns 404
+  const rCrossRule = await json(server.baseUrl, 'GET', `/api/books/${otherBookId}/evidence/anchors/${encodeURIComponent(ruleAnchor)}`);
+  assert.equal(rCrossRule.status, 404);
+  const rCrossLink = await json(server.baseUrl, 'GET', `/api/books/${otherBookId}/evidence/anchors/${encodeURIComponent(linkAnchor)}`);
+  assert.equal(rCrossLink.status, 404);
+
+  // POV secret redaction hides both rule & link mentioning secret keyword
+  epistemic.upsertBelief(bookId, {
+    character_id: viewer.id,
+    status: 'unknown',
+    fact_key: 'red_seal_secret',
+    summary: '赤印司秘密',
+    secret_keywords: ['赤印'],
+  });
+  const rPovRule = await json(
+    server.baseUrl,
+    'GET',
+    `/api/books/${bookId}/evidence/anchors/${encodeURIComponent(ruleAnchor)}?epistemic_mode=pov&viewer_character_id=${viewer.id}`
+  );
+  assert.equal(rPovRule.status, 404);
+  const rPovLink = await json(
+    server.baseUrl,
+    'GET',
+    `/api/books/${bookId}/evidence/anchors/${encodeURIComponent(linkAnchor)}?epistemic_mode=pov&viewer_character_id=${viewer.id}`
+  );
+  assert.equal(rPovLink.status, 404);
+
+  // Disabled rule returns 404
+  worldRules.updateRule(bookId, rule.id, { enabled: false });
+  const rDisabled = await json(server.baseUrl, 'GET', `/api/books/${bookId}/evidence/anchors/${encodeURIComponent(ruleAnchor)}`);
+  assert.equal(rDisabled.status, 404);
+
+  // Missing table guard returns 404 instead of 500
+  db.exec('DROP TABLE world_entity_links');
+  const rMissingTable = await json(server.baseUrl, 'GET', `/api/books/${bookId}/evidence/anchors/${encodeURIComponent(linkAnchor)}`);
+  assert.equal(rMissingTable.status, 404);
+  assert.equal(rMissingTable.body.error.code, 'EVIDENCE_NOT_FOUND');
 });
 

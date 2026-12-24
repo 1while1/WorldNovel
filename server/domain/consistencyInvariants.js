@@ -562,6 +562,33 @@ function checkChapterInvariants(bookId, opts = {}) {
     });
   }
 
+  // 5) 世界规则与实体关联完整性检查（带 canonical world_rule:<id> / world_entity_link:<id> 锚点）
+  const ruleAudit = stateAudit.auditCharacterStates(bid, {
+    issue_types: 'world_rule_violation,broken_entity_link',
+    min_severity: 'medium',
+    limit: 20,
+  });
+  for (const issue of ruleAudit.items) {
+    findings.push({
+      tier: 1,
+      rule: issue.type,
+      severity: issue.severity,
+      blocking: false,
+      character_id: issue.character_id,
+      field_key: issue.field_key,
+      message: issue.message,
+      conflicting_quote: '',
+      source_anchor: issue.source_anchor || `ledger_audit:${issue.type}`,
+      ledger_ref: {
+        audit_type: issue.type,
+        character_id: issue.character_id,
+        field_key: issue.field_key,
+        event_id: issue.event_id,
+        details: issue.details,
+      },
+    });
+  }
+
   return buildSummary(findings);
 }
 
@@ -580,6 +607,49 @@ function checkProposalInvariants(bookId, proposal = {}) {
   }
 
   const charDir = loadCharacterDirectory(bid);
+  const worldRules = require('./worldRules');
+
+  // 1) 统一世界规则引擎评估（entity_ref_exists / enum_membership / life_status_guard / unique_item_owner / custom_guard / entity_link_integrity）
+  const ruleViolations = worldRules.evaluateEventRules(bid, proposal, changes);
+  const hasWorldRulesTable = Boolean(
+    db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'world_rules'")
+  );
+  const hasEnabledLifeRule = hasWorldRulesTable && Boolean(
+    db.get("SELECT id FROM world_rules WHERE book_id = ? AND rule_type = 'life_status_guard' AND enabled = 1 LIMIT 1", [bid])
+  );
+  const hasEnabledUniqueRule = hasWorldRulesTable && Boolean(
+    db.get("SELECT id FROM world_rules WHERE book_id = ? AND rule_type = 'unique_item_owner' AND enabled = 1 LIMIT 1", [bid])
+  );
+
+  for (const v of ruleViolations) {
+    const cid = v.details && v.details.character_id != null ? Number(v.details.character_id) : null;
+    const cinfo = cid != null ? charDir.get(cid) : null;
+    let findingRule = v.rule_type;
+    if (v.rule_type === 'life_status_guard') findingRule = 'dead_character_acting';
+    else if (v.rule_type === 'unique_item_owner') findingRule = 'unique_item_conflict';
+    findings.push({
+      tier: 1,
+      rule: findingRule,
+      rule_id: v.rule_id ?? null,
+      rule_key: v.rule_key,
+      rule_type: v.rule_type,
+      enforcement: v.enforcement,
+      severity: v.severity || 'high',
+      blocking: v.enforcement === 'block',
+      ...(cid != null ? { character_id: cid, character_name: cinfo ? cinfo.name : `#${cid}` } : {}),
+      ...(v.details && v.details.field_key ? { field_key: v.details.field_key } : {}),
+      message: v.message,
+      conflicting_quote: proposal.source_quote || '',
+      source_anchor: v.source_anchor || null,
+      ledger_ref: {
+        table: v.rule_type === 'entity_link_integrity' ? 'world_entity_links' : 'world_rules',
+        rule_id: v.rule_id ?? null,
+        rule_key: v.rule_key,
+        rule_type: v.rule_type,
+        details: v.details || {},
+      },
+    });
+  }
 
   // 按角色分组 character_state 变更
   const charChanges = new Map();
@@ -591,42 +661,44 @@ function checkProposalInvariants(bookId, proposal = {}) {
     charChanges.get(cid).push(c);
   }
 
-  // 1) 已死亡角色状态变更检查 & 同提案位置冲突检查
+  // 2) 同提案位置冲突检查 & 无 seeded life_status_guard 规则时的兜底已死亡角色检查
   for (const [cid, list] of charChanges) {
     const info = charDir.get(cid);
     const charName = info ? info.name : `#${cid}`;
 
-    const lifeRow = db.get(
-      "SELECT value_json, last_event_id FROM character_state_values WHERE book_id = ? AND character_id = ? AND field_key = 'life_status'",
-      [bid, cid]
-    );
-    const currentLife = lifeRow ? String(parseJson(lifeRow.value_json) || '').trim() : '';
-    const nextLifeChange = list.find(c => c.field_key === 'life_status');
-    const nextLife = nextLifeChange ? String(nextLifeChange.new_value || '').trim() : currentLife;
-    const resurrected = Boolean(nextLifeChange && !DEAD_VALUES.has(nextLife));
+    if (!hasEnabledLifeRule) {
+      const lifeRow = db.get(
+        "SELECT value_json, last_event_id FROM character_state_values WHERE book_id = ? AND character_id = ? AND field_key = 'life_status'",
+        [bid, cid]
+      );
+      const currentLife = lifeRow ? String(parseJson(lifeRow.value_json) || '').trim() : '';
+      const nextLifeChange = list.find(c => c.field_key === 'life_status');
+      const nextLife = nextLifeChange ? String(nextLifeChange.new_value || '').trim() : currentLife;
+      const resurrected = Boolean(nextLifeChange && !DEAD_VALUES.has(nextLife));
 
-    if (DEAD_VALUES.has(currentLife) && !resurrected) {
-      for (const c of list) {
-        if (DEAD_BLOCKED_FIELDS.has(c.field_key)) {
-          findings.push({
-            tier: 1,
-            rule: 'dead_character_acting',
-            severity: 'high',
-            blocking: true,
-            character_id: cid,
-            character_name: charName,
-            field_key: c.field_key,
-            message: `人物「${charName}」当前生存状态为「${currentLife}」，提案试图变更其「${c.field_key}」为「${JSON.stringify(c.new_value)}」`,
-            conflicting_quote: proposal.source_quote || '',
-            source_anchor: `character_state:${cid}:life_status`,
-            ledger_ref: {
-              table: 'character_state_values',
+      if (DEAD_VALUES.has(currentLife) && !resurrected) {
+        for (const c of list) {
+          if (DEAD_BLOCKED_FIELDS.has(c.field_key)) {
+            findings.push({
+              tier: 1,
+              rule: 'dead_character_acting',
+              severity: 'high',
+              blocking: true,
               character_id: cid,
-              field_key: 'life_status',
-              value: currentLife,
-              event_id: lifeRow ? lifeRow.last_event_id : null,
-            },
-          });
+              character_name: charName,
+              field_key: c.field_key,
+              message: `人物「${charName}」当前生存状态为「${currentLife}」，提案试图变更其「${c.field_key}」为「${JSON.stringify(c.new_value)}」`,
+              conflicting_quote: proposal.source_quote || '',
+              source_anchor: `character_state:${cid}:life_status`,
+              ledger_ref: {
+                table: 'character_state_values',
+                character_id: cid,
+                field_key: 'life_status',
+                value: currentLife,
+                event_id: lifeRow ? lifeRow.last_event_id : null,
+              },
+            });
+          }
         }
       }
     }
@@ -654,8 +726,8 @@ function checkProposalInvariants(bookId, proposal = {}) {
     }
   }
 
-  // 2) 唯一物品归属冲突检查
-  const hasWorldEntities = db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'world_entities'");
+  // 3) 无 seeded unique_item_owner 规则时的兜底唯一物品归属冲突检查
+  const hasWorldEntities = !hasEnabledUniqueRule && db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'world_entities'");
   if (hasWorldEntities) {
     const uniqueItems = db.all(
       "SELECT id, name FROM world_entities WHERE book_id = ? AND entity_type = 'item' AND is_unique = 1 AND archived_at IS NULL",
