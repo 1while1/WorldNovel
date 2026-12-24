@@ -635,9 +635,11 @@ export function createWorkspaceState() {
 			// 等写作页真正接上目标书（route → BookShell 先重置当前章，再装载），否则会被 show 的重置吃掉
 			await waitFor(() => {
 				const doc = documentEl();
+				const activeRoute = doc?.body?.dataset?.activeRoute;
 				const pageEl = doc ? doc.getElementById("page-book") : null;
-				const visible =
-					pageEl?.classList && !pageEl.classList.contains("hidden");
+				const visible = activeRoute
+					? activeRoute === "book"
+					: !!(pageEl?.classList && !pageEl.classList.contains("hidden"));
 				const s = appState();
 				return (
 					visible &&

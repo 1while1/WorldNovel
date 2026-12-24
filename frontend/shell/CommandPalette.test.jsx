@@ -34,9 +34,14 @@ let app;
 let toasts;
 let apiCalls;
 
-function buildShell({ bookVisible = true } = {}) {
+function buildShell({ activeRoute = "book" } = {}) {
+	if (activeRoute) {
+		document.body.dataset.activeRoute = activeRoute;
+	} else {
+		delete document.body.dataset.activeRoute;
+	}
 	document.body.innerHTML = `
-		<div id="page-book" class="${bookVisible ? "" : "hidden"}">
+		<div id="page-book" class="page">
 			<button id="btn-lock-chapter" type="button">定稿</button>
 			<button id="btn-focus-mode" type="button">专注</button>
 		</div>
@@ -94,6 +99,7 @@ afterEach(() => {
 	setAppForTests(null);
 	resetAppearanceForTest();
 	localStorage.clear();
+	delete document.body.dataset.activeRoute;
 	document.body.innerHTML = "";
 });
 
@@ -164,10 +170,13 @@ describe("快捷键分发", () => {
 		expect(dialog?.textContent).toContain("Ctrl+Shift+L");
 	});
 
-	it("写作页：Ctrl+S 保存，Alt+↓/↑ 切章并在到头时提示", () => {
-		const e = press("s", { ctrlKey: true });
-		expect(e.defaultPrevented).toBe(true);
+	it("写作页：Ctrl/Cmd+S 保存，Alt+↓/↑ 切章并在到头时提示", () => {
+		const eCtrl = press("s", { ctrlKey: true });
+		expect(eCtrl.defaultPrevented).toBe(true);
 		expect(editor.saveChapter).toHaveBeenCalledTimes(1);
+		const eMeta = press("s", { metaKey: true });
+		expect(eMeta.defaultPrevented).toBe(true);
+		expect(editor.saveChapter).toHaveBeenCalledTimes(2);
 		press("ArrowDown", { altKey: true });
 		expect(editor.selectChapter).toHaveBeenCalledWith(12);
 		press("ArrowUp", { altKey: true });
@@ -193,14 +202,20 @@ describe("快捷键分发", () => {
 		expect(focusClick).toHaveBeenCalledTimes(1);
 	});
 
-	it("不在写作页或旧式弹窗开着时，写作页快捷键不拦截", () => {
+	it("不在写作页（如 shelf 路由）或旧式弹窗开着时，写作页快捷键不拦截", () => {
 		document.getElementById("modal-mask").classList.remove("hidden");
 		const e1 = press("s", { ctrlKey: true });
 		expect(e1.defaultPrevented).toBe(false);
 		document.getElementById("modal-mask").classList.add("hidden");
-		document.getElementById("page-book").classList.add("hidden");
+		// 即使 #page-book 不带 .hidden，切换到 shelf 路由后也不应拦截 Ctrl/Cmd+S
+		expect(
+			document.getElementById("page-book").classList.contains("hidden"),
+		).toBe(false);
+		document.body.dataset.activeRoute = "shelf";
 		const e2 = press("s", { ctrlKey: true });
 		expect(e2.defaultPrevented).toBe(false);
+		const e3 = press("s", { metaKey: true });
+		expect(e3.defaultPrevented).toBe(false);
 		expect(editor.saveChapter).not.toHaveBeenCalled();
 	});
 });
