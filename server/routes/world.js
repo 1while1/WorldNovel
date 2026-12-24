@@ -101,6 +101,28 @@ router.post('/:bookId/world/entity-fields', (req, res, next) => {
   }), 201);
 });
 
+router.get('/:bookId/world/entity-links', (req, res, next) => {
+  handle(res, next, () => ({
+    items: worldEntities.listEntityLinks(req.params.bookId, req.query || {}),
+  }));
+});
+
+router.post('/:bookId/world/entity-links', (req, res, next) => {
+  handle(res, next, () => ({
+    link: worldEntities.createEntityLink(req.params.bookId, req.body || {}),
+  }), 201);
+});
+
+router.patch('/:bookId/world/entity-links/:linkId', (req, res, next) => {
+  handle(res, next, () => ({
+    link: worldEntities.updateEntityLink(req.params.bookId, req.params.linkId, req.body || {}),
+  }));
+});
+
+router.delete('/:bookId/world/entity-links/:linkId', (req, res, next) => {
+  handle(res, next, () => worldEntities.deleteEntityLink(req.params.bookId, req.params.linkId));
+});
+
 router.get('/:bookId/world/rules', (req, res, next) => {
   handle(res, next, () => {
     const filters = { ...(req.query || {}) };
@@ -111,6 +133,10 @@ router.get('/:bookId/world/rules', (req, res, next) => {
     }
     return { items: worldRules.listRules(req.params.bookId, filters) };
   });
+});
+
+router.post('/:bookId/world/rules/test', (req, res, next) => {
+  handle(res, next, () => worldRules.testCustomGuardRule(req.params.bookId, req.body || {}));
 });
 
 router.post('/:bookId/world/rules', (req, res, next) => {

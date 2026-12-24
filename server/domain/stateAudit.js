@@ -11,6 +11,7 @@
 const db = require('../db');
 const ledger = require('./storyLedger');
 const { revision } = require('../evidence/draftLexical');
+const anchors = require('../evidence/anchors');
 const { DomainError } = require('./errors');
 
 const SEVERITY_RANK = { high: 3, medium: 2, low: 1 };
@@ -22,6 +23,7 @@ const SEVERITY_OF = {
   broken_entity_ref: 'high',
   unique_item_duplication: 'high',
   world_rule_violation: 'high',
+  broken_entity_link: 'medium',
   causal_review_needed: 'medium',
   invalid_enum_value: 'medium',
   conflicting_proposals: 'medium',
@@ -31,17 +33,26 @@ const SEVERITY_OF = {
 };
 const ISSUE_TYPES = new Set(Object.keys(SEVERITY_OF));
 
+function hasTable(name) {
+  try {
+    return Boolean(db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [name]));
+  } catch (_) {
+    return false;
+  }
+}
+
 function parse(value) { try { return JSON.parse(value); } catch (err) { return null; } }
 function jsonEq(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
 
 function mk(type, fields) {
   return {
     type,
-    severity: SEVERITY_OF[type],
+    severity: fields.severity || SEVERITY_OF[type],
     character_id: fields.character_id != null ? Number(fields.character_id) : null,
     field_key: fields.field_key != null ? String(fields.field_key) : null,
     chapter_id: fields.chapter_id != null ? Number(fields.chapter_id) : null,
     event_id: fields.event_id != null ? Number(fields.event_id) : null,
+    ...(fields.source_anchor ? { source_anchor: String(fields.source_anchor) } : {}),
     message: fields.message,
     details: fields.details || {},
   };
@@ -312,6 +323,7 @@ function auditCharacterStates(bookId, filters = {}) {
     collectConflictingProposals(bid, issues);
     collectStaleEvidence(bid, issues);
     collectFreshnessCandidates(bid, issues);
+    collectEntityLinkIntegrity(bid, issues);
     require('./worldRules').collectWorldRuleAuditIssues(bid, issues, mk);
     for (const row of db.all(
       `SELECT id, title, chapter_id, causal_review_reason
@@ -340,6 +352,80 @@ function auditCharacterStates(bookId, filters = {}) {
 const AUDIT_CACHE_TTL_MS = 60_000;
 const auditCache = new Map(); // bookId -> { fingerprint, issues, computedAt }
 
+function collectEntityLinkIntegrity(bid, issues) {
+  if (!hasTable('world_entity_links') || !hasTable('world_entities')) return;
+  const links = db.all(
+    `SELECT l.*,
+       se.id AS se_id, se.name AS source_name, se.archived_at AS source_archived_at,
+       te.id AS te_id, te.name AS target_name, te.archived_at AS target_archived_at
+     FROM world_entity_links l
+     LEFT JOIN world_entities se ON se.id = l.source_entity_id AND se.book_id = l.book_id
+     LEFT JOIN world_entities te ON te.id = l.target_entity_id AND te.book_id = l.book_id
+     WHERE l.book_id = ?
+     ORDER BY l.id`,
+    [bid]
+  );
+  const seenSymmetricPairs = new Map();
+  for (const link of links) {
+    const anchor = anchors.worldEntityLink(link.id);
+    if (!link.se_id || !link.te_id) {
+      issues.push(mk('broken_entity_link', {
+        source_anchor: anchor,
+        message: `实体关联 #${link.id} (${link.link_type}) 引用了不存在的世界实体`,
+        details: {
+          reason: 'missing_entity',
+          link_id: link.id,
+          source_entity_id: link.source_entity_id,
+          target_entity_id: link.target_entity_id,
+          link_type: link.link_type,
+        },
+      }));
+    } else if (link.source_archived_at || link.target_archived_at) {
+      const archivedEndpoints = [];
+      if (link.source_archived_at) archivedEndpoints.push(link.source_name || `#${link.source_entity_id}`);
+      if (link.target_archived_at) archivedEndpoints.push(link.target_name || `#${link.target_entity_id}`);
+      issues.push(mk('broken_entity_link', {
+        source_anchor: anchor,
+        message: `实体关联 #${link.id} (${link.link_type}) 引用了已归档实体：${archivedEndpoints.join('、')}`,
+        details: {
+          reason: 'archived_entity',
+          link_id: link.id,
+          source_entity_id: link.source_entity_id,
+          target_entity_id: link.target_entity_id,
+          source_archived: Boolean(link.source_archived_at),
+          target_archived: Boolean(link.target_archived_at),
+          link_type: link.link_type,
+        },
+      }));
+    }
+    const low = Math.min(Number(link.source_entity_id), Number(link.target_entity_id));
+    const high = Math.max(Number(link.source_entity_id), Number(link.target_entity_id));
+    const pairKey = `${link.branch_id ?? 'main'}:${link.link_type}:${low}:${high}`;
+    const existing = seenSymmetricPairs.get(pairKey);
+    if (existing) {
+      const hasSymmetric = Boolean(link.symmetric) || Boolean(existing.symmetric);
+      const sameDir = Number(link.source_entity_id) === Number(existing.source_entity_id)
+        && Number(link.target_entity_id) === Number(existing.target_entity_id);
+      if (hasSymmetric || sameDir) {
+        issues.push(mk('broken_entity_link', {
+          source_anchor: anchor,
+          message: `实体关联 #${link.id} (${link.link_type}) 与关联 #${existing.id} 构成重复对称关联`,
+          details: {
+            reason: 'duplicate_symmetric_pair',
+            link_id: link.id,
+            duplicate_of_link_id: existing.id,
+            source_entity_id: link.source_entity_id,
+            target_entity_id: link.target_entity_id,
+            link_type: link.link_type,
+          },
+        }));
+      }
+    } else {
+      seenSymmetricPairs.set(pairKey, link);
+    }
+  }
+}
+
 function auditFingerprint(bid) {
   return [
     db.get('SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m, COALESCE(SUM(causal_review_needed),0) AS cr FROM story_events WHERE book_id = ?', [bid]),
@@ -352,6 +438,9 @@ function auditFingerprint(bid) {
     db.get('SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m FROM embeddings WHERE book_id = ?', [bid]),
     db.get('SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m FROM chapter_extraction_runs WHERE book_id = ?', [bid]),
     db.get("SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m, COALESCE(MAX(updated_at),'') AS u FROM world_entities WHERE book_id = ?", [bid]),
+    hasTable('world_entity_links')
+      ? db.get("SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m, COALESCE(MAX(updated_at),'') AS u FROM world_entity_links WHERE book_id = ?", [bid])
+      : null,
     db.get("SELECT COUNT(*) AS n, COALESCE(SUM(last_event_id),0) AS s, COALESCE(SUM(LENGTH(value_json)),0) AS l FROM entity_state_values WHERE book_id = ?", [bid]),
     db.get("SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m, COALESCE(MAX(updated_at),'') AS u FROM world_rules WHERE book_id = ?", [bid]),
     db.get("SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m, COALESCE(MAX(updated_at),'') AS u FROM story_threads WHERE book_id = ?", [bid]),

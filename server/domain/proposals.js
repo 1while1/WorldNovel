@@ -1094,7 +1094,7 @@ function acceptProposal(bookId, proposalId, options = {}) {
   return db.transaction(() => {
     const proposal = getProposal(bid, proposalId);
     if (proposal.status === 'accepted') {
-      return { proposal, event_id: proposal.accepted_event_id, idempotent: true };
+      return { proposal, event_id: proposal.accepted_event_id, idempotent: true, rule_warnings: [] };
     }
     ensureEditable(proposal);
     ensureRevisionMatch(proposal, options.expected_revision);
@@ -1192,10 +1192,10 @@ function acceptProposal(bookId, proposalId, options = {}) {
     };
     const commitOptions = {
       ...((proposal.source_type === 'history_backfill' || proposal.source_branch_id != null) ? { checkOld: false } : {}),
-      ...(allowRetcon ? { skipWorldRules: true } : {}),
+      ...(allowRetcon ? { allow_retcon: true } : {}),
     };
     const result = proposal.supersedes_event_id
-      ? ledger.correctEventInTransaction(bid, proposal.supersedes_event_id, payload, options.actor || 'author')
+      ? ledger.correctEventInTransaction(bid, proposal.supersedes_event_id, payload, options.actor || 'author', commitOptions)
       : ledger.commitEventInTransaction(bid, payload, options.actor || 'author', commitOptions);
 
     const materializedBeliefs = [];
@@ -1235,6 +1235,7 @@ function acceptProposal(bookId, proposalId, options = {}) {
       event_id: result.event.id,
       ...(createdScene ? { scene: createdScene } : {}),
       ...(materializedBeliefs.length ? { beliefs: materializedBeliefs } : {}),
+      rule_warnings: Array.isArray(result.rule_warnings) ? result.rule_warnings : [],
       idempotent: false,
       verification: {
         tier1,

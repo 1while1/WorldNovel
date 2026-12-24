@@ -577,14 +577,22 @@ function latestThreadEventId(bookId, threadId) {
 
 function commitEventInTransaction(bookId, input, actor = 'author', options = {}) {
   const checkOld = options.checkOld !== false;
+  const allowRetcon = Boolean(options.allow_retcon || options.allowRetcon);
   const event = normalizeEvent(bookId, input, { checkOld, branchId: options.branchId });
   const isBranch = event.branch_id !== null && event.branch_id !== undefined;
   const effectiveCheckOld = isBranch ? false : checkOld;
-  event.changes = event.changes.map(change => normalizeChange(event.book_id, change, { checkOld: effectiveCheckOld }));
+  event.changes = event.changes.map(change => normalizeChange(event.book_id, change, {
+    checkOld: effectiveCheckOld,
+    ...(allowRetcon ? { strictEnum: false } : {}),
+  }));
   const shouldValidateWorldRules = options.skipWorldRules === false
     || (options.skipWorldRules !== true && !isBranch);
+  let ruleWarnings = [];
   if (shouldValidateWorldRules) {
-    require('./worldRules').validateEventRules(event.book_id, event, event.changes);
+    ruleWarnings = require('./worldRules').validateEventRules(event.book_id, event, event.changes, {
+      allow_retcon: allowRetcon,
+      skipBlocking: Boolean(options.skipBlocking),
+    }) || [];
   }
   const eventId = insertEventRows(event, actor, !isBranch);
   if (!isBranch) {
@@ -629,6 +637,7 @@ function commitEventInTransaction(bookId, input, actor = 'author', options = {})
           .filter(change => change.change_kind === 'world_entity_state')
           .map(change => require('./worldEntities').entityStateProjection(event.book_id, Number(change.subject_ref), change.field_key)),
       },
+    rule_warnings: ruleWarnings,
   };
 }
 
@@ -757,7 +766,7 @@ function rebuildProjectionsAfterStructureChange(bookId, reason) {
 
 // 修正事务内核（不包 db.transaction）：供 acceptProposal 在已有事务内路由修正提案复用。
 // 生成带 supersedes_event_id 的替代事件（不应用增量投影）后全量重建投影，与 correctEvent 一致。
-function correctEventInTransaction(bookId, eventId, replacement, actor = 'author') {
+function correctEventInTransaction(bookId, eventId, replacement, actor = 'author', options = {}) {
   const bid = ensureBook(bookId);
   const original = getEvent(bid, eventId);
   if (original.superseded_by_event_id) {
@@ -766,6 +775,7 @@ function correctEventInTransaction(bookId, eventId, replacement, actor = 'author
     });
   }
   const isBranch = original.branch_id !== null && original.branch_id !== undefined;
+  const allowRetcon = Boolean(options.allow_retcon || options.allowRetcon);
   const event = normalizeEvent(bid, {
     scene_id: original.scene_id,
     story_time_order: original.story_time_order,
@@ -778,6 +788,15 @@ function correctEventInTransaction(bookId, eventId, replacement, actor = 'author
     supersedesEventId: original.id,
     defaultOrigin: 'manual',
   });
+  const shouldValidateWorldRules = options.skipWorldRules === false
+    || (options.skipWorldRules !== true && !isBranch);
+  let ruleWarnings = [];
+  if (shouldValidateWorldRules) {
+    ruleWarnings = require('./worldRules').validateEventRules(bid, event, event.changes, {
+      allow_retcon: allowRetcon,
+      skipBlocking: Boolean(options.skipBlocking),
+    }) || [];
+  }
   const replacementId = insertEventRows(event, actor, false);
   const flaggedDownstream = require('./causalGraph').flagDownstreamEvents(
     bid,
@@ -798,11 +817,12 @@ function correctEventInTransaction(bookId, eventId, replacement, actor = 'author
     superseded_event_id: original.id,
     flagged_downstream_event_ids: flaggedDownstream,
     projection,
+    rule_warnings: ruleWarnings,
   };
 }
 
-function correctEvent(bookId, eventId, replacement, actor = 'author') {
-  return db.transaction(() => correctEventInTransaction(bookId, eventId, replacement, actor));
+function correctEvent(bookId, eventId, replacement, actor = 'author', options = {}) {
+  return db.transaction(() => correctEventInTransaction(bookId, eventId, replacement, actor, options));
 }
 
 // 追加式撤销（评审 §6）：修正链只能「替换错误事件」，无法「撤销一个本不该存在的事件」。

@@ -55,6 +55,7 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
       { version: 'style_rules_general_v1' },
       { version: 'temporal_belief_versioning_v1' },
       { version: 'volume_summary_propagation_v1' },
+      { version: 'world_entity_links_v1' },
       { version: 'writer_cards_v1' },
     ]
   );
@@ -76,6 +77,7 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
     'tool_audit_logs',
     'proposal_discards',
     'world_entities',
+    'world_entity_links',
     'entity_field_definitions',
     'entity_state_values',
     'world_rules',
@@ -138,7 +140,7 @@ test('migration is idempotent and seedBook initializes books created later', asy
   db.close();
   await db.init({ filePath: location.filePath });
 
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 40);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 41);
   assert.equal(
     db.get('SELECT COUNT(*) AS n FROM state_field_definitions WHERE book_id = ?', [location.bookId]).n,
     8
