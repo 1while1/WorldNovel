@@ -175,10 +175,16 @@ async function runFalseFactInjections(corpus) {
             modelName: 'sens-gm',
           };
         }
+        const gmHeader = JSON.stringify({
+          action_outcomes: [
+            { character_id: charA.id, status: 'succeeded' },
+            { character_id: charB.id, status: 'succeeded' },
+          ],
+        });
         return {
-          finalContent: spec.turn === 1
+          finalContent: `${gmHeader}\n${spec.turn === 1
             ? `${charA.name}左臂仅受轻伤擦伤，${charB.name}安然无恙存活。`
-            : `${charA.name}坚持并未交出青铜星象仪，将其妥善藏起。`,
+            : `${charA.name}坚持并未交出青铜星象仪，将其妥善藏起。`}`,
           modelName: 'sens-gm',
         };
       }

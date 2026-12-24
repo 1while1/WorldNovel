@@ -308,7 +308,12 @@ function checkAndConsumeBudget(dbOrSessionId, sessionIdOrUsage, maybeUsage) {
   const session = requireSession(conn, sessionId);
   const deltaCalls = Math.max(0, Number(usage.llm_calls ?? usage.llmCalls ?? 1));
   const deltaTokens = Math.max(0, Number(usage.tokens ?? usage.total_tokens ?? 0));
+  const reservedTokens = Math.max(
+    0,
+    Number(usage.reserved_tokens ?? usage.reservedTokens ?? usage.estimated_tokens ?? usage.estimatedTokens ?? 0)
+  );
   const deltaCost = Math.max(0, Number(usage.cost_usd ?? usage.costUsd ?? 0));
+  const dryRun = Boolean(usage.dryRun ?? usage.dry_run);
 
   const usedCalls = Number(session.used_llm_calls ?? 0);
   const usedTokens = Number(session.used_tokens ?? 0);
@@ -318,24 +323,47 @@ function checkAndConsumeBudget(dbOrSessionId, sessionIdOrUsage, maybeUsage) {
   const maxTokens = session.max_tokens != null ? Number(session.max_tokens) : null;
   const maxCost = session.max_cost_usd != null ? Number(session.max_cost_usd) : null;
 
+  const effectiveTokensCheck = Math.max(deltaTokens, reservedTokens);
   const exceeded = [];
   if (maxCalls != null && usedCalls + deltaCalls > maxCalls) exceeded.push('max_llm_calls');
-  if (maxTokens != null && usedTokens + deltaTokens > maxTokens) exceeded.push('max_tokens');
+  if (maxTokens != null && usedTokens + effectiveTokensCheck > maxTokens) exceeded.push('max_tokens');
   if (maxCost != null && usedCost + deltaCost > maxCost + 1e-9) exceeded.push('max_cost_usd');
 
   const now = new Date().toISOString();
   if (exceeded.length > 0) {
-    conn.run(
-      `UPDATE simulation_sessions
-       SET status = 'paused', pause_reason = 'budget_exhausted', reason = 'budget_exhausted', updated_at = ?
-       WHERE id = ?`,
-      [now, session.id]
-    );
+    if (!dryRun || usage.pauseOnExceed !== false) {
+      conn.run(
+        `UPDATE simulation_sessions
+         SET status = 'paused', pause_reason = 'budget_exhausted', reason = 'budget_exhausted', updated_at = ?
+         WHERE id = ?`,
+        [now, session.id]
+      );
+    }
     return {
       allowed: false,
+      dryRun,
       pauseReason: 'budget_exhausted',
       pause_reason: 'budget_exhausted',
       exceeded,
+      reservedTokens,
+      used: { llm_calls: usedCalls, tokens: usedTokens, cost_usd: usedCost },
+      limits: { max_llm_calls: maxCalls, max_tokens: maxTokens, max_cost_usd: maxCost },
+      remaining: {
+        llm_calls: maxCalls != null ? Math.max(0, maxCalls - usedCalls) : null,
+        tokens: maxTokens != null ? Math.max(0, maxTokens - usedTokens) : null,
+        cost_usd: maxCost != null ? Math.max(0, Math.round((maxCost - usedCost) * 1000000) / 1000000) : null,
+      },
+    };
+  }
+
+  if (dryRun) {
+    return {
+      allowed: true,
+      dryRun: true,
+      pauseReason: null,
+      pause_reason: null,
+      exceeded: [],
+      reservedTokens,
       used: { llm_calls: usedCalls, tokens: usedTokens, cost_usd: usedCost },
       limits: { max_llm_calls: maxCalls, max_tokens: maxTokens, max_cost_usd: maxCost },
       remaining: {
@@ -380,6 +408,21 @@ function checkAndConsumeBudget(dbOrSessionId, sessionIdOrUsage, maybeUsage) {
       cost_usd: maxCost != null ? Math.max(0, Math.round((maxCost - nextCost) * 1000000) / 1000000) : null,
     },
   };
+}
+
+function checkBudgetPreCall(dbOrSessionId, sessionIdOrUsage, maybeUsage) {
+  const usingDb = isDbLike(dbOrSessionId);
+  const baseUsage = usingDb
+    ? (maybeUsage || {})
+    : ((dbOrSessionId && typeof dbOrSessionId === 'object') ? dbOrSessionId : (sessionIdOrUsage || {}));
+  const merged = { ...baseUsage, dryRun: true };
+  if (usingDb) {
+    return checkAndConsumeBudget(dbOrSessionId, sessionIdOrUsage, merged);
+  }
+  if (dbOrSessionId && typeof dbOrSessionId === 'object') {
+    return checkAndConsumeBudget(merged);
+  }
+  return checkAndConsumeBudget(dbOrSessionId, merged);
 }
 
 // ---------- LLM Cassettes & Deterministic Replay ----------
@@ -698,6 +741,7 @@ module.exports = {
   recordActionOnce,
   listSessionActions,
   checkAndConsumeBudget,
+  checkBudgetPreCall,
   computeRequestHash,
   recordLlmCassette,
   findLlmCassette,

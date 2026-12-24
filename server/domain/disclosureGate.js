@@ -1,7 +1,19 @@
 const db = require('../db');
-const { callLLMFull } = require('../llm');
+const {
+  callLLMFull,
+  llmConfig,
+  resolveContextWindow,
+  EMPTY_OUTPUT_CODE,
+  TRUNCATED_OUTPUT_CODE,
+} = require('../llm');
+const { buildModelOptions } = require('../runtime/model-options');
+const { estimateTokens } = require('../contextBudget');
 const { getViewerEpistemicState } = require('./epistemic');
 const { narrativeScope } = require('./narrativeScope');
+
+const DISCLOSURE_OUTPUT_FLOOR = 2048;
+const DISCLOSURE_RETRY_OUTPUT_FLOOR = 4096;
+const DISCLOSURE_SYSTEM_PROMPT = '你是小说视角隔离与二阶心智理论核查器。检查候选文本是否：(1) 泄露或暗示 gated_secrets 中视角人物尚未知晓的秘密（first_order_leak）；(2) 向不知情听众泄露需隐瞒事实（interlocutor_concealment）；(3) 过早预设听众已共享某知识（premature_shared_knowledge）；(4) 违背说话者当前坚信的 false_belief（false_belief_contradiction）。严格输出 JSON：{"leaked":false,"leakedFactIds":[],"violations":[{"factId":"","violationType":"first_order_leak","targetCharacterId":null,"reason":""}],"reason":""}。';
 
 const VIOLATION_TYPES = new Set([
   'first_order_leak',
@@ -439,6 +451,135 @@ function checkDeterministic(responseText, gatedSecrets) {
   };
 }
 
+function safeResolveDisclosureWindow(modelName) {
+  try {
+    const win = Number(resolveContextWindow(modelName));
+    if (Number.isFinite(win) && win > 0) return win;
+  } catch (_) {
+    // Fallback when DB/model settings are unavailable in isolated unit tests
+  }
+  return 8192;
+}
+
+function trimTextToTokens(text, maxTokens) {
+  const str = String(text || '');
+  const limit = Math.max(0, Math.floor(Number(maxTokens) || 0));
+  if (!str || limit <= 0) return '';
+  if (estimateTokens(str) <= limit) return str;
+  const chars = Array.from(str);
+  let lo = 0;
+  let hi = chars.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate = `${chars.slice(0, mid).join('')}…`;
+    if (estimateTokens(candidate) <= limit) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo > 0 ? `${chars.slice(0, lo).join('')}…` : '';
+}
+
+function boundDisclosurePayload(responseText, gatedSecrets, extra = {}, options = {}) {
+  const modelName = options.model || '';
+  const outputReserve = Math.max(DISCLOSURE_OUTPUT_FLOOR, Number(options.outputReserve) || DISCLOSURE_OUTPUT_FLOOR);
+  const contextWindow = Number(options.contextWindow) > 0
+    ? Math.floor(Number(options.contextWindow))
+    : safeResolveDisclosureWindow(modelName);
+  const systemTokens = estimateTokens(DISCLOSURE_SYSTEM_PROMPT);
+  const inputBudget = Math.max(512, contextWindow - outputReserve - systemTokens - 256);
+
+  const responseBudget = Math.max(256, Math.floor(inputBudget * 0.45));
+  const boundedResponse = trimTextToTokens(String(responseText || ''), responseBudget);
+
+  const remainingForLists = Math.max(256, inputBudget - estimateTokens(boundedResponse));
+  const secretsBudget = Math.max(160, Math.floor(remainingForLists * 0.65));
+  const auxiliaryBudget = Math.max(96, remainingForLists - secretsBudget);
+
+  const boundedSecrets = [];
+  let usedSecretTokens = 0;
+  for (const s of (Array.isArray(gatedSecrets) ? gatedSecrets : [])) {
+    const perSecretCap = Math.max(48, Math.min(200, Math.floor(secretsBudget / 2)));
+    const item = {
+      factId: s.factId,
+      violationType: s.violationType || 'first_order_leak',
+      ...(s.targetCharacterId != null ? { targetCharacterId: s.targetCharacterId } : {}),
+      summary: trimTextToTokens(s.summary || '', perSecretCap),
+    };
+    const itemTokens = estimateTokens(JSON.stringify(item));
+    if (boundedSecrets.length > 0 && usedSecretTokens + itemTokens > secretsBudget) {
+      break;
+    }
+    boundedSecrets.push(item);
+    usedSecretTokens += itemTokens;
+  }
+
+  let usedAuxTokens = 0;
+  const takeBoundedList = (items, textField) => {
+    const out = [];
+    for (const raw of (Array.isArray(items) ? items : [])) {
+      const item = textField && raw && typeof raw[textField] === 'string'
+        ? { ...raw, [textField]: trimTextToTokens(raw[textField], 120) }
+        : raw;
+      const itemTokens = estimateTokens(JSON.stringify(item));
+      if (usedAuxTokens + itemTokens > auxiliaryBudget) break;
+      out.push(item);
+      usedAuxTokens += itemTokens;
+    }
+    return out;
+  };
+
+  const payload = {
+    response: boundedResponse,
+    gated_secrets: boundedSecrets,
+    speaker_false_beliefs: takeBoundedList(extra.falseBeliefs, 'beliefClaim'),
+    speaker_suspected_beliefs: takeBoundedList(extra.suspectedBeliefs, 'beliefClaim'),
+    listeners: Array.isArray(extra.listeners) ? extra.listeners.slice(0, 20) : [],
+    second_order_beliefs: takeBoundedList(extra.secondOrderConstraints, 'claim'),
+  };
+
+  return {
+    payload,
+    contextWindow,
+    inputBudget,
+    estimatedTokens: estimateTokens(JSON.stringify(payload)),
+  };
+}
+
+function tryParseSemanticVerdictJson(raw) {
+  if (raw && typeof raw === 'object') {
+    if (
+      Object.hasOwn(raw, 'leaked')
+      || Object.hasOwn(raw, 'violations')
+      || Object.hasOwn(raw, 'leakedFactIds')
+    ) {
+      return { parsed: raw, truncated: false };
+    }
+    const finishReason = String(raw.finishReason ?? raw.finish_reason ?? '').trim().toLowerCase();
+    const truncated = Boolean(raw.truncated || finishReason === 'length');
+    if (truncated) return { parsed: null, truncated: true };
+    if (typeof raw.content === 'string') {
+      const inner = tryParseSemanticVerdictJson(raw.content);
+      return { parsed: inner.parsed, truncated: inner.truncated || truncated };
+    }
+    return { parsed: null, truncated: false };
+  }
+  if (typeof raw === 'string') {
+    const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+    if (!cleaned) return { parsed: null, truncated: false };
+    try {
+      const obj = JSON.parse(cleaned);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        return { parsed: obj, truncated: false };
+      }
+    } catch (_) {
+      return { parsed: null, truncated: false };
+    }
+  }
+  return { parsed: null, truncated: false };
+}
+
 async function runLlmSemanticCheck(bookId, responseText, gatedSecrets, options = {}) {
   const viewerState = options._viewerState || null;
   const listenerIds = Array.isArray(options._listenerIds) ? options._listenerIds : [];
@@ -473,62 +614,104 @@ async function runLlmSemanticCheck(bookId, responseText, gatedSecrets, options =
     beliefClaim: b.belief_claim || '',
   }));
 
-  const payload = {
-    response: String(responseText || ''),
-    gated_secrets: gatedSecrets.map(s => ({
-      factId: s.factId,
-      violationType: s.violationType || 'first_order_leak',
-      ...(s.targetCharacterId != null ? { targetCharacterId: s.targetCharacterId } : {}),
-      summary: s.summary,
-    })),
-    speaker_false_beliefs: falseBeliefs,
-    speaker_suspected_beliefs: suspectedBeliefs,
-    listeners,
-    second_order_beliefs: secondOrderConstraints,
-  };
+  let modelName = options.model || '';
+  if (!modelName) {
+    try {
+      modelName = llmConfig().model || '';
+    } catch (_) {
+      modelName = '';
+    }
+  }
+  const modelOpts = buildModelOptions({ model: modelName, role: 'verification' });
+  const initialMaxTokens = Math.max(DISCLOSURE_OUTPUT_FLOOR, Number(modelOpts.maxOutputTokens) || DISCLOSURE_OUTPUT_FLOOR);
+  const retryMaxTokens = Math.max(DISCLOSURE_RETRY_OUTPUT_FLOOR, initialMaxTokens);
+  const disableThinking = modelOpts.requestOverrides?.enable_thinking === false ? true : undefined;
+
+  const { payload } = boundDisclosurePayload(
+    responseText,
+    gatedSecrets,
+    { falseBeliefs, suspectedBeliefs, listeners, secondOrderConstraints },
+    { model: modelName, contextWindow: options.contextWindow, outputReserve: initialMaxTokens }
+  );
+
   const messages = [
-    {
-      role: 'system',
-      content: '你是小说视角隔离与二阶心智理论核查器。检查候选文本是否：(1) 泄露或暗示 gated_secrets 中视角人物尚未知晓的秘密（first_order_leak）；(2) 向不知情听众泄露需隐瞒事实（interlocutor_concealment）；(3) 过早预设听众已共享某知识（premature_shared_knowledge）；(4) 违背说话者当前坚信的 false_belief（false_belief_contradiction）。严格输出 JSON：{"leaked":false,"leakedFactIds":[],"violations":[{"factId":"","violationType":"first_order_leak","targetCharacterId":null,"reason":""}],"reason":""}。',
-    },
+    { role: 'system', content: DISCLOSURE_SYSTEM_PROMPT },
     { role: 'user', content: JSON.stringify(payload) },
   ];
-  let raw;
-  if (typeof options.llmVerifier === 'function') {
-    raw = await options.llmVerifier(messages, payload);
-  } else {
-    const res = await callLLMFull(messages, {
-      maxTokens: 400,
-      temperature: 0,
-      meta: { bookId, scope: 'disclosure_gate' },
-    });
-    raw = typeof res === 'string' ? res : res.content;
-  }
+
+  const callFn = typeof options._callLLMFull === 'function' ? options._callLLMFull : callLLMFull;
   let parsed = null;
-  if (typeof raw === 'string') {
-    const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  let lastTruncated = false;
+  let lastErrorCode = '';
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const attemptMaxTokens = attempt === 0 ? initialMaxTokens : retryMaxTokens;
+    const attemptMessages = attempt === 0
+      ? messages
+      : [
+        ...messages,
+        {
+          role: 'user',
+          content: '请仅输出紧凑合法的 JSON 对象（不要多余说明）：{"leaked":false,"leakedFactIds":[],"violations":[],"reason":""}',
+        },
+      ];
     try {
-      parsed = JSON.parse(cleaned);
-    } catch (_) {
-      return {
-        passed: true,
-        blocked: false,
-        stage: 'llm',
-        leakedFactIds: [],
-        violations: [],
-        parseError: true,
-      };
+      let raw;
+      if (typeof options.llmVerifier === 'function') {
+        raw = await options.llmVerifier(attemptMessages, payload, {
+          attempt,
+          maxTokens: attemptMaxTokens,
+          role: 'verification',
+        });
+      } else {
+        raw = await callFn(attemptMessages, {
+          maxTokens: attemptMaxTokens,
+          temperature: 0,
+          disableThinking,
+          meta: { bookId, scope: 'disclosure_gate' },
+        });
+      }
+      const checked = tryParseSemanticVerdictJson(raw);
+      if (checked.truncated) {
+        lastTruncated = true;
+        lastErrorCode = TRUNCATED_OUTPUT_CODE;
+        if (attempt === 0) continue;
+        break;
+      }
+      if (checked.parsed) {
+        parsed = checked.parsed;
+        break;
+      }
+      lastTruncated = false;
+      if (attempt === 0) continue;
+      break;
+    } catch (err) {
+      const code = String(err && err.code ? err.code : '');
+      lastErrorCode = code;
+      if (code === TRUNCATED_OUTPUT_CODE || err?.evidence?.finishReason === 'length') {
+        lastTruncated = true;
+      }
+      const retryableSemanticErr = code === EMPTY_OUTPUT_CODE || code === TRUNCATED_OUTPUT_CODE;
+      if (attempt === 0 && retryableSemanticErr) {
+        continue;
+      }
+      break;
     }
-  } else if (raw && typeof raw === 'object') {
-    parsed = raw;
-  } else {
+  }
+
+  if (!parsed) {
     return {
-      passed: true,
-      blocked: false,
+      passed: false,
+      blocked: true,
       stage: 'llm',
       leakedFactIds: [],
       violations: [],
       parseError: true,
+      ...(lastTruncated ? { truncated: true } : {}),
+      ...(lastErrorCode ? { errorCode: lastErrorCode } : {}),
+      reason: lastTruncated
+        ? '语义保密核查输出被长度截断，按安全策略拦截'
+        : '语义保密核查输出无法解析为合法 JSON，按安全策略拦截',
     };
   }
 
@@ -696,8 +879,12 @@ async function gateAndRewrite(options) {
 
 module.exports = {
   VIOLATION_TYPES,
+  DISCLOSURE_OUTPUT_FLOOR,
+  DISCLOSURE_RETRY_OUTPUT_FLOOR,
   collectGatedSecrets,
   checkDeterministic,
+  boundDisclosurePayload,
+  runLlmSemanticCheck,
   verifyDisclosure,
   gateAndRewrite,
   buildSafeRewriteFeedback,
