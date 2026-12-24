@@ -6,6 +6,14 @@ const { seedBook } = require('../server/migrations/001-character-hub');
 const characters = require('../server/domain/characters');
 const ledger = require('../server/domain/storyLedger');
 const { runTier2Verification } = require('../server/domain/consistencyVerifier');
+const {
+  extractChapterProposals,
+  STAGE1_INITIAL_MAX_TOKENS,
+  STAGE1_RETRY_MAX_TOKENS,
+  STAGE1_FALLBACK_MAX_TOKENS,
+} = require('../server/domain/chapterSummaryProposals');
+const llm = require('../server/llm');
+const { buildModelOptions } = require('../server/runtime/model-options');
 const orchestrator = require('../server/simulation/orchestrator');
 const proseRenderer = require('../server/simulation/proseRenderer');
 const storylinePlanner = require('../server/simulation/storylinePlanner');
@@ -313,8 +321,10 @@ test('proseRenderer and storylinePlanner pass reasoning-safe maxOutputTokens and
   const proseBody = stub.calls[1].body;
   assert.ok((planBody.max_completion_tokens || planBody.max_tokens) >= 4096, 'storylinePlanner must request >= 4096 output tokens');
   assert.equal(planBody.enable_thinking, false, 'storylinePlanner must forward providerOptions requestOverrides');
+  assert.deepEqual(planBody.thinking, { type: 'disabled' }, 'storylinePlanner must forward thinking:{type:"disabled"}');
   assert.ok((proseBody.max_completion_tokens || proseBody.max_tokens) >= 6000, 'proseRenderer must request >= 6000 output tokens');
   assert.equal(proseBody.enable_thinking, false, 'proseRenderer must forward providerOptions requestOverrides');
+  assert.deepEqual(proseBody.thinking, { type: 'disabled' }, 'proseRenderer must forward thinking:{type:"disabled"}');
 });
 
 test('corpus.js aligns extraction-target chapter text with extChA and extChB for both 20 and 30 chapters', async () => {
@@ -382,4 +392,227 @@ test('run-world-model-acceptance parses --turns, supports custom turn counts, an
     () => runWorldModelAcceptance({ mode: 'live', skipStability: true }),
     /NOVEL_EVAL_API_KEY/
   );
+});
+
+test('disable-thinking emits both enable_thinking:false and thinking:{type:"disabled"} while preserving reasoning capabilities and default no-op', async t => {
+  await createIsolatedDb(t);
+
+  // Default (unconfigured): no thinking-off fields injected
+  const defaultOpts = buildModelOptions({ model: 'deepseek-reasoner', settings: {}, operation: 'chat' });
+  assert.deepEqual(defaultOpts.requestOverrides, {});
+  assert.equal(defaultOpts.omitTemperature, true);
+  assert.equal(defaultOpts.useMaxCompletionTokens, true);
+
+  // Explicit disableThinking:true works even when settings list is empty
+  const explicitOpts = buildModelOptions({ model: 'o3', settings: {}, operation: 'agent', disableThinking: true });
+  assert.deepEqual(explicitOpts.requestOverrides, {
+    enable_thinking: false,
+    thinking: { type: 'disabled' },
+  });
+  assert.equal(explicitOpts.omitTemperature, true, 'o3 capability flags must be preserved');
+  assert.equal(explicitOpts.useMaxCompletionTokens, true, 'o3 capability flags must be preserved');
+
+  // Configured via settings.disable_thinking_models -> llm gateway sends both fields and preserves reasoning rewrites
+  db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('api_key', 'sk-test-fake')");
+  db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('base_url', 'https://llm-test.local/v1')");
+  db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('model', 'deepseek-reasoner')");
+  db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('disable_thinking_models', 'deepseek-reasoner')");
+
+  const stub = installFetchStub();
+  t.after(() => stub.restore());
+
+  stub.responders.push(() => new Response(JSON.stringify({
+    choices: [{ message: { role: 'assistant', content: '{"ok":true}' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 10, completion_tokens: 5 },
+  }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+  await llm.callLLMFull([{ role: 'user', content: 'ping' }], { maxTokens: 2000, temperature: 0.2 });
+  assert.equal(stub.calls.length, 1);
+  const sentConfigured = stub.calls[0].body;
+  assert.equal(sentConfigured.enable_thinking, false);
+  assert.deepEqual(sentConfigured.thinking, { type: 'disabled' });
+  assert.equal(Object.hasOwn(sentConfigured, 'temperature'), false, 'reasoning model must still omit temperature');
+  assert.equal(sentConfigured.max_completion_tokens, 2000, 'reasoning model must still use max_completion_tokens');
+
+  // Clear setting: default call omits thinking-off fields, explicit disableThinking:true injects both
+  db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('disable_thinking_models', '')");
+  db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('model', 'gpt-4o')");
+
+  stub.responders.push(() => new Response(JSON.stringify({
+    choices: [{ message: { role: 'assistant', content: 'plain' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 10, completion_tokens: 5 },
+  }), { status: 200, headers: { 'content-type': 'application/json' } }));
+  stub.responders.push(() => new Response(JSON.stringify({
+    choices: [{ message: { role: 'assistant', content: '{"json":1}' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 10, completion_tokens: 5 },
+  }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+  await llm.callLLMFull([{ role: 'user', content: 'normal' }], { maxTokens: 1000, temperature: 0.5 });
+  await llm.callLLMFull([{ role: 'user', content: 'json' }], { maxTokens: 1000, temperature: 0.1, disableThinking: true });
+
+  const sentPlain = stub.calls[1].body;
+  assert.equal(Object.hasOwn(sentPlain, 'enable_thinking'), false);
+  assert.equal(Object.hasOwn(sentPlain, 'thinking'), false);
+  assert.equal(sentPlain.temperature, 0.5);
+  assert.equal(sentPlain.max_tokens, 1000);
+
+  const sentExplicit = stub.calls[2].body;
+  assert.equal(sentExplicit.enable_thinking, false);
+  assert.deepEqual(sentExplicit.thinking, { type: 'disabled' });
+  assert.equal(sentExplicit.temperature, 0.1);
+  assert.equal(sentExplicit.max_tokens, 1000);
+});
+
+test('chapter-extract-stage1 uses 8000/16000 token budgets and recovers via compact fallback on empty or truncated JSON', async t => {
+  await createIsolatedDb(t);
+  const bookId = Number(db.run("INSERT INTO books (title) VALUES ('一阶段预算与截断兜底测试')").lastInsertRowid);
+  db.transaction(() => seedBook(db, bookId));
+  const hero = characters.createCharacter(bookId, { name: '林青', role: '主角' }).character;
+  const chapterId = Number(db.run(
+    "INSERT INTO chapters (book_id, title, content, sort_order) VALUES (?, '第三十章', '林青抵达北港灯塔，接过旧海图。', 30)",
+    [bookId]
+  ).lastInsertRowid);
+  const book = db.get('SELECT * FROM books WHERE id = ?', [bookId]);
+  const chapter = db.get('SELECT * FROM chapters WHERE id = ?', [chapterId]);
+
+  assert.equal(STAGE1_INITIAL_MAX_TOKENS, 8000);
+  assert.equal(STAGE1_RETRY_MAX_TOKENS, 16000);
+  assert.equal(STAGE1_FALLBACK_MAX_TOKENS, 16000);
+
+  db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('api_key', 'sk-test-fake')");
+  db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('base_url', 'https://llm-test.local/v1')");
+  db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('model', 'deepseek-reasoner')");
+
+  const stub = installFetchStub();
+  t.after(() => stub.restore());
+
+  // Attempt 1 (8000): empty content because reasoning consumed budget
+  stub.responders.push(() => new Response(JSON.stringify({
+    choices: [{ message: { role: 'assistant', content: '', reasoning_content: '长思考' }, finish_reason: 'length' }],
+    usage: { prompt_tokens: 500, completion_tokens: 8000, completion_tokens_details: { reasoning_tokens: 7990 } },
+  }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+  // Attempt 2 (16000): truncated JSON output
+  stub.responders.push(() => new Response(JSON.stringify({
+    choices: [{ message: { role: 'assistant', content: '{"proposals":[{"title":"林青抵达北港","summary":"截断' }, finish_reason: 'length' }],
+    usage: { prompt_tokens: 500, completion_tokens: 16000, completion_tokens_details: { reasoning_tokens: 15800 } },
+  }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+  // Attempt 3 (16000 compact fallback): valid JSON succeeds
+  stub.responders.push(() => new Response(JSON.stringify({
+    choices: [{
+      message: {
+        role: 'assistant',
+        content: JSON.stringify({
+          proposals: [{
+            title: '林青抵达北港灯塔',
+            summary: '抵达北港灯塔',
+            paragraph_index: 0,
+            source_quote: '林青抵达北港灯塔',
+            changes: [{
+              change_kind: 'character_state',
+              subject_ref: String(hero.id),
+              field_key: 'location',
+              old_value: null,
+              new_value: '北港灯塔',
+            }],
+          }],
+        }),
+      },
+      finish_reason: 'stop',
+    }],
+    usage: { prompt_tokens: 520, completion_tokens: 220 },
+  }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+  const result = await extractChapterProposals(book, chapter, '林青抵达北港灯塔。', null, { enableStage2: false });
+  assert.equal(result.warning, null);
+  assert.equal(result.proposals.length, 1);
+  assert.equal(result.proposals[0].title, '林青抵达北港灯塔');
+
+  assert.equal(stub.calls.length, 3);
+  assert.equal(stub.calls[0].body.max_completion_tokens, 8000);
+  assert.equal(stub.calls[1].body.max_completion_tokens, 16000);
+  assert.equal(stub.calls[2].body.max_completion_tokens, 16000);
+  assert.ok(
+    stub.calls[2].body.messages[0].content.includes('精简且完整的合法 JSON'),
+    'Attempt 3 fallback must include compact JSON instruction'
+  );
+
+  // Non-truncation schema error on attempt 2 must not trigger attempt 3
+  const schemaCalls = [];
+  const schemaRes = await extractChapterProposals(book, chapter, '摘要', async (_messages, meta) => {
+    schemaCalls.push(meta);
+    return { content: JSON.stringify({ unexpected: true }) };
+  }, { enableStage2: false });
+  assert.equal(schemaRes.proposals.length, 0);
+  assert.match(schemaRes.warning, /缺少 proposals 数组/);
+  assert.equal(schemaCalls.length, 2, 'non-truncation schema error should stop after 2 attempts');
+});
+
+test('orchestrator scales multi-turn maxDurationMs linearly with turn count, caps at 30min, and honors explicit override', async t => {
+  await createIsolatedDb(t);
+  const bookId = Number(db.run("INSERT INTO books (title) VALUES ('推演时长缩放测试')").lastInsertRowid);
+  db.transaction(() => seedBook(db, bookId));
+  const c1 = characters.createCharacter(bookId, { name: '林栖舟', role: '主角' }).character;
+
+  // Pure helper scaling & cap checks
+  assert.equal(orchestrator.computeDefaultSimMaxDurationMs(1), 180_000);
+  assert.equal(orchestrator.computeDefaultSimMaxDurationMs(3), 540_000);
+  assert.equal(orchestrator.computeDefaultSimMaxDurationMs(10), 1_800_000);
+  assert.equal(orchestrator.computeDefaultSimMaxDurationMs(20), orchestrator.MAX_SIM_DURATION_CAP_MS);
+
+  const mockRunner = async (_messages, spec) => {
+    if (spec.role === 'game_master' && spec.targetCharacterId) {
+      return { finalContent: '港湾平静。', modelName: 'test-gm', outcome: { status: 'completed' } };
+    }
+    if (spec.role === 'character') {
+      return {
+        finalContent: JSON.stringify({ inner_monologue: '观察', public_action: '林栖舟巡视码头。' }),
+        modelName: 'test-char',
+        outcome: { status: 'completed' },
+      };
+    }
+    return {
+      finalContent: `回合完成。\n{"action_outcomes":[{"character_id":${c1.id},"status":"succeeded"}]}`,
+      modelName: 'test-gm',
+      outcome: { status: 'completed' },
+    };
+  };
+
+  // 1-turn simulation -> 180s
+  const sim1 = await orchestrator.runSimulation({
+    bookId,
+    premise: '单回合推演',
+    characterIds: [c1.id],
+    turns: 1,
+    offscreenEnabled: false,
+    headlessRunner: mockRunner,
+  });
+  assert.equal(sim1.budgets.maxDurationMs, 180_000);
+  assert.equal(sim1.budgets.turnMaxDurationMs, 180_000);
+
+  // 3-turn simulation -> 3 * 180s = 540s
+  const sim3 = await orchestrator.runSimulation({
+    bookId,
+    premise: '三回合推演',
+    characterIds: [c1.id],
+    turns: 3,
+    offscreenEnabled: false,
+    headlessRunner: mockRunner,
+  });
+  assert.equal(sim3.budgets.maxDurationMs, 540_000);
+  assert.equal(sim3.budgets.turnMaxDurationMs, 180_000);
+
+  // Explicit override must be honored verbatim
+  const simCustom = await orchestrator.runSimulation({
+    bookId,
+    premise: '自定义总时长推演',
+    characterIds: [c1.id],
+    turns: 3,
+    offscreenEnabled: false,
+    budgets: { maxDurationMs: 420_000 },
+    headlessRunner: mockRunner,
+  });
+  assert.equal(simCustom.budgets.maxDurationMs, 420_000);
+  assert.equal(simCustom.budgets.turnMaxDurationMs, 420_000);
 });

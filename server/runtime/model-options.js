@@ -19,7 +19,7 @@ const OUTPUT_TOKEN_CEIL = 16000;
 const { resolveContextWindow, STREAM_FIRST_BYTE_TIMEOUT_MS } = require('../llm');
 // G2 审查 P2-3：思考开关名单匹配与 llm.js 共用同一实现（server/runtime/thinking-mode），
 // 不再各写一份——两份漂移时两个入口对同一 settings 会打出不同请求体。
-const { THINKING_OFF_SETTING, listFromRaw, matchesList, thinkingDisabledModel } = require('./thinking-mode');
+const { THINKING_OFF_SETTING, buildThinkingOffOverrides, listFromRaw, matchesList, thinkingDisabledModel } = require('./thinking-mode');
 
 // 推理模型看门狗预算：严格高于 180s 默认上限与 360s 首字节超时，避免长思考期被提前杀掉。
 const REASONING_WATCHDOG_MS = Math.max(
@@ -136,21 +136,21 @@ function thinkingDisabledModelFromSettings(model, settingsList) {
 
 // 唯一权威构造器：operation ∈ 'chat' | 'agent'。
 // 返回 { requestOverrides, maxOutputTokens, timeoutMs, watchdogMs, omitTemperature, useMaxCompletionTokens, capabilities, signal }——
-//   · requestOverrides 只含允许字段（模型在 disable 名单内才有 enable_thinking:false；
-//     未配置时对象为空，两边都「不额外注入」，与历史行为逐位一致）；
+//   · requestOverrides 只含允许字段（模型在 disable 名单内或显式 disableThinking 时下发
+//     enable_thinking:false 与 thinking:{type:'disabled'}；未配置时对象为空，与历史行为逐位一致）；
 //   · maxOutputTokens 由同一函数按 operation 决定、可解释；
 //   · capabilities / omitTemperature / useMaxCompletionTokens / watchdogMs 由模型能力决定；
 //   · timeoutMs/signal 供网关与 SDK 统一装配（SDK 不叠加第二层无限重试）。
-function buildModelOptions({ model, settings, operation, signal } = {}) {
+function buildModelOptions({ model, settings, operation, signal, disableThinking } = {}) {
   const op = operation === 'agent' ? 'agent' : 'chat';
   const settingsList = settings && settings[THINKING_OFF_SETTING] !== undefined
     ? String(settings[THINKING_OFF_SETTING])
     : null;
   const requestOverrides = {};
-  const disabled = settingsList !== null
+  const disabled = disableThinking === true || (settingsList !== null
     ? thinkingDisabledModelFromSettings(model, settingsList)
-    : thinkingDisabledModel(model);
-  if (disabled) requestOverrides.enable_thinking = false;
+    : thinkingDisabledModel(model));
+  if (disabled) Object.assign(requestOverrides, buildThinkingOffOverrides());
   const capabilities = detectModelCapabilities(model);
   const watchdogMs = capabilities.isReasoning
     ? REASONING_WATCHDOG_MS
