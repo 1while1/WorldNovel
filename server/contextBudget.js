@@ -116,6 +116,7 @@ function estimateContextUsage(messages, lastUsage) {
   if (!Array.isArray(messages) || messages.length === 0) return empty;
   const promptTokens = Number(lastUsage && lastUsage.promptTokens);
   const completionTokens = Number(lastUsage && lastUsage.completionTokens);
+  const reasoningTokens = Number(lastUsage && (lastUsage.reasoningTokens ?? lastUsage.reasoning_tokens));
   if (!Number.isFinite(promptTokens) || promptTokens <= 0) {
     // 无有效 usage：退化为现状行为（CJK 感知全量估算），供压缩触发/仪表兜底
     return { tokens: estimateMessagesTokens(messages), usageTokens: 0, trailingTokens: 0, anchored: false, anchorIndex: -1 };
@@ -125,7 +126,10 @@ function estimateContextUsage(messages, lastUsage) {
     if (messages[i] && messages[i].role === 'assistant') { anchorIndex = i; break; }
   }
   if (anchorIndex < 0) return { tokens: estimateMessagesTokens(messages), usageTokens: 0, trailingTokens: 0, anchored: false, anchorIndex: -1 };
-  const usageTokens = Math.ceil(promptTokens) + (Number.isFinite(completionTokens) && completionTokens > 0 ? Math.ceil(completionTokens) : 0);
+  const rawCompletion = Number.isFinite(completionTokens) && completionTokens > 0 ? Math.ceil(completionTokens) : 0;
+  const discardedReasoning = Number.isFinite(reasoningTokens) && reasoningTokens > 0 ? Math.ceil(reasoningTokens) : 0;
+  const effectiveCompletion = Math.max(0, rawCompletion - discardedReasoning);
+  const usageTokens = Math.ceil(promptTokens) + effectiveCompletion;
   const trailingTokens = estimateMessagesTokens(messages.slice(anchorIndex + 1)); // 尾部增量：CJK 感知估算
   return { tokens: usageTokens + trailingTokens, usageTokens, trailingTokens, anchored: true, anchorIndex };
 }

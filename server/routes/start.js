@@ -3,7 +3,16 @@
 // guide 不挂工具、不写业务库，唯一落库是 llm_calls 台账行。
 const express = require('express');
 const db = require('../db');
-const { llmConfig, fetchChatCompletion, readChatSSEStream, STREAM_STALL_TIMEOUT_MS } = require('../llm');
+const {
+  llmConfig,
+  fetchChatCompletion,
+  readChatSSEStream,
+  STREAM_STALL_TIMEOUT_MS,
+  resolveContextWindow,
+  estimateTokens,
+  fitTextToTokenBudget,
+} = require('../llm');
+const { buildModelOptions } = require('../runtime/model-options');
 const llmCallLog = require('../llmCallLog');
 const runSvc = require('../runtime/run-service');
 
@@ -269,13 +278,40 @@ router.post('/guide/stream', (req, res, next) => {
 
   (async () => {
     try {
+      const modelOpts = buildModelOptions({ model, role: 'summarization' });
+      const maxOutputTokens = modelOpts.maxOutputTokens;
+      const inputBudget = Math.max(512, resolveContextWindow() - maxOutputTokens - 256);
+      const guideSystemPrompt = fitTextToTokenBudget(
+        buildGuidePrompt(worlds, focusBookId),
+        Math.max(256, Math.floor(inputBudget * 0.6))
+      );
+      const remainingForHistory = Math.max(128, inputBudget - estimateTokens(guideSystemPrompt));
+      const boundedHistory = [];
+      let historyUsed = 0;
+      for (let i = parsed.history.length - 1; i >= 0; i--) {
+        const msg = parsed.history[i];
+        const t = estimateTokens(msg.content) + 4;
+        if (historyUsed + t <= remainingForHistory) {
+          boundedHistory.unshift(msg);
+          historyUsed += t;
+        } else if (boundedHistory.length === 0) {
+          boundedHistory.unshift({
+            ...msg,
+            content: fitTextToTokenBudget(msg.content, Math.max(64, remainingForHistory - 4)),
+          });
+          break;
+        } else {
+          break;
+        }
+      }
+
       const upstream = await fetchChatCompletion({
         baseUrl,
         apiKey,
         body: {
           model,
-          messages: [{ role: 'system', content: buildGuidePrompt(worlds, focusBookId) }, ...parsed.history],
-          max_tokens: 900,
+          messages: [{ role: 'system', content: guideSystemPrompt }, ...boundedHistory],
+          max_tokens: maxOutputTokens,
           temperature: 0.8,
           stream: true,
           stream_options: { include_usage: true },
@@ -313,6 +349,7 @@ router.post('/guide/stream', (req, res, next) => {
         promptTokens: usage && usage.prompt_tokens,
         completionTokens: usage && usage.completion_tokens,
         finishReason,
+        truncated: finishReason === 'length',
         status,
         error: errorText,
         durationMs: Date.now() - startedAt,

@@ -1,6 +1,9 @@
 const crypto = require('crypto');
 const db = require('../db');
-const { callLLMFull, llmConfig } = require('../llm');
+const { callLLMFull, llmConfig, resolveContextWindow } = require('../llm');
+const { estimateTokens } = require('../contextBudget');
+const { truncateChars } = require('../utils/truncate');
+const { buildModelOptions } = require('../runtime/model-options');
 const characters = require('../domain/characters');
 const relations = require('../domain/relations');
 const ledger = require('../domain/storyLedger');
@@ -58,14 +61,31 @@ function listSessions(bookId, characterId, options = {}) {
     .map(row => getSession(ctx.character.book_id, ctx.character.id, row.id));
 }
 
-function compactEvidence(hits) {
+const MAX_ADVISOR_BELIEFS = 24;
+const MAX_ADVISOR_SECOND_ORDER_BELIEFS = 16;
+const ADVISOR_FRAMING_RESERVE_TOKENS = 600;
+
+function computeAdvisorInputCeiling() {
+  const model = llmConfig().model;
+  let win = 16000;
+  try {
+    win = resolveContextWindow(model);
+  } catch {
+    win = 16000;
+  }
+  const modelOpts = buildModelOptions({ model, role: 'utility_json' });
+  const outputReserve = Math.min(modelOpts.maxOutputTokens, Math.floor(win * 0.4));
+  return Math.max(1200, win - outputReserve - ADVISOR_FRAMING_RESERVE_TOKENS);
+}
+
+function compactEvidence(hits, maxTokens = 4000) {
   const final = hits.filter(hit => hit.canonicalStatus === 'canonical').slice(0, 8);
   const draft = hits.filter(hit => hit.canonicalStatus !== 'canonical').slice(0, 5);
-  let used = 0;
+  let usedTokens = 0;
   return [...final, ...draft].filter(hit => {
-    const size = text(hit.quote || hit.context).length;
-    if (used + size > 12000) return false;
-    used += size;
+    const tokens = estimateTokens(text(hit.quote || hit.context)) + 20;
+    if (usedTokens + tokens > maxTokens) return false;
+    usedTokens += tokens;
     return true;
   });
 }
@@ -193,8 +213,8 @@ async function buildContext(bookId, characterId, input = {}) {
       ...scope.epistemic.falseBeliefs,
       ...scope.epistemic.suspectedBeliefs,
       ...scope.epistemic.knownBeliefs,
-    ];
-    secondOrderBeliefs = (scope.epistemic.secondOrderBeliefs || []).slice(0, 20);
+    ].slice(0, MAX_ADVISOR_BELIEFS);
+    secondOrderBeliefs = (scope.epistemic.secondOrderBeliefs || []).slice(0, MAX_ADVISOR_SECOND_ORDER_BELIEFS);
   } else {
     relationRows = relationRows.slice(0, 24);
   }
@@ -205,8 +225,10 @@ async function buildContext(bookId, characterId, input = {}) {
   );
   const unique = new Map();
   retrievals.flatMap(result => result.hits || []).forEach(hit => { if (!unique.has(hit.anchor)) unique.set(hit.anchor, hit); });
+  const inputCeiling = computeAdvisorInputCeiling();
+  const evidenceTokenCap = Math.max(600, Math.floor(inputCeiling * 0.45));
   const evidence = [
-    ...compactEvidence([...unique.values()]),
+    ...compactEvidence([...unique.values()], evidenceTokenCap),
     ...relationRows.map(relationHit),
     ...events.map(eventHit),
     ...beliefs.map(beliefHit),
@@ -282,19 +304,108 @@ function promptFor(context, input, correction = '') {
   const povInstruction = isPov
     ? `\n当前为视角隔离（POV）推演模式：仅基于视角人物「${character.name}」亲历事件、可见关系、beliefs（自身一阶认知）与 secondOrderBeliefs（其认为他人知晓/误信/不知情的二阶认知）进行判断，不得引入视角人物未知的秘密信息，并遵守对在场听众的隐瞒边界。`
     : '';
-  const payload = isPov
-    ? { focus: text(input.focus), question: text(input.question), epistemicMode: 'pov', character, beliefs, secondOrderBeliefs, relations, events, evidence, anchors: context.anchorList }
-    : { focus: text(input.focus), question: text(input.question), character, relations, events, threads: context.threads, evidence, anchors: context.anchorList };
+  const systemContent = `你是长篇小说的专用人物顾问。你没有自由工具，只能使用本消息提供的固定上下文。${povInstruction}\n输出严格 JSON：{"suggestions":[{"type":"A|B|C|D","title":"","conclusion":"明确建议","inference":"由事实推导出的判断","assumptions":["尚未证实的前提"],"impacts":["可能影响"],"anchors":["证据锚点"]}]}。\nanchors 数组列出了全部合法锚点（char:人物卡、rel_关系、event:事件、belief:认知、ch:正文段落），引用必须逐字取自该数组，不得编造或改写。\n必须区分事实、推断与假设；每条建议必须引用至少一个给定锚点。类型仅可为 ${allowedTypes.join(',')}。返回 3–5 条建议。${correction}`;
+
+  // 窗口感知优先打包：确保 system + user 总估算严格不超过活动模型窗口扣除输出预留
+  const inputCeiling = computeAdvisorInputCeiling();
+  const systemTokens = estimateTokens(systemContent);
+  const payloadBudget = Math.max(800, inputCeiling - systemTokens);
+
+  const packPayload = (state) => {
+    const activeAnchors = new Set();
+    for (const item of state.evidence) activeAnchors.add(item.anchor);
+    for (const item of state.relations) if (item.anchor) activeAnchors.add(item.anchor);
+    for (const item of state.events) if (item.anchor) activeAnchors.add(item.anchor);
+    if (state.beliefs) for (const item of state.beliefs) if (item.anchor) activeAnchors.add(item.anchor);
+    if (state.secondOrderBeliefs) for (const item of state.secondOrderBeliefs) if (item.anchor) activeAnchors.add(item.anchor);
+    const anchors = (context.anchorList || []).filter(a => activeAnchors.has(a));
+    return isPov
+      ? {
+        focus: state.focus, question: state.question, epistemicMode: 'pov',
+        character: state.character, beliefs: state.beliefs, secondOrderBeliefs: state.secondOrderBeliefs,
+        relations: state.relations, events: state.events, evidence: state.evidence, anchors,
+      }
+      : {
+        focus: state.focus, question: state.question,
+        character: state.character, relations: state.relations, events: state.events,
+        threads: state.threads, evidence: state.evidence, anchors,
+      };
+  };
+
+  const state = {
+    focus: text(input.focus),
+    question: text(input.question),
+    character: { ...character },
+    beliefs: beliefs ? beliefs.slice() : undefined,
+    secondOrderBeliefs: secondOrderBeliefs ? secondOrderBeliefs.slice() : undefined,
+    relations: relations.slice(),
+    events: events.slice(),
+    threads: Array.isArray(context.threads) ? context.threads.slice() : [],
+    evidence: evidence.slice(),
+  };
+
+  let payloadJson = JSON.stringify(packPayload(state));
+  if (estimateTokens(payloadJson) > payloadBudget) {
+    // 1. 先压缩单条证据引用长度（保留人物卡与核心锚点）
+    state.evidence = state.evidence.map(item => (
+      item.trustClass === 'character_card'
+        ? item
+        : { ...item, quote: truncateChars(item.quote, 180, { suffix: '…', reserveSuffix: true }).content }
+    ));
+    payloadJson = JSON.stringify(packPayload(state));
+
+    // 2. 按低优先级顺序逐项缩减数组（保留至少 1 条证据以维持合法锚点）
+    const trimOrder = isPov
+      ? ['evidence', 'events', 'relations', 'secondOrderBeliefs', 'beliefs']
+      : ['threads', 'evidence', 'events', 'relations'];
+    for (const key of trimOrder) {
+      while (estimateTokens(payloadJson) > payloadBudget && Array.isArray(state[key])) {
+        const minKeep = key === 'evidence' ? 1 : 0;
+        if (state[key].length <= minKeep) break;
+        if (key === 'evidence') {
+          // 优先丢弃非人物卡的尾部证据
+          let dropIdx = -1;
+          for (let i = state.evidence.length - 1; i >= 0; i -= 1) {
+            if (state.evidence[i].trustClass !== 'character_card') { dropIdx = i; break; }
+          }
+          if (dropIdx >= 0) state.evidence.splice(dropIdx, 1);
+          else state.evidence.pop();
+        } else {
+          state[key].pop();
+        }
+        payloadJson = JSON.stringify(packPayload(state));
+      }
+    }
+
+    // 3. 极端紧窗口下压缩人物卡长字段与 question
+    if (estimateTokens(payloadJson) > payloadBudget) {
+      for (const field of ['background', 'note', 'personality', 'appearance']) {
+        if (state.character[field] && state.character[field].length > 160) {
+          state.character[field] = truncateChars(state.character[field], 160, { suffix: '…', reserveSuffix: true }).content;
+        }
+      }
+      if (state.question.length > 300) {
+        state.question = truncateChars(state.question, 300, { suffix: '…', reserveSuffix: true }).content;
+      }
+      payloadJson = JSON.stringify(packPayload(state));
+    }
+  }
+
   return [
-    { role: 'system', content: `你是长篇小说的专用人物顾问。你没有自由工具，只能使用本消息提供的固定上下文。${povInstruction}\n输出严格 JSON：{"suggestions":[{"type":"A|B|C|D","title":"","conclusion":"明确建议","inference":"由事实推导出的判断","assumptions":["尚未证实的前提"],"impacts":["可能影响"],"anchors":["证据锚点"]}]}。\nanchors 数组列出了全部合法锚点（char:人物卡、rel_关系、event:事件、belief:认知、ch:正文段落），引用必须逐字取自该数组，不得编造或改写。\n必须区分事实、推断与假设；每条建议必须引用至少一个给定锚点。类型仅可为 ${allowedTypes.join(',')}。返回 3–5 条建议。${correction}` },
-    { role: 'user', content: JSON.stringify(payload) },
+    { role: 'system', content: systemContent },
+    { role: 'user', content: payloadJson },
   ];
 }
 
 async function invokeModel(bookId, messages, modelClient) {
   const result = modelClient
     ? await (typeof modelClient === 'function' ? modelClient(messages) : modelClient.call(messages))
-    : await callLLMFull(messages, { maxTokens: 3000, temperature: 0.35, meta: { bookId, scope: 'advisor' } });
+    : await callLLMFull(messages, {
+      role: 'utility_json',
+      rejectTruncated: true,
+      temperature: 0.35,
+      meta: { bookId, scope: 'advisor' },
+    });
   return typeof result === 'string' ? result : result.content;
 }
 

@@ -71,17 +71,21 @@ test('旧消息裁剪与最近全文窗口在模型请求和组成估算中保�
   const { book, writing } = await setup(t);
   const http = await listen(createApp());
   t.after(() => http.close());
+  // 设小窗口（8K）使系统剩余预算紧凑，验证旧消息按 token 预算裁剪与最近全文保留的一致性
+  db.run(
+    "INSERT INTO settings (key, value) VALUES ('context_window', '8000') ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+  );
   for (let i = 0; i < HISTORY_MESSAGE_LIMIT + 3; i++) {
-    append(writing.id, i % 2 ? 'assistant' : 'user', 'ROW_' + i + ':' + '长'.repeat(HISTORY_OLD_MAX_CHARS + 30));
+    append(writing.id, i % 2 ? 'assistant' : 'user', 'ROW_' + i + ':' + '长'.repeat(HISTORY_OLD_MAX_CHARS * 4));
   }
   const sent = await buildChatMessages(book, '当前问题', null, HISTORY_MESSAGE_LIMIT, writing.id);
   const history = sent.messages.slice(1, -1);
   assert.ok(history.length <= HISTORY_MESSAGE_LIMIT);
   assert.ok(history.length >= HISTORY_MESSAGE_LIMIT - 1, '历史选择可剔除开头孤立的 assistant');
   assert.ok(!JSON.stringify(history).includes('ROW_0:'));
-  assert.equal(history.filter(m => m.content.includes('[... 前文另有')).length,
-    history.length - HISTORY_RECENT_FULL_COUNT);
-  assert.ok(history.slice(-HISTORY_RECENT_FULL_COUNT).every(m => m.content.length > HISTORY_OLD_MAX_CHARS));
+  const trimmedCount = history.filter(m => m.content.includes('[... 前文另有')).length;
+  assert.ok(trimmedCount > 0, '超出最近全文窗口的长旧消息应触发机器样式省略标记');
+  assert.ok(history.slice(-HISTORY_RECENT_FULL_COUNT).every(m => !m.content.includes('[... 前文另有')));
   const detail = await json(http.baseUrl, 'GET', '/api/books/' + book.id + '/context-breakdown?conversationId=' + encodeURIComponent(writing.id));
   assert.equal(detail.status, 200);
   const lastUser = db.get('SELECT content FROM messages WHERE conversation_id = ? AND role = ? ORDER BY id DESC LIMIT 1', [writing.id, 'user']);

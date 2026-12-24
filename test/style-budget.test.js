@@ -91,10 +91,10 @@ test('全局预算：下限抬高但不越过模型窗口（不把「写不进�
     ['context_window', String(v)]
   );
 
-  // 大窗口：走「窗口 − 预留」，远大于下限
+  // 大窗口：走「窗口 − 输出预留（与 outputTokenBudget 对齐）」，远大于下限
   setWindow(200000);
   const big = systemPromptTokenBudget();
-  assert.equal(big, 200000 - 4096);
+  assert.equal(big, 200000 - require('../server/llm').outputTokenBudget());
   assert.ok(big > 15000, '大窗口下预算必须容得下 15000 汉字');
 
   // 小窗口：下限被窗口本身钳住，不得谎报超过窗口的预算

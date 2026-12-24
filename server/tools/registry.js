@@ -911,14 +911,25 @@ agentRead({
       context.args.volume_id, context.bookId,
     ]);
     if (!volume) throw new DomainError('VOLUME_NOT_FOUND', '分卷不存在', 404, { volume_id: context.args.volume_id });
-    const chapterText = db.all(
+    const rawChapterText = db.all(
       "SELECT title, summary FROM chapters WHERE book_id = ? AND volume_id = ? AND summary != '' ORDER BY sort_order, id",
       [context.bookId, volume.id]
     ).map(row => `${row.title}：${row.summary}`).join('\n');
-    const summary = await llm.callLLM([
+    const maxInputTokens = Math.max(512, llm.resolveContextWindow() - llm.outputTokenBudget() - 256);
+    const chapterText = llm.fitTextToTokenBudget(rawChapterText, maxInputTokens, {
+      mode: 'tail',
+      suffix: '……（前面章节总结略）\n',
+    });
+    const summaryRes = await llm.callLLMFull([
       { role: 'system', content: '把以下章节总结凝练为分卷总结，只输出总结。' },
       { role: 'user', content: chapterText },
-    ], { maxTokens: 1800, temperature: 0.3 });
+    ], {
+      role: 'summarization',
+      temperature: 0.3,
+      rejectTruncated: true,
+      meta: { bookId: context.bookId, scope: 'summarize' },
+    });
+    const summary = summaryRes.content;
     const staleRow = db.get('SELECT summary_stale FROM volumes WHERE id = ?', [volume.id]);
     return {
       volume_id: volume.id, summary, saved: false,
@@ -1115,10 +1126,31 @@ agentRead({
   capability: 'analysis.read',
   scope: 'global',
   inputSchema: objectSchema({ text: string, requirement: string }, ['text']),
-  execute: context => llm.callLLM([
-    { role: 'system', content: '润色中文小说文字，不改变剧情、人物和设定，只输出润色结果。' },
-    { role: 'user', content: `要求：${context.args.requirement || '保持原风格'}\n\n${context.args.text}` },
-  ], { maxTokens: 8000, temperature: 0.5 }),
+  execute: async context => {
+    const systemPrompt = '润色中文小说文字，不改变剧情、人物和设定，只输出润色结果。';
+    const userPrompt = `要求：${context.args.requirement || '保持原风格'}\n\n${context.args.text}`;
+    const maxInputTokens = Math.max(
+      512,
+      llm.resolveContextWindow() - llm.outputTokenBudget() - llm.estimateTokens(systemPrompt) - 256
+    );
+    if (llm.estimateTokens(userPrompt) > maxInputTokens) {
+      throw new DomainError(
+        'POLISH_INPUT_TOO_LONG',
+        `润色文本超过当前模型上下文预算上限（约 ${maxInputTokens} token），请分段润色`,
+        400
+      );
+    }
+    const res = await llm.callLLMFull([
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ], {
+      role: 'creative_prose',
+      temperature: 0.5,
+      rejectTruncated: true,
+      meta: { bookId: context.bookId || null, scope: 'polish' },
+    });
+    return res.content;
+  },
 });
 
 writeNative({
