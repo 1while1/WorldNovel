@@ -655,3 +655,413 @@ test('FTS5 freshness cache skips redundant rebuilds and table scans on repeated 
   assert.equal(resync.rebuilt, true, 'invalidateBookFts 后下次同步应重新构建');
   assert.equal(ftsIndex.getFtsSyncStats().rebuilds, 3);
 });
+
+test('GET /api/books/:bookId/evidence/anchors/:anchor supports new world-model prefixes and enforces POV & historical scope', async t => {
+  const { bookId, volumeId } = await setupBook(t, '新锚点与视角鉴权测试');
+  const epistemic = require('../server/domain/epistemic');
+  const srv = await startServer();
+  t.after(() => srv.close());
+
+  const ch1 = db.run(
+    "INSERT INTO chapters (book_id, volume_id, title, content, sort_order, locked) VALUES (?, ?, '第一章 港湾', '苏晚在港湾收到一封密信。', 1, 1)",
+    [bookId, volumeId]
+  ).lastInsertRowid;
+  const ch2 = db.run(
+    "INSERT INTO chapters (book_id, volume_id, title, content, sort_order, locked) VALUES (?, ?, '第二章 暗室', '周衡在暗室里藏起了黑曜密钥。', 2, 1)",
+    [bookId, volumeId]
+  ).lastInsertRowid;
+
+  const viewer = characters.createCharacter(bookId, { name: '苏晚', role: '主角', intro: '港湾调查员' }).character;
+  const other = characters.createCharacter(bookId, { name: '周衡', role: '线人', intro: '暗室守门人' }).character;
+
+  const witnessedEvent = ledger.commitEvent(bookId, {
+    title: '港湾交接',
+    summary: '苏晚在港湾接过信封。',
+    chapter_id: ch1,
+    changes: [
+      { change_kind: 'character_state', subject_ref: viewer.id, field_key: 'location', new_value: '港湾' },
+    ],
+  }).event;
+  epistemic.recordWitness(bookId, { event_id: witnessedEvent.id, character_id: viewer.id, chapter_id: ch1 });
+
+  const secretEvent = ledger.commitEvent(bookId, {
+    title: '暗室藏钥',
+    summary: '周衡独自藏起黑曜密钥。',
+    chapter_id: ch2,
+    changes: [
+      { change_kind: 'character_state', subject_ref: other.id, field_key: 'location', new_value: '暗室' },
+    ],
+  }).event;
+
+  const relType = relations.listRelationTypes(bookId)[0];
+  const secretRelRes = relations.recordRelationChange(bookId, {
+    event: { title: '秘密结盟', summary: '周衡与暗室同伙立约', chapter_id: ch2 },
+    relation: {
+      character_a_id: viewer.id,
+      character_b_id: other.id,
+      relation_type_id: relType.id,
+      strength: 4,
+      polarity: 'neutral',
+      secrecy: 'secret',
+      note: '绝密协定',
+    },
+  });
+  const secretRelId = secretRelRes.event.changes[0].subject_ref;
+
+  const relic = worldEntities.createEntity(bookId, {
+    entity_type: 'item',
+    name: '黑曜密钥',
+    is_unique: true,
+    summary: '开启暗室金库的古代钥匙。',
+  });
+  const archivedEntity = worldEntities.createEntity(bookId, {
+    entity_type: 'location',
+    name: '废弃灯塔',
+    summary: '已归档地点。',
+  });
+  worldEntities.archiveEntity(bookId, archivedEntity.id);
+
+  ledger.commitEvent(bookId, {
+    title: '周衡取得黑曜密钥',
+    chapter_id: ch2,
+    changes: [
+      { change_kind: 'world_entity_state', subject_ref: relic.id, field_key: 'holder', new_value: other.id },
+    ],
+  });
+
+  const viewerBelief = epistemic.upsertBelief(bookId, {
+    character_id: viewer.id,
+    subject_kind: 'character_state',
+    subject_ref: `${other.id}:location`,
+    fact_key: `character_state:${other.id}:location`,
+    status: 'false_belief',
+    belief_claim: '苏晚以为周衡早已离开港湾。',
+    secret_keywords: ['暗室金库'],
+    updated_chapter_id: ch1,
+  });
+  const otherBelief = epistemic.upsertBelief(bookId, {
+    character_id: other.id,
+    subject_kind: 'event',
+    subject_ref: String(secretEvent.id),
+    fact_key: `event:${secretEvent.id}`,
+    status: 'known',
+    belief_claim: '周衡清楚黑曜密钥藏在暗室。',
+    updated_chapter_id: ch2,
+  });
+
+  // 1. Omniscient resolution of all 5 new prefixes
+  const resolve = async (anchor, query = '') => {
+    const res = await fetch(`${srv.baseUrl}/api/books/${bookId}/evidence/anchors/${encodeURIComponent(anchor)}${query}`);
+    return { status: res.status, body: await res.json() };
+  };
+
+  const rBelief = await resolve(`belief:${viewerBelief.id}`);
+  assert.equal(rBelief.status, 200);
+  assert.equal(rBelief.body.type, 'belief');
+  assert.ok(rBelief.body.quote.includes('苏晚以为周衡早已离开港湾'));
+
+  const rCharState = await resolve(`character_state:${viewer.id}:location`);
+  assert.equal(rCharState.status, 200);
+  assert.equal(rCharState.body.type, 'character_state');
+  assert.equal(rCharState.body.quote, '港湾');
+
+  const rEntityField = await resolve(`world_entity:${relic.id}:holder`);
+  assert.equal(rEntityField.status, 200);
+  assert.equal(rEntityField.body.type, 'world_entity');
+  assert.equal(rEntityField.body.metadata.fieldKey, 'holder');
+  assert.equal(rEntityField.body.metadata.value, other.id);
+
+  const rEntityPlain = await resolve(`world_entity:${relic.id}`);
+  assert.equal(rEntityPlain.status, 200);
+  assert.equal(rEntityPlain.body.type, 'world_entity');
+  assert.ok(rEntityPlain.body.quote.includes('古代钥匙'));
+
+  const rRelationAlias = await resolve(`relation:${secretRelId}`);
+  assert.equal(rRelationAlias.status, 200);
+  assert.equal(rRelationAlias.body.type, 'relation');
+  assert.ok(rRelationAlias.body.quote.includes('绝密协定'));
+
+  const rAudit = await resolve('ledger_audit:extraction_gap');
+  assert.equal(rAudit.status, 200);
+  assert.equal(rAudit.body.type, 'ledger_audit');
+  assert.equal(rAudit.body.metadata.issueKind, 'extraction_gap');
+
+  // Unknown ledger_audit kind & archived entity return 404
+  assert.equal((await resolve('ledger_audit:nonexistent_kind')).status, 404);
+  assert.equal((await resolve(`world_entity:${archivedEntity.id}`)).status, 404);
+
+  // 2. Historical scope (as_of_chapter=ch1) rejects ch2 records, allows ch1 & timeless character
+  const ch2Hash = revision('周衡在暗室里藏起了黑曜密钥。').slice(0, 8);
+  assert.equal((await resolve(anchors.chapterAnchor(ch2, 0, ch2Hash), `?as_of_chapter=${ch1}`)).status, 404);
+  assert.equal((await resolve(`event:${secretEvent.id}`, `?chapter_id=${ch1}`)).status, 404);
+  assert.equal((await resolve(`character_state:${other.id}:location`, `?chapter_id=${ch1}`)).status, 404);
+  assert.equal((await resolve(`world_entity:${relic.id}:holder`, `?chapter_id=${ch1}`)).status, 404);
+  assert.equal((await resolve(`belief:${otherBelief.id}`, `?chapter_id=${ch1}`)).status, 404);
+  assert.equal((await resolve(`char:${viewer.id}:intro`, `?chapter_id=${ch1}`)).status, 200);
+  assert.equal((await resolve(`event:${witnessedEvent.id}`, `?chapter_id=${ch1}`)).status, 200);
+
+  // 3. POV scope denies unwitnessed event, secret relation, hidden character_state, foreign belief, secret keyword
+  const povQuery = `?viewer_character_id=${viewer.id}&epistemic_mode=pov`;
+  assert.equal((await resolve(`event:${secretEvent.id}`, povQuery)).status, 404, '未见证事件应被 POV 拒绝');
+  assert.equal((await resolve(`relation:${secretRelId}`, povQuery)).status, 404, '保密关系应被 POV 拒绝');
+  assert.equal((await resolve(`character_state:${other.id}:location`, povQuery)).status, 404, '隐藏状态应被 POV 拒绝');
+  assert.equal((await resolve(`belief:${otherBelief.id}`, povQuery)).status, 404, '他人认知应被 POV 拒绝');
+  assert.equal((await resolve(`world_entity:${relic.id}`, povQuery)).status, 404, '含保密关键词的实体应被 POV 拒绝');
+
+  // Viewer's own belief, witnessed event, and own visible state remain accessible
+  assert.equal((await resolve(`belief:${viewerBelief.id}`, povQuery)).status, 200);
+  assert.equal((await resolve(`event:${witnessedEvent.id}`, povQuery)).status, 200);
+  assert.equal((await resolve(`character_state:${viewer.id}:location`, povQuery)).status, 200);
+});
+
+test('FTS5 uses 8-column bm25 weights, incremental dirty-record upsert, and indexes character_state_values', async t => {
+  const { bookId, volumeId } = await setupBook(t, 'FTS5增量与权重测试');
+  const epistemic = require('../server/domain/epistemic');
+
+  const ch1 = db.run(
+    "INSERT INTO chapters (book_id, volume_id, title, content, sort_order, locked) VALUES (?, ?, '第一章 普通章节', '这里只在正文里提到了一次星穹罗盘的传闻。', 1, 1)",
+    [bookId, volumeId]
+  ).lastInsertRowid;
+  const ch2 = db.run(
+    "INSERT INTO chapters (book_id, volume_id, title, content, sort_order, locked) VALUES (?, ?, '星穹罗盘', '星穹罗盘放在石台上。', 2, 0)",
+    [bookId, volumeId]
+  ).lastInsertRowid;
+
+  const hero = characters.createCharacter(bookId, { name: '林栖', role: '主角' }).character;
+  const rival = characters.createCharacter(bookId, { name: '谢渊', role: '对手' }).character;
+  ledger.commitEvent(bookId, {
+    title: '状态更新',
+    chapter_id: ch1,
+    changes: [
+      { change_kind: 'character_state', subject_ref: hero.id, field_key: 'location', new_value: '赤潮灯塔' },
+      { change_kind: 'character_state', subject_ref: rival.id, field_key: 'location', new_value: '幽影密室' },
+    ],
+  });
+
+  ftsIndex.resetFtsCache();
+
+  // 1. 8-column bm25 runs without error and ranks title match (ch2) above body-only match (ch1)
+  const bm25Hits = ftsIndex.searchFts(bookId, '星穹罗盘');
+  assert.ok(bm25Hits.length >= 2);
+  const idxTitle = bm25Hits.findIndex(h => h.sourceId === String(ch2));
+  const idxBody = bm25Hits.findIndex(h => h.sourceId === String(ch1));
+  assert.ok(idxTitle !== -1 && idxBody !== -1, '两章都应被 FTS5 检出');
+  assert.ok(idxTitle < idxBody, '8 列 bm25 权重应使标题命中排在纯正文命中之前');
+  assert.equal(ftsIndex.getFtsSyncStats().fullRebuilds, 1);
+
+  // 2. character_state_values is indexed in FTS5 and respects POV hiddenStateKeys
+  const stateHits = ftsIndex.searchFts(bookId, '赤潮灯塔');
+  assert.ok(
+    stateHits.some(h => h.sourceType === 'character_state' && h.anchor === anchors.characterState(hero.id, 'location')),
+    'character_state_values 应可通过 FTS5 检索'
+  );
+  epistemic.upsertBelief(bookId, {
+    character_id: hero.id,
+    subject_kind: 'character_state',
+    subject_ref: `${rival.id}:location`,
+    fact_key: `character_state:${rival.id}:location`,
+    status: 'unknown',
+    belief_claim: '不知道谢渊在哪',
+  });
+  const povScope = narrativeScope(bookId, null, null, { viewerCharacterId: hero.id, epistemicMode: 'pov' });
+  const povStateHits = ftsIndex.searchFts(bookId, '幽影密室', { narrativeScope: povScope });
+  assert.equal(
+    povStateHits.some(h => h.sourceType === 'character_state' && h.anchor === anchors.characterState(rival.id, 'location')),
+    false,
+    'POV 模式下隐藏的 character_state 不得通过 FTS5 泄露'
+  );
+
+  // 3. Editing one chapter triggers incremental dirty-record upsert (not full rebuild)
+  db.run("UPDATE chapters SET content = '星穹罗盘在午夜发出银光。', revision = revision + 1 WHERE id = ?", [ch2]);
+  const incSync = ftsIndex.syncBookFts(bookId);
+  assert.equal(incSync.incremental, true, '单章编辑应走增量 FTS5 更新');
+  assert.equal(incSync.upsertedRows, 1, '应仅重插被修改章节的 1 个段落行');
+  assert.deepEqual(incSync.updatedGroups, ['chapters']);
+  assert.equal(ftsIndex.getFtsSyncStats().fullRebuilds, 1, '增量更新不得增加 fullRebuilds');
+  assert.equal(ftsIndex.getFtsSyncStats().incrementalUpdates, 1);
+
+  const updatedHits = ftsIndex.searchFts(bookId, '午夜发出银光');
+  assert.ok(updatedHits.some(h => h.sourceId === String(ch2)));
+});
+
+test('121-chapter GraphRAG retrieves Chapter 121 hits without 600-node truncation, caches backbone, and links entity_state_values refs', async t => {
+  const { bookId, volumeId } = await setupBook(t, '121章长篇图谱测试');
+  graphRag.resetGraphCache();
+
+  const hero = characters.createCharacter(bookId, { name: '陆昭', role: '主角' }).character;
+  const vault = worldEntities.createEntity(bookId, {
+    entity_type: 'location',
+    name: '天枢秘库',
+    summary: '存放星轨仪的隐秘圣殿。',
+  });
+  const artifact = worldEntities.createEntity(bookId, {
+    entity_type: 'item',
+    name: '星轨仪',
+    is_unique: true,
+    summary: '可测算潮汐裂隙的青铜仪盘。',
+  });
+  // Custom entity_ref field 'owner' in entity_field_definitions
+  worldEntities.createEntityField(bookId, {
+    entity_type: 'item',
+    field_key: 'owner',
+    label: '归属者',
+    value_type: 'entity_ref',
+    ref_target_type: 'character',
+  });
+
+  // Insert 121 chapters (6 paragraphs each = 726 paragraphs > 600 node cap)
+  let ch121Id = null;
+  db.transaction(() => {
+    for (let i = 1; i <= 121; i += 1) {
+      const text = i === 121
+        ? [
+          '第121章第一段：陆昭终于在天枢秘库深处找到了星轨仪。',
+          '第121章第二段：星轨仪刻着独一无二的末章暗纹苍穹秘钥。',
+          '第121章第三段：风声穿过石柱。',
+          '第121章第四段：火把摇曳。',
+          '第121章第五段：门扉缓缓合拢。',
+          '第121章第六段：新的旅程开启。',
+        ].join('\n\n')
+        : Array.from({ length: 6 }, (_, p) => `第${i}章第${p + 1}段：日常行船与港口补给记录。`).join('\n\n');
+      const id = db.run(
+        'INSERT INTO chapters (book_id, volume_id, title, content, sort_order, locked) VALUES (?, ?, ?, ?, ?, 1)',
+        [bookId, volumeId, `第${i}章`, text, i]
+      ).lastInsertRowid;
+      if (i === 121) ch121Id = id;
+    }
+  });
+
+  ledger.commitEvent(bookId, {
+    title: '星轨仪归属陆昭',
+    chapter_id: ch121Id,
+    changes: [
+      { change_kind: 'world_entity_state', subject_ref: artifact.id, field_key: 'owner', new_value: hero.id },
+      { change_kind: 'world_entity_state', subject_ref: artifact.id, field_key: 'location', new_value: vault.id },
+    ],
+  });
+
+  // 1. Direct searchEvidence & expandWithGraphPpr retrieve Chapter 121 hits
+  const searchRes = await searchEvidence(bookId, '苍穹秘钥', { topK: 12 }, {
+    semantic: async () => [],
+  });
+  const hasCh121 = searchRes.hits.some(h => h.location && Number(h.location.chapterId) === Number(ch121Id));
+  assert.equal(hasCh121, true, '121 章小说检索必须命中第 121 章，不得被 600 节点上限截断');
+
+  const pprFromArtifact = graphRag.expandWithGraphPpr(
+    bookId,
+    [{ anchor: `world_entity:${artifact.id}`, sourceType: 'world_entity', sourceId: String(artifact.id), relevance: 0.95 }],
+    { limit: 15 }
+  );
+  assert.ok(
+    pprFromArtifact.some(h => h.sourceType === 'character' && h.sourceId === String(hero.id)),
+    'entity_state_values owner ref 边应将星轨仪连接到陆昭'
+  );
+  assert.ok(
+    pprFromArtifact.some(h => h.anchor === `world_entity:${vault.id}`),
+    'entity_state_values location ref 边应将星轨仪连接到天枢秘库'
+  );
+  assert.ok(
+    pprFromArtifact.some(h => h.location && Number(h.location.chapterId) === Number(ch121Id)),
+    'PPR 查询窗口子图应包含第 121 章段落'
+  );
+
+  // 2. Repeated expandWithGraphPpr reuses cached entity backbone
+  const statsBefore = graphRag.getGraphCacheStats();
+  graphRag.expandWithGraphPpr(
+    bookId,
+    [{ anchor: `world_entity:${vault.id}`, sourceType: 'world_entity', sourceId: String(vault.id), relevance: 0.9 }],
+    { limit: 10 }
+  );
+  const statsAfter = graphRag.getGraphCacheStats();
+  assert.equal(statsAfter.hits, statsBefore.hits + 1, '重复 PPR 查询应命中实体骨架缓存');
+  assert.equal(statsAfter.misses, statsBefore.misses, '未变更书籍不应重建实体骨架');
+});
+
+test('vector reindex filters source_type=chapter_final and chapter/world routes invoke async vector hooks', async t => {
+  const { bookId, volumeId } = await setupBook(t, '向量钩子与重建测试');
+  const indexer = require('../server/vector/indexer');
+  const srv = await startServer();
+  t.after(() => srv.close());
+
+  const draftCalls = [];
+  const worldIndexCalls = [];
+  const worldDeleteCalls = [];
+  t.mock.method(indexer, 'indexDraftChapter', async id => {
+    draftCalls.push(Number(id));
+    return { indexed: 1, sourceType: 'chapter_draft' };
+  });
+  t.mock.method(indexer, 'indexWorldEntry', async id => {
+    worldIndexCalls.push(Number(id));
+    return { indexed: 1, sourceType: 'world_entry' };
+  });
+  t.mock.method(vectorStore, 'deleteWorldEntry', id => {
+    worldDeleteCalls.push(Number(id));
+  });
+
+  // 1. Draft chapter save invokes async indexDraftChapter without blocking HTTP response
+  const draftChId = db.run(
+    "INSERT INTO chapters (book_id, volume_id, title, content, sort_order, locked) VALUES (?, ?, '草稿章', '初稿正文。', 1, 0)",
+    [bookId, volumeId]
+  ).lastInsertRowid;
+  const putRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/chapters/${draftChId}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content: '修订后的草稿正文，包含新伏笔。', expected_revision: 1 }),
+  });
+  assert.equal(putRes.status, 200);
+  assert.deepEqual(draftCalls, [Number(draftChId)], '保存草稿应触发异步 indexDraftChapter');
+
+  // 2. World entry create, update, and delete invoke indexWorldEntry / deleteWorldEntry
+  const createWorldRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/world`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: '云海航路', content: '连接北港与南岛的古老航道。' }),
+  });
+  assert.equal(createWorldRes.status, 200);
+  const createdWorld = (await createWorldRes.json()).entry;
+  assert.deepEqual(worldIndexCalls, [Number(createdWorld.id)], '创建世界观应触发 indexWorldEntry');
+
+  const updateWorldRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/world/${createdWorld.id}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content: '更新后的云海航路说明。' }),
+  });
+  assert.equal(updateWorldRes.status, 200);
+  assert.deepEqual(worldIndexCalls, [Number(createdWorld.id), Number(createdWorld.id)], '更新世界观应触发 indexWorldEntry');
+
+  const deleteWorldRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/world/${createdWorld.id}`, {
+    method: 'DELETE',
+  });
+  assert.equal(deleteWorldRes.status, 200);
+  assert.deepEqual(worldDeleteCalls, [Number(createdWorld.id)], '删除世界观应触发 deleteWorldEntry');
+
+  // 3. Reindex filters by source_type = 'chapter_final' even when chapter_draft embeddings exist
+  const lockedChId = db.run(
+    "INSERT INTO chapters (book_id, volume_id, title, content, sort_order, locked) VALUES (?, ?, '定稿章', '定稿正文内容。', 2, 1)",
+    [bookId, volumeId]
+  ).lastInsertRowid;
+  // Insert a chapter_draft embedding for lockedChId (simulating pre-lock draft embedding)
+  vectorStore.saveChunks(bookId, lockedChId, [{
+    idx: 0,
+    text: '旧草稿块',
+    vector: new Float32Array([1, 0, 0, 0]),
+    paragraphStart: 0,
+    paragraphEnd: 0,
+    charStart: 0,
+    charEnd: 4,
+    contentHash: 'h1',
+    sourceRevisionHash: 'r1',
+  }], { sourceType: 'chapter_draft' });
+
+  const listRes = await fetch(`${srv.baseUrl}/api/books/${bookId}/chapters`);
+  const listBody = await listRes.json();
+  assert.equal(listBody.chapters.find(c => c.id === lockedChId).indexed, 0, '仅有 chapter_draft 向量时定稿章应显示 indexed=0');
+
+  const reindexDry = await fetch(`${srv.baseUrl}/api/books/${bookId}/chapters/reindex`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ execute: false }),
+  });
+  assert.equal(reindexDry.status, 200);
+  assert.deepEqual(await reindexDry.json(), { started: false, missing: 1 }, 'reindex 应检测缺失 chapter_final 向量的定稿章');
+});

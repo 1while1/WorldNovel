@@ -94,3 +94,58 @@ test('fusion preserves source diversity and semantic final-text shape', async t 
   assert.equal(finalHit.canonicalStatus, 'canonical');
   assert.equal(finalHit.location.paragraphIndex, 2);
 });
+
+test('parseAnchor and anchor builders support all world-model prefixes and reject invalid inputs', () => {
+  const anchors = require('../server/evidence/anchors');
+
+  assert.deepEqual(parseAnchor('belief:42'), { type: 'belief', id: 42 });
+  assert.equal(anchors.belief(42), 'belief:42');
+
+  assert.deepEqual(parseAnchor('character_state:7:life_status'), {
+    type: 'character_state',
+    id: 7,
+    field: 'life_status',
+  });
+  assert.equal(anchors.characterState(7, 'life_status'), 'character_state:7:life_status');
+
+  assert.deepEqual(parseAnchor('world_entity:9:holder'), {
+    type: 'world_entity',
+    id: 9,
+    field: 'holder',
+  });
+  assert.equal(anchors.worldEntity(9, 'holder'), 'world_entity:9:holder');
+
+  assert.deepEqual(parseAnchor('world_entity:9'), {
+    type: 'world_entity',
+    id: 9,
+    field: null,
+  });
+  assert.equal(anchors.worldEntity(9), 'world_entity:9');
+
+  assert.deepEqual(parseAnchor('relation:R1'), { type: 'relation', id: 'R1' });
+  assert.deepEqual(parseAnchor('relation:rel_abc123'), { type: 'relation', id: 'rel_abc123' });
+  assert.deepEqual(parseAnchor('rel:rel_abc123'), { type: 'relation', id: 'rel_abc123' });
+
+  assert.deepEqual(parseAnchor('ledger_audit:projection_mismatch'), {
+    type: 'ledger_audit',
+    kind: 'projection_mismatch',
+  });
+  assert.equal(anchors.ledgerAudit('projection_mismatch'), 'ledger_audit:projection_mismatch');
+
+  for (const invalid of [
+    '',
+    'belief:',
+    'belief:abc',
+    'character_state:7',
+    'character_state:7:INVALID',
+    'world_entity:',
+    'world_entity:abc',
+    'relation:',
+    'relation:bad space',
+    'ledger_audit:',
+    'ledger_audit:123bad',
+    'unknown:1',
+  ]) {
+    assert.equal(parseAnchor(invalid), null, `invalid anchor ${invalid} must parse as null`);
+  }
+});

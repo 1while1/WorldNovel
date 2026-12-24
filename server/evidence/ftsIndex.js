@@ -15,6 +15,10 @@ const bookSyncCache = new Map(); // `${dbPath}:${bookId}:${branchKey}` -> { writ
 const dirtyScopes = new Set(); // cacheKey set explicitly invalidated
 const syncStats = {
   rebuilds: 0,
+  fullRebuilds: 0,
+  incrementalUpdates: 0,
+  upsertedRows: 0,
+  deletedRows: 0,
   fastPathHits: 0,
   signatureChecks: 0,
 };
@@ -142,6 +146,10 @@ function resetFtsCache() {
   bookSyncCache.clear();
   dirtyScopes.clear();
   syncStats.rebuilds = 0;
+  syncStats.fullRebuilds = 0;
+  syncStats.incrementalUpdates = 0;
+  syncStats.upsertedRows = 0;
+  syncStats.deletedRows = 0;
   syncStats.fastPathHits = 0;
   syncStats.signatureChecks = 0;
 }
@@ -160,75 +168,96 @@ function getFtsSyncStats() {
   return { ...syncStats };
 }
 
-function computeBookSignature(bookId, branchId = null) {
-  const parts = [];
-  const pushRow = row => {
-    if (!row) {
-      parts.push('0');
-      return;
-    }
-    parts.push(Object.values(row).map(v => (v == null ? '' : String(v))).join(','));
-  };
-  pushRow(db.get(
-    'SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(revision) AS rv, SUM(length(CAST(content AS BLOB)) + length(CAST(title AS BLOB))) AS bl FROM chapters WHERE book_id = ?',
+function formatSigRow(row) {
+  if (!row) return '0';
+  return Object.values(row).map(v => (v == null ? '' : String(v))).join(',');
+}
+
+function computeBookGroupSignatures(bookId, branchId = null) {
+  const sigs = {};
+  sigs.chapters = formatSigRow(db.get(
+    'SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(revision) AS rv, SUM(locked) AS lk, SUM(length(CAST(content AS BLOB)) + length(CAST(title AS BLOB))) AS bl FROM chapters WHERE book_id = ?',
     [bookId]
   ));
-  pushRow(db.get(
-    'SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(length(CAST(name AS BLOB)) + length(CAST(intro AS BLOB)) + length(CAST(background AS BLOB)) + length(CAST(note AS BLOB))) AS bl FROM characters WHERE book_id = ?',
-    [bookId]
-  ));
-  pushRow(db.get(
-    'SELECT COUNT(*) AS n, MAX(ca.id) AS mx FROM character_aliases ca JOIN characters c ON c.id = ca.character_id WHERE c.book_id = ?',
-    [bookId]
-  ));
-  pushRow(db.get(
+  sigs.characters = [
+    formatSigRow(db.get(
+      'SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END) AS act, SUM(length(CAST(name AS BLOB)) + length(CAST(intro AS BLOB)) + length(CAST(background AS BLOB)) + length(CAST(note AS BLOB))) AS bl FROM characters WHERE book_id = ?',
+      [bookId]
+    )),
+    formatSigRow(db.get(
+      'SELECT COUNT(*) AS n, MAX(ca.id) AS mx FROM character_aliases ca JOIN characters c ON c.id = ca.character_id WHERE c.book_id = ?',
+      [bookId]
+    )),
+  ].join(';');
+  sigs.character_states = hasTable('character_state_values')
+    ? [
+      formatSigRow(db.get(
+        'SELECT COUNT(*) AS n, MAX(last_event_id) AS mx, MAX(updated_at) AS u, SUM(length(CAST(value_json AS BLOB))) AS bl FROM character_state_values WHERE book_id = ?',
+        [bookId]
+      )),
+      formatSigRow(db.get(
+        'SELECT COUNT(*) AS n, SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END) AS act FROM characters WHERE book_id = ?',
+        [bookId]
+      )),
+    ].join(';')
+    : '0';
+  sigs.relations = formatSigRow(db.get(
     'SELECT COUNT(*) AS n, MAX(last_event_id) AS mx, MAX(updated_at) AS u FROM character_relations WHERE book_id = ?',
     [bookId]
   ));
   if (branchId != null) {
-    pushRow(db.get(
-      'SELECT COUNT(*) AS n, MAX(id) AS mx, SUM(length(CAST(title AS BLOB)) + length(CAST(summary AS BLOB))) AS bl FROM story_events WHERE book_id = ? AND (branch_id IS NULL OR branch_id = ?)',
-      [bookId, branchId]
-    ));
+    sigs.events = [
+      formatSigRow(db.get(
+        'SELECT COUNT(*) AS n, MAX(id) AS mx, SUM(length(CAST(title AS BLOB)) + length(CAST(summary AS BLOB))) AS bl FROM story_events WHERE book_id = ? AND (branch_id IS NULL OR branch_id = ?)',
+        [bookId, branchId]
+      )),
+      hasTable('branch_event_tombstones')
+        ? formatSigRow(db.get(
+          'SELECT COUNT(*) AS n, MAX(id) AS mx FROM branch_event_tombstones WHERE book_id = ? AND branch_id = ?',
+          [bookId, branchId]
+        ))
+        : '0',
+    ].join(';');
   } else {
-    pushRow(db.get(
+    sigs.events = formatSigRow(db.get(
       'SELECT COUNT(*) AS n, MAX(id) AS mx, SUM(length(CAST(title AS BLOB)) + length(CAST(summary AS BLOB))) AS bl FROM story_events WHERE book_id = ? AND branch_id IS NULL',
       [bookId]
     ));
   }
-  pushRow(db.get(
+  sigs.threads = formatSigRow(db.get(
     'SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u FROM story_threads WHERE book_id = ?',
     [bookId]
   ));
-  pushRow(db.get(
+  sigs.worlds = formatSigRow(db.get(
     'SELECT COUNT(*) AS n, MAX(id) AS mx, SUM(length(CAST(title AS BLOB)) + length(CAST(content AS BLOB))) AS bl FROM world_entries WHERE book_id = ?',
     [bookId]
   ));
-  if (hasTable('world_entities')) {
-    pushRow(db.get(
-      'SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END) AS act FROM world_entities WHERE book_id = ?',
-      [bookId]
-    ));
-  }
-  if (hasTable('entity_state_values')) {
-    pushRow(db.get(
-      'SELECT COUNT(*) AS n, MAX(last_event_id) AS mx, MAX(updated_at) AS u FROM entity_state_values WHERE book_id = ?',
-      [bookId]
-    ));
-  }
-  if (hasTable('world_rules')) {
-    pushRow(db.get(
+  sigs.world_entities = [
+    hasTable('world_entities')
+      ? formatSigRow(db.get(
+        'SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END) AS act FROM world_entities WHERE book_id = ?',
+        [bookId]
+      ))
+      : '0',
+    hasTable('entity_state_values')
+      ? formatSigRow(db.get(
+        'SELECT COUNT(*) AS n, MAX(last_event_id) AS mx, MAX(updated_at) AS u, SUM(length(CAST(value_json AS BLOB))) AS bl FROM entity_state_values WHERE book_id = ?',
+        [bookId]
+      ))
+      : '0',
+    sigs.worlds,
+  ].join(';');
+  sigs.world_rules = hasTable('world_rules')
+    ? formatSigRow(db.get(
       'SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(enabled) AS en FROM world_rules WHERE book_id = ?',
       [bookId]
-    ));
-  }
-  if (branchId != null && hasTable('branch_event_tombstones')) {
-    pushRow(db.get(
-      'SELECT COUNT(*) AS n, MAX(id) AS mx FROM branch_event_tombstones WHERE book_id = ? AND branch_id = ?',
-      [bookId, branchId]
-    ));
-  }
-  return parts.join('|');
+    ))
+    : '0';
+  return sigs;
+}
+
+function computeBookSignature(bookId, branchId = null) {
+  return Object.values(computeBookGroupSignatures(bookId, branchId)).join('|');
 }
 
 function resolveBranchOverlay(bookId, branchId) {
@@ -357,154 +386,213 @@ function collectScopedEvents(bookId, branchId = null) {
   });
 }
 
-function collectBookDocuments(bookId, options = {}) {
-  const branchId = resolveBranchId(options);
+function buildChapterDocsForRow(bookId, ch) {
+  if (!ch || !ch.content) return [];
+  const docs = [];
+  const hash = revision(ch.content);
+  const paras = paragraphs(ch.content);
+  const sourceType = ch.locked ? 'chapter_final' : 'chapter_draft';
+  for (const para of paras) {
+    docs.push({
+      book_id: bookId,
+      source_type: sourceType,
+      source_id: String(ch.id),
+      chapter_id: ch.id,
+      anchor: anchors.chapterAnchor(ch.id, para.index, hash),
+      title: `${ch.locked ? '定稿' : '草稿'} · ${ch.title} · 第 ${para.index + 1} 段`,
+      body: para.text,
+      meta: {
+        paragraphIndex: para.index,
+        charStart: para.charStart,
+        charEnd: para.charEnd,
+        revisionHash: hash,
+        locked: Boolean(ch.locked),
+      },
+    });
+  }
+  return docs;
+}
+
+function collectGroupDocuments(bookId, groupName, branchId = null) {
   const docs = [];
 
-  // 1. Chapters (locked -> chapter_final, unlocked -> chapter_draft) indexed per paragraph
-  const chapters = db.all(
-    "SELECT id, title, content, locked FROM chapters WHERE book_id = ? AND content != '' ORDER BY id",
-    [bookId]
-  );
-  for (const ch of chapters) {
-    const hash = revision(ch.content);
-    const paras = paragraphs(ch.content);
-    const sourceType = ch.locked ? 'chapter_final' : 'chapter_draft';
-    for (const para of paras) {
+  if (groupName === 'chapters') {
+    const chapters = db.all(
+      "SELECT id, title, content, locked FROM chapters WHERE book_id = ? AND content != '' ORDER BY id",
+      [bookId]
+    );
+    for (const ch of chapters) {
+      docs.push(...buildChapterDocsForRow(bookId, ch));
+    }
+    return docs;
+  }
+
+  if (groupName === 'characters') {
+    const characters = db.all(
+      `SELECT c.*, GROUP_CONCAT(ca.alias, ' / ') AS aliases
+       FROM characters c
+       LEFT JOIN character_aliases ca ON ca.character_id = c.id
+       WHERE c.book_id = ?
+       GROUP BY c.id`,
+      [bookId]
+    );
+    for (const ch of characters) {
+      const body = [ch.name, ch.aliases, ch.role, ch.intro, ch.appearance, ch.personality, ch.background, ch.note]
+        .filter(Boolean).join(' ');
       docs.push({
         book_id: bookId,
-        source_type: sourceType,
+        source_type: 'character',
         source_id: String(ch.id),
-        chapter_id: ch.id,
-        anchor: anchors.chapterAnchor(ch.id, para.index, hash),
-        title: `${ch.locked ? '定稿' : '草稿'} · ${ch.title} · 第 ${para.index + 1} 段`,
-        body: para.text,
+        chapter_id: 0,
+        anchor: anchors.character(ch.id, 'name'),
+        title: `人物 · ${ch.name}`,
+        body,
+        meta: { quote: ch.intro || ch.role || ch.name, context: ch.aliases || '' },
+      });
+    }
+    return docs;
+  }
+
+  if (groupName === 'character_states') {
+    if (!hasTable('character_state_values')) return docs;
+    const rows = db.all(
+      `SELECT csv.character_id, csv.field_key, csv.value_json, csv.last_event_id,
+              c.name AS character_name, e.chapter_id
+       FROM character_state_values csv
+       JOIN characters c ON c.id = csv.character_id
+       LEFT JOIN story_events e ON e.id = csv.last_event_id
+       WHERE csv.book_id = ? AND c.archived_at IS NULL
+       ORDER BY csv.character_id, csv.field_key`,
+      [bookId]
+    );
+    for (const row of rows) {
+      let val = row.value_json;
+      try { val = JSON.parse(row.value_json); } catch (_) { /* keep raw */ }
+      const rendered = Array.isArray(val)
+        ? val.join(' ')
+        : (val && typeof val === 'object' ? JSON.stringify(val) : String(val == null ? '' : val));
+      if (!rendered.trim()) continue;
+      const sourceId = `${row.character_id}:${row.field_key}`;
+      docs.push({
+        book_id: bookId,
+        source_type: 'character_state',
+        source_id: sourceId,
+        chapter_id: row.chapter_id || 0,
+        anchor: anchors.characterState(row.character_id, row.field_key),
+        title: `人物状态 · ${row.character_name} · ${row.field_key}`,
+        body: `${row.character_name} ${row.field_key} ${rendered}`,
         meta: {
-          paragraphIndex: para.index,
-          charStart: para.charStart,
-          charEnd: para.charEnd,
-          revisionHash: hash,
-          locked: Boolean(ch.locked),
+          quote: `${row.character_name} · ${row.field_key}: ${rendered}`,
+          context: `${row.field_key}=${rendered}`,
+          chapterId: row.chapter_id || null,
         },
       });
     }
+    return docs;
   }
 
-  // 2. Characters + aliases
-  const characters = db.all(
-    `SELECT c.*, GROUP_CONCAT(ca.alias, ' / ') AS aliases
-     FROM characters c
-     LEFT JOIN character_aliases ca ON ca.character_id = c.id
-     WHERE c.book_id = ?
-     GROUP BY c.id`,
-    [bookId]
-  );
-  for (const ch of characters) {
-    const body = [ch.name, ch.aliases, ch.role, ch.intro, ch.appearance, ch.personality, ch.background, ch.note]
-      .filter(Boolean).join(' ');
-    docs.push({
-      book_id: bookId,
-      source_type: 'character',
-      source_id: String(ch.id),
-      chapter_id: 0,
-      anchor: anchors.character(ch.id, 'name'),
-      title: `人物 · ${ch.name}`,
-      body,
-      meta: { quote: ch.intro || ch.role || ch.name, context: ch.aliases || '' },
-    });
+  if (groupName === 'relations') {
+    const relations = db.all(
+      `SELECT r.*, a.name AS a_name, b.name AS b_name, t.forward_label, e.chapter_id AS source_chapter_id
+       FROM character_relations r
+       JOIN characters a ON a.id = r.endpoint_a
+       JOIN characters b ON b.id = r.endpoint_b
+       JOIN relation_type_definitions t ON t.id = r.relation_type_id
+       LEFT JOIN story_events e ON e.id = r.last_event_id
+       WHERE r.book_id = ? AND r.lifecycle != 'ended'`,
+      [bookId]
+    );
+    for (const rel of relations) {
+      docs.push({
+        book_id: bookId,
+        source_type: 'relation',
+        source_id: rel.public_id,
+        chapter_id: rel.source_chapter_id || 0,
+        anchor: anchors.relation(rel.public_id),
+        title: `${rel.a_name} ↔ ${rel.b_name} · ${rel.forward_label}`,
+        body: `${rel.a_name} ${rel.b_name} ${rel.forward_label} ${rel.note || ''}`,
+        meta: {
+          secrecy: rel.secrecy,
+          quote: rel.note || `${rel.forward_label}，强度 ${rel.strength}`,
+          context: `${rel.polarity} / ${rel.lifecycle} / ${rel.secrecy}`,
+          chapterId: rel.source_chapter_id || null,
+        },
+      });
+    }
+    return docs;
   }
 
-  // 3. Active character relations (non-ended; bi-temporal filtering in search)
-  const relations = db.all(
-    `SELECT r.*, a.name AS a_name, b.name AS b_name, t.forward_label, e.chapter_id AS source_chapter_id
-     FROM character_relations r
-     JOIN characters a ON a.id = r.endpoint_a
-     JOIN characters b ON b.id = r.endpoint_b
-     JOIN relation_type_definitions t ON t.id = r.relation_type_id
-     LEFT JOIN story_events e ON e.id = r.last_event_id
-     WHERE r.book_id = ? AND r.lifecycle != 'ended'`,
-    [bookId]
-  );
-  for (const rel of relations) {
-    docs.push({
-      book_id: bookId,
-      source_type: 'relation',
-      source_id: rel.public_id,
-      chapter_id: rel.source_chapter_id || 0,
-      anchor: anchors.relation(rel.public_id),
-      title: `${rel.a_name} ↔ ${rel.b_name} · ${rel.forward_label}`,
-      body: `${rel.a_name} ${rel.b_name} ${rel.forward_label} ${rel.note || ''}`,
-      meta: {
-        secrecy: rel.secrecy,
-        quote: rel.note || `${rel.forward_label}，强度 ${rel.strength}`,
-        context: `${rel.polarity} / ${rel.lifecycle} / ${rel.secrecy}`,
-        chapterId: rel.source_chapter_id || null,
-      },
-    });
+  if (groupName === 'events') {
+    const events = collectScopedEvents(bookId, branchId);
+    for (const ev of events) {
+      docs.push({
+        book_id: bookId,
+        source_type: 'event',
+        source_id: String(ev.id),
+        chapter_id: ev.chapter_id || 0,
+        anchor: anchors.event(ev.id),
+        title: `故事事件 · ${ev.title}`,
+        body: `${ev.title} ${ev.summary || ''} ${ev.source_quote || ''}`,
+        meta: {
+          quote: ev.source_quote || ev.summary || ev.title,
+          context: ev.summary || '',
+          paragraphIndex: ev.paragraph_index,
+          revisionHash: ev.source_revision_hash || '',
+          storyTimeOrder: ev.story_time_order,
+          stale: Boolean(ev.source_stale),
+          branchId: ev.branch_id != null ? Number(ev.branch_id) : null,
+        },
+      });
+    }
+    return docs;
   }
 
-  // 4. Non-superseded story_events scoped to branchId (default: main canon branch_id IS NULL)
-  const events = collectScopedEvents(bookId, branchId);
-  for (const ev of events) {
-    docs.push({
-      book_id: bookId,
-      source_type: 'event',
-      source_id: String(ev.id),
-      chapter_id: ev.chapter_id || 0,
-      anchor: anchors.event(ev.id),
-      title: `故事事件 · ${ev.title}`,
-      body: `${ev.title} ${ev.summary || ''} ${ev.source_quote || ''}`,
-      meta: {
-        quote: ev.source_quote || ev.summary || ev.title,
-        context: ev.summary || '',
-        paragraphIndex: ev.paragraph_index,
-        revisionHash: ev.source_revision_hash || '',
-        storyTimeOrder: ev.story_time_order,
-        stale: Boolean(ev.source_stale),
-        branchId: ev.branch_id != null ? Number(ev.branch_id) : null,
-      },
-    });
+  if (groupName === 'threads') {
+    const threads = db.all('SELECT * FROM story_threads WHERE book_id = ?', [bookId]);
+    for (const th of threads) {
+      docs.push({
+        book_id: bookId,
+        source_type: 'thread',
+        source_id: String(th.id),
+        chapter_id: th.opened_chapter_id || 0,
+        anchor: anchors.thread(th.id),
+        title: `故事线索 · ${th.title}`,
+        body: `${th.title} ${th.summary || ''}`,
+        meta: {
+          quote: th.summary || th.title,
+          context: `${th.type} / ${th.status}`,
+          chapterId: th.opened_chapter_id || null,
+        },
+      });
+    }
+    return docs;
   }
 
-  // 5. Story threads
-  const threads = db.all('SELECT * FROM story_threads WHERE book_id = ?', [bookId]);
-  for (const th of threads) {
-    docs.push({
-      book_id: bookId,
-      source_type: 'thread',
-      source_id: String(th.id),
-      chapter_id: th.opened_chapter_id || 0,
-      anchor: anchors.thread(th.id),
-      title: `故事线索 · ${th.title}`,
-      body: `${th.title} ${th.summary || ''}`,
-      meta: {
-        quote: th.summary || th.title,
-        context: `${th.type} / ${th.status}`,
-        chapterId: th.opened_chapter_id || null,
-      },
-    });
+  if (groupName === 'worlds') {
+    const worlds = db.all('SELECT * FROM world_entries WHERE book_id = ?', [bookId]);
+    for (const w of worlds) {
+      docs.push({
+        book_id: bookId,
+        source_type: 'world',
+        source_id: String(w.id),
+        chapter_id: 0,
+        anchor: anchors.world(w.id),
+        title: `世界观 · ${w.title}`,
+        body: `${w.title} ${w.content || ''}`,
+        meta: { quote: w.content || w.title, context: w.title },
+      });
+    }
+    return docs;
   }
 
-  // 6. Legacy world entries
-  const worlds = db.all('SELECT * FROM world_entries WHERE book_id = ?', [bookId]);
-  for (const w of worlds) {
-    docs.push({
-      book_id: bookId,
-      source_type: 'world',
-      source_id: String(w.id),
-      chapter_id: 0,
-      anchor: anchors.world(w.id),
-      title: `世界观 · ${w.title}`,
-      body: `${w.title} ${w.content || ''}`,
-      meta: { quote: w.content || w.title, context: w.title },
-    });
-  }
-
-  // 7. Ontology world_entities (+ current entity_state_values when available)
-  if (hasTable('world_entities')) {
+  if (groupName === 'world_entities') {
+    if (!hasTable('world_entities')) return docs;
     const entities = db.all(
       'SELECT * FROM world_entities WHERE book_id = ? AND archived_at IS NULL ORDER BY id',
       [bookId]
+    );
+    const legacyWorldIds = new Set(
+      db.all('SELECT id FROM world_entries WHERE book_id = ?', [bookId]).map(r => Number(r.id))
     );
     const statesByEntity = new Map();
     if (entities.length && hasTable('entity_state_values')) {
@@ -523,13 +611,16 @@ function collectBookDocuments(bookId, options = {}) {
     }
     for (const we of entities) {
       const stateParts = statesByEntity.get(Number(we.id)) || [];
+      if (we.legacy_world_entry_id != null && legacyWorldIds.has(Number(we.legacy_world_entry_id)) && stateParts.length === 0) {
+        continue;
+      }
       const body = [we.name, we.entity_type, we.summary, ...stateParts].filter(Boolean).join(' ');
       docs.push({
         book_id: bookId,
         source_type: 'world_entity',
         source_id: String(we.id),
         chapter_id: 0,
-        anchor: `world_entity:${we.id}`,
+        anchor: anchors.worldEntity(we.id),
         title: `世界实体 · ${we.name}`,
         body,
         meta: {
@@ -538,10 +629,11 @@ function collectBookDocuments(bookId, options = {}) {
         },
       });
     }
+    return docs;
   }
 
-  // 8. Ontology world_rules (enabled rules)
-  if (hasTable('world_rules')) {
+  if (groupName === 'world_rules') {
+    if (!hasTable('world_rules')) return docs;
     const rules = db.all(
       'SELECT * FROM world_rules WHERE book_id = ? AND enabled = 1 ORDER BY id',
       [bookId]
@@ -562,9 +654,78 @@ function collectBookDocuments(bookId, options = {}) {
         },
       });
     }
+    return docs;
   }
 
   return docs;
+}
+
+const GROUP_SOURCE_TYPES = {
+  chapters: ['chapter_final', 'chapter_draft'],
+  characters: ['character'],
+  character_states: ['character_state'],
+  relations: ['relation'],
+  events: ['event'],
+  threads: ['thread'],
+  worlds: ['world'],
+  world_entities: ['world_entity'],
+  world_rules: ['world_rule'],
+};
+
+const ALL_GROUPS = Object.keys(GROUP_SOURCE_TYPES);
+
+function collectBookDocuments(bookId, options = {}) {
+  const branchId = resolveBranchId(options);
+  const docs = [];
+  for (const group of ALL_GROUPS) {
+    docs.push(...collectGroupDocuments(bookId, group, branchId));
+  }
+  return docs;
+}
+
+function insertFtsDoc(ftsScopeKey, doc) {
+  const tokenStr = tokenizeForStorage(`${doc.title} ${doc.body}`);
+  db.run(
+    `INSERT INTO evidence_fts (book_id, source_type, source_id, chapter_id, anchor, title, body, tokens)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [ftsScopeKey, doc.source_type, doc.source_id, doc.chapter_id, doc.anchor, doc.title, doc.body, tokenStr]
+  );
+}
+
+function deleteFtsSourceRows(ftsScopeKey, sourceTypes, sourceId) {
+  const placeholders = sourceTypes.map(() => '?').join(', ');
+  const res = db.run(
+    `DELETE FROM evidence_fts WHERE book_id = ? AND source_type IN (${placeholders}) AND source_id = ?`,
+    [ftsScopeKey, ...sourceTypes, String(sourceId)]
+  );
+  return Number(res.changes || 0);
+}
+
+function computeChapterMetaMap(bookId) {
+  const map = new Map();
+  const rows = db.all(
+    "SELECT id, title, locked, revision, updated_at, length(CAST(content AS BLOB)) AS bl FROM chapters WHERE book_id = ? AND content != '' ORDER BY id",
+    [bookId]
+  );
+  for (const r of rows) {
+    map.set(String(r.id), `${r.locked}|${r.revision}|${r.updated_at || ''}|${r.bl}|${r.title}`);
+  }
+  return map;
+}
+
+function groupDocsBySourceId(docs) {
+  const bySource = new Map();
+  const hashes = new Map();
+  for (const doc of docs) {
+    const sid = String(doc.source_id);
+    if (!bySource.has(sid)) bySource.set(sid, []);
+    bySource.get(sid).push(doc);
+  }
+  for (const [sid, list] of bySource.entries()) {
+    const fp = list.map(d => `${d.source_type}|${d.chapter_id}|${d.anchor}|${d.title}|${d.body}`).join('\n');
+    hashes.set(sid, fp);
+  }
+  return { bySource, hashes };
 }
 
 function syncBookFts(bookId, options = {}) {
@@ -579,33 +740,117 @@ function syncBookFts(bookId, options = {}) {
   // O(1) fast path: no SQLite writes occurred since last sync and scope was not invalidated
   if (!options.force && !dirtyScopes.has(cacheKey) && cached && currentEpoch && cached.writeEpoch === currentEpoch) {
     syncStats.fastPathHits += 1;
-    return { synced: true, cached: true, rebuilt: false };
+    return { synced: true, cached: true, rebuilt: false, incremental: false };
   }
 
   syncStats.signatureChecks += 1;
-  const signature = computeBookSignature(bookId, branchId);
+  const groupSignatures = computeBookGroupSignatures(bookId, branchId);
+  const signature = Object.values(groupSignatures).join('|');
   if (!options.force && !dirtyScopes.has(cacheKey) && cached && cached.signature === signature) {
     cached.writeEpoch = currentEpoch;
-    return { synced: true, cached: true, rebuilt: false };
+    return { synced: true, cached: true, rebuilt: false, incremental: false };
   }
 
-  const docs = collectBookDocuments(bookId, { branchId });
+  // Incremental dirty-record upsert/delete path when a prior synced snapshot exists
+  if (!options.force && !dirtyScopes.has(cacheKey) && cached && cached.groupSignatures && cached.groupRecords) {
+    const dirtyGroups = ALL_GROUPS.filter(g => cached.groupSignatures[g] !== groupSignatures[g]);
+    let upsertedRows = 0;
+    let deletedRows = 0;
+    const nextGroupRecords = new Map(cached.groupRecords);
+
+    db.transaction(() => {
+      for (const group of dirtyGroups) {
+        const sourceTypes = GROUP_SOURCE_TYPES[group];
+        const prevRecords = cached.groupRecords.get(group) || new Map();
+
+        if (group === 'chapters') {
+          const currMeta = computeChapterMetaMap(bookId);
+          for (const prevId of prevRecords.keys()) {
+            if (!currMeta.has(prevId)) {
+              deletedRows += deleteFtsSourceRows(ftsScopeKey, sourceTypes, prevId);
+            }
+          }
+          for (const [chId, fp] of currMeta.entries()) {
+            if (prevRecords.get(chId) === fp) continue;
+            deletedRows += deleteFtsSourceRows(ftsScopeKey, sourceTypes, chId);
+            const chRow = db.get('SELECT id, title, content, locked FROM chapters WHERE id = ? AND book_id = ?', [Number(chId), bookId]);
+            const chDocs = buildChapterDocsForRow(bookId, chRow);
+            for (const doc of chDocs) {
+              insertFtsDoc(ftsScopeKey, doc);
+              upsertedRows += 1;
+            }
+          }
+          nextGroupRecords.set(group, currMeta);
+        } else {
+          const groupDocs = collectGroupDocuments(bookId, group, branchId);
+          const { bySource, hashes } = groupDocsBySourceId(groupDocs);
+          for (const prevId of prevRecords.keys()) {
+            if (!hashes.has(prevId)) {
+              deletedRows += deleteFtsSourceRows(ftsScopeKey, sourceTypes, prevId);
+            }
+          }
+          for (const [sid, fp] of hashes.entries()) {
+            if (prevRecords.get(sid) === fp) continue;
+            deletedRows += deleteFtsSourceRows(ftsScopeKey, sourceTypes, sid);
+            for (const doc of (bySource.get(sid) || [])) {
+              insertFtsDoc(ftsScopeKey, doc);
+              upsertedRows += 1;
+            }
+          }
+          nextGroupRecords.set(group, hashes);
+        }
+      }
+    });
+
+    const postSyncEpoch = getDbWriteEpoch();
+    bookSyncCache.set(cacheKey, {
+      writeEpoch: postSyncEpoch,
+      signature,
+      groupSignatures,
+      groupRecords: nextGroupRecords,
+    });
+    dirtyScopes.delete(cacheKey);
+    syncStats.rebuilds += 1;
+    syncStats.incrementalUpdates += 1;
+    syncStats.upsertedRows += upsertedRows;
+    syncStats.deletedRows += deletedRows;
+    return {
+      synced: true,
+      cached: false,
+      rebuilt: true,
+      incremental: true,
+      upsertedRows,
+      deletedRows,
+      updatedGroups: dirtyGroups,
+    };
+  }
+
+  // Full rebuild path (initial sync, explicit force, or invalidateBookFts)
+  const groupRecords = new Map();
+  const docs = [];
+  for (const group of ALL_GROUPS) {
+    const groupDocs = collectGroupDocuments(bookId, group, branchId);
+    docs.push(...groupDocs);
+    if (group === 'chapters') {
+      groupRecords.set(group, computeChapterMetaMap(bookId));
+    } else {
+      groupRecords.set(group, groupDocsBySourceId(groupDocs).hashes);
+    }
+  }
+
   db.transaction(() => {
     db.run('DELETE FROM evidence_fts WHERE book_id = ?', [ftsScopeKey]);
     for (const doc of docs) {
-      const tokenStr = tokenizeForStorage(`${doc.title} ${doc.body}`);
-      db.run(
-        `INSERT INTO evidence_fts (book_id, source_type, source_id, chapter_id, anchor, title, body, tokens)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [ftsScopeKey, doc.source_type, doc.source_id, doc.chapter_id, doc.anchor, doc.title, doc.body, tokenStr]
-      );
+      insertFtsDoc(ftsScopeKey, doc);
     }
   });
   const postSyncEpoch = getDbWriteEpoch();
-  bookSyncCache.set(cacheKey, { writeEpoch: postSyncEpoch, signature });
+  bookSyncCache.set(cacheKey, { writeEpoch: postSyncEpoch, signature, groupSignatures, groupRecords });
   dirtyScopes.delete(cacheKey);
   syncStats.rebuilds += 1;
-  return { synced: true, cached: false, rebuilt: true, count: docs.length };
+  syncStats.fullRebuilds += 1;
+  syncStats.upsertedRows += docs.length;
+  return { synced: true, cached: false, rebuilt: true, incremental: false, count: docs.length };
 }
 
 function hydrateFtsRow(bookId, row, score, docLookup) {
@@ -661,6 +906,8 @@ function isHitPermittedInScope(bookId, hit, scope, excludeChapterId, branchId = 
     } else if (hit.sourceType === 'relation') {
       const relRow = db.get('SELECT public_id, secrecy FROM character_relations WHERE book_id = ? AND public_id = ?', [bookId, hit.sourceId]);
       if (!relRow || !isRelationVisibleToViewer(relRow, scope.epistemic)) return false;
+    } else if (hit.sourceType === 'character_state') {
+      if (scope.epistemic.hiddenStateKeys && scope.epistemic.hiddenStateKeys.has(hit.sourceId)) return false;
     }
     if (Array.isArray(scope.epistemic.secretKeywords) && scope.epistemic.secretKeywords.length) {
       const hay = `${hit.title} ${hit.quote} ${hit.context}`;
@@ -758,7 +1005,7 @@ function searchFts(bookId, queryText, options = {}) {
   try {
     rows = db.all(
       `SELECT book_id, source_type, source_id, chapter_id, anchor, title, body,
-              bm25(evidence_fts, 2.0, 1.0, 1.5) AS rank
+              bm25(evidence_fts, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 1.0, 1.5) AS rank
        FROM evidence_fts
        WHERE book_id = ? AND evidence_fts MATCH ?
        ORDER BY rank ASC

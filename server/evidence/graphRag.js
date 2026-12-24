@@ -12,6 +12,30 @@ const DEFAULT_MAX_NODES = 600;
 const DEFAULT_ALPHA = 0.85;
 const DEFAULT_MAX_ITERATIONS = 15;
 const DEFAULT_EPSILON = 1e-4;
+const MAX_GRAPH_CACHE_ENTRIES = 16;
+
+const backboneCache = new Map(); // cacheKey -> { writeEpoch, fingerprint, backbone }
+const graphCacheStats = { hits: 0, misses: 0 };
+
+function getDbWriteEpoch() {
+  try {
+    const tc = db.get('SELECT total_changes() AS tc')?.tc ?? 0;
+    const dv = db.get('PRAGMA data_version')?.data_version ?? 0;
+    return `${tc}:${dv}`;
+  } catch (_) {
+    return '';
+  }
+}
+
+function resetGraphCache() {
+  backboneCache.clear();
+  graphCacheStats.hits = 0;
+  graphCacheStats.misses = 0;
+}
+
+function getGraphCacheStats() {
+  return { ...graphCacheStats, entries: backboneCache.size };
+}
 
 function hasTable(name) {
   try {
@@ -117,6 +141,57 @@ function parseRefTargetId(value) {
   return null;
 }
 
+function parseRefTargetIds(value) {
+  if (Array.isArray(value)) {
+    const out = [];
+    for (const item of value) {
+      const id = parseRefTargetId(item);
+      if (id != null) out.push(id);
+    }
+    return out;
+  }
+  const single = parseRefTargetId(value);
+  return single != null ? [single] : [];
+}
+
+function formatFpRow(row) {
+  if (!row) return '0';
+  return Object.values(row).map(v => (v == null ? '' : String(v))).join(',');
+}
+
+function computeBackboneFingerprint(bookId, branchId = null) {
+  const parts = [
+    formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u FROM characters WHERE book_id = ?', [bookId])),
+    formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(ca.id) AS mx FROM character_aliases ca JOIN characters c ON c.id = ca.character_id WHERE c.book_id = ?', [bookId])),
+    formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx, SUM(length(CAST(title AS BLOB)) + length(CAST(content AS BLOB))) AS bl FROM world_entries WHERE book_id = ?', [bookId])),
+    formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(last_event_id) AS mx, MAX(updated_at) AS u FROM character_relations WHERE book_id = ?', [bookId])),
+    formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u FROM story_threads WHERE book_id = ?', [bookId])),
+    formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx FROM story_event_changes WHERE book_id = ?', [bookId])),
+    branchId != null
+      ? formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx FROM story_events WHERE book_id = ? AND (branch_id IS NULL OR branch_id = ?)', [bookId, branchId]))
+      : formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx FROM story_events WHERE book_id = ? AND branch_id IS NULL', [bookId])),
+  ];
+  if (hasTable('world_entities')) {
+    parts.push(formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END) AS act FROM world_entities WHERE book_id = ?', [bookId])));
+  }
+  if (hasTable('entity_state_values')) {
+    parts.push(formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(last_event_id) AS mx, MAX(updated_at) AS u, SUM(length(CAST(value_json AS BLOB))) AS bl FROM entity_state_values WHERE book_id = ?', [bookId])));
+  }
+  if (hasTable('world_rules')) {
+    parts.push(formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(enabled) AS en FROM world_rules WHERE book_id = ?', [bookId])));
+  }
+  if (hasTable('event_witnesses')) {
+    parts.push(formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx FROM event_witnesses WHERE book_id = ?', [bookId])));
+  }
+  if (hasTable('event_causal_edges')) {
+    parts.push(formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx FROM event_causal_edges WHERE book_id = ?', [bookId])));
+  }
+  if (branchId != null && hasTable('branch_event_tombstones')) {
+    parts.push(formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx FROM branch_event_tombstones WHERE book_id = ? AND branch_id = ?', [bookId, branchId])));
+  }
+  return parts.join('|');
+}
+
 function addNode(graph, key, hit, maxNodes) {
   if (graph.nodes.has(key)) return true;
   if (graph.nodes.size >= maxNodes) return false;
@@ -134,11 +209,8 @@ function addEdge(graph, a, b, weight = 1.0) {
   mb.set(a, (mb.get(a) || 0) + weight);
 }
 
-function buildEntityPassageGraph(bookId, options = {}) {
-  const scope = options.narrativeScope || narrativeScope(bookId, options.chapterId);
-  const branchId = resolveBranchId(options);
+function buildEntityBackbone(bookId, scope, branchId, maxNodes) {
   const branchOverlay = resolveBranchOverlay(bookId, branchId);
-  const maxNodes = options.maxNodes || DEFAULT_MAX_NODES;
   const isPov = scope?.epistemicMode === 'pov' && Boolean(scope.epistemic);
   const hiddenKeywords = isPov && Array.isArray(scope.epistemic.secretKeywords)
     ? scope.epistemic.secretKeywords.filter(Boolean)
@@ -148,6 +220,8 @@ function buildEntityPassageGraph(bookId, options = {}) {
     adj: new Map(),   // anchor -> Map(neighborAnchor -> weight)
     charTerms: [],    // [{ anchor, terms: [name, aliases...] }]
     worldTerms: [],   // [{ anchor, term }]
+    eventMeta: [],    // [{ id, key, chapterId, paragraphIndex }]
+    eventChapterByAnchor: new Map(),
   };
 
   // 1. Characters + aliases
@@ -253,22 +327,46 @@ function buildEntityPassageGraph(bookId, options = {}) {
       }
     }
     if (worldEntityAnchorById.size > 0 && hasTable('entity_state_values')) {
+      const entityRefFieldTargets = new Map([
+        ['holder', 'character'],
+        ['owner', 'character'],
+        ['leader', 'character'],
+        ['location', 'location'],
+        ['controller', 'faction'],
+        ['headquarters', 'location'],
+      ]);
+      if (hasTable('entity_field_definitions')) {
+        for (const def of db.all(
+          "SELECT field_key, ref_target_type FROM entity_field_definitions WHERE book_id = ? AND value_type = 'entity_ref' AND enabled = 1",
+          [bookId]
+        )) {
+          if (def.field_key) {
+            entityRefFieldTargets.set(def.field_key, def.ref_target_type || '');
+          }
+        }
+      }
       for (const st of db.all(
         'SELECT entity_id, field_key, value_json FROM entity_state_values WHERE book_id = ?',
         [bookId]
       )) {
         const entityKey = worldEntityAnchorById.get(Number(st.entity_id));
         if (!entityKey) continue;
+        if (!entityRefFieldTargets.has(st.field_key)) continue;
+        const targetType = entityRefFieldTargets.get(st.field_key);
         let val = null;
         try { val = JSON.parse(st.value_json); } catch (_) { val = st.value_json; }
-        const refId = parseRefTargetId(val);
-        if (!refId) continue;
-        if (st.field_key === 'holder' || st.field_key === 'leader') {
-          const cKey = charAnchorById.get(refId);
-          if (cKey) addEdge(graph, entityKey, cKey, 1.0);
-        } else if (st.field_key === 'location' || st.field_key === 'controller' || st.field_key === 'headquarters') {
-          const targetEntityKey = worldEntityAnchorById.get(refId);
-          if (targetEntityKey) addEdge(graph, entityKey, targetEntityKey, 1.0);
+        const refIds = parseRefTargetIds(val);
+        for (const refId of refIds) {
+          if (targetType === 'character') {
+            const cKey = charAnchorById.get(refId);
+            if (cKey) addEdge(graph, entityKey, cKey, 1.0);
+          } else if (targetType) {
+            const targetEntityKey = worldEntityAnchorById.get(refId);
+            if (targetEntityKey) addEdge(graph, entityKey, targetEntityKey, 1.0);
+          } else {
+            const targetKey = worldEntityAnchorById.get(refId) || charAnchorById.get(refId);
+            if (targetKey) addEdge(graph, entityKey, targetKey, 1.0);
+          }
         }
       }
     }
@@ -393,6 +491,15 @@ function buildEntityPassageGraph(bookId, options = {}) {
     if (addNode(graph, key, hit, maxNodes)) {
       eventAnchorById.set(Number(ev.id), key);
       validEventIds.add(Number(ev.id));
+      if (ev.chapter_id) {
+        graph.eventMeta.push({
+          id: Number(ev.id),
+          key,
+          chapterId: Number(ev.chapter_id),
+          paragraphIndex: ev.paragraph_index != null ? Number(ev.paragraph_index) : 0,
+        });
+        graph.eventChapterByAnchor.set(key, Number(ev.chapter_id));
+      }
     }
   }
 
@@ -598,17 +705,197 @@ function buildEntityPassageGraph(bookId, options = {}) {
     } catch (_) { /* event_causal_edges optional */ }
   }
 
-  // 6. Chapter & draft passages within scope (bounded by remaining node budget)
-  const chapters = db.all(
-    `SELECT c.id, c.title, c.content, c.locked
-     FROM chapters c
-     LEFT JOIN volumes v ON v.id = c.volume_id
-     WHERE c.book_id = ? AND c.content != '' ${chapterClause(scope, 'c.id')}
-     ORDER BY COALESCE(v.sort_order, 2147483647), c.sort_order, c.id`,
-    [bookId]
-  );
+  // Entity-to-entity mention edges within the cached backbone
+  for (const [nodeKey, hit] of graph.nodes.entries()) {
+    const text = `${hit.title} ${hit.quote} ${hit.context}`;
+    for (const ct of graph.charTerms) {
+      if (ct.anchor === nodeKey) continue;
+      if (ct.terms.some(term => text.includes(term))) {
+        addEdge(graph, nodeKey, ct.anchor, 0.85);
+      }
+    }
+    for (const wt of graph.worldTerms) {
+      if (wt.anchor === nodeKey) continue;
+      if (text.includes(wt.term)) {
+        addEdge(graph, nodeKey, wt.anchor, 0.9);
+      }
+    }
+  }
+
+  return graph;
+}
+
+function getCachedEntityBackbone(bookId, scope, branchId, maxNodes) {
+  const dbPath = db.getFilePath ? db.getFilePath() : 'default';
+  const scopeKey = scope
+    ? `${scope.chapterId ?? 'all'}:${scope.historical ? 1 : 0}:${scope.storyTimeOrder ?? ''}:${scope.epistemicMode || 'omniscient'}:${scope.viewerCharacterId ?? ''}`
+    : 'none';
+  const cacheKey = `${dbPath}:${bookId}:${branchId != null ? `b${branchId}` : 'main'}:${scopeKey}:${maxNodes}`;
+  const currentEpoch = getDbWriteEpoch();
+  const cached = backboneCache.get(cacheKey);
+
+  if (cached && currentEpoch && cached.writeEpoch === currentEpoch) {
+    backboneCache.delete(cacheKey);
+    backboneCache.set(cacheKey, cached);
+    graphCacheStats.hits += 1;
+    return cached.backbone;
+  }
+
+  const fingerprint = computeBackboneFingerprint(bookId, branchId);
+  if (cached && cached.fingerprint === fingerprint) {
+    cached.writeEpoch = currentEpoch;
+    backboneCache.delete(cacheKey);
+    backboneCache.set(cacheKey, cached);
+    graphCacheStats.hits += 1;
+    return cached.backbone;
+  }
+
+  graphCacheStats.misses += 1;
+  const backbone = buildEntityBackbone(bookId, scope, branchId, maxNodes);
+  if (backboneCache.size >= MAX_GRAPH_CACHE_ENTRIES) {
+    const oldestKey = backboneCache.keys().next().value;
+    if (oldestKey !== undefined) backboneCache.delete(oldestKey);
+  }
+  backboneCache.set(cacheKey, { writeEpoch: currentEpoch, fingerprint, backbone });
+  return backbone;
+}
+
+function cloneBackbone(backbone) {
+  const nodes = new Map(backbone.nodes);
+  const adj = new Map();
+  for (const [k, m] of backbone.adj.entries()) {
+    adj.set(k, new Map(m));
+  }
+  return {
+    nodes,
+    adj,
+    charTerms: backbone.charTerms,
+    worldTerms: backbone.worldTerms,
+    eventMeta: backbone.eventMeta,
+    eventChapterByAnchor: backbone.eventChapterByAnchor,
+  };
+}
+
+function resolveSeedAnchor(graph, hit) {
+  if (!hit) return null;
+  let key = hit.anchor;
+  if (key && graph.nodes.has(key)) return key;
+  if (hit.sourceType === 'character') key = anchors.character(hit.sourceId, 'name');
+  else if (hit.sourceType === 'world') key = anchors.world(hit.sourceId);
+  else if (hit.sourceType === 'world_entity') key = `world_entity:${hit.sourceId}`;
+  else if (hit.sourceType === 'world_rule') key = `world_rule:${hit.sourceId}`;
+  else if (hit.sourceType === 'event') key = anchors.event(hit.sourceId);
+  else if (hit.sourceType === 'relation') key = anchors.relation(hit.sourceId);
+  else if (hit.sourceType === 'thread') key = anchors.thread(hit.sourceId);
+  return key && graph.nodes.has(key) ? key : null;
+}
+
+function collectPriorityChapterIds(backbone, seedHits, scope) {
+  const ordered = [];
+  const seen = new Set();
+  const push = cid => {
+    const n = Number(cid);
+    if (!Number.isInteger(n) || n <= 0 || seen.has(n)) return;
+    if (scope?.allowedIdSet && !scope.allowedIdSet.has(n)) return;
+    seen.add(n);
+    ordered.push(n);
+  };
+
+  // Tier 1: chapters directly referenced by seed hits
+  const seedBackboneKeys = [];
+  if (Array.isArray(seedHits)) {
+    for (const hit of seedHits) {
+      if (!hit) continue;
+      if (hit.location && hit.location.chapterId) push(hit.location.chapterId);
+      if (hit.sourceType === 'chapter_final' || hit.sourceType === 'chapter_draft') {
+        push(hit.sourceId);
+      }
+      const key = resolveSeedAnchor(backbone, hit);
+      if (key) seedBackboneKeys.push(key);
+    }
+  }
+
+  // Tier 2: chapters linked to 1-2 hop neighbor events of seed entities + active scope cursor chapter
+  if (scope?.chapterId) push(scope.chapterId);
+  if (seedBackboneKeys.length) {
+    const visited = new Set(seedBackboneKeys);
+    let frontier = seedBackboneKeys;
+    for (let depth = 0; depth < 2; depth += 1) {
+      const nextFrontier = [];
+      for (const u of frontier) {
+        const chId = backbone.eventChapterByAnchor.get(u);
+        if (chId) push(chId);
+        const neighbors = backbone.adj.get(u);
+        if (!neighbors) continue;
+        for (const v of neighbors.keys()) {
+          if (visited.has(v)) continue;
+          visited.add(v);
+          nextFrontier.push(v);
+          const vChId = backbone.eventChapterByAnchor.get(v);
+          if (vChId) push(vChId);
+        }
+      }
+      frontier = nextFrontier;
+      if (!frontier.length) break;
+    }
+  }
+
+  return ordered;
+}
+
+function buildEntityPassageGraph(bookId, options = {}) {
+  const scope = options.narrativeScope || narrativeScope(bookId, options.chapterId);
+  const branchId = resolveBranchId(options);
+  const maxNodes = options.maxNodes || DEFAULT_MAX_NODES;
+  const isPov = scope?.epistemicMode === 'pov' && Boolean(scope.epistemic);
+  const hiddenKeywords = isPov && Array.isArray(scope.epistemic.secretKeywords)
+    ? scope.epistemic.secretKeywords.filter(Boolean)
+    : [];
+
+  const backbone = getCachedEntityBackbone(bookId, scope, branchId, maxNodes);
+  const graph = cloneBackbone(backbone);
+
+  // Query-windowed passage subgraph: Tier 1 (seed chapters) -> Tier 2 (2-hop neighbor & cursor chapters) -> Tier 3 (recent chapters DESC)
+  const priorityChapterIds = collectPriorityChapterIds(backbone, options.seedHits, scope);
+  const prioritySet = new Set(priorityChapterIds);
+  const orderedChapters = [];
+
+  if (priorityChapterIds.length > 0 && graph.nodes.size < maxNodes) {
+    const placeholders = priorityChapterIds.map(() => '?').join(', ');
+    const priorityRows = db.all(
+      `SELECT id, title, content, locked
+       FROM chapters
+       WHERE book_id = ? AND content != '' AND id IN (${placeholders})`,
+      [bookId, ...priorityChapterIds]
+    );
+    const byId = new Map(priorityRows.map(r => [Number(r.id), r]));
+    for (const cid of priorityChapterIds) {
+      const row = byId.get(cid);
+      if (row) orderedChapters.push(row);
+    }
+  }
+
+  if (graph.nodes.size < maxNodes) {
+    const recentLimit = Math.max(40, Math.min(200, maxNodes - graph.nodes.size));
+    const recentRows = db.all(
+      `SELECT c.id, c.title, c.content, c.locked
+       FROM chapters c
+       LEFT JOIN volumes v ON v.id = c.volume_id
+       WHERE c.book_id = ? AND c.content != '' ${chapterClause(scope, 'c.id')}
+       ORDER BY COALESCE(v.sort_order, 2147483647) DESC, c.sort_order DESC, c.id DESC
+       LIMIT ?`,
+      [bookId, recentLimit]
+    );
+    for (const row of recentRows) {
+      if (!prioritySet.has(Number(row.id))) {
+        orderedChapters.push(row);
+      }
+    }
+  }
+
   const passageByChapterPara = new Map();
-  for (const ch of chapters) {
+  const addedPassages = [];
+  for (const ch of orderedChapters) {
     if (graph.nodes.size >= maxNodes) break;
     const hash = revision(ch.content);
     const paras = paragraphs(ch.content);
@@ -639,30 +926,26 @@ function buildEntityPassageGraph(bookId, options = {}) {
       };
       if (addNode(graph, key, hit, maxNodes)) {
         passageByChapterPara.set(`${ch.id}:${para.index}`, key);
+        addedPassages.push([key, hit]);
       }
     }
   }
 
   // Link events to their source chapter passages
-  for (const ev of events) {
-    const evKey = eventAnchorById.get(Number(ev.id));
-    if (!evKey || !ev.chapter_id) continue;
-    const pIdx = ev.paragraph_index != null ? ev.paragraph_index : 0;
-    const pKey = passageByChapterPara.get(`${ev.chapter_id}:${pIdx}`);
-    if (pKey) addEdge(graph, evKey, pKey, 1.2);
+  for (const ev of graph.eventMeta) {
+    const pKey = passageByChapterPara.get(`${ev.chapterId}:${ev.paragraphIndex}`);
+    if (pKey) addEdge(graph, ev.key, pKey, 1.2);
   }
 
-  // Mention-based edges: link characters & world entries to any node mentioning their name/title
-  for (const [nodeKey, hit] of graph.nodes.entries()) {
+  // Mention-based edges for newly added passage nodes only
+  for (const [nodeKey, hit] of addedPassages) {
     const text = `${hit.title} ${hit.quote} ${hit.context}`;
     for (const ct of graph.charTerms) {
-      if (ct.anchor === nodeKey) continue;
       if (ct.terms.some(term => text.includes(term))) {
         addEdge(graph, nodeKey, ct.anchor, 0.85);
       }
     }
     for (const wt of graph.worldTerms) {
-      if (wt.anchor === nodeKey) continue;
       if (text.includes(wt.term)) {
         addEdge(graph, nodeKey, wt.anchor, 0.9);
       }
@@ -741,6 +1024,7 @@ function expandWithGraphPpr(bookId, seedHits, options = {}) {
     chapterId: options.chapterId,
     branchId: resolveBranchId(options),
     maxNodes: options.maxNodes || DEFAULT_MAX_NODES,
+    seedHits,
   });
   if (!graph.nodes.size) return [];
 
@@ -789,6 +1073,8 @@ module.exports = {
   buildEntityPassageGraph,
   runPersonalizedPageRank,
   expandWithGraphPpr,
+  resetGraphCache,
+  getGraphCacheStats,
   DEFAULT_MAX_NODES,
   DEFAULT_ALPHA,
   DEFAULT_MAX_ITERATIONS,
