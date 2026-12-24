@@ -285,6 +285,11 @@ export function getAsOfState(bookId, params) {
 
 // ---- 4. Epistemic Partitioning ----
 
+function mergeProposalPayload(payload, options) {
+	if (!options || typeof options !== "object") return payload;
+	return { ...(payload || {}), ...options };
+}
+
 export function getEpistemicMatrix(bookId, params) {
 	return api(
 		"GET",
@@ -299,12 +304,18 @@ export function listWitnesses(bookId, params) {
 	);
 }
 
-export function recordWitness(bookId, payload) {
+export function recordWitness(bookId, payload, options) {
 	return api(
 		"POST",
 		`/api/books/${encodeBook(bookId)}/epistemic/witnesses`,
-		payload,
+		mergeProposalPayload(payload, options),
 	);
+}
+
+export function deleteWitness(bookId, witnessId, options) {
+	const qs = buildQuery(options);
+	const path = `/api/books/${encodeBook(bookId)}/epistemic/witnesses/${encodeURIComponent(witnessId)}${qs}`;
+	return options ? api("DELETE", path, options) : api("DELETE", path);
 }
 
 export function listBeliefs(bookId, params) {
@@ -314,26 +325,61 @@ export function listBeliefs(bookId, params) {
 	);
 }
 
-export function upsertBelief(bookId, payload) {
+export function listBeliefHistory(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/epistemic/beliefs/history${buildQuery(params)}`,
+	);
+}
+
+export function upsertBelief(bookId, payload, options) {
 	return api(
 		"POST",
 		`/api/books/${encodeBook(bookId)}/epistemic/beliefs`,
-		payload,
+		mergeProposalPayload(payload, options),
 	);
 }
 
-export function deleteBelief(bookId, beliefId) {
+export function deleteBelief(bookId, beliefId, options) {
+	const qs = buildQuery(options);
+	const path = `/api/books/${encodeBook(bookId)}/epistemic/beliefs/${encodeURIComponent(beliefId)}${qs}`;
+	return options ? api("DELETE", path, options) : api("DELETE", path);
+}
+
+export function listSecondOrderBeliefs(bookId, params) {
 	return api(
-		"DELETE",
-		`/api/books/${encodeBook(bookId)}/epistemic/beliefs/${encodeURIComponent(beliefId)}`,
+		"GET",
+		`/api/books/${encodeBook(bookId)}/epistemic/second-order${buildQuery(params)}`,
 	);
 }
 
-export function revealFact(bookId, payload) {
+export function upsertSecondOrderBelief(bookId, payload, options) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/epistemic/second-order`,
+		mergeProposalPayload(payload, options),
+	);
+}
+
+export function getEpistemicGaps(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/epistemic/gaps${buildQuery(params)}`,
+	);
+}
+
+export function getDramaticIrony(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/epistemic/dramatic-irony${buildQuery(params)}`,
+	);
+}
+
+export function revealFact(bookId, payload, options) {
 	return api(
 		"POST",
 		`/api/books/${encodeBook(bookId)}/epistemic/reveal`,
-		payload,
+		mergeProposalPayload(payload, options),
 	);
 }
 

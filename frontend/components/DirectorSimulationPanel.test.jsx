@@ -124,7 +124,16 @@ describe("DirectorSimulationPanel（真实后端推演与 SSE 流）", () => {
 					return { simulation: simSnapshot, events: [] };
 				}
 				if (method === "POST" && path.includes("/epistemic/reveal")) {
-					return { belief: { id: 9, status: "known" }, witness: null };
+					return {
+						staged: true,
+						proposal: { id: 501, title: "揭示事实" },
+					};
+				}
+				if (method === "POST" && path.includes("/epistemic/beliefs")) {
+					return {
+						staged: true,
+						proposal: { id: 502, title: "角色认知更新" },
+					};
 				}
 				if (
 					method === "POST" &&
@@ -226,7 +235,7 @@ describe("DirectorSimulationPanel（真实后端推演与 SSE 流）", () => {
 			"finished",
 		);
 
-		// 验证 disclosure_gate 交互决策（向角色揭示）
+		// 验证 disclosure_gate 交互决策（向角色揭示，遵守零自动写正典 -> mode: 'proposal'）
 		await act(async () => {
 			host.querySelector("[data-gate-reveal]").click();
 		});
@@ -234,9 +243,12 @@ describe("DirectorSimulationPanel（真实后端推演与 SSE 流）", () => {
 		expect(
 			apiCalls.some(
 				(c) =>
-					c.method === "POST" && c.path === "/api/books/7/epistemic/reveal",
+					c.method === "POST" &&
+					c.path === "/api/books/7/epistemic/reveal" &&
+					c.body?.mode === "proposal",
 			),
 		).toBe(true);
+		expect(host.textContent).toContain("待审提案");
 
 		// 验证提案评审台直达链接
 		const reviewLink = host.querySelector('[data-open-proposal-review="1"]');

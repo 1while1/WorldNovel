@@ -5,23 +5,37 @@ import {
 	acceptProposal,
 	batchReviewProposals,
 	cancelBackfill,
+	checkDisclosure,
 	createWorldEntityLink,
+	deleteBelief,
+	deleteWitness,
 	deleteWorldEntityLink,
 	extractChapterProposals,
 	getBackfillStatus,
+	getDramaticIrony,
+	getEpistemicGaps,
+	getEpistemicMatrix,
 	getProposal,
+	listBeliefHistory,
+	listBeliefs,
 	listExtractionRuns,
 	listProposalDiscards,
 	listProposalRevisions,
 	listProposals,
+	listSecondOrderBeliefs,
+	listWitnesses,
 	listWorldEntityLinks,
 	mergeProposal,
+	recordWitness,
 	rejectProposal,
 	rejectProposalsByJob,
+	revealFact,
 	startBackfill,
 	testWorldRule,
 	updateProposal,
 	updateWorldEntityLink,
+	upsertBelief,
+	upsertSecondOrderBelief,
 	verifyProposal,
 } from "./world-model-api.js";
 
@@ -224,6 +238,185 @@ describe("world-model-api proposal & backfill wrappers", () => {
 				rule_type: "custom_guard",
 				config: { version: 1, scope: "event" },
 				mode: "event",
+			},
+		);
+	});
+
+	it("wires all epistemic wrappers with temporal, 2nd-order, witness, disclosure, and proposal-mode parameters", async () => {
+		const bid = "book/7";
+		const enc = encodeURIComponent(bid);
+
+		await getEpistemicMatrix(bid, {
+			chapter_id: 5,
+			story_time_order: 20,
+			branch_id: 2,
+			include_second_order: true,
+			include_gaps: true,
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/epistemic/matrix?chapter_id=5&story_time_order=20&branch_id=2&include_second_order=true&include_gaps=true`,
+			undefined,
+		);
+
+		await listWitnesses(bid, { event_id: 21, visibility: "covert" });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/epistemic/witnesses?event_id=21&visibility=covert`,
+			undefined,
+		);
+
+		await recordWitness(
+			bid,
+			{
+				event_id: 21,
+				character_id: 2,
+				witness_role: "overheard",
+				visibility: "covert",
+			},
+			{ mode: "proposal" },
+		);
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/epistemic/witnesses`,
+			{
+				event_id: 21,
+				character_id: 2,
+				witness_role: "overheard",
+				visibility: "covert",
+				mode: "proposal",
+			},
+		);
+
+		await deleteWitness(bid, 41);
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"DELETE",
+			`/api/books/${enc}/epistemic/witnesses/41`,
+			undefined,
+		);
+
+		await listBeliefs(bid, { character_id: 1, fact_key: "secret_1" });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/epistemic/beliefs?character_id=1&fact_key=secret_1`,
+			undefined,
+		);
+
+		await listBeliefHistory(bid, { character_id: 1, fact_key: "secret_1" });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/epistemic/beliefs/history?character_id=1&fact_key=secret_1`,
+			undefined,
+		);
+
+		await upsertBelief(
+			bid,
+			{ character_id: 1, fact_key: "secret_1", status: "false_belief" },
+			{ mode: "proposal" },
+		);
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/epistemic/beliefs`,
+			{
+				character_id: 1,
+				fact_key: "secret_1",
+				status: "false_belief",
+				mode: "proposal",
+			},
+		);
+
+		await deleteBelief(bid, 10, { mode: "proposal" });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"DELETE",
+			`/api/books/${enc}/epistemic/beliefs/10?mode=proposal`,
+			{ mode: "proposal" },
+		);
+
+		await listSecondOrderBeliefs(bid, { character_id: 1, chapter_id: 5 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/epistemic/second-order?character_id=1&chapter_id=5`,
+			undefined,
+		);
+
+		await upsertSecondOrderBelief(
+			bid,
+			{
+				character_id: 1,
+				about_character_id: 2,
+				attributed_status: "unknown",
+				fact_key: "secret_1",
+			},
+			{ stage_proposal: true },
+		);
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/epistemic/second-order`,
+			{
+				character_id: 1,
+				about_character_id: 2,
+				attributed_status: "unknown",
+				fact_key: "secret_1",
+				stage_proposal: true,
+			},
+		);
+
+		await getEpistemicGaps(bid, { chapter_id: 5, branch_id: 2 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/epistemic/gaps?chapter_id=5&branch_id=2`,
+			undefined,
+		);
+
+		await getDramaticIrony(bid, { story_time_order: 20 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/epistemic/dramatic-irony?story_time_order=20`,
+			undefined,
+		);
+
+		await revealFact(
+			bid,
+			{
+				character_id: 2,
+				fact_key: "secret_1",
+				revealer_character_id: 1,
+				mutual_knowledge: true,
+			},
+			{ mode: "proposal" },
+		);
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/epistemic/reveal`,
+			{
+				character_id: 2,
+				fact_key: "secret_1",
+				revealer_character_id: 1,
+				mutual_knowledge: true,
+				mode: "proposal",
+			},
+		);
+
+		await checkDisclosure(bid, {
+			viewer_character_id: 1,
+			text: "台词",
+			chapter_id: 5,
+			story_time_order: 20,
+			branch_id: 2,
+			listener_character_ids: [2, 3],
+			enable_llm_check: true,
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/epistemic/disclosure-check`,
+			{
+				viewer_character_id: 1,
+				text: "台词",
+				chapter_id: 5,
+				story_time_order: 20,
+				branch_id: 2,
+				listener_character_ids: [2, 3],
+				enable_llm_check: true,
 			},
 		);
 	});
