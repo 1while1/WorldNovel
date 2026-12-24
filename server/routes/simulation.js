@@ -6,8 +6,10 @@
 // - POST   /:bookId/simulations/:simId/cancel  Explicitly cancel an active simulation
 // - POST   /:bookId/simulations/:simId/promote Promote scratchpad deltas into pending event_proposals
 const express = require('express');
+const db = require('../db');
 const sim = require('../simulation/orchestrator');
 const proseRenderer = require('../simulation/proseRenderer');
+const { validateWorldbuildingSetup } = require('../domain/worldbuildingValidator');
 const { DomainError } = require('../domain/errors');
 
 const router = express.Router({ mergeParams: true });
@@ -48,6 +50,81 @@ function assertSimulationBook(bookId, simId) {
   return state;
 }
 
+// Static simulation pre-flight & inspection endpoints (MUST be registered before /:simId)
+router.post('/:bookId/simulations/validate-setup', (req, res, next) => {
+  try {
+    const bookId = Number(req.params.bookId);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = validateWorldbuildingSetup(db, bookId, {
+      participantIds: body.participantIds ?? body.participant_ids ?? body.characterIds ?? body.character_ids,
+      branchId: body.branchId ?? body.branch_id,
+      asOfChapter: body.asOfChapter ?? body.as_of_chapter ?? body.chapterId ?? body.chapter_id,
+      storyTimeOrder: body.storyTimeOrder ?? body.story_time_order,
+    });
+    return res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:bookId/simulations/preview-input', (req, res, next) => {
+  try {
+    const bookId = Number(req.params.bookId);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const preview = sim.previewSimulationInputs(bookId, {
+      participantIds: body.participantIds ?? body.participant_ids ?? body.characterIds ?? body.character_ids,
+      premise: body.premise,
+      branchId: body.branchId ?? body.branch_id,
+      asOfChapter: body.asOfChapter ?? body.as_of_chapter ?? body.chapterId ?? body.chapter_id,
+      storyTimeOrder: body.storyTimeOrder ?? body.story_time_order,
+      proactiveMode: Boolean(body.proactiveMode ?? body.proactive_mode),
+      overrides: body.overrides,
+    });
+    return res.json(preview);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:bookId/simulations/diff-inputs', (req, res, next) => {
+  try {
+    const bookId = Number(req.params.bookId);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const diff = sim.diffSimulationInputs(bookId, {
+      snapshotA: body.snapshotA ?? body.snapshot_a,
+      snapshotB: body.snapshotB ?? body.snapshot_b,
+    });
+    return res.json(diff);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:bookId/simulations/counterfactual-diff', async (req, res, next) => {
+  try {
+    const bookId = Number(req.params.bookId);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = await sim.runCounterfactualDiff({
+      db,
+      bookId,
+      targetCharacterId: body.targetCharacterId ?? body.target_character_id ?? body.characterId ?? body.character_id,
+      participantIds: body.participantIds ?? body.participant_ids ?? body.characterIds ?? body.character_ids,
+      premise: body.premise,
+      branchId: body.branchId ?? body.branch_id,
+      asOfChapter: body.asOfChapter ?? body.as_of_chapter ?? body.chapterId ?? body.chapter_id,
+      storyTimeOrder: body.storyTimeOrder ?? body.story_time_order,
+      proactiveMode: Boolean(body.proactiveMode ?? body.proactive_mode),
+      perturbation: body.perturbation,
+      overrides: body.overrides,
+      modelOverrides: sanitizeModelOverrides(body.modelOverrides || body.model_overrides),
+      useLlm: Boolean(body.useLlm ?? body.use_llm),
+    });
+    return res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.post('/:bookId/simulations', async (req, res, next) => {
   try {
     const bookId = Number(req.params.bookId);
@@ -55,7 +132,7 @@ router.post('/:bookId/simulations', async (req, res, next) => {
     const { session, promise } = sim.startSimulation({
       bookId,
       premise: body.premise,
-      characterIds: body.characterIds || body.character_ids,
+      characterIds: body.characterIds || body.character_ids || body.participantIds || body.participant_ids,
       turns: body.turns,
       chapterId: body.chapterId ?? body.chapter_id,
       branchId: body.branchId ?? body.branch_id,
@@ -63,6 +140,8 @@ router.post('/:bookId/simulations', async (req, res, next) => {
       storyTimeOrder: body.storyTimeOrder ?? body.story_time_order,
       beatSheet: body.beatSheet ?? body.beat_sheet ?? body.beats,
       maxTurnRetries: body.maxTurnRetries ?? body.max_turn_retries,
+      maxBlockedRetries: body.maxBlockedRetries ?? body.max_blocked_retries,
+      proactiveMode: Boolean(body.proactiveMode ?? body.proactive_mode),
       modelOverrides: sanitizeModelOverrides(body.modelOverrides || body.model_overrides),
       budgets: body.budgets,
       includeCritic: Boolean(body.includeCritic ?? body.include_critic),
@@ -73,6 +152,16 @@ router.post('/:bookId/simulations', async (req, res, next) => {
     }
     return res.status(202).json({ simulation: session });
   } catch (err) {
+    if (err && err.code === 'WORLDBUILDING_VALIDATION_FAILED' && err.status === 422) {
+      return res.status(422).json({
+        error: {
+          code: err.code,
+          message: err.message,
+          details: err.details || null,
+        },
+        validation: err.details?.validation || null,
+      });
+    }
     next(err);
   }
 });
@@ -93,6 +182,19 @@ router.get('/:bookId/simulations/:simId', (req, res, next) => {
     const limit = req.query.limit !== undefined ? Number(req.query.limit) : undefined;
     const events = sim.listSimulationEvents(req.params.simId, { afterSeq, limit });
     return res.json({ simulation, events });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/:bookId/simulations/:simId/decision-inputs', (req, res, next) => {
+  try {
+    assertSimulationBook(req.params.bookId, req.params.simId);
+    const result = sim.getSimulationDecisionInputs(req.params.simId, {
+      characterId: req.query.characterId ?? req.query.character_id,
+      turn: req.query.turn,
+    });
+    return res.json(result);
   } catch (err) {
     next(err);
   }
