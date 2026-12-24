@@ -60,6 +60,7 @@ router.post('/:bookId/simulations', async (req, res, next) => {
       chapterId: body.chapterId ?? body.chapter_id,
       branchId: body.branchId ?? body.branch_id,
       sceneId: body.sceneId ?? body.scene_id,
+      storyTimeOrder: body.storyTimeOrder ?? body.story_time_order,
       beatSheet: body.beatSheet ?? body.beat_sheet ?? body.beats,
       maxTurnRetries: body.maxTurnRetries ?? body.max_turn_retries,
       modelOverrides: sanitizeModelOverrides(body.modelOverrides || body.model_overrides),
@@ -212,6 +213,7 @@ router.post('/:bookId/simulations/:simId/resume', async (req, res, next) => {
       directorNote: body.directorNote ?? body.director_note,
       additionalTurns: body.additionalTurns ?? body.additional_turns,
       turns: body.turns,
+      storyTimeOrder: body.storyTimeOrder ?? body.story_time_order,
       maxTurnRetries: body.maxTurnRetries ?? body.max_turn_retries,
       modelOverrides: sanitizeModelOverrides(body.modelOverrides || body.model_overrides),
       budgets: body.budgets,
@@ -236,7 +238,7 @@ async function handleRenderProse(req, res, next) {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const render = await proseRenderer.renderSimulationProse(req.params.simId, {
       bookId,
-      povCharacterId: body.povCharacterId ?? body.pov_character_id,
+      povCharacterId: body.povCharacterId ?? body.pov_character_id ?? body.viewerCharacterId ?? body.viewer_character_id,
       turnStart: body.turnStart ?? body.turn_start,
       turnEnd: body.turnEnd ?? body.turn_end,
       modelOverride: sanitizeModelOverride(body.modelOverride ?? body.model_override),

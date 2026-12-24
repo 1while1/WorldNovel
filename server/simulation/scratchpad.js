@@ -4,7 +4,9 @@
 const proposals = require('../domain/proposals');
 const relations = require('../domain/relations');
 
-function createScratchpad({ simId, bookId, branchId = null, chapterId = null, initialState = null } = {}) {
+function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sceneId = null, storyTimeOrder = null, initialState = null } = {}) {
+  const effectiveSceneId = sceneId ?? initialState?.sceneId ?? null;
+  const effectiveStoryTimeOrder = storyTimeOrder ?? initialState?.storyTimeOrder ?? null;
   const mutations = Array.isArray(initialState?.mutations)
     ? initialState.mutations.map(m => ({ ...m }))
     : [];
@@ -70,6 +72,10 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, in
       mutation: record.mutation || 'write',
       args: record.args && typeof record.args === 'object' ? JSON.parse(JSON.stringify(record.args)) : {},
       bookId: Number(record.bookId || bookId) || null,
+      branchId: record.branchId ?? branchId ?? null,
+      chapterId: record.chapterId ?? chapterId ?? null,
+      sceneId: record.sceneId ?? effectiveSceneId ?? null,
+      storyTimeOrder: record.storyTimeOrder ?? effectiveStoryTimeOrder ?? null,
       actor: record.actor || 'agent',
       source: record.source || 'simulation',
       sessionId: record.sessionId || (simId ? `sim:${simId}` : 'sim:anonymous'),
@@ -247,6 +253,8 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, in
       bookId: Number(bookId) || null,
       branchId: branchId ?? null,
       chapterId: chapterId ?? null,
+      sceneId: effectiveSceneId ?? null,
+      storyTimeOrder: effectiveStoryTimeOrder ?? null,
       mutations: mutations.map(m => ({ ...m })),
       proposals: proposalDeltas.map(p => ({ ...p })),
       notes: notes.map(n => ({ ...n })),

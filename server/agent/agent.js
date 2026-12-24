@@ -536,18 +536,52 @@ async function runAgentHeadless(messages, agentSpec = {}, context = {}) {
 
   const readReceipts = [];
   const readAttempts = [];
+  const firstDefined = (...values) => {
+    for (const v of values) {
+      if (v !== undefined && v !== null && v !== '') return v;
+    }
+    return null;
+  };
+  const mergedChapterId = firstDefined(spec.chapterId, spec.chapter_id, context.chapterId, context.chapter_id);
+  const mergedBranchId = firstDefined(spec.branchId, spec.branch_id, context.branchId, context.branch_id);
+  const mergedSceneId = firstDefined(spec.sceneId, spec.scene_id, context.sceneId, context.scene_id);
+  const mergedStoryTimeOrder = firstDefined(spec.storyTimeOrder, spec.story_time_order, context.storyTimeOrder, context.story_time_order);
+  const mergedPovCharacterId = firstDefined(spec.povCharacterId, spec.pov_character_id, context.povCharacterId, context.pov_character_id);
+  const mergedViewerCharacterId = firstDefined(
+    spec.viewerCharacterId, spec.viewer_character_id,
+    context.viewerCharacterId, context.viewer_character_id,
+    mergedPovCharacterId
+  );
+  const mergedEpistemicMode = firstDefined(spec.epistemicMode, spec.epistemic_mode, context.epistemicMode, context.epistemic_mode);
+  const explicitSpecScope = spec.narrativeScope ?? spec.narrative_scope ?? null;
+  const inheritedContextScope = context.narrativeScope ?? context.narrative_scope ?? null;
+  let mergedNarrativeScope = explicitSpecScope || inheritedContextScope || null;
+  if (!explicitSpecScope && mergedNarrativeScope) {
+    const numEq = (a, b) => (a == null && b == null) || (a != null && b != null && Number(a) === Number(b));
+    const scopeConflicts = (mergedChapterId != null && !numEq(mergedChapterId, mergedNarrativeScope.chapterId))
+      || (mergedBranchId != null && !numEq(mergedBranchId, mergedNarrativeScope.branchId))
+      || (mergedSceneId != null && !numEq(mergedSceneId, mergedNarrativeScope.sceneId))
+      || (mergedStoryTimeOrder != null && !numEq(mergedStoryTimeOrder, mergedNarrativeScope.storyTimeOrder))
+      || (mergedViewerCharacterId != null && !numEq(mergedViewerCharacterId, mergedNarrativeScope.viewerCharacterId))
+      || (mergedEpistemicMode != null && mergedEpistemicMode !== mergedNarrativeScope.epistemicMode);
+    if (scopeConflicts) {
+      mergedNarrativeScope = null;
+    }
+  }
+
   const tools = await buildTools({
     ...context,
     toolProfile,
     autonomyMode,
     scratchpad,
-    viewerCharacterId,
-    povCharacterId: spec.povCharacterId ?? context.povCharacterId ?? null,
-    branchId: spec.branchId ?? context.branchId ?? null,
-    sceneId: spec.sceneId ?? context.sceneId ?? null,
-    epistemicMode: spec.epistemicMode ?? context.epistemicMode ?? null,
-    storyTimeOrder: spec.storyTimeOrder ?? context.storyTimeOrder ?? null,
-    narrativeScope: spec.narrativeScope ?? context.narrativeScope ?? null,
+    chapterId: mergedChapterId ?? mergedNarrativeScope?.chapterId ?? null,
+    viewerCharacterId: mergedViewerCharacterId ?? mergedNarrativeScope?.viewerCharacterId ?? null,
+    povCharacterId: mergedPovCharacterId ?? null,
+    branchId: mergedBranchId ?? mergedNarrativeScope?.branchId ?? null,
+    sceneId: mergedSceneId ?? mergedNarrativeScope?.sceneId ?? null,
+    epistemicMode: mergedEpistemicMode ?? mergedNarrativeScope?.epistemicMode ?? null,
+    storyTimeOrder: mergedStoryTimeOrder ?? mergedNarrativeScope?.storyTimeOrder ?? null,
+    narrativeScope: mergedNarrativeScope,
     role,
     turn: spec.turn ?? context.turn ?? null,
     source: spec.source || context.source || (role ? `sim:${role}` : 'agent'),

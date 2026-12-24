@@ -57,6 +57,26 @@ function normalizeContext(context, tool, args, opts = {}) {
       throw new DomainError('BOOK_NOT_FOUND', '工具需要有效的当前书籍', 404);
     }
   }
+  const rawScope = context.narrativeScope || context.narrative_scope || null;
+  const explicitChapterId = parsePositiveInt(context.chapterId ?? context.chapter_id);
+  const explicitBranchId = parsePositiveInt(context.branchId ?? context.branch_id);
+  const explicitSceneId = parsePositiveInt(context.sceneId ?? context.scene_id);
+  const explicitEpistemicMode = context.epistemicMode || context.epistemic_mode || null;
+  const explicitPovCharacterId = parsePositiveInt(context.povCharacterId ?? context.pov_character_id);
+  const explicitViewerCharacterId = parsePositiveInt(
+    context.viewerCharacterId ?? context.viewer_character_id ?? context.povCharacterId ?? context.pov_character_id
+  );
+  const explicitStoryTimeOrder = parseOptionalFiniteNumber(context.storyTimeOrder ?? context.story_time_order);
+  const scopeMismatch = Boolean(rawScope && (
+    (explicitChapterId != null && rawScope.chapterId != null && Number(explicitChapterId) !== Number(rawScope.chapterId))
+    || (explicitBranchId != null && Number(explicitBranchId) !== Number(rawScope.branchId))
+    || (explicitSceneId != null && Number(explicitSceneId) !== Number(rawScope.sceneId))
+    || (explicitStoryTimeOrder != null && (rawScope.storyTimeOrder == null || Number(explicitStoryTimeOrder) !== Number(rawScope.storyTimeOrder)))
+    || (explicitViewerCharacterId != null && Number(explicitViewerCharacterId) !== Number(rawScope.viewerCharacterId))
+    || (explicitEpistemicMode != null && explicitEpistemicMode !== rawScope.epistemicMode)
+  ));
+  const effectiveNarrativeScope = scopeMismatch ? null : rawScope;
+
   return {
     profile: context.profile || 'writing',
     sessionId: String(context.sessionId || `${context.profile || 'writing'}:book:${bookId}`),
@@ -82,14 +102,14 @@ function normalizeContext(context, tool, args, opts = {}) {
     // Headless simulation runtime: sandboxed scratchpad & optional POV viewer
     autonomyMode: context.autonomyMode === 'sandbox' ? 'sandbox' : 'interactive',
     scratchpad: context.scratchpad || null,
-    chapterId: parsePositiveInt(context.chapterId ?? context.chapter_id),
-    narrativeScope: context.narrativeScope || null,
-    branchId: parsePositiveInt(context.branchId ?? context.branch_id),
-    sceneId: parsePositiveInt(context.sceneId ?? context.scene_id),
-    epistemicMode: context.epistemicMode || context.epistemic_mode || null,
-    viewerCharacterId: parsePositiveInt(context.viewerCharacterId ?? context.viewer_character_id ?? context.povCharacterId ?? context.pov_character_id),
-    povCharacterId: parsePositiveInt(context.povCharacterId ?? context.pov_character_id),
-    storyTimeOrder: parseOptionalFiniteNumber(context.storyTimeOrder ?? context.story_time_order),
+    chapterId: explicitChapterId ?? parsePositiveInt(effectiveNarrativeScope?.chapterId),
+    narrativeScope: effectiveNarrativeScope,
+    branchId: explicitBranchId ?? parsePositiveInt(effectiveNarrativeScope?.branchId),
+    sceneId: explicitSceneId ?? parsePositiveInt(effectiveNarrativeScope?.sceneId),
+    epistemicMode: explicitEpistemicMode || effectiveNarrativeScope?.epistemicMode || null,
+    viewerCharacterId: explicitViewerCharacterId ?? parsePositiveInt(effectiveNarrativeScope?.viewerCharacterId),
+    povCharacterId: explicitPovCharacterId,
+    storyTimeOrder: explicitStoryTimeOrder ?? parseOptionalFiniteNumber(effectiveNarrativeScope?.storyTimeOrder),
     role: typeof context.role === 'string' && context.role ? context.role : null,
     turn: context.turn ?? null,
   };
@@ -427,6 +447,10 @@ async function executeTool(context, name, args = {}, confirmationId = '', opts =
       mutation: tool.mutation,
       args: normalized.args,
       bookId: normalized.bookId,
+      chapterId: normalized.chapterId,
+      branchId: normalized.branchId,
+      sceneId: normalized.sceneId,
+      storyTimeOrder: normalized.storyTimeOrder,
       actor: normalized.actor,
       source: normalized.source,
       sessionId: normalized.sessionId,
