@@ -614,39 +614,40 @@ function rowsAsOf(bookId, chapterId) {
   });
 }
 
-function getRelations(bookId, characterId, filters = {}) {
-  const bid = ensureBook(bookId);
-  const focusId = positiveId(characterId, 'character_id');
-  getCharacter(bid, focusId, 'character_id');
-  let rows;
+function resolveRelationRows(bid, filters = {}) {
   if (filters.as_of_story_time !== undefined && filters.as_of_story_time !== '') {
     const asOf = require('./temporalState').getAsOfState(bid, {
       as_of_story_time: filters.as_of_story_time,
       branch_id: filters.branch_id,
       mode: 'story_time',
     });
-    rows = asOf.relations;
-  } else if (filters.as_of_scene !== undefined && filters.as_of_scene !== '') {
+    return asOf.relations;
+  }
+  if (filters.as_of_scene !== undefined && filters.as_of_scene !== '') {
     const asOf = require('./temporalState').getAsOfState(bid, {
       as_of_scene: filters.as_of_scene,
       branch_id: filters.branch_id,
       mode: filters.mode,
     });
-    rows = asOf.relations;
-  } else if (filters.branch_id !== undefined && filters.branch_id !== '') {
+    return asOf.relations;
+  }
+  if (filters.branch_id !== undefined && filters.branch_id !== '') {
     const asOf = require('./temporalState').getAsOfState(bid, {
       as_of_chapter: filters.as_of_chapter,
       branch_id: filters.branch_id,
       mode: filters.mode,
     });
-    rows = asOf.relations;
-  } else if (filters.as_of_chapter) {
-    rows = rowsAsOf(bid, positiveId(filters.as_of_chapter, 'as_of_chapter'));
-  } else {
-    rows = currentRows(bid);
+    return asOf.relations;
   }
+  if (filters.as_of_chapter) {
+    return rowsAsOf(bid, positiveId(filters.as_of_chapter, 'as_of_chapter'));
+  }
+  return currentRows(bid);
+}
+
+function filterAndSortRelations(rows, filters = {}, focusId = null) {
   return rows.filter(row => {
-    if (Number(row.endpoint_a) !== focusId && Number(row.endpoint_b) !== focusId) return false;
+    if (focusId !== null && Number(row.endpoint_a) !== focusId && Number(row.endpoint_b) !== focusId) return false;
     if (filters.lifecycle && filters.lifecycle !== 'all' && row.lifecycle !== filters.lifecycle) return false;
     if (filters.secrecy && filters.secrecy !== 'all' && row.secrecy !== filters.secrecy) return false;
     if (filters.type && row.type_key !== filters.type && String(row.relation_type_id) !== String(filters.type)) return false;
@@ -657,7 +658,21 @@ function getRelations(bookId, characterId, filters = {}) {
   }).sort((left, right) =>
     Number(right.strength) - Number(left.strength) ||
     String(left.public_id).localeCompare(String(right.public_id))
-  ).map(row => decorate(row, focusId));
+  ).map(row => decorate(row, focusId !== null ? focusId : Number(row.endpoint_a)));
+}
+
+function listBookRelations(bookId, filters = {}) {
+  const bid = ensureBook(bookId);
+  const rows = resolveRelationRows(bid, filters);
+  return filterAndSortRelations(rows, filters, null);
+}
+
+function getRelations(bookId, characterId, filters = {}) {
+  const bid = ensureBook(bookId);
+  const focusId = positiveId(characterId, 'character_id');
+  getCharacter(bid, focusId, 'character_id');
+  const rows = resolveRelationRows(bid, filters);
+  return filterAndSortRelations(rows, filters, focusId);
 }
 
 function recordRelationChange(bookId, input = {}, actor = 'author') {
@@ -691,6 +706,7 @@ module.exports = {
   listRelationTypes,
   createRelationType,
   updateRelationType,
+  listBookRelations,
   getRelations,
   recordRelationChange,
   generatePublicId,

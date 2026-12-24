@@ -310,3 +310,57 @@ test('乱序提交事件后无需手动重建，当前状态即按叙事序（�
     '卷二第一章'
   );
 });
+
+test('getTimeline respects as_of_chapter narrative-order filtering across volumes and rejects cross-book chapter', async t => {
+  const location = createTempLocation();
+  t.after(() => cleanup(location));
+  await db.init({ filePath: location.filePath });
+  const bookId = createBook('时间线截止过滤');
+  const otherBookId = createBook('另一本书');
+  const characterId = characters.createCharacter(bookId, { name: '沈砚' }).character.id;
+
+  const vol1 = db.run("INSERT INTO volumes (book_id, title, sort_order) VALUES (?, '第一卷', 1)", [bookId]).lastInsertRowid;
+  const vol2 = db.run("INSERT INTO volumes (book_id, title, sort_order) VALUES (?, '第二卷', 2)", [bookId]).lastInsertRowid;
+  const c11 = db.run("INSERT INTO chapters (book_id, volume_id, title, content, sort_order) VALUES (?, ?, '第一章', '正文', 1)", [bookId, vol1]).lastInsertRowid;
+  const c12 = db.run("INSERT INTO chapters (book_id, volume_id, title, content, sort_order) VALUES (?, ?, '第二章', '正文', 2)", [bookId, vol1]).lastInsertRowid;
+  const c21 = db.run("INSERT INTO chapters (book_id, volume_id, title, content, sort_order) VALUES (?, ?, '第三章', '正文', 1)", [bookId, vol2]).lastInsertRowid;
+  const otherChapter = db.run("INSERT INTO chapters (book_id, title, content, sort_order) VALUES (?, '他书章', '正文', 1)", [otherBookId]).lastInsertRowid;
+
+  ledger.commitEvent(bookId, {
+    title: '卷一事件A',
+    chapter_id: c11,
+    changes: [{ change_kind: 'character_state', subject_ref: characterId, field_key: 'location', new_value: '北门' }],
+  });
+  ledger.commitEvent(bookId, {
+    title: '卷一事件B',
+    chapter_id: c12,
+    changes: [{ change_kind: 'character_state', subject_ref: characterId, field_key: 'location', new_value: '内城' }],
+  });
+  ledger.commitEvent(bookId, {
+    title: '卷二事件C',
+    chapter_id: c21,
+    changes: [{ change_kind: 'character_state', subject_ref: characterId, field_key: 'location', new_value: '南港' }],
+  });
+  ledger.commitEvent(bookId, {
+    title: '未绑定章节事件',
+    changes: [{ change_kind: 'character_state', subject_ref: characterId, field_key: 'location', new_value: '未知' }],
+  });
+
+  assert.deepEqual(
+    ledger.getTimeline(bookId, { as_of_chapter: c11 }).map(e => e.title),
+    ['卷一事件A']
+  );
+  assert.deepEqual(
+    ledger.getTimeline(bookId, { as_of_chapter: c12 }).map(e => e.title),
+    ['卷一事件A', '卷一事件B']
+  );
+  assert.deepEqual(
+    ledger.getTimeline(bookId, { as_of_chapter: c21 }).map(e => e.title),
+    ['卷一事件A', '卷一事件B', '卷二事件C']
+  );
+  assert.throws(
+    () => ledger.getTimeline(bookId, { as_of_chapter: otherChapter }),
+    err => err.code === 'CROSS_BOOK_REFERENCE'
+  );
+});
+

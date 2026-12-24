@@ -35,6 +35,16 @@ router.patch('/:bookId/relation-types/:typeId', (req, res, next) => {
   }));
 });
 
+router.get('/:bookId/relations', (req, res, next) => {
+  handle(res, next, () => ({
+    items: relations.listBookRelations(req.params.bookId, {
+      ...req.query,
+      lifecycle: req.query.lifecycle || 'active',
+      secrecy: req.query.secrecy || 'public',
+    }),
+  }));
+});
+
 router.get('/:bookId/characters/:characterId/relations', (req, res, next) => {
   handle(res, next, () => ({
     items: relations.getRelations(req.params.bookId, req.params.characterId, {
