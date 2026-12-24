@@ -5,6 +5,7 @@ const { buildTools } = require('./tools');
 const { toolErrorText } = require('../tools/adapters/ai-sdk');
 const runPolicy = require('../chat/run-policy');
 const { formatSystemEventEnvelope, isSystemEventEnvelope } = require('./history-messages');
+const { evaluateStepBudget } = require('./step-budget-guard');
 const llmCallLog = require('../llmCallLog');
 
 // 台账修复守则（评审 §8）：提示词只负责「决策顺序」，权限、版本校验与正典顺序均由代码强制
@@ -70,7 +71,9 @@ function toolRefusalNudge(steps, options = {}) {
 // 第一种入口处理：由服务端用**共享工具执行器**先做一次真实只读预备步骤（等价于 read_chapter），
 // 把真实读取结果作为系统证据注入本轮上下文——不塞伪造 tool_result，凭据照常由执行器写入
 // readReceipts；模型自己再读也会照常记凭据。判定与写作页共用 run-policy.verifyReads。
-async function performRequiredReads({ bookId, requiredReads, readReceipts, readAttempts, toolContext }) {
+async function performRequiredReads({ bookId, requiredReads, readReceipts, readAttempts, toolContext, maxChars = 4000 }) {
+  const effectiveMaxChars = Math.max(400, Math.floor(Number(maxChars) || 4000));
+  const evidenceSliceCap = Math.min(6000, Math.floor(effectiveMaxChars * 1.5));
   const evidence = [];
   for (const item of requiredReads) {
     const chapterId = Number(item && item.chapterId);
@@ -78,7 +81,7 @@ async function performRequiredReads({ bookId, requiredReads, readReceipts, readA
     try {
       const out = await require('../tools/executor').executeForModel(
         { ...toolContext, bookId: Number(item.bookId) || bookId, readReceipts, readAttempts },
-        'read_chapter', { chapterId, maxChars: 4000 },
+        'read_chapter', { chapterId, maxChars: effectiveMaxChars },
         { toolCallId: 'server-read-' + chapterId }
       );
       if (!out || out.ok !== true || !out.data) continue;
@@ -87,12 +90,25 @@ async function performRequiredReads({ bookId, requiredReads, readReceipts, readA
       evidence.push(
         '【本轮实际读取·系统核验】第' + (page.title || chapterId) + '章 chapterId=' + chapterId
         + '（读取时 revision=' + (receipt ? receipt.revision : '?') + '，observedAt=' + (receipt ? receipt.observedAt : '?') + '）\n'
-        + String(page.content || '').slice(0, 6000)
+        + String(page.content || '').slice(0, evidenceSliceCap)
         + '\n（以上为服务端读取到的当前正文，可作为本轮依据；不足部分请自行调用 read_chapter_range 续读。）'
       );
     } catch (_) { /* 读取失败留空：收尾核验给出 read_not_verified/read_failed，不谎称已读 */ }
   }
   return evidence;
+}
+
+function filterToolMap(tools, allowedTools) {
+  if (!allowedTools) return tools;
+  const allowSet = allowedTools instanceof Set
+    ? allowedTools
+    : (Array.isArray(allowedTools) ? new Set(allowedTools) : null);
+  if (!allowSet) return tools;
+  const filtered = {};
+  for (const [name, def] of Object.entries(tools || {})) {
+    if (allowSet.has(name)) filtered[name] = def;
+  }
+  return filtered;
 }
 
 function endResponseOnWatchdog(res) {
@@ -153,6 +169,13 @@ async function runAgent(messages, res, context = {}) {
   const modelOptions = require('../runtime/model-options').buildModelOptions({
     model: modelName, settings: {}, operation: 'agent', signal: controller.signal,
   });
+  const tokenBudget = require('./token-budget');
+  const activeContextWindow = Number.isFinite(Number(context.contextWindow)) && Number(context.contextWindow) > 0
+    ? Math.floor(Number(context.contextWindow))
+    : require('../llm').resolveContextWindow(modelName);
+  const desiredMaxOutputTokens = Number.isFinite(Number(context.maxOutputTokens)) && Number(context.maxOutputTokens) > 0
+    ? Math.floor(Number(context.maxOutputTokens))
+    : tokenBudget.resolveAdaptiveOutputReserve({ contextWindow: activeContextWindow, operation: 'agent', model: modelName });
   const watchdogMs = context.watchdogMs || modelOptions.watchdogMs || runPolicy.DEFAULT_MAX_DURATION_MS;
   const gate = runPolicy.createToolGate(runPolicy.createBudget({ maxDurationMs: watchdogMs }), { signal: controller.signal });
   // S3-02：服务端工具事件收集（onToolResult 观察钩子）——落会话的可信证据来源
@@ -191,6 +214,7 @@ async function runAgent(messages, res, context = {}) {
     if (requiredReads.length && !controller.signal.aborted) {
       const evidence = await performRequiredReads({
         bookId: Number(context.bookId), requiredReads, readReceipts, readAttempts,
+        maxChars: context.requiredReadMaxChars || tokenBudget.requiredReadMaxCharsForWindow(activeContextWindow),
         toolContext: {
           profile: 'agent', sessionId: context.sessionId, model: modelName, source: 'agent',
           actor: context.actor || 'author', runId: context.runId || null, signal: controller.signal,
@@ -209,7 +233,7 @@ async function runAgent(messages, res, context = {}) {
     }
   } catch (_) { /* 要求生成/预备读取失败不阻断运行：收尾核验会给出未核验状态 */ }
   const consolidatedSystem = systemBlocks.join('\n\n');
-  const tools = await buildTools({
+  const builtTools = await buildTools({
     ...context,
     model: modelName,
     runGate: gate,
@@ -217,6 +241,12 @@ async function runAgent(messages, res, context = {}) {
     readAttempts,
     onToolResult: (name, args, out) => toolEvents.push({ name, args, out }),
   });
+  const tools = filterToolMap(builtTools, context.allowedTools);
+  const activeToolSchemaTokens = Number.isFinite(Number(context.toolSchemaTokens)) && Number(context.toolSchemaTokens) >= 0
+    ? Math.floor(Number(context.toolSchemaTokens))
+    : tokenBudget.estimateToolSchemaTokens(context.mode === 'discuss' ? 'discuss' : 'execute', {
+      allowedTools: context.allowedTools || null,
+    });
 
   let emittedText = '';
   let persistedContent = null;
@@ -266,7 +296,7 @@ async function runAgent(messages, res, context = {}) {
       cacheHitTokens: u.cacheHitTokens,
       cacheMissTokens: u.cacheMissTokens,
       reasoningTokens: u.reasoningTokens,
-      outputReserve: modelOptions.maxOutputTokens,
+      outputReserve: desiredMaxOutputTokens,
       finishReason: reason || finishReason || '',
       status: status || 'ok',
       error: error ? String(error.message || error).slice(0, 500) : '',
@@ -280,18 +310,44 @@ async function runAgent(messages, res, context = {}) {
     messages: modelMessages,
     tools,
     stopWhen: options => gate.stop(options),
-    // A-5：上一步真被拒时，下一步带一句纠正话（命中 InvalidToolInputError 同族也给）。
-    // system 在该步是**覆盖**语义，所以必须带上完整合并后的本轮系统提示，不能丢失书快照/证据/摘要。
-    prepareStep: ({ steps }) => {
+    // A-5 + Wave 2A: per-step context-budget guard with read-only tool folding,
+    // adaptive maxOutputTokens clamping, and toolRefusalNudge preservation.
+    prepareStep: ({ steps, messages: stepMessages }) => {
       const nudge = toolRefusalNudge(steps, { readOnly: context.mode === 'discuss' });
-      return nudge ? { system: consolidatedSystem + '\n\n' + nudge } : undefined;
+      const effectiveSystem = nudge ? consolidatedSystem + '\n\n' + nudge : consolidatedSystem;
+      const verdict = evaluateStepBudget({
+        contextWindow: activeContextWindow,
+        desiredMaxOutputTokens,
+        system: effectiveSystem,
+        toolSchemaTokens: activeToolSchemaTokens,
+        messages: Array.isArray(stepMessages) ? stepMessages : modelMessages,
+        steps,
+      });
+      if (verdict.action === 'pause') {
+        const budgetErr = Object.assign(new Error('context_budget'), {
+          code: 'CONTEXT_BUDGET_PAUSED',
+          __contextBudget: true,
+        });
+        gate.state = runPolicy.pausedState('context_budget', gate.budget);
+        reportOutcome(runPolicy.normalizeFinish({ state: gate.state }));
+        try { controller.abort(budgetErr); } catch (_) { /* already ended */ }
+        throw budgetErr;
+      }
+      if (!nudge && verdict.foldedCount === 0 && !verdict.clamped) {
+        return undefined;
+      }
+      return {
+        system: effectiveSystem,
+        ...(verdict.foldedCount > 0 ? { messages: verdict.messages } : {}),
+        ...(verdict.clamped ? { maxOutputTokens: verdict.maxOutputTokens } : {}),
+      };
     },
     abortSignal: controller.signal,
     // 禁止 AI SDK 叠加第二层重试：重试统一由 server/agent/model.js 的共享 fetch 包装器负责。
     maxRetries: 0,
     // ai SDK v6 的输出上限参数名为 maxOutputTokens（v4 旧名 maxTokens 已移除，
     // 传旧名会被静默忽略——此前 8000 上限从未生效，长任务输出受渠道默认值摆布）
-    maxOutputTokens: modelOptions.maxOutputTokens,
+    maxOutputTokens: desiredMaxOutputTokens,
     // 推理模型（o1/o3/o4-mini/gpt-5/deepseek-reasoner 等）按能力标志省略 temperature，避免 HTTP 400
     ...(modelOptions.omitTemperature ? {} : { temperature: 0.7 }),
     // 思考开关等渠道字段走 providerOptions 命名空间——键名必须是 SDK 实际读取的
@@ -314,6 +370,11 @@ async function runAgent(messages, res, context = {}) {
       });
     },
     onError: ({ error }) => {
+      if ((error && error.__contextBudget) || (gate.state && gate.state.status === 'paused' && gate.state.reason === 'context_budget')) {
+        reportOutcome(runPolicy.normalizeFinish({ state: gate.state }));
+        recordAgentCall({ status: 'ok', finishReason: 'context_budget' });
+        return;
+      }
       streamError = error;
       // 控制态定格 + 可解释 reason：watchdog 杀运行不冒充上游 5xx
       gate.state = { status: 'failed', reason: watchdogFired ? 'watchdog_timeout' : 'upstream_error', steps: gate.budget.steps };
@@ -399,7 +460,11 @@ async function runAgent(messages, res, context = {}) {
     }
     // S3-02 / C10-B：本轮回复与服务端工具事件落会话（正典存储），刷新/下一轮可回读。
     // 前端展示（finalContent）与后端落库口径保持一致；断连/中止时的部分输出同样保留。
-    const contentToPersist = persistedContent != null ? persistedContent : emittedText;
+    const contentToPersist = persistedContent != null
+      ? persistedContent
+      : (gate.state && gate.state.status === 'paused' && gate.state.reason === 'context_budget'
+        ? runPolicy.finalizeText(emittedText, gate.state).content
+        : emittedText);
     if (context.conversationId && (contentToPersist.trim() || toolEvents.length)) {
       try {
         persistConversationTurn(context.conversationId, context.runId, contentToPersist, toolEvents);
@@ -497,6 +562,13 @@ async function runAgentHeadless(messages, agentSpec = {}, context = {}) {
   const modelOptions = require('../runtime/model-options').buildModelOptions({
     model: modelName, settings: {}, operation: 'agent', signal: controller.signal,
   });
+  const tokenBudget = require('./token-budget');
+  const activeContextWindow = Number.isFinite(Number(spec.contextWindow ?? context.contextWindow)) && Number(spec.contextWindow ?? context.contextWindow) > 0
+    ? Math.floor(Number(spec.contextWindow ?? context.contextWindow))
+    : require('../llm').resolveContextWindow(modelName);
+  const desiredMaxOutputTokens = Number.isFinite(Number(spec.maxOutputTokens ?? context.maxOutputTokens)) && Number(spec.maxOutputTokens ?? context.maxOutputTokens) > 0
+    ? Math.floor(Number(spec.maxOutputTokens ?? context.maxOutputTokens))
+    : tokenBudget.resolveAdaptiveOutputReserve({ contextWindow: activeContextWindow, operation: 'agent', model: modelName });
   const watchdogMs = spec.watchdogMs || spec.maxDurationMs || context.watchdogMs || modelOptions.watchdogMs || runPolicy.DEFAULT_MAX_DURATION_MS;
   const budget = runPolicy.createBudget({
     maxSteps: spec.maxSteps ?? context.maxSteps ?? runPolicy.DEFAULT_MAX_STEPS,
@@ -569,7 +641,7 @@ async function runAgentHeadless(messages, agentSpec = {}, context = {}) {
     }
   }
 
-  const tools = await buildTools({
+  const builtTools = await buildTools({
     ...context,
     toolProfile,
     autonomyMode,
@@ -595,6 +667,14 @@ async function runAgentHeadless(messages, agentSpec = {}, context = {}) {
       emitEvent({ type: 'tool_result', role, tool: name, args, out });
     },
   });
+  const allowedTools = spec.allowedTools || context.allowedTools || null;
+  const tools = filterToolMap(builtTools, allowedTools);
+  const activeToolSchemaTokens = Number.isFinite(Number(spec.toolSchemaTokens ?? context.toolSchemaTokens)) && Number(spec.toolSchemaTokens ?? context.toolSchemaTokens) >= 0
+    ? Math.floor(Number(spec.toolSchemaTokens ?? context.toolSchemaTokens))
+    : tokenBudget.estimateToolSchemaTokens(toolProfile === 'agent-discuss' ? 'discuss' : 'execute', {
+      profile: toolProfile,
+      allowedTools,
+    });
 
   let emittedText = '';
   let watchdogFired = false;
@@ -644,7 +724,7 @@ async function runAgentHeadless(messages, agentSpec = {}, context = {}) {
       cacheHitTokens: u.cacheHitTokens,
       cacheMissTokens: u.cacheMissTokens,
       reasoningTokens: u.reasoningTokens,
-      outputReserve: spec.maxOutputTokens || modelOptions.maxOutputTokens,
+      outputReserve: desiredMaxOutputTokens,
       finishReason: reason || finishReason || '',
       status: status || 'ok',
       error: error ? String(error.message || error).slice(0, 500) : '',
@@ -659,13 +739,39 @@ async function runAgentHeadless(messages, agentSpec = {}, context = {}) {
     messages: modelMessages,
     tools,
     stopWhen: options => gate.stop(options),
-    prepareStep: ({ steps }) => {
+    prepareStep: ({ steps, messages: stepMessages }) => {
       const nudge = toolRefusalNudge(steps, { readOnly: isReadOnlyProfile });
-      return nudge ? { system: consolidatedSystem + '\n\n' + nudge } : undefined;
+      const effectiveSystem = nudge ? consolidatedSystem + '\n\n' + nudge : consolidatedSystem;
+      const verdict = evaluateStepBudget({
+        contextWindow: activeContextWindow,
+        desiredMaxOutputTokens,
+        system: effectiveSystem,
+        toolSchemaTokens: activeToolSchemaTokens,
+        messages: Array.isArray(stepMessages) ? stepMessages : modelMessages,
+        steps,
+      });
+      if (verdict.action === 'pause') {
+        const budgetErr = Object.assign(new Error('context_budget'), {
+          code: 'CONTEXT_BUDGET_PAUSED',
+          __contextBudget: true,
+        });
+        gate.state = runPolicy.pausedState('context_budget', gate.budget);
+        reportOutcome(runPolicy.normalizeFinish({ state: gate.state }));
+        try { controller.abort(budgetErr); } catch (_) { /* already ended */ }
+        throw budgetErr;
+      }
+      if (!nudge && verdict.foldedCount === 0 && !verdict.clamped) {
+        return undefined;
+      }
+      return {
+        system: effectiveSystem,
+        ...(verdict.foldedCount > 0 ? { messages: verdict.messages } : {}),
+        ...(verdict.clamped ? { maxOutputTokens: verdict.maxOutputTokens } : {}),
+      };
     },
     abortSignal: controller.signal,
     maxRetries: 0,
-    maxOutputTokens: spec.maxOutputTokens || modelOptions.maxOutputTokens,
+    maxOutputTokens: desiredMaxOutputTokens,
     ...(modelOptions.omitTemperature ? {} : { temperature: spec.temperature ?? 0.7 }),
     providerOptions: Object.keys(modelOptions.requestOverrides).length
       ? { [PROVIDER_NAME]: { ...modelOptions.requestOverrides } }
@@ -688,6 +794,11 @@ async function runAgentHeadless(messages, agentSpec = {}, context = {}) {
       });
     },
     onError: ({ error }) => {
+      if ((error && error.__contextBudget) || (gate.state && gate.state.status === 'paused' && gate.state.reason === 'context_budget')) {
+        reportOutcome(runPolicy.normalizeFinish({ state: gate.state }));
+        recordCall({ status: 'ok', finishReason: 'context_budget' });
+        return;
+      }
       streamError = error;
       gate.state = { status: 'failed', reason: watchdogFired ? 'watchdog_timeout' : 'upstream_error', steps: gate.budget.steps };
       reportOutcome(runPolicy.normalizeFinish({ error: watchdogFired ? { code: 'WATCHDOG_TIMEOUT' } : error, state: gate.state }));
@@ -742,9 +853,12 @@ async function runAgentHeadless(messages, agentSpec = {}, context = {}) {
     finalState = finalized.state;
   }
 
-  const effectiveError = watchdogFired
-    ? { code: 'WATCHDOG_TIMEOUT' }
-    : (streamError || (controller.signal.aborted ? (controller.signal.reason || Object.assign(new Error('aborted'), { name: 'AbortError' })) : null));
+  const pausedByContextBudget = gate.state && gate.state.status === 'paused' && gate.state.reason === 'context_budget';
+  const effectiveError = pausedByContextBudget
+    ? null
+    : (watchdogFired
+      ? { code: 'WATCHDOG_TIMEOUT' }
+      : (streamError || (controller.signal.aborted ? (controller.signal.reason || Object.assign(new Error('aborted'), { name: 'AbortError' })) : null)));
   const norm = runPolicy.normalizeFinish({
     finishReason,
     emittedText: finalContent,

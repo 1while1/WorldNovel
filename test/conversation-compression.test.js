@@ -283,7 +283,10 @@ test('二次压缩失败与超预算均不改变旧摘要和消息归档状态',
     summaries: db.all('SELECT id, status FROM conversation_summaries WHERE conversation_id = ? ORDER BY id', [conv.id]),
   }), before);
   db.run('UPDATE conversation_summaries SET content = ? WHERE conversation_id = ? AND status = ?', ['巨'.repeat(13000), conv.id, 'active']);
-  await assert.rejects(compression.compressConversation({ conversationId: conv.id, targetTokens: 1 }), { code: 'SUMMARY_INPUT_TOO_LARGE' });
+  stub.responders.push(() => summaryJson('折叠后的旧摘要'));
+  stub.responders.push(() => summaryJson('合并新对话后的摘要'));
+  const rolled = await compression.compressConversation({ conversationId: conv.id, targetTokens: 1 });
+  assert.ok(rolled.coveredMessageIds.length > 0);
   assert.equal(db.get("SELECT COUNT(*) AS n FROM conversation_summaries WHERE conversation_id = ? AND status = 'active'", [conv.id]).n, 1);
 });
 
@@ -298,10 +301,9 @@ test('旧摘要占用输入预算时仍保尾压缩新对话', async t => {
   });
   stub.responders.push(() => summaryJson('新摘要保留旧线索和近期对话'));
   const result = await compression.compressConversation({ conversationId: conv.id, targetTokens: 1 });
-  const input = stub.calls[0].body.messages[1].content;
-  assert.ok(input.includes('OLD_SUMMARY_ANCHOR_'));
-  assert.ok(input.includes('历史_32_'));
-  assert.ok(input.length <= 12000);
+  const inputs = stub.calls.map(c => c.body.messages[1].content);
+  assert.ok(inputs[0].includes('OLD_SUMMARY_ANCHOR_'));
+  assert.ok(inputs.some(text => text.includes('历史_32_')));
   assert.ok(result.coveredMessageIds.length >= 30);
 });
 

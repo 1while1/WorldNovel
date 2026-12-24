@@ -15,6 +15,7 @@ function createBudget(options = {}) {
 
 function stopReason(budget, options = {}) {
   if (options.aborted) return 'cancelled';
+  if (options.contextBudgetExceeded) return 'context_budget';
   if ((options.now ?? Date.now()) - budget.startedAt >= budget.maxDurationMs) return 'time_budget';
   if ((options.resultChars || 0) >= budget.maxResultChars) return 'result_budget';
   if (options.checkSteps !== false && budget.steps >= budget.maxSteps) return 'step_budget';
@@ -41,7 +42,7 @@ function stateText(state) {
     }[state.readCode] || '本轮没有检测到对目标章节的实际读取';
     return '系统核验：' + detail + '。系统不以历史消息或模型自述作为重读凭据，本轮任务未确认完成，请重新发起或先实际读取后再继续。';
   }
-  return '本轮已暂停（' + ({ step_budget: '达到步骤上限', result_budget: '达到工具结果预算', time_budget: '达到运行时间上限', output_truncated: '工具参数输出被截断' }[state.reason] || state.reason) + '）。任务尚未确认完成，请检查已取得的结果后继续。';
+  return '本轮已暂停（' + ({ step_budget: '达到步骤上限', result_budget: '达到工具结果预算', time_budget: '达到运行时间上限', output_truncated: '工具参数输出被截断', context_budget: '达到上下文窗口上限' }[state.reason] || state.reason) + '）。任务尚未确认完成，请检查已取得的结果后继续。';
 }
 
 function waitingState(name, confirmationId, budget) {

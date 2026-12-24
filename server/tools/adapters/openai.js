@@ -18,8 +18,15 @@ function withBookScope(schema, profile, scope) {
 // 工具清单的 LLM 序列化（M6 三层化）：description 字段只放 snippet/首句短描述——
 // 这份清单随每条写作请求常驻（上游 prompt_tokens 含 tools 定义），完整说明留在
 // registry descriptor.description（确认卡与人工核对用），使用守则由 TOOL_GUIDE 承担。
-function toOpenAITools(profile = 'writing') {
-  return listTools(profile).map(tool => ({
+function toOpenAITools(profile = 'writing', options = {}) {
+  const rawAllowed = options && options.allowedTools;
+  const allowedSet = rawAllowed instanceof Set
+    ? rawAllowed
+    : (Array.isArray(rawAllowed) ? new Set(rawAllowed) : null);
+  const tools = allowedSet
+    ? listTools(profile).filter(tool => allowedSet.has(tool.name))
+    : listTools(profile);
+  return tools.map(tool => ({
     type: 'function',
     function: {
       name: tool.name,
