@@ -7,6 +7,11 @@ const DIRECTIONS = new Set(['none', 'a_to_b', 'b_to_a', 'both']);
 const POLARITIES = new Set(['positive', 'neutral', 'negative', 'mixed']);
 const LIFECYCLES = new Set(['active', 'dormant', 'ended']);
 const SECRECY = new Set(['public', 'secret']);
+const MUTUALLY_EXCLUSIVE_RELATION_TYPES = {
+  ally: ['enemy'],
+  lover: ['enemy'],
+  enemy: ['ally', 'lover'],
+};
 const PUBLIC_ID_RE = /^rel_[a-zA-Z0-9_-]+$/;
 const UNVOLUMED_SORT_ORDER = 2147483647;
 const MUTABLE_FIELDS = new Set([
@@ -171,6 +176,36 @@ function validateSnapshot(bookId, value, publicId, current = null, context = nul
       throw new DomainError('RELATION_EXISTS', '这对人物已经存在相同类型的关系', 409, {
         public_id: duplicate.public_id,
       });
+    }
+    if (lifecycle === 'active') {
+      const conflictingKeys = MUTUALLY_EXCLUSIVE_RELATION_TYPES[type.type_key];
+      if (conflictingKeys && conflictingKeys.length > 0) {
+        const placeholders = conflictingKeys.map(() => '?').join(',');
+        const conflict = db.get(
+          `SELECT r.public_id, t.type_key
+           FROM character_relations r
+           JOIN relation_type_definitions t ON t.id = r.relation_type_id
+           WHERE r.book_id = ? AND r.endpoint_a = ? AND r.endpoint_b = ?
+             AND r.lifecycle = 'active' AND r.public_id != ?
+             AND COALESCE(r.secrecy, 'public') = ?
+             AND t.type_key IN (${placeholders})
+           LIMIT 1`,
+          [bookId, endpointA, endpointB, publicId, secrecy, ...conflictingKeys]
+        );
+        if (conflict) {
+          throw new DomainError(
+            'CONFLICTING_RELATION',
+            `这对人物已存在互斥的有效关系（${conflict.type_key} 与 ${type.type_key} 不能同时生效）`,
+            409,
+            {
+              field: 'relation_type_id',
+              conflicting_public_id: conflict.public_id,
+              conflicting_type_key: conflict.type_key,
+              type_key: type.type_key,
+            }
+          );
+        }
+      }
     }
   }
   return {

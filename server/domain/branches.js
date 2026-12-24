@@ -420,6 +420,77 @@ function diffBranchAgainstCanon(bookId, branchId, options = {}) {
     });
   }
 
+  // 6. Mental state & commitment diffs
+  const mentalComparable = m => (m ? {
+    character_id: Number(m.character_id),
+    kind: m.kind,
+    item_id: m.item_id,
+    title: m.title || '',
+    description: m.description || '',
+    priority: Number(m.priority ?? 50),
+    status: m.status || 'active',
+    progress: Number(m.progress ?? 0),
+    target_ref: m.target_ref || '',
+    abandon_condition: m.abandon_condition || '',
+    emotional_state: m.emotional_state || '',
+  } : null);
+  const commitmentComparable = c => (c ? {
+    character_id: Number(c.character_id),
+    commitment_id: c.commitment_id,
+    counterparty_id: c.counterparty_id != null ? Number(c.counterparty_id) : null,
+    summary: c.summary || '',
+    status: c.status || 'active',
+    progress: Number(c.progress ?? 0),
+    due_condition: c.due_condition || '',
+  } : null);
+
+  const canonMentalMap = new Map(
+    (canonState.mental_states || []).map(m => [`mental_state:${m.character_id}:${m.kind}:${m.item_id}`, m])
+  );
+  const branchMentalMap = new Map(
+    (branchState.mental_states || []).map(m => [`mental_state:${m.character_id}:${m.kind}:${m.item_id}`, m])
+  );
+  const mentalStateDiffs = [];
+  for (const key of [...new Set([...canonMentalMap.keys(), ...branchMentalMap.keys()])].sort()) {
+    const c = canonMentalMap.get(key) || null;
+    const b = branchMentalMap.get(key) || null;
+    if (c && b && sameJson(mentalComparable(c), mentalComparable(b))) continue;
+    const ref = b || c;
+    mentalStateDiffs.push({
+      entity_type: 'mental_state',
+      character_id: Number(ref.character_id),
+      character_name: ref.character_name || '',
+      kind: ref.kind,
+      item_id: ref.item_id,
+      change_type: !c ? 'added' : (!b ? 'removed' : 'changed'),
+      canon: c,
+      branch: b,
+    });
+  }
+
+  const canonCommitMap = new Map(
+    (canonState.commitments || []).map(c => [`commitment:${c.character_id}:${c.commitment_id}`, c])
+  );
+  const branchCommitMap = new Map(
+    (branchState.commitments || []).map(c => [`commitment:${c.character_id}:${c.commitment_id}`, c])
+  );
+  for (const key of [...new Set([...canonCommitMap.keys(), ...branchCommitMap.keys()])].sort()) {
+    const c = canonCommitMap.get(key) || null;
+    const b = branchCommitMap.get(key) || null;
+    if (c && b && sameJson(commitmentComparable(c), commitmentComparable(b))) continue;
+    const ref = b || c;
+    mentalStateDiffs.push({
+      entity_type: 'commitment',
+      character_id: Number(ref.character_id),
+      character_name: ref.character_name || '',
+      kind: 'commitment',
+      item_id: ref.commitment_id,
+      change_type: !c ? 'added' : (!b ? 'removed' : 'changed'),
+      canon: c,
+      branch: b,
+    });
+  }
+
   const deltaEvents = getAllBranchDeltaEvents(branch.book_id, branch.id);
   const tombstonedEventIds = db.all(
     'SELECT canonical_event_id FROM branch_event_tombstones WHERE branch_id = ? ORDER BY canonical_event_id',
@@ -435,6 +506,7 @@ function diffBranchAgainstCanon(bookId, branchId, options = {}) {
     world_entity_diffs: worldEntityDiffs,
     thread_diffs: threadDiffs,
     belief_diffs: beliefDiffs,
+    mental_state_diffs: mentalStateDiffs,
     delta_events: deltaEvents,
     tombstoned_event_ids: tombstonedEventIds,
   };

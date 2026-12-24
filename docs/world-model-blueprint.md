@@ -1,6 +1,6 @@
 # Phased World-Model Architecture & Migration Blueprint
 
-> **Status**: Shipped (Phases 1–7 implemented on `dev`, migrations `034-entity-event-ontology.js` through `045-persistent-graph-cache.js`).  
+> **Status**: Shipped (Phases 1–7 implemented on `dev`, migrations `034-entity-event-ontology.js` through `046-character-setup-mental-state-proactive.js`).  
 > **Scope**: Author-directed story world model and bounded multi-agent simulation built on WorldNovel's local-first React 19 + Express 5 + built-in `node:sqlite` (`DatabaseSync` with `PRAGMA journal_mode = WAL`) stack.  
 > **Current baseline**: See [Architecture](architecture.md) and [Project history](project-history.md) for system overview and governance boundaries. All canonical story mutations continue to flow exclusively through author-confirmed `event_proposals`.
 
@@ -312,7 +312,7 @@ Phase 1: Baseline Fixes + World Ontology + Declarative Rules + Core FK Indexes (
 
 ### 6.1 Forward-Only Additive Migrations
 
-1. **Sequential numbering**: Migrations `034-entity-event-ontology.js` through `045-persistent-graph-cache.js` are registered in `MIGRATION_FILES` and `MIGRATIONS` in `server/migrations/index.js` and covered by `test/db-migrations.test.js` on isolated `NOVEL_DB_FILE` paths.
+1. **Sequential numbering**: Migrations `034-entity-event-ontology.js` through `046-character-setup-mental-state-proactive.js` are registered in `MIGRATION_FILES` and `MIGRATIONS` in `server/migrations/index.js` and covered by `test/db-migrations.test.js` on isolated `NOVEL_DB_FILE` paths.
 2. **Non-destructive data preservation**:
    - `034-entity-event-ontology.js` preserves `world_entries` intact and backfills `world_entities` via `legacy_world_entry_id`.
    - `036-bitemporal-scenes-branches.js` adds nullable bi-temporal and branch columns to `story_events` and `event_proposals` so legacy rows fall back to discourse ordering without manual backfill.
@@ -340,7 +340,7 @@ Aligned with [`docs/project-history.md`](project-history.md) ("Code rollback and
 ### 7.1 Codebase Evidence
 
 - `server/db.js` — Built-in `node:sqlite` (`DatabaseSync` + WAL), synchronous transactions, and persistence health telemetry.
-- `server/migrations/index.js`, `034-entity-event-ontology.js` through `045-persistent-graph-cache.js` — Shipped ontology, FK indexes, bi-temporal scenes/branches/causal edges, epistemic beliefs, FTS5 hybrid RAG, simulation sessions, temporal belief versioning, proposal ontology staging, M2M entity links, epistemic ledger & 2nd-order ToM, BDI/beats/prose renderer, and persistent SQLite graph cache schemas.
+- `server/migrations/index.js`, `034-entity-event-ontology.js` through `046-character-setup-mental-state-proactive.js` — Shipped ontology, FK indexes, bi-temporal scenes/branches/causal edges, epistemic beliefs, FTS5 hybrid RAG, simulation sessions, temporal belief versioning, proposal ontology staging, M2M entity links, epistemic ledger & 2nd-order ToM, BDI/beats/prose renderer, persistent SQLite graph cache, and character worldbuilding setup & cross-session mental state ledger schemas.
 - `server/domain/worldEntities.js`, `server/domain/worldRules.js`, `server/domain/temporalState.js`, `server/domain/scenes.js`, `server/domain/branches.js`, `server/domain/causalGraph.js`, `server/domain/epistemic.js`, `server/domain/disclosureGate.js`, `server/domain/consistencyInvariants.js`, `server/domain/consistencyVerifier.js` — Shipped world-model domain services.
 - `server/evidence/ftsIndex.js`, `server/evidence/graphIndex.js`, `server/evidence/graphRag.js`, `server/evidence/anchors.js`, `server/routes/evidence.js` — Shipped FTS5 lexical index, persistent incremental SQLite graph index & PPR GraphRAG, and 12-prefix POV-scoped anchor resolvers.
 - `test/eval/`, `package.json` (`npm run eval`), `docs/world-model-gaps.md` — Shipped 30–50 chapter synthetic golden evaluation harness (Extraction F1, Tier 1/2 Consistency, 0% POV Leakage, 1,000+ entity GraphRAG latency) and Phase 5–7 gap closure ledger.

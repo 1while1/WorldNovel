@@ -297,6 +297,9 @@ function getAsOfState(bookId, query = {}) {
   const threadMutations = new Map(); // threadId -> patches applied
   const beliefStates = new Map(); // compositeKey -> latest belief snapshot
   const beliefVersions = new Map(); // compositeKey -> version counter
+  const mentalStateMap = new Map(); // characterId:kind:itemId -> snapshot
+  const commitmentMap = new Map(); // characterId:commitmentId -> snapshot
+  const planRevisions = [];
 
   let lastEventId = 0;
   for (const ev of filteredEvents) {
@@ -412,6 +415,90 @@ function getAsOfState(bookId, query = {}) {
             supersedes_belief_id: prev && !sameAnchor ? prev.id : (prev ? prev.supersedes_belief_id : null),
             last_event_id: Number(ev.id),
             branch_id: ev.branch_id != null ? Number(ev.branch_id) : null,
+          });
+        }
+      } else if (ch.change_kind === 'mental_state_update' && value && typeof value === 'object') {
+        const targetType = String(value.target_type || 'mental_state').trim();
+        const op = String(value.op || 'upsert').trim();
+        const cid = Number(value.character_id ?? ch.subject_ref);
+        const effCh = value.effective_chapter_id != null
+          ? Number(value.effective_chapter_id)
+          : (ev.chapter_id != null ? Number(ev.chapter_id) : null);
+        const effSto = value.story_time_order != null
+          ? Number(value.story_time_order)
+          : (ev.effective_story_time_order !== null && ev.effective_story_time_order !== undefined
+            ? Number(ev.effective_story_time_order)
+            : null);
+        const evBranchId = ev.branch_id != null ? Number(ev.branch_id) : null;
+        if (targetType === 'mental_state') {
+          const kind = String(value.kind || 'goal');
+          const itemId = String(value.item_id || '');
+          const mKey = `${cid}:${kind}:${itemId}`;
+          if (op === 'delete') {
+            mentalStateMap.delete(mKey);
+          } else {
+            mentalStateMap.set(mKey, {
+              book_id: bid,
+              branch_id: evBranchId,
+              character_id: cid,
+              item_id: itemId,
+              kind,
+              title: value.title || '',
+              description: value.description || '',
+              priority: Number(value.priority ?? 50),
+              status: value.status || 'active',
+              progress: Number(value.progress ?? 0),
+              target_ref: value.target_ref || '',
+              abandon_condition: value.abandon_condition || '',
+              emotional_state: value.emotional_state || '',
+              source_session_id: value.source_session_id || null,
+              source_turn: value.source_turn != null ? Number(value.source_turn) : null,
+              source_event_id: Number(ev.id),
+              effective_chapter_id: effCh,
+              story_time_order: effSto,
+              source_branch_id: value.source_branch_id != null ? Number(value.source_branch_id) : evBranchId,
+            });
+          }
+        } else if (targetType === 'commitment') {
+          const commitmentId = String(value.commitment_id || '');
+          const cKey = `${cid}:${commitmentId}`;
+          if (op === 'delete') {
+            commitmentMap.delete(cKey);
+          } else {
+            commitmentMap.set(cKey, {
+              book_id: bid,
+              branch_id: evBranchId,
+              character_id: cid,
+              commitment_id: commitmentId,
+              counterparty_id: value.counterparty_id != null ? Number(value.counterparty_id) : null,
+              summary: value.summary || '',
+              status: value.status || 'active',
+              progress: Number(value.progress ?? 0),
+              due_condition: value.due_condition || '',
+              source_session_id: value.source_session_id || null,
+              source_turn: value.source_turn != null ? Number(value.source_turn) : null,
+              source_event_id: Number(ev.id),
+              effective_chapter_id: effCh,
+              story_time_order: effSto,
+              source_branch_id: value.source_branch_id != null ? Number(value.source_branch_id) : evBranchId,
+            });
+          }
+        } else if (targetType === 'plan_revision') {
+          planRevisions.push({
+            id: Number(ch.id),
+            book_id: bid,
+            branch_id: evBranchId,
+            character_id: cid,
+            plan_id: String(value.plan_id || ''),
+            decision: value.decision,
+            rationale: value.rationale || '',
+            evidence_refs: Array.isArray(value.evidence_refs) ? value.evidence_refs : [],
+            resource_snapshot: value.resource_snapshot && typeof value.resource_snapshot === 'object' ? value.resource_snapshot : {},
+            source_session_id: value.source_session_id || null,
+            source_turn: value.source_turn != null ? Number(value.source_turn) : null,
+            source_event_id: Number(ev.id),
+            effective_chapter_id: effCh,
+            story_time_order: effSto,
           });
         }
       }
@@ -686,6 +773,28 @@ function getAsOfState(bookId, query = {}) {
     witnesses = witnessRows;
   }
 
+  const mentalStates = [...mentalStateMap.values()]
+    .sort((a, b) => (
+      Number(a.character_id) - Number(b.character_id)
+      || String(a.kind).localeCompare(String(b.kind))
+      || String(a.item_id).localeCompare(String(b.item_id))
+    ))
+    .map(m => ({
+      ...m,
+      character_name: charNameById.get(Number(m.character_id)) || '',
+    }));
+
+  const commitments = [...commitmentMap.values()]
+    .sort((a, b) => (
+      Number(a.character_id) - Number(b.character_id)
+      || String(a.commitment_id).localeCompare(String(b.commitment_id))
+    ))
+    .map(c => ({
+      ...c,
+      character_name: charNameById.get(Number(c.character_id)) || '',
+      counterparty_name: c.counterparty_id != null ? (charNameById.get(Number(c.counterparty_id)) || '') : null,
+    }));
+
   return {
     book_id: bid,
     mode,
@@ -702,6 +811,11 @@ function getAsOfState(bookId, query = {}) {
     threads,
     beliefs,
     witnesses,
+    mental_states: mentalStates,
+    mentalStates,
+    commitments,
+    plan_revisions: planRevisions,
+    included_event_ids: [...includedEventIds],
     event_count: filteredEvents.length,
     last_event_id: lastEventId,
   };
@@ -712,4 +826,6 @@ module.exports = {
   buildChapterRankMap,
   compareNarrative,
   compareChronological,
+  resolveBranchOverlay,
+  canonicalEventIncludedInBranch,
 };

@@ -26,6 +26,7 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
       { version: 'chapter_revision_v1' },
       { version: 'chapter_versions_fk_v1' },
       { version: 'character_hub_v1' },
+      { version: 'character_setup_mental_state_proactive_v1' },
       { version: 'chat_actions_lifecycle_v1' },
       { version: 'chat_actions_persistence_v1' },
       { version: 'conversations_v1' },
@@ -97,6 +98,11 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
     'graph_nodes',
     'graph_edges',
     'graph_meta',
+    'character_worldbuilding_profiles',
+    'character_mental_states',
+    'character_commitments',
+    'character_plan_revisions',
+    'simulation_counterfactual_diffs',
   ]) {
     assert.equal(tables.has(name), true, `missing table ${name}`);
   }
@@ -107,7 +113,7 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
   );
   assert.equal(
     db.get('SELECT COUNT(*) AS n FROM relation_type_definitions WHERE book_id = ?', [location.bookId]).n,
-    10
+    11
   );
   assert.deepEqual(
     db.get(
@@ -148,7 +154,7 @@ test('migration is idempotent and seedBook initializes books created later', asy
   db.close();
   await db.init({ filePath: location.filePath });
 
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 44);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 45);
   assert.equal(
     db.get('SELECT COUNT(*) AS n FROM state_field_definitions WHERE book_id = ?', [location.bookId]).n,
     8
@@ -1079,6 +1085,46 @@ test('045-persistent-graph-cache creates graph tables, indexes, cascades on book
   assert.equal(db.get('SELECT COUNT(*) AS n FROM graph_meta WHERE book_id = ?', [location.bookId]).n, 0);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM graph_nodes WHERE book_id = ?', [location.bookId]).n, 0);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM graph_edges WHERE book_id = ?', [location.bookId]).n, 0);
+});
+
+test('046-character-setup-mental-state-proactive creates tables, seeds loyalty, extends checks & columns, and is idempotent', async t => {
+  const location = await createLegacySeed();
+  t.after(() => cleanup(location));
+  await db.init({ filePath: location.filePath });
+
+  // Built-in loyalty relation type seeded
+  const loyalty = db.get(
+    "SELECT * FROM relation_type_definitions WHERE book_id = ? AND type_key = 'loyalty'",
+    [location.bookId]
+  );
+  assert.ok(loyalty, 'loyalty relation type should be seeded');
+  assert.equal(loyalty.is_system, 1);
+
+  // Extended simulation_sessions & simulation_character_states columns
+  const simCols = new Set(db.all('PRAGMA table_info(simulation_sessions)').map(c => c.name));
+  for (const col of ['story_time_order', 'adoption_status', 'proactive_mode', 'max_blocked_retries']) {
+    assert.equal(simCols.has(col), true, `simulation_sessions missing ${col}`);
+  }
+  const stateCols = new Set(db.all('PRAGMA table_info(simulation_character_states)').map(c => c.name));
+  for (const col of ['decision_input_json', 'plan_state_json', 'pending_feedback_json', 'provenance_json']) {
+    assert.equal(stateCols.has(col), true, `simulation_character_states missing ${col}`);
+  }
+
+  // CHECK constraints accept mental_state_update and character_mental_states watermark
+  const secSql = db.get("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'story_event_changes'").sql;
+  const epcSql = db.get("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'event_proposal_changes'").sql;
+  const pwSql = db.get("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'projection_watermarks'").sql;
+  assert.ok(secSql.includes("'mental_state_update'"));
+  assert.ok(epcSql.includes("'mental_state_update'"));
+  assert.ok(pwSql.includes("'character_mental_states'"));
+
+  // Idempotent re-run
+  const m046 = require('../server/migrations/046-character-setup-mental-state-proactive');
+  assert.doesNotThrow(() => m046.up(db));
+  assert.equal(
+    db.get("SELECT COUNT(*) AS n FROM relation_type_definitions WHERE book_id = ? AND type_key = 'loyalty'", [location.bookId]).n,
+    1
+  );
 });
 
 

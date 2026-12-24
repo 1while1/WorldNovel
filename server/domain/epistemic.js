@@ -260,6 +260,12 @@ function normalizeBeliefChange(bookId, raw, _options = {}) {
   let attributedStatus = null;
   if (beliefOrder === 2) {
     const aboutChar = ensureCharacter(bookId, merged.about_character_id, 'about_character_id');
+    if (aboutChar.id === char.id) {
+      throw new DomainError('VALIDATION_ERROR', '二阶认知不能自指（about_character_id 不能等于 character_id）', 400, {
+        field: 'about_character_id',
+        character_id: char.id,
+      });
+    }
     aboutCharId = aboutChar.id;
     if (op !== 'delete') {
       attributedStatus = text(merged.attributed_status);
@@ -301,6 +307,40 @@ function normalizeBeliefChange(bookId, raw, _options = {}) {
       },
       metadata: raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {},
     };
+  }
+
+  // Write guard: validate subject_ref target existence for event / relation / character_state when provided
+  if (subjectRef && (subjectKind === 'event' || subjectKind === 'relation' || subjectKind === 'character_state')) {
+    if (subjectKind === 'event') {
+      const m = /^(?:event:)?(\d+)$/.exec(subjectRef);
+      const refEventId = m ? Number(m[1]) : null;
+      if (!refEventId || !db.get('SELECT id FROM story_events WHERE id = ? AND book_id = ?', [refEventId, bookId])) {
+        throw new DomainError('VALIDATION_ERROR', `subject_ref 引用的事件不存在：${subjectRef}`, 400, {
+          field: 'subject_ref',
+          subject_kind: subjectKind,
+          subject_ref: subjectRef,
+        });
+      }
+    } else if (subjectKind === 'relation') {
+      const refPublicId = subjectRef.startsWith('relation:') ? subjectRef.slice('relation:'.length) : subjectRef;
+      if (!refPublicId || !db.get('SELECT public_id FROM character_relations WHERE public_id = ? AND book_id = ?', [refPublicId, bookId])) {
+        throw new DomainError('VALIDATION_ERROR', `subject_ref 引用的关系不存在：${subjectRef}`, 400, {
+          field: 'subject_ref',
+          subject_kind: subjectKind,
+          subject_ref: subjectRef,
+        });
+      }
+    } else if (subjectKind === 'character_state') {
+      const m = /^(?:character:)?(\d+)(?::.+)?$/.exec(subjectRef);
+      const refCharId = m ? Number(m[1]) : null;
+      if (!refCharId || !db.get('SELECT id FROM characters WHERE id = ? AND book_id = ?', [refCharId, bookId])) {
+        throw new DomainError('VALIDATION_ERROR', `subject_ref 引用的角色不存在：${subjectRef}`, 400, {
+          field: 'subject_ref',
+          subject_kind: subjectKind,
+          subject_ref: subjectRef,
+        });
+      }
+    }
   }
 
   const status = text(merged.status) || (op === 'reveal' ? 'known' : (beliefOrder === 2 ? 'known' : ''));
