@@ -66,7 +66,21 @@ function loadWorldDetails() {
     cast.get(c.book_id).push({ name: clip(c.name), tier: castTier(c.role) });
   }
   const landmarks = new Map();
-  for (const w of db.all('SELECT book_id, title FROM world_entries ORDER BY book_id, id')) {
+  const mirroredEntryIdsByBook = new Map();
+  for (const we of db.all(
+    'SELECT book_id, name, legacy_world_entry_id FROM world_entities WHERE archived_at IS NULL ORDER BY book_id, id'
+  )) {
+    if (we.legacy_world_entry_id != null) {
+      if (!mirroredEntryIdsByBook.has(we.book_id)) mirroredEntryIdsByBook.set(we.book_id, new Set());
+      mirroredEntryIdsByBook.get(we.book_id).add(Number(we.legacy_world_entry_id));
+    }
+    if (!landmarks.has(we.book_id)) landmarks.set(we.book_id, []);
+    const list = landmarks.get(we.book_id);
+    if (list.length < MAX_LANDMARKS) list.push(clip(we.name));
+  }
+  for (const w of db.all('SELECT book_id, id, title FROM world_entries ORDER BY book_id, id')) {
+    const mirrored = mirroredEntryIdsByBook.get(w.book_id);
+    if (mirrored && mirrored.has(Number(w.id))) continue;
     if (!landmarks.has(w.book_id)) landmarks.set(w.book_id, []);
     const list = landmarks.get(w.book_id);
     if (list.length < MAX_LANDMARKS) list.push(clip(w.title));
@@ -97,7 +111,17 @@ function listWorlds() {
            (SELECT COUNT(*) FROM chapters c WHERE c.book_id = b.id) AS chapters,
            (SELECT COALESCE(SUM(LENGTH(c.content)), 0) FROM chapters c WHERE c.book_id = b.id) AS words,
            (SELECT COUNT(*) FROM characters ch WHERE ch.book_id = b.id AND ch.archived_at IS NULL) AS character_count,
-           (SELECT COUNT(*) FROM world_entries w WHERE w.book_id = b.id) AS world_count,
+           (
+             (SELECT COUNT(*) FROM world_entities we WHERE we.book_id = b.id AND we.archived_at IS NULL) +
+             (SELECT COUNT(*) FROM world_entries w
+              WHERE w.book_id = b.id
+                AND NOT EXISTS (
+                  SELECT 1 FROM world_entities we
+                  WHERE we.book_id = w.book_id
+                    AND we.legacy_world_entry_id = w.id
+                    AND we.archived_at IS NULL
+                ))
+           ) AS world_count,
            (SELECT COUNT(*) FROM volumes v WHERE v.book_id = b.id) AS volume_count,
            (SELECT c.title FROM chapters c WHERE c.book_id = b.id
              ORDER BY c.sort_order DESC, c.id DESC LIMIT 1) AS lastChapterTitle

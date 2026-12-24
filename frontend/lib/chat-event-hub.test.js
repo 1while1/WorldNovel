@@ -1028,4 +1028,172 @@ describe("chat-event-hub 引擎（逐字移植，镜像 Node 侧冻结口径）"
 		expect(store.getStream("r9", "lin").transcript.done).toBe(true);
 		expect(store.getStream("r9", "gu").transcript.content).toBe("风雪将至");
 	});
+
+	it("M3 normalizeEnvelope 支持 simId 与嵌套 payload.actor / characterId / role 识别", () => {
+		const e1 = hub.normalizeEnvelope({
+			simId: "sim-42",
+			seq: 1,
+			type: "character_action",
+			payload: { actor: "character:7", characterId: 7, action: "拔剑" },
+		});
+		expect(e1.runId).toBe("sim-42");
+		expect(e1.actorId).toBe("character:7");
+
+		const e2 = hub.normalizeEnvelope({
+			simId: "sim-42",
+			seq: 2,
+			type: "gm_observation",
+			payload: { characterId: 9, text: "远方钟声响起" },
+		});
+		expect(e2.runId).toBe("sim-42");
+		expect(e2.actorId).toBe("9");
+
+		const e3 = hub.normalizeEnvelope({
+			simId: "sim-42",
+			seq: 3,
+			type: "critic_review",
+			payload: { role: "critic", text: "节奏紧凑" },
+		});
+		expect(e3.runId).toBe("sim-42");
+		expect(e3.actorId).toBe("critic");
+	});
+
+	it("M4 模拟全局单调 seq 跨角色通道不阻塞 lane.pending，且折叠全部推演事件类型", () => {
+		const store = hub.createStreamStore();
+		const events = [
+			{
+				simId: "sim-99",
+				seq: 1,
+				type: "simulation_started",
+				payload: { bookId: 1, turns: 1 },
+			},
+			{
+				simId: "sim-99",
+				seq: 2,
+				type: "turn_started",
+				payload: { turn: 1 },
+			},
+			{
+				simId: "sim-99",
+				seq: 2,
+				ephemeral: true,
+				type: "agent_event",
+				payload: { type: "text_delta", text: "微风", characterId: 10 },
+			},
+			{
+				simId: "sim-99",
+				seq: 2,
+				ephemeral: true,
+				type: "agent_event",
+				payload: { type: "text_delta", text: "拂过", characterId: 10 },
+			},
+			{
+				simId: "sim-99",
+				seq: 3,
+				type: "gm_observation",
+				payload: { turn: 1, characterId: 10, text: "微风拂过渡口" },
+			},
+			{
+				simId: "sim-99",
+				seq: 4,
+				type: "character_action",
+				payload: { turn: 1, actor: "char-10", action: "压低斗笠" },
+			},
+			{
+				simId: "sim-99",
+				seq: 5,
+				type: "gm_resolution",
+				payload: { turn: 1, role: "game_master", text: "巡防船暂未察觉" },
+			},
+			{
+				simId: "sim-99",
+				seq: 6,
+				type: "turn_finished",
+				payload: { turn: 1 },
+			},
+			{
+				simId: "sim-99",
+				seq: 7,
+				type: "critic_review",
+				payload: { role: "critic", text: "张力良好" },
+			},
+			{
+				simId: "sim-99",
+				seq: 8,
+				type: "proposals_promoted",
+				payload: { proposalIds: [11, 12] },
+			},
+			{
+				simId: "sim-99",
+				seq: 9,
+				type: "simulation_finished",
+				payload: { turns: 1, proposals: 2 },
+			},
+		];
+
+		for (const evt of events) {
+			const res = store.ingest(evt);
+			expect(res.buffered).toBe(false);
+			expect(res.duplicate).toBe(false);
+		}
+
+		expect(store.getStream("sim-99", "default").transcript.status).toBe(
+			"finished",
+		);
+		expect(store.getStream("sim-99", "default").transcript.done).toBe(true);
+		expect(
+			store.getStream("sim-99", "default").transcript.promotedProposals,
+		).toEqual([11, 12]);
+		expect(store.getStream("sim-99", "10").transcript.content).toContain(
+			"微风拂过",
+		);
+		expect(store.getStream("sim-99", "10").transcript.content).toContain(
+			"微风拂过渡口",
+		);
+		expect(store.getStream("sim-99", "char-10").transcript.content).toBe(
+			"压低斗笠",
+		);
+		expect(store.getStream("sim-99", "game_master").transcript.content).toBe(
+			"巡防船暂未察觉",
+		);
+		expect(store.getStream("sim-99", "critic").transcript.criticNotes).toBe(
+			"张力良好",
+		);
+
+		// 验证 paused / cancelled / error 三种终态或暂停态折叠
+		const store2 = hub.createStreamStore();
+		store2.ingest({
+			simId: "sim-p",
+			seq: 1,
+			type: "simulation_paused",
+			payload: { turn: 1, reason: "time_budget" },
+		});
+		expect(store2.getStream("sim-p", "default").transcript.status).toBe(
+			"paused",
+		);
+
+		store2.ingest({
+			simId: "sim-c",
+			seq: 1,
+			type: "simulation_cancelled",
+			payload: { reason: "user_cancelled" },
+		});
+		expect(store2.getStream("sim-c", "default").transcript.status).toBe(
+			"cancelled",
+		);
+		expect(store2.getStream("sim-c", "default").transcript.done).toBe(true);
+
+		store2.ingest({
+			simId: "sim-e",
+			seq: 1,
+			type: "simulation_error",
+			payload: { code: "WATCHDOG_TIMEOUT", message: "执行超时" },
+		});
+		expect(store2.getStream("sim-e", "default").transcript.status).toBe(
+			"error",
+		);
+		expect(
+			store2.getStream("sim-e", "default").transcript.errors[0].message,
+		).toBe("执行超时");
+	});
 });

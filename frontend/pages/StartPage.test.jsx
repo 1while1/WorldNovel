@@ -317,4 +317,69 @@ describe("开始界面 StartPage", () => {
 		expect(hrefs).toContain("#/book/18/workbench/ledger?tab=timeline");
 		expect(hrefs).toContain("#/book/18/workbench/ledger?tab=simulation");
 	});
+
+	it("S10 世界状态检视合并结构化 world_entities 与未镜像 world_entries 且不重复", async () => {
+		globalThis.fetch = vi.fn(async (url, opts) => {
+			calls.push({ url, opts });
+			if (url === "/api/start/worlds") return worldsReply();
+			if (url === "/api/books/18/characters?limit=12") {
+				return new Response(JSON.stringify({ characters: [] }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+			if (url === "/api/books/18/world") {
+				return new Response(
+					JSON.stringify({
+						entities: [
+							{
+								id: 1,
+								name: "星陨塔",
+								entity_type: "location",
+								archived_at: null,
+							},
+							{
+								id: 2,
+								name: "潮汐灯塔",
+								entity_type: "location",
+								legacy_world_entry_id: 202,
+								archived_at: null,
+							},
+							{
+								id: 3,
+								name: "已归档遗址",
+								entity_type: "location",
+								archived_at: "2026-01-01",
+							},
+						],
+						entries: [
+							{ id: 202, title: "潮汐灯塔", content: "已镜像" },
+							{ id: 203, title: "旧志残卷", content: "未镜像" },
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			if (url === "/api/books/18/ledger/events?limit=8") {
+				return new Response(JSON.stringify({ items: [] }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+			throw new Error(`unexpected ${url}`);
+		});
+
+		await open();
+		const s = scene.created[0];
+		await act(async () =>
+			s.opts.onInspectEntity({ worldId: 18, kind: "landmark", name: "星陨塔" }),
+		);
+		await waitFor(() => $(".start-inspector-grid"));
+		const text = $(".start-inspector").textContent;
+		expect(text).toContain("设定地标 (3)");
+		expect(text).toContain("星陨塔");
+		expect(text).toContain("潮汐灯塔");
+		expect(text).toContain("旧志残卷");
+		expect(text).not.toContain("已归档遗址");
+	});
 });

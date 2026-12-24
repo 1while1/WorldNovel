@@ -314,3 +314,37 @@ test('relation proposal rejects invalid refs, cross-book endpoints, self-relatio
     }],
   }), err => err.code === 'VALIDATION_ERROR');
 });
+
+test('batchReview reject requires non-empty review_note and persists note on rejected proposals', async t => {
+  const location = createTempLocation();
+  t.after(() => cleanup(location));
+  await db.init({ filePath: location.filePath });
+  const bookId = createBook('批量拒绝校验');
+  const characterId = characters.createCharacter(bookId, { name: '林岚' }).character.id;
+
+  const p1 = healthProposal(bookId, characterId, '误抽取受伤', null, '轻伤');
+  const p2 = healthProposal(bookId, characterId, '误抽取痊愈', '轻伤', '正常');
+
+  assert.throws(() => proposals.batchReview(bookId, {
+    action: 'reject',
+    proposal_ids: [p1.id, p2.id],
+  }), err => err.code === 'VALIDATION_ERROR' && err.details && err.details.field === 'review_note');
+
+  assert.throws(() => proposals.batchReview(bookId, {
+    action: 'reject',
+    proposal_ids: [p1.id, p2.id],
+    review_note: '   ',
+  }), err => err.code === 'VALIDATION_ERROR');
+
+  const results = proposals.batchReview(bookId, {
+    action: 'reject',
+    proposal_ids: [p1.id, p2.id],
+    review_note: '与正文冲突',
+  });
+  assert.deepEqual(results.map(r => r.ok), [true, true]);
+  assert.equal(proposals.getProposal(bookId, p1.id).status, 'rejected');
+  assert.equal(proposals.getProposal(bookId, p1.id).review_note, '与正文冲突');
+  assert.equal(proposals.getProposal(bookId, p2.id).status, 'rejected');
+  assert.equal(proposals.getProposal(bookId, p2.id).review_note, '与正文冲突');
+});
+

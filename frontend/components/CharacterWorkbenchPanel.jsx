@@ -104,6 +104,7 @@ export function CharacterWorkbenchPanel({ route }) {
 			missingEntityId: null,
 			rosterPager: { page: 1, pageSize: 30, total: 0 },
 			relations: null,
+			allRelations: [],
 			chapters: [],
 			asOfChapter: null,
 			selectedEdge: null,
@@ -120,6 +121,8 @@ export function CharacterWorkbenchPanel({ route }) {
 	const state = st.current;
 	const trackerRef = useRef(null);
 	const searchTimerRef = useRef(null);
+	const mountedRef = useRef(true);
+	const relationsReqSeqRef = useRef(0);
 	const [railCollapsedState, setRailCollapsedState] = useState(railCollapsed);
 
 	function api(method, path, body) {
@@ -154,6 +157,7 @@ export function CharacterWorkbenchPanel({ route }) {
 	// 任何失败渲染 .workbench-error（:406-408）
 	// biome-ignore lint/correctness/useExhaustiveDependencies: key=visit++ 重挂即重跑，等值旧 show(route) 每次全量
 	useEffect(() => {
+		mountedRef.current = true;
 		installGuard();
 		let alive = true;
 		(async () => {
@@ -172,6 +176,9 @@ export function CharacterWorkbenchPanel({ route }) {
 		})();
 		return () => {
 			alive = false;
+			mountedRef.current = false;
+			clearTimeout(searchTimerRef.current);
+			searchTimerRef.current = null;
 		};
 	}, []);
 
@@ -352,20 +359,36 @@ export function CharacterWorkbenchPanel({ route }) {
 	}
 
 	async function loadRelations(nextAsOfChapter) {
+		if (!state.selected) return;
+		const bookId = String(route.bookId);
+		const characterId = String(state.selected.id);
 		const asOf =
 			nextAsOfChapter !== undefined ? nextAsOfChapter : state.asOfChapter;
 		state.asOfChapter = asOf;
+		const reqSeq = ++relationsReqSeqRef.current;
+		const target = `${bookId}|${characterId}|${asOf ?? ""}`;
+		const w = getWorkspaceState();
+		const token = w?.beginRequest
+			? w.beginRequest("character-relations", target)
+			: null;
 		const qs = asOf
 			? `?secrecy=all&lifecycle=all&as_of_chapter=${encodeURIComponent(asOf)}`
 			: "?secrecy=all&lifecycle=all";
-		const response = await api(
-			"GET",
-			`/characters/${state.selected.id}/relations${qs}`,
-		);
+		const [response, allRes] = await Promise.all([
+			api("GET", `/characters/${characterId}/relations${qs}`),
+			api("GET", `/relations${qs}`).catch(() => ({ items: [] })),
+		]);
+		if (!mountedRef.current) return;
+		if (relationsReqSeqRef.current !== reqSeq) return;
+		if (String(route.bookId) !== bookId) return;
+		if (!state.selected || String(state.selected.id) !== characterId) return;
+		if (token && !w.isCurrent(token, target)) return;
 		state.relations = response.items || [];
+		state.allRelations = Array.isArray(allRes?.items) ? allRes.items : [];
 		if (!state.chapters.length) {
 			api("GET", "/chapters")
 				.then((chRes) => {
+					if (!mountedRef.current || String(route.bookId) !== bookId) return;
 					const list = chRes?.chapters || chRes?.items || [];
 					if (Array.isArray(list) && list.length) {
 						state.chapters = list;
@@ -869,6 +892,7 @@ export function CharacterWorkbenchPanel({ route }) {
 				<RelationMap
 					focus={s.selected}
 					relations={s.relations}
+					allRelations={s.allRelations}
 					chapters={s.chapters}
 					asOfChapter={s.asOfChapter}
 					onAsOfChapterChange={(chapterId) => {
