@@ -393,7 +393,12 @@ test('Scenario 3 (#78): HTTP author review flow — GET /checkpoints, GET /diff,
             changes: [{ change_kind: 'character_state', subject_ref: String(bob.id), field_key: 'location', new_value: '书桌旁' }],
           });
         }
-        const text = '两项事件均已记录在草稿中。';
+        const text = `${JSON.stringify({
+          action_outcomes: [
+            { character_id: alice.id, status: 'succeeded' },
+            { character_id: bob.id, status: 'succeeded' },
+          ],
+        })}\n两项事件均已记录在草稿中。`;
         return { finalContent: text, text, modelName: 'mock-gm', outcome: { status: 'completed' } };
       }
       return { finalContent: '书房内气氛紧张。', text: '书房内气氛紧张。', modelName: 'mock-gm', outcome: { status: 'completed' } };
@@ -513,9 +518,22 @@ test('Scenario 4 (#74): Per-turn presence gate, deceptive transmission via epist
     const prompt = getPromptText(messages);
     if (spec.role === 'game_master') {
       if (prompt.includes('【角色行动提案】')) {
-        const text = prompt.includes('第 1 回合')
-          ? 'TURN1_PRIVATE_SECRET_EVENT_TOKEN：林雾低声告诉沈墨钥匙在北塔。'
-          : '第二回合众人重新聚首。';
+        const isTurn1 = prompt.includes('第 1 回合');
+        const header = JSON.stringify({
+          action_outcomes: isTurn1
+            ? [
+              { character_id: alice.id, status: 'succeeded' },
+              { character_id: bob.id, status: 'succeeded' },
+            ]
+            : [
+              { character_id: alice.id, status: 'succeeded' },
+              { character_id: bob.id, status: 'succeeded' },
+              { character_id: dave.id, status: 'succeeded' },
+            ],
+        });
+        const text = isTurn1
+          ? `${header}\nTURN1_PRIVATE_SECRET_EVENT_TOKEN：林雾低声告诉沈墨钥匙在北塔。`
+          : `${header}\n第二回合众人重新聚首。`;
         return { finalContent: text, text, modelName: 'mock-gm', outcome: { status: 'completed' } };
       }
       if (Number(spec.targetCharacterId) === dave.id) {

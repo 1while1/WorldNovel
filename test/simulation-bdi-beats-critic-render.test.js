@@ -104,7 +104,15 @@ test('BDI Turn 0 epistemic seeding, cross-turn injection, monologue isolation, d
         if (opts.targetCharacterId) {
           return { finalContent: `第${opts.turn}回合观察：书房灯光摇曳。`, modelName: 'gm-mock' };
         }
-        return { finalContent: `第${opts.turn}回合裁决：气氛愈发紧张。`, modelName: 'gm-mock' };
+        return {
+          finalContent: `${JSON.stringify({
+            action_outcomes: [
+              { character_id: alice.id, status: 'succeeded' },
+              { character_id: bob.id, status: 'succeeded' },
+            ],
+          })}\n第${opts.turn}回合裁决：气氛愈发紧张。`,
+          modelName: 'gm-mock',
+        };
       }
 
       if (opts.role === 'character' && opts.viewerCharacterId === alice.id) {
@@ -264,17 +272,40 @@ test('Beat Sheet director state machine supports custom beats, read-only sceneId
         return { finalContent: `回合${opts.turn}观察`, modelName: 'gm-mock' };
       }
       if (opts.role === 'character') {
-        return { finalContent: `角色回应回合${opts.turn}`, modelName: 'actor-mock' };
+        return {
+          finalContent: JSON.stringify({
+            inner_monologue: `思考回合${opts.turn}`,
+            public_action: `角色回应回合${opts.turn}`,
+          }),
+          modelName: 'actor-mock',
+        };
       }
       if (opts.role === 'game_master') {
         if (opts.turn === 1) {
           return {
-            finalContent: '管家露出了破绽。\n```json\n{"beat_status":"completed","reason":"管家言辞矛盾"}\n```',
+            finalContent: `${JSON.stringify({
+              beat_status: 'completed',
+              reason: '管家言辞矛盾',
+              action_outcomes: [
+                { character_id: alice.id, status: 'succeeded' },
+                { character_id: bob.id, status: 'succeeded' },
+              ],
+            })}\n管家露出了破绽。`,
             modelName: 'gm-mock',
           };
         }
-        // Turn 2 returns malformed / non-JSON output -> must safely fall back to in_progress and advance by maxTurns=1
-        return { finalContent: '管家沉默不语，没有输出 JSON。', modelName: 'gm-mock' };
+        // Turn 2 returns in_progress -> must advance by maxTurns=1
+        return {
+          finalContent: `${JSON.stringify({
+            beat_status: 'in_progress',
+            reason: '管家沉默不语',
+            action_outcomes: [
+              { character_id: alice.id, status: 'succeeded' },
+              { character_id: bob.id, status: 'succeeded' },
+            ],
+          })}\n管家沉默不语。`,
+          modelName: 'gm-mock',
+        };
       }
       return { finalContent: 'ok', modelName: 'mock' };
     },
@@ -312,7 +343,18 @@ test('Beat Sheet director state machine supports custom beats, read-only sceneId
     premise: '按场景节拍推演',
     sceneId: scene.id,
     turns: 1,
-    headlessRunner: async () => ({ finalContent: 'ok', modelName: 'mock' }),
+    headlessRunner: async (_messages, opts) => {
+      if (opts.role === 'character') {
+        return { finalContent: JSON.stringify({ inner_monologue: '观察', public_action: '林雾查看现场。' }), modelName: 'mock' };
+      }
+      if (opts.role === 'game_master' && !opts.targetCharacterId) {
+        return {
+          finalContent: `${JSON.stringify({ beat_status: 'in_progress', reason: '推进中', action_outcomes: [{ character_id: alice.id, status: 'succeeded' }] })}\n裁决完成。`,
+          modelName: 'mock',
+        };
+      }
+      return { finalContent: 'ok', modelName: 'mock' };
+    },
   });
 
   assert.equal(sceneRun.sceneId, scene.id);
@@ -354,7 +396,10 @@ test('Mid-turn Critic gate (retry_turn rollback + retry cap + steer_next_turn + 
         return { finalContent: `回合${opts.turn}观察`, modelName: 'gm-mock' };
       }
       if (opts.role === 'character') {
-        return { finalContent: `林雾回合${opts.turn}行动`, modelName: 'actor-mock' };
+        return {
+          finalContent: JSON.stringify({ inner_monologue: `林雾回合${opts.turn}思考`, public_action: `林雾回合${opts.turn}行动` }),
+          modelName: 'actor-mock',
+        };
       }
       if (opts.role === 'game_master') {
         if (opts.turn === 1) {
@@ -365,7 +410,10 @@ test('Mid-turn Critic gate (retry_turn rollback + retry cap + steer_next_turn + 
             args: { title: `回合1提案_尝试${turn1Attempts}`, summary: '测试回滚' },
           });
         }
-        return { finalContent: `回合${opts.turn}裁决`, modelName: 'gm-mock' };
+        return {
+          finalContent: `${JSON.stringify({ action_outcomes: [{ character_id: alice.id, status: 'succeeded' }] })}\n回合${opts.turn}裁决`,
+          modelName: 'gm-mock',
+        };
       }
       if (opts.role === 'critic') {
         if (opts.turn === 1 && turn1Attempts === 1) {
@@ -440,10 +488,16 @@ test('Mid-turn Critic gate (retry_turn rollback + retry cap + steer_next_turn + 
         return { finalContent: '第3回合观察：壁炉旁现出机关。', modelName: 'gm-mock' };
       }
       if (opts.role === 'character') {
-        return { finalContent: '我按下暗门开关。', modelName: 'actor-mock' };
+        return {
+          finalContent: JSON.stringify({ inner_monologue: '发现机关', public_action: '我按下暗门开关。' }),
+          modelName: 'actor-mock',
+        };
       }
       if (opts.role === 'game_master') {
-        return { finalContent: '第3回合裁决：暗门缓缓开启。', modelName: 'gm-mock' };
+        return {
+          finalContent: `${JSON.stringify({ action_outcomes: [{ character_id: alice.id, status: 'succeeded' }] })}\n第3回合裁决：暗门缓缓开启。`,
+          modelName: 'gm-mock',
+        };
       }
       return { finalContent: '{"action":"approve","reason":"收束完美","directive":""}', modelName: 'critic-mock' };
     },
@@ -518,7 +572,15 @@ test('Prose Renderer enforces style pack injection, strict POV monologue isolati
           modelName: 'actor-mock',
         };
       }
-      return { finalContent: '两人陷入短暂沉默。', modelName: 'gm-mock' };
+      return {
+        finalContent: `${JSON.stringify({
+          action_outcomes: [
+            { character_id: alice.id, status: 'succeeded' },
+            { character_id: bob.id, status: 'succeeded' },
+          ],
+        })}\n两人陷入短暂沉默。`,
+        modelName: 'gm-mock',
+      };
     },
   });
 

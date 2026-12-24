@@ -308,9 +308,16 @@ test('Consumer 4: orchestrator feeds 2nd-order cues only to GM (never characters
   // Capture all prompts sent during a 1-turn simulation
   const stub = installFetchStub();
   t.after(() => stub.restore());
-  for (let i = 0; i < 6; i += 1) {
-    stub.responders.push(() => sseText('测试回应：角色谨慎观察四周。'));
-  }
+  stub.responders.push(() => sseText('茶室雾气氤氲，林雾观察着桌上的茶盏。'));
+  stub.responders.push(() => sseText('茶室安静无声，沈墨端坐桌旁。'));
+  stub.responders.push(() => sseText(JSON.stringify({ inner_monologue: '先试探沈墨。', public_action: '林雾谨慎观察四周，轻声发问。' })));
+  stub.responders.push(() => sseText(JSON.stringify({ inner_monologue: '保持镇定。', public_action: '沈墨抬眸回应，神色如常。' })));
+  stub.responders.push(() => sseText(`${JSON.stringify({
+    action_outcomes: [
+      { character_id: alice.id, status: 'succeeded' },
+      { character_id: bob.id, status: 'succeeded' },
+    ],
+  })}\n测试回应：角色谨慎观察四周。`));
 
   const simResult = await runSimulation({
     bookId,

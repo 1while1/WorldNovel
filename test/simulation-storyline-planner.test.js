@@ -129,7 +129,10 @@ async function runIssue75Simulation(bookId, chapterId, lin, shen) {
         if (opts.targetCharacterId) {
           return { finalContent: s.obs, modelName: 'gm-mock' };
         }
-        return { finalContent: s.resolution, modelName: 'gm-mock' };
+        return {
+          finalContent: `${JSON.stringify({ action_outcomes: [{ character_id: lin.id, status: 'succeeded' }, { character_id: shen.id, status: 'succeeded' }] })}\n${s.resolution}`,
+          modelName: 'gm-mock',
+        };
       }
       if (opts.role === 'character' && opts.viewerCharacterId === lin.id) {
         return {
