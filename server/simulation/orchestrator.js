@@ -1442,13 +1442,88 @@ function hasOffscreenEnabledColumn() {
   }
 }
 
+function hasWorldStatePersistenceColumns() {
+  try {
+    const names = new Set(db.all('PRAGMA table_info(simulation_sessions)').map(col => col.name));
+    return (
+      names.has('start_world_day') &&
+      names.has('days_per_turn') &&
+      names.has('protagonist_id') &&
+      names.has('protagonist_location_id') &&
+      names.has('present_character_ids_json')
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
+function serializePresentCharacterIds(spec) {
+  if (spec === null || spec === undefined || typeof spec === 'function') return null;
+  if (Array.isArray(spec) || typeof spec === 'object') {
+    try {
+      return JSON.stringify(spec);
+    } catch (_) {
+      return null;
+    }
+  }
+  return null;
+}
+
+function parsePresentCharacterIds(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const parsed = parseJsonSafe(raw, null);
+  if (Array.isArray(parsed)) return parsed;
+  if (parsed && typeof parsed === 'object') return parsed;
+  return null;
+}
+
+function presentCharacterIdsToJSON(spec) {
+  if (spec === null || spec === undefined || typeof spec === 'function') return null;
+  if (Array.isArray(spec)) return [...spec];
+  if (typeof spec === 'object') return { ...spec };
+  return null;
+}
+
 function persistOffscreenEnabledColumn(session) {
   if (!session || !hasOffscreenEnabledColumn()) return;
   try {
-    const val = session.offscreenEnabled === false ? 0 : 1;
+    const val = session.offscreenEnabled === false
+      ? 0
+      : (session.offscreenEnabled === true ? 1 : null);
     db.run(
       'UPDATE simulation_sessions SET offscreen_enabled = ? WHERE id = ?',
       [val, session.id]
+    );
+  } catch (_) {
+    // Best-effort persistence
+  }
+}
+
+function persistWorldStateColumns(session) {
+  if (!session || !hasWorldStatePersistenceColumns()) return;
+  try {
+    const startWorldDay = session.startWorldDay != null && Number.isFinite(Number(session.startWorldDay))
+      ? Math.floor(Number(session.startWorldDay))
+      : null;
+    const daysPerTurn = session.daysPerTurn != null && Number.isFinite(Number(session.daysPerTurn))
+      ? Number(session.daysPerTurn)
+      : null;
+    db.run(
+      `UPDATE simulation_sessions
+       SET start_world_day = ?,
+           days_per_turn = ?,
+           protagonist_id = ?,
+           protagonist_location_id = ?,
+           present_character_ids_json = ?
+       WHERE id = ?`,
+      [
+        startWorldDay,
+        daysPerTurn,
+        parsePositiveInt(session.protagonistId),
+        parsePositiveInt(session.protagonistLocationId),
+        serializePresentCharacterIds(session.presentCharacterIds),
+        session.id,
+      ]
     );
   } catch (_) {
     // Best-effort persistence
@@ -1517,6 +1592,7 @@ function persistWave4LongRunColumns(session, now) {
     // Best-effort persistence
   }
   persistOffscreenEnabledColumn(session);
+  persistWorldStateColumns(session);
 }
 
 function formatCharacterStateRow(row) {
@@ -2163,6 +2239,35 @@ function loadTurnsFromDb(simId, events = null) {
   }
 }
 
+function resolveHydratedStartWorldDay(row) {
+  if (row && row.start_world_day != null && Number.isFinite(Number(row.start_world_day))) {
+    return Number(row.start_world_day);
+  }
+  if (row && row.id && hasWave4LongRunColumns()) {
+    try {
+      const cp = db.get(
+        'SELECT world_day FROM simulation_checkpoints WHERE sim_id = ? AND world_day IS NOT NULL ORDER BY turn_index ASC, id ASC LIMIT 1',
+        [String(row.id)]
+      );
+      if (cp && cp.world_day != null && Number.isFinite(Number(cp.world_day))) {
+        return Number(cp.world_day);
+      }
+    } catch (_) {
+      // Ignore checkpoint lookup failure
+    }
+  }
+  return row && row.world_clock_day != null && Number.isFinite(Number(row.world_clock_day))
+    ? Number(row.world_clock_day)
+    : 1;
+}
+
+function resolveHydratedDaysPerTurn(row, horizonDays) {
+  if (row && row.days_per_turn != null && Number.isFinite(Number(row.days_per_turn))) {
+    return Number(row.days_per_turn);
+  }
+  return horizonDays != null ? 1 : 0;
+}
+
 function hydrateSessionFromDb(simId) {
   if (!simId || !hasSimulationTables()) return null;
   let row;
@@ -2207,6 +2312,8 @@ function hydrateSessionFromDb(simId) {
     includeCritic: Boolean(row.include_critic),
     initialScratchpad: scratchpadState,
     horizonDays: row.horizon_days != null ? Number(row.horizon_days) : null,
+    startWorldDay: resolveHydratedStartWorldDay(row),
+    daysPerTurn: resolveHydratedDaysPerTurn(row, row.horizon_days != null ? Number(row.horizon_days) : null),
     worldClockDay: row.world_clock_day != null ? Number(row.world_clock_day) : 1,
     worldClockMinute: row.world_clock_minute != null ? Number(row.world_clock_minute) : 0,
     pendingQueue: parseJsonSafe(row.pending_queue_json, []),
@@ -2225,6 +2332,9 @@ function hydrateSessionFromDb(simId) {
     currentPhase: row.current_phase || 'idle',
     currentTurnIndex: Number(row.current_turn_index ?? row.current_turn ?? 0),
     offscreenEnabled: row.offscreen_enabled != null ? Boolean(Number(row.offscreen_enabled)) : true,
+    protagonistId: parsePositiveInt(row.protagonist_id),
+    protagonistLocationId: parsePositiveInt(row.protagonist_location_id),
+    presentCharacterIds: parsePresentCharacterIds(row.present_character_ids_json),
   });
   session.currentTurn = Number(row.current_turn) || 0;
   session.status = row.status || 'finished';
@@ -2292,6 +2402,8 @@ function sessionRowToJSON(row) {
     criticNotes: row.critic_notes ?? null,
     budgets: parseJsonSafe(row.budgets_json, {}),
     horizonDays: row.horizon_days != null ? Number(row.horizon_days) : null,
+    startWorldDay: resolveHydratedStartWorldDay(row),
+    daysPerTurn: resolveHydratedDaysPerTurn(row, row.horizon_days != null ? Number(row.horizon_days) : null),
     worldClockDay: row.world_clock_day != null ? Number(row.world_clock_day) : 1,
     worldClockMinute: row.world_clock_minute != null ? Number(row.world_clock_minute) : 0,
     pendingQueue: parseJsonSafe(row.pending_queue_json, []),
@@ -2309,6 +2421,9 @@ function sessionRowToJSON(row) {
     currentPhase: row.current_phase || 'idle',
     currentTurnIndex: Number(row.current_turn_index ?? row.current_turn ?? 0),
     offscreenEnabled: row.offscreen_enabled != null ? Boolean(Number(row.offscreen_enabled)) : true,
+    protagonistId: parsePositiveInt(row.protagonist_id),
+    protagonistLocationId: parsePositiveInt(row.protagonist_location_id),
+    presentCharacterIds: parsePresentCharacterIds(row.present_character_ids_json),
     createdAt: row.created_at,
     finishedAt: row.finished_at ?? null,
     transcript,
@@ -2370,7 +2485,7 @@ function createSessionObject({
   proactiveMode = false, maxBlockedRetries = DEFAULT_MAX_BLOCKED_RETRIES,
   beatSheet = [], beatState = null, steeringQueue = [], characterStates = {},
   modelOverrides, budgets, includeCritic, maxTurnRetries = DEFAULT_MAX_TURN_RETRIES, initialScratchpad = null,
-  horizonDays = null, daysPerTurn = null, worldClockDay = 1, worldClockMinute = 0,
+  horizonDays = null, startWorldDay = null, daysPerTurn = null, worldClockDay = 1, worldClockMinute = 0,
   pendingQueue = [], actorPlans = [], completedActions = [],
   maxLlmCalls = null, usedLlmCalls = 0, maxTokens = null, usedTokens = 0,
   maxCostUsd = null, usedCostUsd = 0, pauseReason = null,
@@ -2430,8 +2545,8 @@ function createSessionObject({
     pauseRequested: false,
     pauseReason: pauseReason ?? null,
     horizonDays: horizonDays != null ? Number(horizonDays) : null,
-    daysPerTurn: daysPerTurn != null ? Number(daysPerTurn) : (horizonDays != null ? 1 : 0),
-    startWorldDay: Number(worldClockDay ?? 1),
+    daysPerTurn: daysPerTurn != null && Number.isFinite(Number(daysPerTurn)) ? Number(daysPerTurn) : (horizonDays != null ? 1 : 0),
+    startWorldDay: startWorldDay != null && Number.isFinite(Number(startWorldDay)) ? Number(startWorldDay) : Number(worldClockDay ?? 1),
     worldClockDay: Number(worldClockDay ?? 1),
     worldClockMinute: Number(worldClockMinute ?? 0),
     pendingQueue: Array.isArray(pendingQueue) ? [...pendingQueue] : [],
@@ -2526,6 +2641,8 @@ function createSessionObject({
         : null,
     },
     horizonDays: session.horizonDays ?? null,
+    startWorldDay: Number(session.startWorldDay ?? session.worldClockDay ?? 1),
+    daysPerTurn: Number(session.daysPerTurn ?? 0),
     worldClockDay: Number(session.worldClockDay ?? 1),
     worldClockMinute: Number(session.worldClockMinute ?? 0),
     pendingQueue: session.pendingQueue || [],
@@ -2545,6 +2662,7 @@ function createSessionObject({
     offscreenEnabled: session.offscreenEnabled,
     protagonistId: session.protagonistId ?? null,
     protagonistLocationId: session.protagonistLocationId ?? null,
+    presentCharacterIds: presentCharacterIdsToJSON(session.presentCharacterIds),
     offscreenEvents: session.offscreenEvents || [],
     discoveredClues: session.discoveredClues || [],
     createdAt: session.createdAt,
@@ -5361,6 +5479,13 @@ function resumeSimulation(simId, options = {}) {
     session.turns = Math.min(MAX_TURNS, startTurn);
   }
 
+  const rawStartWorldDay = options.startWorldDay ?? options.start_world_day;
+  if (rawStartWorldDay !== undefined && rawStartWorldDay !== null && rawStartWorldDay !== '') {
+    const sn = Number(rawStartWorldDay);
+    if (Number.isFinite(sn) && sn >= 1) {
+      session.startWorldDay = Math.floor(sn);
+    }
+  }
   const rawHorizonDays = options.horizonDays ?? options.horizon_days;
   if (rawHorizonDays !== undefined && rawHorizonDays !== null && rawHorizonDays !== '') {
     const hn = Number(rawHorizonDays);
@@ -5699,9 +5824,21 @@ async function replaySimulationFromCassette(simId, options = {}) {
   const sourceCheckpoints = hasWave4LongRunColumns()
     ? simulationControl.listSimulationCheckpoints(db, source.id)
     : [];
-  const initialWorldDay = sourceCheckpoints.length > 0
-    ? Number(sourceCheckpoints[0].world_day ?? 1)
-    : Number(source.startWorldDay ?? 1);
+  const rawReplayWorldDay = options.worldClockDay ?? options.world_clock_day ?? options.startWorldDay ?? options.start_world_day;
+  const initialWorldDay = rawReplayWorldDay !== undefined && rawReplayWorldDay !== null && rawReplayWorldDay !== '' && Number.isFinite(Number(rawReplayWorldDay))
+    ? Math.floor(Number(rawReplayWorldDay))
+    : (source.startWorldDay != null && Number.isFinite(Number(source.startWorldDay))
+      ? Number(source.startWorldDay)
+      : (sourceCheckpoints.length > 0 ? Number(sourceCheckpoints[0].world_day ?? 1) : 1));
+  const replayProtagonistId = (options.protagonistId !== undefined || options.protagonist_id !== undefined)
+    ? parsePositiveInt(options.protagonistId ?? options.protagonist_id)
+    : source.protagonistId;
+  const replayProtagonistLocationId = (options.protagonistLocationId !== undefined || options.protagonist_location_id !== undefined)
+    ? parsePositiveInt(options.protagonistLocationId ?? options.protagonist_location_id)
+    : source.protagonistLocationId;
+  const replayPresentCharacterIds = (options.presentCharacterIds !== undefined || options.present_character_ids !== undefined)
+    ? (options.presentCharacterIds ?? options.present_character_ids ?? null)
+    : source.presentCharacterIds;
   const started = startSimulation({
     bookId: source.bookId,
     premise: source.premise,
@@ -5724,9 +5861,9 @@ async function replaySimulationFromCassette(simId, options = {}) {
     budgets: options.budgets ?? source.budgets,
     includeCritic: source.includeCritic,
     offscreenEnabled: options.offscreenEnabled ?? options.offscreen_enabled ?? (source.offscreenEnabled != null ? source.offscreenEnabled : true),
-    protagonistId: source.protagonistId,
-    protagonistLocationId: source.protagonistLocationId,
-    presentCharacterIds: source.presentCharacterIds,
+    protagonistId: replayProtagonistId,
+    protagonistLocationId: replayProtagonistLocationId,
+    presentCharacterIds: replayPresentCharacterIds,
     replayMode: 'replay',
     replaySourceSessionId: source.id,
     headlessRunner: options.headlessRunner,

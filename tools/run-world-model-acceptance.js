@@ -239,6 +239,401 @@ function makeScenarioRunner({ lin, su, zhou, variant = 'main', pauseCriticOnTurn
   };
 }
 
+function makeWorldStateEquivalenceRunner({ c1, c2, c3, pauseCriticOnTurn = null }) {
+  return async (_messages, spec) => {
+    const turn = Number(spec.turn || 1);
+    if (spec.role === 'critic') {
+      if (pauseCriticOnTurn && turn === pauseCriticOnTurn) {
+        return {
+          finalContent: JSON.stringify({
+            action: 'pause_for_author',
+            reason: 'stage4_equivalence_pause',
+            directive: 'resume_without_overrides',
+          }),
+          modelName: 'accept-eq-critic-mock',
+          usage: { prompt_tokens: 40, completion_tokens: 20, total_tokens: 60, cost_usd: 0.0001 },
+          outcome: { status: 'completed' },
+        };
+      }
+      return {
+        finalContent: JSON.stringify({ action: 'approve', reason: 'ok', directive: '' }),
+        modelName: 'accept-eq-critic-mock',
+        usage: { prompt_tokens: 30, completion_tokens: 15, total_tokens: 45, cost_usd: 0.0001 },
+        outcome: { status: 'completed' },
+      };
+    }
+
+    if (spec.role === 'game_master') {
+      if (spec.targetCharacterId) {
+        const text = `第${turn}回合观察：青岚码头清点有限补给箱并推进测绘。`;
+        return {
+          finalContent: text,
+          text,
+          modelName: 'accept-eq-gm-mock',
+          usage: { prompt_tokens: 50, completion_tokens: 25, total_tokens: 75, cost_usd: 0.0001 },
+          outcome: { status: 'completed' },
+        };
+      }
+      const text = [
+        `第${turn}回合裁决：在场角色完成补给核验与航道测绘。`,
+        JSON.stringify({
+          action_outcomes: [
+            { character_id: c1.id, status: 'succeeded', blocker_reason: '', world_constraint: '' },
+            { character_id: c2.id, status: 'succeeded', blocker_reason: '', world_constraint: '' },
+          ],
+        }),
+      ].join('\n');
+      return {
+        finalContent: text,
+        text,
+        modelName: 'accept-eq-gm-mock',
+        usage: { prompt_tokens: 60, completion_tokens: 30, total_tokens: 90, cost_usd: 0.0001 },
+        outcome: { status: 'completed' },
+      };
+    }
+
+    const vid = Number(spec.viewerCharacterId);
+    const name = vid === c1.id ? c1.name : (vid === c2.id ? c2.name : c3.name);
+    const payload = {
+      inner_monologue: `${name}内心独白（第${turn}回合）`,
+      public_action: `${name}在青岚码头核验补给并记录第${turn}回合潮位`,
+      action_type: 'act',
+      ...(vid === c1.id
+        ? {
+            action_intent: {
+              title: '清点有限补给箱',
+              summary: `第${turn}回合扣减补给箱余量`,
+              changes: [
+                {
+                  change_kind: 'character_state',
+                  subject_ref: String(c1.id),
+                  field_key: 'supply_crates',
+                  new_value: String(Math.max(0, 100 - turn * 5)),
+                },
+              ],
+            },
+          }
+        : {}),
+      bdi_update: {
+        beliefs: [`第${turn}回合补给余量已更新`],
+        desires: ['按期完成测绘'],
+        intentions: ['核验补给并记录潮位'],
+        emotional_state: '专注',
+      },
+    };
+    const text = JSON.stringify(payload);
+    return {
+      finalContent: text,
+      text,
+      modelName: 'accept-eq-actor-mock',
+      usage: { prompt_tokens: 50, completion_tokens: 40, total_tokens: 90, cost_usd: 0.0001 },
+      outcome: { status: 'completed' },
+    };
+  };
+}
+
+function collectWorldStateTrajectory(db, orchestrator, simId, bookId) {
+  const sim = orchestrator.getSimulation(simId);
+  const ledgerRows = db.all(
+    `SELECT idempotency_key, action_type, resource_deducted, event_delivered
+     FROM simulation_action_ledger
+     WHERE session_id = ?
+     ORDER BY turn_index ASC, id ASC`,
+    [simId]
+  );
+  const offscreenEventsCount = Number(
+    db.get('SELECT COUNT(*) AS n FROM offscreen_events WHERE book_id = ?', [bookId])?.n || 0
+  );
+  const discoveredCluesCount = Number(
+    db.get(
+      'SELECT COUNT(*) AS n FROM offscreen_clues WHERE book_id = ? AND discovered_at_day IS NOT NULL',
+      [bookId]
+    )?.n || 0
+  );
+  const startWorldDay = sim.startWorldDay != null ? Number(sim.startWorldDay) : null;
+  const horizonDays = sim.horizonDays != null ? Number(sim.horizonDays) : null;
+  const deadlineDay = startWorldDay != null && horizonDays != null ? startWorldDay + horizonDays : null;
+  const normalizeKey = key => String(key || '').replace(`${simId}:`, '<sim>:');
+  return {
+    status: sim.status,
+    startWorldDay,
+    horizonDays,
+    deadlineDay,
+    worldClockDay: Number(sim.worldClockDay ?? 1),
+    daysPerTurn: sim.daysPerTurn != null ? Number(sim.daysPerTurn) : null,
+    offscreenEnabled: sim.offscreenEnabled,
+    protagonistId: sim.protagonistId ?? null,
+    protagonistLocationId: sim.protagonistLocationId ?? null,
+    presentCharacterIds: sim.presentCharacterIds ?? null,
+    turnCount: (sim.transcript || []).length,
+    actorsPerTurn: (sim.transcript || []).map(t =>
+      (Array.isArray(t.actions) ? t.actions : [])
+        .map(a => Number(a.characterId))
+        .sort((a, b) => a - b)
+    ),
+    ledgerKeys: ledgerRows.map(r => normalizeKey(r.idempotency_key)),
+    turnCommitKeys: ledgerRows
+      .filter(r => r.action_type === 'turn_commit')
+      .map(r => normalizeKey(r.idempotency_key)),
+    resourceDeductionCount: ledgerRows.filter(r => Number(r.resource_deducted) === 1).length,
+    offscreenEventsCount,
+    discoveredCluesCount,
+  };
+}
+
+function compareWorldStateTrajectories(baseline, candidate, options = {}) {
+  const mismatches = [];
+  const checkEq = (field, a, b) => {
+    if (JSON.stringify(a) !== JSON.stringify(b)) {
+      mismatches.push({ field, expected: a, actual: b });
+    }
+  };
+  checkEq('status', baseline.status, candidate.status);
+  checkEq('startWorldDay', baseline.startWorldDay, candidate.startWorldDay);
+  checkEq('deadlineDay', baseline.deadlineDay, candidate.deadlineDay);
+  checkEq('worldClockDay', baseline.worldClockDay, candidate.worldClockDay);
+  checkEq('daysPerTurn', baseline.daysPerTurn, candidate.daysPerTurn);
+  checkEq('offscreenEnabled', baseline.offscreenEnabled, candidate.offscreenEnabled);
+  checkEq('turnCount', baseline.turnCount, candidate.turnCount);
+  checkEq('actorsPerTurn', baseline.actorsPerTurn, candidate.actorsPerTurn);
+  checkEq('ledgerKeys', baseline.ledgerKeys, candidate.ledgerKeys);
+  checkEq('resourceDeductionCount', baseline.resourceDeductionCount, candidate.resourceDeductionCount);
+  checkEq('offscreenEventsCount', baseline.offscreenEventsCount, candidate.offscreenEventsCount);
+  checkEq('discoveredCluesCount', baseline.discoveredCluesCount, candidate.discoveredCluesCount);
+
+  const absentIds = Array.isArray(options.absentCharacterIds) ? options.absentCharacterIds.map(Number) : [];
+  if (absentIds.length > 0) {
+    const leaked = candidate.actorsPerTurn.some(turnActors =>
+      turnActors.some(id => absentIds.includes(Number(id)))
+    );
+    if (leaked) {
+      mismatches.push({
+        field: 'absentCharacterExclusion',
+        expected: `excluded:${absentIds.join(',')}`,
+        actual: candidate.actorsPerTurn,
+      });
+    }
+  }
+  if (options.expectOffscreenSuppressed && candidate.offscreenEventsCount !== 0) {
+    mismatches.push({
+      field: 'offscreenSuppression',
+      expected: 0,
+      actual: candidate.offscreenEventsCount,
+    });
+  }
+  if (options.expectClueDiscovery && candidate.discoveredCluesCount <= 0) {
+    mismatches.push({
+      field: 'protagonistClueDiscovery',
+      expected: '>0',
+      actual: candidate.discoveredCluesCount,
+    });
+  }
+  return {
+    passed: mismatches.length === 0,
+    mismatches,
+    baseline,
+    candidate,
+  };
+}
+
+async function runStage4WorldStateEquivalence() {
+  const db = require('../server/db');
+  const characters = require('../server/domain/characters');
+  const worldEntities = require('../server/domain/worldEntities');
+  const offscreenEngine = require('../server/domain/offscreenEngine');
+  const bookBackup = require('../server/bookBackup');
+  const orchestrator = require('../server/simulation/orchestrator');
+
+  const tempDirs = [];
+  const openIsolatedDb = async (tag) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `wn-stage4-eq-${tag}-`));
+    tempDirs.push(dir);
+    const filePath = path.join(dir, 'novel.db');
+    orchestrator.clearSessions();
+    db.close();
+    await db.init({ filePath });
+    return { dir, filePath };
+  };
+
+  const seedIsolatedWorld = () => {
+    const now = new Date().toISOString();
+    const bookId = Number(
+      db.run(
+        'INSERT INTO books (title, created_at, updated_at) VALUES (?, ?, ?)',
+        ['Stage4世界状态等价验证', now, now]
+      ).lastInsertRowid
+    );
+    const chapterId = Number(
+      db.run(
+        'INSERT INTO chapters (book_id, title, content, sort_order, updated_at) VALUES (?, ?, ?, 1, ?)',
+        [bookId, '第一章 码头验算', '青岚码头初夜。', now]
+      ).lastInsertRowid
+    );
+    const port = worldEntities.createEntity(bookId, {
+      entity_type: 'location',
+      name: '青岚码头',
+      summary: '星港补给码头',
+    });
+    const guild = worldEntities.createEntity(bookId, {
+      entity_type: 'faction',
+      name: '灰帆商会',
+      summary: '外海商帮',
+    });
+    const supply = worldEntities.createEntity(bookId, {
+      entity_type: 'item',
+      name: '限定补给箱',
+      summary: '按回合扣减的补给',
+    });
+    db.run(
+      `INSERT INTO state_field_definitions (book_id, field_key, label, value_type, options_json, enabled, sort_order, created_at, updated_at)
+       VALUES (?, 'supply_crates', '补给箱余量', 'text', '[]', 1, 1, ?, ?)`,
+      [bookId, now, now]
+    );
+    const c1 = characters.createCharacter(bookId, { name: '林栖舟', role: '主角' }).character;
+    const c2 = characters.createCharacter(bookId, { name: '苏微澜', role: '配角' }).character;
+    const c3 = characters.createCharacter(bookId, { name: '周砚青', role: '离场者' }).character;
+    offscreenEngine.upsertActorEvolutionProfile(bookId, {
+      actor_type: 'faction',
+      actor_id: guild.id,
+      importance_tier: 'primary',
+      goals: ['在青岚码头掌控补给'],
+      plans: [{ step: '在青岚码头接触商船管事', location_id: port.id }],
+      resources: { silver: 600 },
+      offscreen_enabled: 1,
+    });
+    return { bookId, chapterId, port, supply, c1, c2, c3 };
+  };
+
+  const runTriplet = async ({ offscreenEnabled }) => {
+    const simOpts = (w, pauseCriticOnTurn) => ({
+      bookId: w.bookId,
+      chapterId: w.chapterId,
+      branchId: null,
+      premise: `Stage4等价验证(offscreen=${offscreenEnabled})`,
+      characterIds: [w.c1.id, w.c2.id, w.c3.id],
+      turns: 10,
+      worldClockDay: 5,
+      horizonDays: 12,
+      daysPerTurn: 3,
+      offscreenEnabled,
+      protagonistId: w.c1.id,
+      protagonistLocationId: w.port.id,
+      presentCharacterIds: [w.c1.id, w.c2.id],
+      includeCritic: true,
+      headlessRunner: makeWorldStateEquivalenceRunner({
+        c1: w.c1,
+        c2: w.c2,
+        c3: w.c3,
+        pauseCriticOnTurn,
+      }),
+    });
+
+    // 1. Uninterrupted control
+    await openIsolatedDb(`ctrl-${offscreenEnabled ? 'on' : 'off'}`);
+    let w = seedIsolatedWorld();
+    const ctrlSim = await orchestrator.runSimulation(simOpts(w, null));
+    const control = collectWorldStateTrajectory(db, orchestrator, ctrlSim.id, w.bookId);
+
+    // 2. Server restart (clearSessions + DB close & reopen, resume with NO overrides)
+    const restartDb = await openIsolatedDb(`restart-${offscreenEnabled ? 'on' : 'off'}`);
+    w = seedIsolatedWorld();
+    const pausedRestart = await orchestrator.runSimulation(simOpts(w, 2));
+    orchestrator.clearSessions();
+    db.close();
+    await db.init({ filePath: restartDb.filePath });
+    const resumedRestart = orchestrator.resumeSimulation(pausedRestart.id, {
+      headlessRunner: makeWorldStateEquivalenceRunner({
+        c1: w.c1,
+        c2: w.c2,
+        c3: w.c3,
+        pauseCriticOnTurn: null,
+      }),
+    });
+    await resumedRestart.promise;
+    const restart = collectWorldStateTrajectory(db, orchestrator, pausedRestart.id, w.bookId);
+
+    // 3. Fresh isolated temp-DB backup-restore (resume with NO overrides)
+    const srcDb = await openIsolatedDb(`bkp-src-${offscreenEnabled ? 'on' : 'off'}`);
+    w = seedIsolatedWorld();
+    const pausedBackup = await orchestrator.runSimulation(simOpts(w, 2));
+    const backup = bookBackup.exportBookBackup(w.bookId);
+    const backupPayload = fs.readFileSync(
+      path.join(path.dirname(srcDb.filePath), 'backups', backup.file),
+      'utf8'
+    );
+
+    const dstDb = await openIsolatedDb(`bkp-dst-${offscreenEnabled ? 'on' : 'off'}`);
+    const dstBackupsDir = path.join(path.dirname(dstDb.filePath), 'backups');
+    fs.mkdirSync(dstBackupsDir, { recursive: true });
+    fs.writeFileSync(path.join(dstBackupsDir, backup.file), backupPayload, 'utf8');
+    bookBackup.restoreBookBackup(backup.file);
+    const resumedBackup = orchestrator.resumeSimulation(pausedBackup.id, {
+      headlessRunner: makeWorldStateEquivalenceRunner({
+        c1: w.c1,
+        c2: w.c2,
+        c3: w.c3,
+        pauseCriticOnTurn: null,
+      }),
+    });
+    await resumedBackup.promise;
+    const backupRestore = collectWorldStateTrajectory(db, orchestrator, pausedBackup.id, w.bookId);
+
+    const compareOpts = {
+      absentCharacterIds: [w.c3.id],
+      expectOffscreenSuppressed: !offscreenEnabled,
+      expectClueDiscovery: Boolean(offscreenEnabled),
+    };
+    return {
+      control,
+      restartEquivalence: compareWorldStateTrajectories(control, restart, compareOpts),
+      backupRestoreEquivalence: compareWorldStateTrajectories(control, backupRestore, compareOpts),
+    };
+  };
+
+  try {
+    const offscreenDisabled = await runTriplet({ offscreenEnabled: false });
+    const offscreenEnabled = await runTriplet({ offscreenEnabled: true });
+    return {
+      passed:
+        offscreenDisabled.restartEquivalence.passed &&
+        offscreenDisabled.backupRestoreEquivalence.passed &&
+        offscreenEnabled.restartEquivalence.passed &&
+        offscreenEnabled.backupRestoreEquivalence.passed,
+      restartEquivalence: offscreenDisabled.restartEquivalence,
+      backupRestoreEquivalence: offscreenDisabled.backupRestoreEquivalence,
+      clueDiscoveryEquivalence: {
+        passed:
+          offscreenEnabled.restartEquivalence.passed &&
+          offscreenEnabled.backupRestoreEquivalence.passed,
+        restart: offscreenEnabled.restartEquivalence,
+        backupRestore: offscreenEnabled.backupRestoreEquivalence,
+      },
+      provenance: {
+        executionType: 'deterministic_recorded_responses',
+        deterministic: true,
+        liveLlm: false,
+        note: 'Executed in isolated temporary SQLite databases with recorded mock responses (0 live LLM calls).',
+      },
+    };
+  } finally {
+    try {
+      orchestrator.clearSessions();
+    } catch (_) {
+      // ignore
+    }
+    try {
+      db.close();
+    } catch (_) {
+      // ignore
+    }
+    for (const dir of tempDirs) {
+      if (fs.existsSync(dir)) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  }
+}
+
 function makeDualPovProseRunner(sim, povChar) {
   return async () => {
     const lines = [];
@@ -844,10 +1239,20 @@ async function runWorldModelAcceptance(rawOpts = {}) {
       })),
     };
 
-    // Cleanly close acceptance DB before running isolated 20-50 chapter stability eval
+    // Cleanly close acceptance DB before running isolated Stage 4 world-state equivalence & Stage 6 stability eval
     orchestrator.clearSessions();
     db.close();
     db = null;
+
+    // Stage 4 behavioral equivalence verification (Issue #107):
+    // Runs uninterrupted control vs server restart vs fresh-DB backup-restore in isolated temp SQLite DBs
+    // using deterministic recorded responses (labeled separately from live LLM runs).
+    const worldStateEquivalence = await runStage4WorldStateEquivalence();
+    stage4.restartEquivalence = worldStateEquivalence.restartEquivalence;
+    stage4.backupRestoreEquivalence = worldStateEquivalence.backupRestoreEquivalence;
+    stage4.clueDiscoveryEquivalence = worldStateEquivalence.clueDiscoveryEquivalence;
+    stage4.provenance = worldStateEquivalence.provenance;
+    stage4.passed = Boolean(stage4.passed && worldStateEquivalence.passed);
 
     // =========================================================================
     // Stage 6: 20-50 Chapter Stability Check + Structured Report Archiving
@@ -898,6 +1303,30 @@ async function runWorldModelAcceptance(rawOpts = {}) {
         chapters: opts.chapters,
         turns: opts.turns,
         skipStability: opts.skipStability,
+      },
+      provenance: {
+        requestedMode: opts.mode,
+        deterministicChecks: opts.mode === 'live'
+          ? ['stage4BackupRestoreResume.worldStateEquivalence']
+          : [
+              'stage1WorldSetup',
+              'stage2ThirtyDayOffscreen',
+              'stage3BranchComparison',
+              'stage4BackupRestoreResume',
+              'stage5StorylineDualPovVerifyExport',
+              'stage6StabilityArchive',
+            ],
+        realLlmChecks: opts.mode === 'live'
+          ? [
+              'stage2ThirtyDayOffscreen',
+              'stage3BranchComparison',
+              'stage5StorylineDualPovVerifyExport',
+              'stage6StabilityArchive',
+            ]
+          : [],
+        realLlmStatus: opts.mode === 'live'
+          ? 'executed'
+          : 'not_run (mock mode; requires explicit live authorization)',
       },
       costTelemetry,
       trajectories,
@@ -972,9 +1401,20 @@ async function main() {
   const { report, reportFilePath } = await runWorldModelAcceptance(opts);
   console.log('# WorldNovel E2E World-Model Acceptance Report (Issue #62)');
   console.log(`- Mode: ${report.inputs.mode}`);
+  console.log(`- Deterministic Checks: ${(report.provenance?.deterministicChecks || []).join(', ') || 'none'}`);
+  console.log(`- Real-LLM Checks: ${report.provenance?.realLlmStatus || 'not_run'}`);
   console.log(`- Overall Verdict: ${report.verdicts.allPassed ? 'PASS' : 'FAIL'}`);
   for (const [stage, ok] of Object.entries(report.verdicts.stageResults)) {
     console.log(`  - ${stage}: ${ok ? 'PASS' : 'FAIL'}`);
+  }
+  const s4 = report.stages.stage4BackupRestoreResume;
+  if (s4?.provenance) {
+    console.log(
+      `- Stage 4 Equivalence Provenance: ${s4.provenance.executionType} ` +
+      `(restart=${s4.restartEquivalence?.passed ? 'PASS' : 'FAIL'}, ` +
+      `backupRestore=${s4.backupRestoreEquivalence?.passed ? 'PASS' : 'FAIL'}, ` +
+      `clueDiscovery=${s4.clueDiscoveryEquivalence?.passed ? 'PASS' : 'FAIL'})`
+    );
   }
   console.log(`- LLM Calls: ${report.costTelemetry.callCount}, Prompt Tokens: ${report.costTelemetry.promptTokens}, Completion Tokens: ${report.costTelemetry.completionTokens}, Cost: $${report.costTelemetry.totalCostUsd}`);
   if (reportFilePath) {
@@ -996,4 +1436,7 @@ module.exports = {
   runWorldModelAcceptance,
   parseArgs,
   PRIVATE_TOKENS,
+  collectWorldStateTrajectory,
+  compareWorldStateTrajectories,
+  runStage4WorldStateEquivalence,
 };
