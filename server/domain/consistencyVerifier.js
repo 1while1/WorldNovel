@@ -6,6 +6,8 @@
 //      并调用 searchEvidence 检索前文定稿/草稿证据
 //   4) 由 LLM 严格对照正典与检索证据逐条核验，仅输出带 exact source_anchor 与 conflicting_quote 的结构化冲突
 const db = require('../db');
+const llm = require('../llm');
+const { estimateTokens } = require('../contextBudget');
 const { checkChapterInvariants } = require('./consistencyInvariants');
 const { searchEvidence } = require('../evidence/search');
 const anchors = require('../evidence/anchors');
@@ -21,37 +23,227 @@ const DECOMPOSE_RETRY_MAX_TOKENS = 8192;
 const VERIFY_MAX_TOKENS = 6000;
 const VERIFY_RETRY_MAX_TOKENS = 10000;
 
+const ONTOLOGY_CATEGORIES = Object.freeze([
+  'character_state',
+  'character_relation',
+  'entity_state',
+  'story_thread',
+  'character_belief',
+  'event_witness',
+]);
+
+const DEFAULT_CATEGORY_QUOTAS = Object.freeze({
+  character_state: 10,
+  character_relation: 8,
+  entity_state: 10,
+  story_thread: 8,
+  character_belief: 8,
+  event_witness: 6,
+});
+
 function isEmptyOutputError(err) {
-  return Boolean(err && typeof err === 'object' && err.code === 'LLM_EMPTY_OUTPUT');
+  return Boolean(err && typeof err === 'object' && (err.code === 'LLM_EMPTY_OUTPUT' || err.code === 'LLM_TRUNCATED_OUTPUT'));
 }
 
-async function callLlmWithEmptyOutputRetry(llmCall, messages, opts, retryMaxTokens) {
+function normalizeLlmResult(raw) {
+  if (typeof raw === 'string') {
+    return { rawText: raw, finishReason: '', truncated: false };
+  }
+  if (raw && typeof raw === 'object') {
+    const rawText = String(raw.content ?? raw.text ?? '');
+    const finishReason = String(raw.finishReason ?? raw.finish_reason ?? '');
+    const truncated = Boolean(raw.truncated === true || finishReason === 'length');
+    return { rawText, finishReason, truncated };
+  }
+  return { rawText: '', finishReason: '', truncated: false };
+}
+
+function buildConsistencyLlmError(code, message, details = {}) {
+  const err = new Error(message);
+  err.code = code;
+  err.details = details;
+  return err;
+}
+
+async function callLlmWithEmptyOutputRetry(llmCall, messages, opts, retryMaxTokens, { parseJson = false, stage = 'consistency' } = {}) {
+  const invoke = async (callOpts) => {
+    const res = await llmCall(messages, callOpts);
+    return normalizeLlmResult(res);
+  };
+
+  let result;
+  let retried = false;
   try {
-    return await llmCall(messages, opts);
+    result = await invoke(opts);
   } catch (err) {
     if (isEmptyOutputError(err) && retryMaxTokens > (opts.maxTokens || 0)) {
-      return await llmCall(messages, { ...opts, maxTokens: retryMaxTokens });
+      retried = true;
+      result = await invoke({ ...opts, maxTokens: retryMaxTokens });
+    } else {
+      throw err;
     }
-    throw err;
   }
+
+  if (!parseJson) {
+    return result.rawText;
+  }
+
+  let parsed = parseJsonLoose(result.rawText);
+  if ((result.truncated || parsed === null) && !retried && retryMaxTokens > (opts.maxTokens || 0)) {
+    retried = true;
+    result = await invoke({ ...opts, maxTokens: retryMaxTokens });
+    parsed = parseJsonLoose(result.rawText);
+  }
+
+  if (result.truncated) {
+    throw buildConsistencyLlmError(
+      'CONSISTENCY_LLM_TRUNCATED',
+      `一致性核验（${stage}）输出在长度上限处截断（finish_reason=${result.finishReason || 'length'}）`,
+      { stage, finishReason: result.finishReason || 'length', retried }
+    );
+  }
+  if (parsed === null) {
+    throw buildConsistencyLlmError(
+      'CONSISTENCY_JSON_PARSE_FAILED',
+      `一致性核验（${stage}）返回了无法解析的 JSON 输出`,
+      { stage, finishReason: result.finishReason || '', retried }
+    );
+  }
+
+  return { parsed, rawText: result.rawText, finishReason: result.finishReason, truncated: false, retried };
+}
+
+function inferLedgerCategory(entry) {
+  if (!entry || typeof entry !== 'object') return 'other';
+  if (entry.category && ONTOLOGY_CATEGORIES.includes(entry.category)) return entry.category;
+  if (entry.kind && ONTOLOGY_CATEGORIES.includes(entry.kind)) return entry.kind;
+  const anchor = String(entry.anchor || '').toLowerCase();
+  if (anchor.startsWith('char:') || anchor.startsWith('ledger:char:')) return 'character_state';
+  if (anchor.startsWith('rel:') || anchor.startsWith('ledger:rel:')) return 'character_relation';
+  if (anchor.startsWith('world:') || anchor.startsWith('entity:')) return 'entity_state';
+  if (anchor.startsWith('thread:')) return 'story_thread';
+  if (anchor.startsWith('belief:')) return 'character_belief';
+  if (anchor.startsWith('event:')) return 'event_witness';
+  return 'other';
+}
+
+function scoreLedgerRelevance(entry, claims) {
+  if (!Array.isArray(claims) || claims.length === 0) return 0;
+  const names = Array.isArray(entry.entityNames)
+    ? entry.entityNames.map(n => String(n || '').trim().toLocaleLowerCase('zh-CN')).filter(Boolean)
+    : [];
+  const titleLow = String(entry.title || '').toLocaleLowerCase('zh-CN');
+  const quoteLow = String(entry.quote || entry.excerpt || '').toLocaleLowerCase('zh-CN');
+
+  let score = 0;
+  for (const c of claims) {
+    if (!c || typeof c !== 'object') continue;
+    const subj = String(c.subject || '').trim().toLocaleLowerCase('zh-CN');
+    const claimBody = `${String(c.claim || '')} ${String(c.quote || '')}`.toLocaleLowerCase('zh-CN');
+    if (subj && subj.length >= 2) {
+      if (names.some(n => n === subj || n.includes(subj) || subj.includes(n))) {
+        score += 100;
+      } else if (titleLow.includes(subj)) {
+        score += 60;
+      } else if (quoteLow.includes(subj)) {
+        score += 40;
+      }
+    }
+    for (const n of names) {
+      if (n.length >= 2 && claimBody.includes(n)) {
+        score += 35;
+      }
+    }
+  }
+  return score;
+}
+
+function resolveCategoryQuotas(ledgerQuota, customQuotas) {
+  const base = { ...DEFAULT_CATEGORY_QUOTAS, ...(customQuotas || {}) };
+  const baseSum = ONTOLOGY_CATEGORIES.reduce((acc, cat) => acc + Math.max(0, Number(base[cat]) || 0), 0);
+  if (ledgerQuota <= 0 || baseSum <= 0) {
+    return Object.fromEntries(ONTOLOGY_CATEGORIES.map(cat => [cat, 0]));
+  }
+  if (baseSum <= ledgerQuota) {
+    return Object.fromEntries(ONTOLOGY_CATEGORIES.map(cat => [cat, Math.max(0, Math.floor(Number(base[cat]) || 0))]));
+  }
+  const scaled = {};
+  let allocated = 0;
+  for (const cat of ONTOLOGY_CATEGORIES) {
+    const q = Math.floor((Math.max(0, Number(base[cat]) || 0) / baseSum) * ledgerQuota);
+    scaled[cat] = q;
+    allocated += q;
+  }
+  let rem = ledgerQuota - allocated;
+  for (const cat of ONTOLOGY_CATEGORIES) {
+    if (rem <= 0) break;
+    scaled[cat] += 1;
+    rem -= 1;
+  }
+  return scaled;
 }
 
 function selectBalancedEvidence(ledgerEntries, retrievedList, opts = {}) {
   const totalCap = Math.max(1, Number(opts.totalCap) || EVIDENCE_TOTAL_CAP);
   const ledgerQuota = Math.max(0, Number(opts.ledgerQuota) || EVIDENCE_LEDGER_QUOTA);
   const retrievedQuota = Math.max(0, Number(opts.retrievedQuota) || EVIDENCE_RETRIEVED_QUOTA);
+  const claims = Array.isArray(opts.claims) ? opts.claims : [];
 
-  const ledgerBase = ledgerEntries.slice(0, ledgerQuota);
-  const retrievedBase = retrievedList.slice(0, retrievedQuota);
+  const scoredLedger = (Array.isArray(ledgerEntries) ? ledgerEntries : []).map((entry, idx) => ({
+    entry,
+    idx,
+    category: inferLedgerCategory(entry),
+    score: scoreLedgerRelevance(entry, claims),
+  }));
+
+  const byCategory = new Map(ONTOLOGY_CATEGORIES.map(cat => [cat, []]));
+  for (const item of scoredLedger) {
+    if (byCategory.has(item.category)) {
+      byCategory.get(item.category).push(item);
+    }
+  }
+  for (const list of byCategory.values()) {
+    list.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
+  }
+
+  const quotas = resolveCategoryQuotas(ledgerQuota, opts.categoryQuotas);
+  const pickedIdx = new Set();
+  const ledgerBase = [];
+
+  // Pass 1: reserve per-category slots so all 6 ontology categories survive
+  for (const cat of ONTOLOGY_CATEGORIES) {
+    const quota = quotas[cat] || 0;
+    const list = byCategory.get(cat) || [];
+    for (let i = 0; i < Math.min(quota, list.length); i++) {
+      if (ledgerBase.length >= ledgerQuota) break;
+      pickedIdx.add(list[i].idx);
+      ledgerBase.push(list[i].entry);
+    }
+  }
+
+  // Pass 2: spillover unused category slots to highest-scored remaining ledger entries
+  const remainingLedgerPool = scoredLedger
+    .filter(item => !pickedIdx.has(item.idx))
+    .sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
+
+  let poolCursor = 0;
+  while (ledgerBase.length < ledgerQuota && poolCursor < remainingLedgerPool.length) {
+    const next = remainingLedgerPool[poolCursor++];
+    pickedIdx.add(next.idx);
+    ledgerBase.push(next.entry);
+  }
+
+  const retrievedSafe = Array.isArray(retrievedList) ? retrievedList : [];
+  const retrievedBase = retrievedSafe.slice(0, retrievedQuota);
   let remaining = Math.max(0, totalCap - ledgerBase.length - retrievedBase.length);
 
   const extraRetrieved = remaining > 0
-    ? retrievedList.slice(retrievedBase.length, retrievedBase.length + remaining)
+    ? retrievedSafe.slice(retrievedBase.length, retrievedBase.length + remaining)
     : [];
   remaining = Math.max(0, remaining - extraRetrieved.length);
 
   const extraLedger = remaining > 0
-    ? ledgerEntries.slice(ledgerBase.length, ledgerBase.length + remaining)
+    ? remainingLedgerPool.slice(poolCursor, poolCursor + remaining).map(item => item.entry)
     : [];
 
   return [...ledgerBase, ...extraLedger, ...retrievedBase, ...extraRetrieved];
@@ -79,17 +271,59 @@ function parseJsonLoose(raw) {
   }
 }
 
-function chunkFullText(text) {
+function resolveDynamicChunkTokenLimit(opts = {}) {
+  if (Number(opts.maxTokens) > 0) {
+    return Math.max(256, Math.floor(Number(opts.maxTokens)));
+  }
+  let win = llm.DEFAULT_CONTEXT_WINDOW || 64000;
+  try {
+    const model = opts.model || llm.llmConfig().model;
+    const resolved = llm.resolveContextWindow(model);
+    if (Number.isFinite(resolved) && resolved > 0) win = Math.floor(resolved);
+  } catch (_) {
+    // fallback when DB is not initialized
+  }
+  return Math.max(1200, Math.min(8000, Math.floor(win * 0.25)));
+}
+
+function chunkFullText(text, opts = {}) {
   const full = String(text || '').trim();
   if (!full) return [];
-  if (full.length <= CHUNK_CHAR_LIMIT) return [full];
+  const charLimit = Number(opts.maxChars) > 0 ? Math.max(200, Math.floor(Number(opts.maxChars))) : CHUNK_CHAR_LIMIT;
+  const tokenLimit = resolveDynamicChunkTokenLimit(opts);
+  if (full.length <= charLimit && estimateTokens(full) <= tokenLimit) return [full];
+
   const chunks = [];
   let offset = 0;
   while (offset < full.length) {
-    const end = Math.min(full.length, offset + CHUNK_CHAR_LIMIT);
-    chunks.push(full.slice(offset, end));
+    const maxEnd = Math.min(full.length, offset + charLimit);
+    let end = maxEnd;
+    if (estimateTokens(full.slice(offset, end)) > tokenLimit) {
+      let lo = offset + 1;
+      let hi = maxEnd;
+      let best = offset + 1;
+      while (lo <= hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (estimateTokens(full.slice(offset, mid)) <= tokenLimit) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      end = best;
+    }
+    // Prefer breaking cleanly on a newline near the end of the chunk when possible
+    if (end < full.length) {
+      const searchStart = Math.max(offset + Math.floor((end - offset) * 0.7), offset + 1);
+      const nl = full.lastIndexOf('\n', end);
+      if (nl >= searchStart) end = nl + 1;
+    }
+    const piece = full.slice(offset, end).trim();
+    if (piece) chunks.push(piece);
     if (end >= full.length) break;
-    offset = end - CHUNK_OVERLAP_CHARS;
+    const overlap = Math.min(CHUNK_OVERLAP_CHARS, Math.floor((end - offset) * 0.15));
+    offset = Math.max(offset + 1, end - overlap);
   }
   return chunks;
 }
@@ -112,6 +346,8 @@ function collectCanonicalLedgerEntries(bookId, opts = {}) {
     if (!rendered) continue;
     entries.push({
       anchor: anchors.character(row.character_id, row.field_key),
+      category: 'character_state',
+      entityNames: [row.name].filter(Boolean),
       title: `正典状态·${row.name}·${row.label || row.field_key}`,
       quote: `${row.name}的${row.label || row.field_key}为「${rendered}」（事件#${row.last_event_id || 0}）`,
       trustClass: 'canonical_ledger',
@@ -131,6 +367,8 @@ function collectCanonicalLedgerEntries(bookId, opts = {}) {
   for (const r of rels) {
     entries.push({
       anchor: anchors.relation(r.public_id),
+      category: 'character_relation',
+      entityNames: [r.an, r.bn].filter(Boolean),
       title: `正典关系·${r.an}与${r.bn}`,
       quote: `${r.an}与${r.bn}：${r.forward_label || '关联'}（强度${r.strength}，${r.polarity}${r.note ? `，${r.note}` : ''}）`,
       trustClass: 'canonical_ledger',
@@ -158,6 +396,8 @@ function collectCanonicalLedgerEntries(bookId, opts = {}) {
       if (!byEntityId.has(eid)) {
         byEntityId.set(eid, {
           anchor: anchors.world(eid),
+          category: 'entity_state',
+          entityNames: [es.name].filter(Boolean),
           title: `正典实体·${es.name}(${es.entity_type})`,
           quotes: [snippet],
           trustClass: 'canonical_ledger',
@@ -169,6 +409,8 @@ function collectCanonicalLedgerEntries(bookId, opts = {}) {
     for (const item of byEntityId.values()) {
       entries.push({
         anchor: item.anchor,
+        category: item.category,
+        entityNames: item.entityNames,
         title: item.title,
         quote: item.quotes.join('；'),
         trustClass: item.trustClass,
@@ -186,6 +428,8 @@ function collectCanonicalLedgerEntries(bookId, opts = {}) {
   for (const t of threads) {
     entries.push({
       anchor: anchors.thread(t.id),
+      category: 'story_thread',
+      entityNames: [t.title].filter(Boolean),
       title: `故事线索·${t.title}`,
       quote: `[${t.type}/${t.status}] ${t.title}${t.summary ? `：${t.summary}` : ''}`,
       trustClass: 'canonical_ledger',
@@ -217,6 +461,8 @@ function collectCanonicalLedgerEntries(bookId, opts = {}) {
           const claim = b.belief_claim ? `：${b.belief_claim}` : '';
           entries.push({
             anchor: anchors.belief(b.id),
+            category: 'character_belief',
+            entityNames: [charName, aboutName, b.fact_key].filter(Boolean),
             title: `二阶认知·${charName}→${aboutName}·${b.fact_key}`,
             quote: `${charName}认为${aboutName}对「${b.fact_key}」处于${attrLabel}状态${claim}`,
             trustClass: 'canonical_ledger',
@@ -226,6 +472,8 @@ function collectCanonicalLedgerEntries(bookId, opts = {}) {
           const claim = b.belief_claim ? `：${b.belief_claim}` : '';
           entries.push({
             anchor: anchors.belief(b.id),
+            category: 'character_belief',
+            entityNames: [charName, b.fact_key].filter(Boolean),
             title: `角色认知·${charName}·${b.fact_key}`,
             quote: `${charName}对「${b.fact_key}」的认知状态为${stLabel}${claim}`,
             trustClass: 'canonical_ledger',
@@ -255,15 +503,19 @@ function collectCanonicalLedgerEntries(bookId, opts = {}) {
       for (const w of witnessRows) {
         const eid = Number(w.event_id);
         if (!byEvent.has(eid)) {
-          byEvent.set(eid, { title: w.event_title || `事件#${eid}`, list: [] });
+          byEvent.set(eid, { title: w.event_title || `事件#${eid}`, list: [], names: new Set() });
         }
-        byEvent.get(eid).list.push(`${w.character_name}(${w.witness_role || 'direct'})`);
+        const info = byEvent.get(eid);
+        info.list.push(`${w.character_name}(${w.witness_role || 'direct'})`);
+        if (w.character_name) info.names.add(w.character_name);
       }
       let witnessEntryCount = 0;
       for (const [eid, info] of byEvent) {
         if (witnessEntryCount >= 15) break;
         entries.push({
           anchor: anchors.event(eid),
+          category: 'event_witness',
+          entityNames: [info.title, ...info.names].filter(Boolean),
           title: `事件见证·${info.title}`,
           quote: `事件「${info.title}」的见证人物：${info.list.join('、')}`,
           trustClass: 'canonical_ledger',
@@ -278,12 +530,25 @@ function collectCanonicalLedgerEntries(bookId, opts = {}) {
   return entries;
 }
 
-async function decomposeAtomicClaims(bookId, { title = '', content = '', maxClaims = DEFAULT_MAX_CLAIMS, signal = null, llmCall }) {
-  const chunks = chunkFullText(content);
+async function decomposeAtomicClaims(bookId, { title = '', content = '', maxClaims = DEFAULT_MAX_CLAIMS, signal = null, llmCall, chunkMaxTokens = null, chunkMaxChars = null }) {
+  const chunks = chunkFullText(content, {
+    ...(chunkMaxTokens ? { maxTokens: chunkMaxTokens } : {}),
+    ...(chunkMaxChars ? { maxChars: chunkMaxChars } : {}),
+  });
   const claims = [];
-  const perChunkLimit = Math.max(4, Math.ceil(maxClaims / Math.max(1, chunks.length)));
+  if (!chunks.length) return claims;
+
+  // Distribute maxClaims proportionally across ALL chunks so later chunks are never starved
+  const basePerChunk = Math.floor(maxClaims / chunks.length);
+  const remainder = maxClaims % chunks.length;
+  const chunkQuotas = chunks.map((_, idx) => Math.max(1, basePerChunk + (idx < remainder ? 1 : 0)));
+  let unusedCarry = 0;
 
   for (let i = 0; i < chunks.length; i++) {
+    const remainingChunks = chunks.length - i;
+    const reservedForFuture = chunkQuotas.slice(i + 1).reduce((a, b) => a + b, 0);
+    const maxRemainingTotal = Math.max(1, maxClaims - claims.length - (remainingChunks > 1 ? Math.min(reservedForFuture, Math.max(0, maxClaims - claims.length - 1)) : 0));
+    const perChunkLimit = Math.max(1, Math.min(chunkQuotas[i] + unusedCarry, maxRemainingTotal));
     const partHeader = chunks.length > 1 ? `（第 ${i + 1}/${chunks.length} 段，全文覆盖无截断）` : '';
     const messages = [
       {
@@ -297,7 +562,7 @@ async function decomposeAtomicClaims(bookId, { title = '', content = '', maxClai
         content: `【章节标题】${title || '未命名章节'}${partHeader}\n\n【完整正文】\n${chunks[i]}`,
       },
     ];
-    const reply = await callLlmWithEmptyOutputRetry(
+    const { parsed } = await callLlmWithEmptyOutputRetry(
       llmCall,
       messages,
       {
@@ -306,12 +571,14 @@ async function decomposeAtomicClaims(bookId, { title = '', content = '', maxClai
         signal,
         meta: { bookId, scope: 'consistency-decompose' },
       },
-      DECOMPOSE_RETRY_MAX_TOKENS
+      DECOMPOSE_RETRY_MAX_TOKENS,
+      { parseJson: true, stage: 'decompose' }
     );
-    const parsed = parseJsonLoose(reply);
     const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.claims) ? parsed.claims : []);
+    let addedInChunk = 0;
     for (const item of list) {
       if (!item || !item.claim) continue;
+      if (addedInChunk >= perChunkLimit) break;
       claims.push({
         id: `c${claims.length + 1}`,
         category: String(item.category || 'plot'),
@@ -319,12 +586,12 @@ async function decomposeAtomicClaims(bookId, { title = '', content = '', maxClai
         claim: String(item.claim || '').trim(),
         quote: String(item.quote || '').trim(),
       });
-      if (claims.length >= maxClaims) break;
+      addedInChunk += 1;
     }
-    if (claims.length >= maxClaims) break;
+    unusedCarry = Math.max(0, perChunkLimit - addedInChunk);
   }
 
-  return claims;
+  return claims.slice(0, maxClaims);
 }
 
 async function runTier2Verification(bookId, opts = {}) {
@@ -333,7 +600,7 @@ async function runTier2Verification(bookId, opts = {}) {
   if (!content) {
     return { tier: 2, ran: false, skipped_reason: 'empty_content', claims_checked: 0, findings: [] };
   }
-  const llmCall = opts.llmCall || require('../llm').callLLM;
+  const llmCall = opts.llmCall || llm.callLLMFull;
   const evidenceSearchFn = opts.evidenceSearch || searchEvidence;
   const chapterId = opts.chapterId != null ? Number(opts.chapterId) : null;
   const maxClaims = Math.max(1, Math.min(24, Number(opts.maxClaims) || DEFAULT_MAX_CLAIMS));
@@ -345,6 +612,8 @@ async function runTier2Verification(bookId, opts = {}) {
     maxClaims,
     signal: opts.signal || null,
     llmCall,
+    chunkMaxTokens: opts.chunkMaxTokens || null,
+    chunkMaxChars: opts.chunkMaxChars || null,
   });
   if (!claims.length) {
     return { tier: 2, ran: true, claims_checked: 0, findings: [] };
@@ -394,6 +663,8 @@ async function runTier2Verification(bookId, opts = {}) {
     totalCap: opts.maxEvidence || EVIDENCE_TOTAL_CAP,
     ledgerQuota: opts.ledgerQuota || EVIDENCE_LEDGER_QUOTA,
     retrievedQuota: opts.retrievedQuota || EVIDENCE_RETRIEVED_QUOTA,
+    claims,
+    categoryQuotas: opts.categoryQuotas,
   });
   if (!allEvidence.length) {
     return { tier: 2, ran: true, claims_checked: claims.length, findings: [] };
@@ -421,7 +692,7 @@ async function runTier2Verification(bookId, opts = {}) {
     },
   ];
 
-  const verifyReply = await callLlmWithEmptyOutputRetry(
+  const { parsed } = await callLlmWithEmptyOutputRetry(
     llmCall,
     verifyMessages,
     {
@@ -430,9 +701,9 @@ async function runTier2Verification(bookId, opts = {}) {
       signal: opts.signal || null,
       meta: { bookId: bid, scope: 'consistency-verify' },
     },
-    VERIFY_RETRY_MAX_TOKENS
+    VERIFY_RETRY_MAX_TOKENS,
+    { parseJson: true, stage: 'verify' }
   );
-  const parsed = parseJsonLoose(verifyReply);
   const rawFindings = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.findings) ? parsed.findings : []);
   const claimMap = new Map(claims.map(c => [c.id, c]));
 
@@ -542,4 +813,6 @@ module.exports = {
   selectBalancedEvidence,
   parseJsonLoose,
   chunkFullText,
+  ONTOLOGY_CATEGORIES,
+  DEFAULT_CATEGORY_QUOTAS,
 };
