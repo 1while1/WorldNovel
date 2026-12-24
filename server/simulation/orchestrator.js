@@ -15,6 +15,9 @@ const scenes = require('../domain/scenes');
 const worldClock = require('../domain/worldClock');
 const actionAdjudicator = require('../domain/actionAdjudicator');
 const storyLedger = require('../domain/storyLedger');
+const simulationControl = require('../domain/simulationControl');
+const offscreenEngine = require('../domain/offscreenEngine');
+const branches = require('../domain/branches');
 const { narrativeScope } = require('../domain/narrativeScope');
 const { validateWorldbuildingSetup } = require('../domain/worldbuildingValidator');
 const { createScratchpad } = require('./scratchpad');
@@ -30,7 +33,9 @@ const {
 } = require('./decisionInput');
 
 const DEFAULT_TURNS = 3;
-const MAX_TURNS = 20;
+const MAX_TURNS = 365;
+const MAX_HORIZON_DAYS = 365;
+const VALID_REPLAY_MODES = new Set(['live', 'record', 'replay']);
 const DEFAULT_MAX_TURN_RETRIES = 1;
 const MAX_TURN_RETRIES_CAP = 3;
 const DEFAULT_MAX_BLOCKED_RETRIES = 2;
@@ -841,6 +846,24 @@ function parseCharacterDualChannelOutput(rawText, prevBdi = null) {
     const mentalStateUpdates = Array.isArray(parsed.mental_state_updates)
       ? parsed.mental_state_updates
       : (Array.isArray(upd.mental_state_updates) ? upd.mental_state_updates : []);
+    const rawTransmissions = Array.isArray(parsed.transmissions)
+      ? parsed.transmissions
+      : (Array.isArray(parsed.claims) ? parsed.claims : []);
+    const transmissions = rawTransmissions
+      .filter(t => t && typeof t === 'object')
+      .map(t => ({
+        listener_id: parsePositiveInt(t.listener_id ?? t.listenerId ?? t.to_character_id ?? t.toCharacterId),
+        fact_key: String(t.fact_key ?? t.factKey ?? '').trim(),
+        fact_id: t.fact_id ?? t.factId ?? null,
+        speaker_believed_content: String(t.speaker_believed_content ?? t.speakerBelievedContent ?? t.speaker_believed_claim ?? '').trim(),
+        stated_content: String(t.stated_content ?? t.statedContent ?? t.stated_claim ?? '').trim(),
+        distortion_type: String(t.distortion_type ?? t.distortionType ?? t.distortion_kind ?? 'truthful').trim().toLowerCase() || 'truthful',
+        deception_motive: String(t.deception_motive ?? t.deceptionMotive ?? t.motive ?? '').trim(),
+        source_transmission_id: parsePositiveInt(t.source_transmission_id ?? t.sourceTransmissionId ?? t.parent_transmission_id),
+        source_type: String(t.source_type ?? t.sourceType ?? 'hearsay').trim() || 'hearsay',
+        source_event_id: parsePositiveInt(t.source_event_id ?? t.sourceEventId),
+      }))
+      .filter(t => t.fact_key);
     const actionIntent = extractRawActionIntent(parsed);
     const nextBdi = {
       beliefs: Array.isArray(upd.beliefs) ? normalizeStringList(upd.beliefs) : baseBdi.beliefs,
@@ -859,6 +882,7 @@ function parseCharacterDualChannelOutput(rawText, prevBdi = null) {
       provenance,
       planRevisions,
       mentalStateUpdates,
+      transmissions,
       bdi: nextBdi,
     };
   }
@@ -871,6 +895,7 @@ function parseCharacterDualChannelOutput(rawText, prevBdi = null) {
     provenance: normalizeProvenance(null),
     planRevisions: [],
     mentalStateUpdates: [],
+    transmissions: [],
     bdi: baseBdi,
   };
 }
@@ -1155,6 +1180,77 @@ function hasWave2TurnColumns() {
     return db.all('PRAGMA table_info(simulation_turns)').some(col => col.name === 'action_intents_json');
   } catch (_) {
     return false;
+  }
+}
+
+function hasWave4LongRunColumns() {
+  try {
+    return db.all('PRAGMA table_info(simulation_sessions)').some(col => col.name === 'horizon_days');
+  } catch (_) {
+    return false;
+  }
+}
+
+function hasLlmCallsSimulationColumn() {
+  try {
+    return db.all('PRAGMA table_info(llm_calls)').some(col => col.name === 'simulation_id');
+  } catch (_) {
+    return false;
+  }
+}
+
+function persistWave4LongRunColumns(session, now) {
+  if (!session || !hasWave4LongRunColumns()) return;
+  try {
+    db.run(
+      `UPDATE simulation_sessions
+       SET horizon_days = ?,
+           world_clock_day = ?,
+           world_clock_minute = ?,
+           pending_queue_json = ?,
+           actor_plans_json = ?,
+           completed_actions_json = ?,
+           max_llm_calls = ?,
+           used_llm_calls = ?,
+           max_tokens = ?,
+           used_tokens = ?,
+           max_cost_usd = ?,
+           used_cost_usd = ?,
+           pause_reason = ?,
+           replay_mode = ?,
+           replay_source_session_id = ?,
+           checkpoint_seq = ?,
+           current_phase = ?,
+           current_turn_index = ?,
+           budgets_json = ?,
+           updated_at = ?
+       WHERE id = ?`,
+      [
+        session.horizonDays ?? null,
+        Number(session.worldClockDay ?? 1),
+        Number(session.worldClockMinute ?? 0),
+        JSON.stringify(session.pendingQueue || []),
+        JSON.stringify(session.actorPlans || []),
+        JSON.stringify(session.completedActions || []),
+        session.maxLlmCalls ?? null,
+        Number(session.usedLlmCalls ?? 0),
+        session.maxTokens ?? null,
+        Number(session.usedTokens ?? 0),
+        session.maxCostUsd ?? null,
+        Number(session.usedCostUsd ?? 0),
+        session.pauseReason ?? null,
+        session.replayMode || 'live',
+        session.replaySourceSessionId ?? null,
+        Number(session.checkpointSeq ?? 0),
+        session.currentPhase || 'idle',
+        Number(session.currentTurnIndex ?? session.currentTurn ?? 0),
+        JSON.stringify(session.budgets || {}),
+        now || new Date().toISOString(),
+        session.id,
+      ]
+    );
+  } catch (_) {
+    // Best-effort persistence
   }
 }
 
@@ -1460,6 +1556,7 @@ function persistSession(session) {
              beat_sheet_json = excluded.beat_sheet_json,
              beat_state_json = excluded.beat_state_json,
              steering_queue_json = excluded.steering_queue_json,
+             budgets_json = excluded.budgets_json,
              status = excluded.status,
              reason = excluded.reason,
              error = excluded.error,
@@ -1501,6 +1598,7 @@ function persistSession(session) {
             session.finishedAt ?? null,
           ]
         );
+        persistWave4LongRunColumns(session, now);
         return;
       }
       db.run(
@@ -1523,6 +1621,7 @@ function persistSession(session) {
            beat_sheet_json = excluded.beat_sheet_json,
            beat_state_json = excluded.beat_state_json,
            steering_queue_json = excluded.steering_queue_json,
+           budgets_json = excluded.budgets_json,
            status = excluded.status,
            reason = excluded.reason,
            error = excluded.error,
@@ -1581,6 +1680,7 @@ function persistSession(session) {
            beat_sheet_json = excluded.beat_sheet_json,
            beat_state_json = excluded.beat_state_json,
            steering_queue_json = excluded.steering_queue_json,
+           budgets_json = excluded.budgets_json,
            status = excluded.status,
            reason = excluded.reason,
            error = excluded.error,
@@ -1629,6 +1729,7 @@ function persistSession(session) {
        ON CONFLICT(id) DO UPDATE SET
          turns = excluded.turns,
          current_turn = excluded.current_turn,
+         budgets_json = excluded.budgets_json,
          status = excluded.status,
          reason = excluded.reason,
          error = excluded.error,
@@ -1840,10 +1941,29 @@ function hydrateSessionFromDb(simId) {
     budgets,
     includeCritic: Boolean(row.include_critic),
     initialScratchpad: scratchpadState,
+    horizonDays: row.horizon_days != null ? Number(row.horizon_days) : null,
+    worldClockDay: row.world_clock_day != null ? Number(row.world_clock_day) : 1,
+    worldClockMinute: row.world_clock_minute != null ? Number(row.world_clock_minute) : 0,
+    pendingQueue: parseJsonSafe(row.pending_queue_json, []),
+    actorPlans: parseJsonSafe(row.actor_plans_json, []),
+    completedActions: parseJsonSafe(row.completed_actions_json, []),
+    maxLlmCalls: row.max_llm_calls != null ? Number(row.max_llm_calls) : null,
+    usedLlmCalls: Number(row.used_llm_calls ?? 0),
+    maxTokens: row.max_tokens != null ? Number(row.max_tokens) : null,
+    usedTokens: Number(row.used_tokens ?? 0),
+    maxCostUsd: row.max_cost_usd != null ? Number(row.max_cost_usd) : null,
+    usedCostUsd: Number(row.used_cost_usd ?? 0),
+    pauseReason: row.pause_reason ?? null,
+    replayMode: row.replay_mode || 'live',
+    replaySourceSessionId: row.replay_source_session_id ?? null,
+    checkpointSeq: Number(row.checkpoint_seq ?? 0),
+    currentPhase: row.current_phase || 'idle',
+    currentTurnIndex: Number(row.current_turn_index ?? row.current_turn ?? 0),
   });
   session.currentTurn = Number(row.current_turn) || 0;
   session.status = row.status || 'finished';
   session.reason = row.reason ?? null;
+  session.pauseReason = row.pause_reason ?? session.pauseReason ?? null;
   session.error = row.error ?? null;
   session.criticNotes = row.critic_notes ?? null;
   session.createdAt = row.created_at;
@@ -1901,8 +2021,27 @@ function sessionRowToJSON(row) {
     characterStates,
     status: row.status,
     reason: row.reason ?? null,
+    pauseReason: row.pause_reason ?? null,
     error: row.error ?? null,
     criticNotes: row.critic_notes ?? null,
+    budgets: parseJsonSafe(row.budgets_json, {}),
+    horizonDays: row.horizon_days != null ? Number(row.horizon_days) : null,
+    worldClockDay: row.world_clock_day != null ? Number(row.world_clock_day) : 1,
+    worldClockMinute: row.world_clock_minute != null ? Number(row.world_clock_minute) : 0,
+    pendingQueue: parseJsonSafe(row.pending_queue_json, []),
+    actorPlans: parseJsonSafe(row.actor_plans_json, []),
+    completedActions: parseJsonSafe(row.completed_actions_json, []),
+    maxLlmCalls: row.max_llm_calls != null ? Number(row.max_llm_calls) : null,
+    usedLlmCalls: Number(row.used_llm_calls ?? 0),
+    maxTokens: row.max_tokens != null ? Number(row.max_tokens) : null,
+    usedTokens: Number(row.used_tokens ?? 0),
+    maxCostUsd: row.max_cost_usd != null ? Number(row.max_cost_usd) : null,
+    usedCostUsd: Number(row.used_cost_usd ?? 0),
+    replayMode: row.replay_mode || 'live',
+    replaySourceSessionId: row.replay_source_session_id ?? null,
+    checkpointSeq: Number(row.checkpoint_seq ?? 0),
+    currentPhase: row.current_phase || 'idle',
+    currentTurnIndex: Number(row.current_turn_index ?? row.current_turn ?? 0),
     createdAt: row.created_at,
     finishedAt: row.finished_at ?? null,
     transcript,
@@ -1964,6 +2103,14 @@ function createSessionObject({
   proactiveMode = false, maxBlockedRetries = DEFAULT_MAX_BLOCKED_RETRIES,
   beatSheet = [], beatState = null, steeringQueue = [], characterStates = {},
   modelOverrides, budgets, includeCritic, maxTurnRetries = DEFAULT_MAX_TURN_RETRIES, initialScratchpad = null,
+  horizonDays = null, daysPerTurn = null, worldClockDay = 1, worldClockMinute = 0,
+  pendingQueue = [], actorPlans = [], completedActions = [],
+  maxLlmCalls = null, usedLlmCalls = 0, maxTokens = null, usedTokens = 0,
+  maxCostUsd = null, usedCostUsd = 0, pauseReason = null,
+  replayMode = 'live', replaySourceSessionId = null,
+  checkpointSeq = 0, currentPhase = 'idle', currentTurnIndex = 0,
+  offscreenEnabled = null, protagonistId = null, protagonistLocationId = null,
+  presentCharacterIds = null,
 }) {
   const controller = new AbortController();
   const normalizedBranchId = parseBranchId(branchId);
@@ -2014,7 +2161,32 @@ function createSessionObject({
     error: null,
     criticNotes: null,
     pauseRequested: false,
-    pauseReason: null,
+    pauseReason: pauseReason ?? null,
+    horizonDays: horizonDays != null ? Number(horizonDays) : null,
+    daysPerTurn: daysPerTurn != null ? Number(daysPerTurn) : (horizonDays != null ? 1 : 0),
+    startWorldDay: Number(worldClockDay ?? 1),
+    worldClockDay: Number(worldClockDay ?? 1),
+    worldClockMinute: Number(worldClockMinute ?? 0),
+    pendingQueue: Array.isArray(pendingQueue) ? [...pendingQueue] : [],
+    actorPlans: Array.isArray(actorPlans) ? [...actorPlans] : [],
+    completedActions: Array.isArray(completedActions) ? [...completedActions] : [],
+    maxLlmCalls: maxLlmCalls != null ? Number(maxLlmCalls) : null,
+    usedLlmCalls: Number(usedLlmCalls ?? 0),
+    maxTokens: maxTokens != null ? Number(maxTokens) : null,
+    usedTokens: Number(usedTokens ?? 0),
+    maxCostUsd: maxCostUsd != null ? Number(maxCostUsd) : null,
+    usedCostUsd: Number(usedCostUsd ?? 0),
+    replayMode: VALID_REPLAY_MODES.has(String(replayMode || 'live')) ? String(replayMode || 'live') : 'live',
+    replaySourceSessionId: replaySourceSessionId ? String(replaySourceSessionId).trim() : null,
+    checkpointSeq: Number(checkpointSeq ?? 0),
+    currentPhase: currentPhase || 'idle',
+    currentTurnIndex: Number(currentTurnIndex ?? 0),
+    offscreenEnabled: offscreenEnabled === undefined ? null : offscreenEnabled,
+    protagonistId: parsePositiveInt(protagonistId),
+    protagonistLocationId: parsePositiveInt(protagonistLocationId),
+    presentCharacterIds: presentCharacterIds ?? null,
+    offscreenEvents: [],
+    discoveredClues: [],
     sandboxDeltas: [],
     createdAt: new Date().toISOString(),
     finishedAt: null,
@@ -2069,8 +2241,45 @@ function createSessionObject({
     characterStates: session.characterStates,
     status: session.status,
     reason: session.reason,
+    pauseReason: session.pauseReason ?? null,
     error: session.error,
     criticNotes: session.criticNotes,
+    budgets: {
+      ...(session.budgets || {}),
+      max_llm_calls: session.maxLlmCalls ?? null,
+      used_llm_calls: Number(session.usedLlmCalls ?? 0),
+      remaining_llm_calls: session.maxLlmCalls != null ? Math.max(0, Number(session.maxLlmCalls) - Number(session.usedLlmCalls ?? 0)) : null,
+      max_tokens: session.maxTokens ?? null,
+      used_tokens: Number(session.usedTokens ?? 0),
+      remaining_tokens: session.maxTokens != null ? Math.max(0, Number(session.maxTokens) - Number(session.usedTokens ?? 0)) : null,
+      max_cost_usd: session.maxCostUsd ?? null,
+      used_cost_usd: Number(session.usedCostUsd ?? 0),
+      remaining_cost_usd: session.maxCostUsd != null
+        ? Math.max(0, Math.round((Number(session.maxCostUsd) - Number(session.usedCostUsd ?? 0)) * 1000000) / 1000000)
+        : null,
+    },
+    horizonDays: session.horizonDays ?? null,
+    worldClockDay: Number(session.worldClockDay ?? 1),
+    worldClockMinute: Number(session.worldClockMinute ?? 0),
+    pendingQueue: session.pendingQueue || [],
+    actorPlans: session.actorPlans || [],
+    completedActions: session.completedActions || [],
+    maxLlmCalls: session.maxLlmCalls ?? null,
+    usedLlmCalls: Number(session.usedLlmCalls ?? 0),
+    maxTokens: session.maxTokens ?? null,
+    usedTokens: Number(session.usedTokens ?? 0),
+    maxCostUsd: session.maxCostUsd ?? null,
+    usedCostUsd: Number(session.usedCostUsd ?? 0),
+    replayMode: session.replayMode || 'live',
+    replaySourceSessionId: session.replaySourceSessionId ?? null,
+    checkpointSeq: Number(session.checkpointSeq ?? 0),
+    currentPhase: session.currentPhase || 'idle',
+    currentTurnIndex: Number(session.currentTurnIndex ?? session.currentTurn ?? 0),
+    offscreenEnabled: session.offscreenEnabled,
+    protagonistId: session.protagonistId ?? null,
+    protagonistLocationId: session.protagonistLocationId ?? null,
+    offscreenEvents: session.offscreenEvents || [],
+    discoveredClues: session.discoveredClues || [],
     createdAt: session.createdAt,
     finishedAt: session.finishedAt,
     transcript: session.transcript,
@@ -2141,6 +2350,164 @@ function scheduleCharactersForTurn(session, characters, { chapterScope = null, c
   };
 }
 
+function resolvePresentCharacterIdsForTurn(session, characters, turn) {
+  const allIds = characters.map(c => Number(c.id));
+  const spec = session.presentCharacterIds;
+  if (spec === null || spec === undefined) return new Set(allIds);
+  let raw = null;
+  if (typeof spec === 'function') {
+    raw = spec(turn, session);
+  } else if (Array.isArray(spec)) {
+    raw = spec;
+  } else if (typeof spec === 'object') {
+    raw = spec[String(turn)] ?? spec[turn] ?? spec.default ?? null;
+  }
+  if (!Array.isArray(raw)) return new Set(allIds);
+  const validSet = new Set(allIds);
+  const out = new Set();
+  for (const id of raw) {
+    const num = Number(id);
+    if (Number.isInteger(num) && validSet.has(num)) out.add(num);
+  }
+  return out;
+}
+
+function extractUsageAndCost(result) {
+  const usage = result && result.usage && typeof result.usage === 'object' ? result.usage : {};
+  const promptTokens = Math.max(0, Number(usage.prompt_tokens ?? usage.promptTokens ?? usage.input_tokens ?? result?.promptTokens ?? 0) || 0);
+  const completionTokens = Math.max(0, Number(usage.completion_tokens ?? usage.completionTokens ?? usage.output_tokens ?? result?.completionTokens ?? 0) || 0);
+  const totalTokens = Math.max(
+    promptTokens + completionTokens,
+    Number(usage.total_tokens ?? usage.totalTokens ?? result?.totalTokens ?? 0) || 0
+  );
+  const explicitCost = usage.cost_usd ?? usage.costUsd ?? result?.cost_usd ?? result?.costUsd;
+  const costUsd = explicitCost !== undefined && explicitCost !== null && Number.isFinite(Number(explicitCost))
+    ? Math.max(0, Number(explicitCost))
+    : (totalTokens > 0 ? Math.round(totalTokens * 0.000002 * 1000000) / 1000000 : 0);
+  return { promptTokens, completionTokens, totalTokens, costUsd };
+}
+
+function recordSimulationLlmCall({
+  bookId,
+  simId,
+  role = 'simulation',
+  modelName = '',
+  promptTokens = 0,
+  completionTokens = 0,
+  costUsd = 0,
+  durationMs = 0,
+  status = 'ok',
+}) {
+  if (!hasLlmCallsSimulationColumn()) return;
+  try {
+    db.run(
+      `INSERT INTO llm_calls
+       (book_id, conversation_id, scope, model, base_url, prompt_tokens, completion_tokens,
+        cache_hit_tokens, cache_miss_tokens, reasoning_tokens, system_tokens, history_tokens,
+        tool_tokens, schema_tokens, output_reserve, finish_reason, status, error, duration_ms,
+        parts_json, created_at, simulation_id, cost_usd)
+       VALUES (?, NULL, ?, ?, '', ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 'stop', ?, '', ?, '', ?, ?, ?)`,
+      [
+        Number(bookId) || null,
+        `simulation:${role}`,
+        String(modelName || ''),
+        promptTokens | 0,
+        completionTokens | 0,
+        String(status || 'ok'),
+        durationMs | 0,
+        new Date().toISOString(),
+        String(simId || ''),
+        Number(costUsd || 0),
+      ]
+    );
+  } catch (_) {
+    // Non-blocking telemetry
+  }
+}
+
+function buildSessionBudgetPayload(session) {
+  return {
+    ...(session.budgets || {}),
+    max_llm_calls: session.maxLlmCalls ?? null,
+    used_llm_calls: Number(session.usedLlmCalls ?? 0),
+    max_tokens: session.maxTokens ?? null,
+    used_tokens: Number(session.usedTokens ?? 0),
+    max_cost_usd: session.maxCostUsd ?? null,
+    used_cost_usd: Number(session.usedCostUsd ?? 0),
+  };
+}
+
+function buildCheckpointDeltas(session, stateDeltas = [], turn = 0) {
+  const sp = session.scratchpad ? session.scratchpad.snapshot() : {};
+  const deltas = [];
+  const seenIds = new Set();
+  if (Array.isArray(sp.proposals)) {
+    for (const p of sp.proposals) {
+      const id = String(p.id || `sp_${deltas.length}`);
+      seenIds.add(id);
+      deltas.push({
+        id,
+        kind: p.tool === 'adjudicate_turn_actions' ? 'state_change' : 'proposal',
+        target: p.changes?.[0]?.subject_ref || '',
+        field: p.changes?.[0]?.field_key || '',
+        before: p.changes?.[0]?.old_value ?? null,
+        after: p.changes?.[0]?.new_value ?? p.summary ?? null,
+        title: p.title || '',
+        summary: p.summary || p.title || '',
+        turn_index: p.turn ?? turn,
+        world_day: p.occurred_day ?? session.worldClockDay ?? 1,
+      });
+    }
+  }
+  for (let i = 0; i < (Array.isArray(stateDeltas) ? stateDeltas.length : 0); i += 1) {
+    const d = stateDeltas[i];
+    if (!d || typeof d !== 'object') continue;
+    const id = `sd_t${turn}_${i}`;
+    if (seenIds.has(id)) continue;
+    deltas.push({
+      id,
+      kind: d.change_kind || 'state_change',
+      target: String(d.subject_ref ?? ''),
+      field: String(d.field_key ?? ''),
+      before: d.old_value ?? null,
+      after: d.new_value ?? null,
+      summary: `${d.change_kind || 'state'}:${d.subject_ref}.${d.field_key}`,
+      turn_index: turn,
+      world_day: session.worldClockDay ?? 1,
+    });
+  }
+  return deltas;
+}
+
+function saveCheckpointForSession(session, { turnIndex, phase, stateSnapshot = {} } = {}) {
+  if (!session || !hasWave4LongRunColumns()) return null;
+  try {
+    const numericBranchId = parseNumericBranchId(session.branchId);
+    const cp = simulationControl.saveSimulationCheckpoint(db, {
+      sessionId: session.id,
+      bookId: session.bookId,
+      branchId: numericBranchId,
+      turnIndex: Number(turnIndex ?? session.currentTurnIndex ?? session.currentTurn ?? 0),
+      phase: String(phase || session.currentPhase || 'committed'),
+      worldDay: Number(session.worldClockDay ?? 1),
+      worldMinute: Number(session.worldClockMinute ?? 0),
+      pendingQueue: session.pendingQueue || [],
+      actorPlans: session.actorPlans || [],
+      completedActions: session.completedActions || [],
+      budgets: buildSessionBudgetPayload(session),
+      stateSnapshot,
+    });
+    if (cp) {
+      session.checkpointSeq = Number(cp.seq ?? session.checkpointSeq ?? 0);
+      session.currentTurnIndex = Number(cp.turn_index ?? session.currentTurnIndex ?? 0);
+      session.currentPhase = cp.phase || session.currentPhase;
+    }
+    return cp;
+  } catch (_) {
+    return null;
+  }
+}
+
 function executeSimulationLoop(session, {
   book,
   characters,
@@ -2152,6 +2519,10 @@ function executeSimulationLoop(session, {
   chapterScope = null,
   maxTurnRetries = DEFAULT_MAX_TURN_RETRIES,
   isResume = false,
+  resumeCheckpoint = null,
+  onPhaseCheckpoint = null,
+  interruptAfterPhase = null,
+  interruptAtTurn = null,
 }) {
   const simId = session.id;
   const premise = session.premise;
@@ -2172,20 +2543,183 @@ function executeSimulationLoop(session, {
   const maxDisclosureRetries = Number.isInteger(gateConfig.maxRetries) && gateConfig.maxRetries >= 0
     ? gateConfig.maxRetries
     : 1;
+  const priorElapsedMs = Math.max(0, Number(budgets.elapsedDurationMs || 0));
   const sessionStartedAt = Date.now();
-  const isTimedOut = () => (Date.now() - sessionStartedAt) >= budgets.maxDurationMs;
-  const remainingMs = () => Math.max(1, budgets.maxDurationMs - (Date.now() - sessionStartedAt));
+  const elapsedMs = () => priorElapsedMs + (Date.now() - sessionStartedAt);
+  const isTimedOut = () => elapsedMs() >= budgets.maxDurationMs;
+  const remainingMs = () => Math.max(1, budgets.maxDurationMs - elapsedMs());
+  let activeResumeCheckpoint = resumeCheckpoint && resumeCheckpoint.phase === 'decided'
+    ? resumeCheckpoint
+    : null;
+
+  const pauseForBudget = (turn, budgetCheck) => {
+    session.status = 'paused';
+    session.reason = 'budget_exhausted';
+    session.pauseReason = 'budget_exhausted';
+    session.budgets.elapsedDurationMs = elapsedMs();
+    if (budgetCheck?.used) {
+      session.usedLlmCalls = Number(budgetCheck.used.llm_calls ?? session.usedLlmCalls ?? 0);
+      session.usedTokens = Number(budgetCheck.used.tokens ?? session.usedTokens ?? 0);
+      session.usedCostUsd = Number(budgetCheck.used.cost_usd ?? session.usedCostUsd ?? 0);
+    }
+    saveCheckpointForSession(session, {
+      turnIndex: turn,
+      phase: session.currentPhase || 'paused_budget',
+      stateSnapshot: {
+        turn,
+        world_day: session.worldClockDay,
+        world_minute: session.worldClockMinute,
+        reason: 'budget_exhausted',
+        exceeded: budgetCheck?.exceeded || [],
+        deltas: buildCheckpointDeltas(session, [], turn),
+        rejected_delta_ids: session.scratchpad.snapshot().rejectedDeltaIds || [],
+      },
+    });
+    session.emit('simulation_paused', {
+      turn: session.currentTurn,
+      pausedAtTurn: turn,
+      reason: 'budget_exhausted',
+      pauseReason: 'budget_exhausted',
+      exceeded: budgetCheck?.exceeded || [],
+      used: budgetCheck?.used || null,
+      limits: budgetCheck?.limits || null,
+    });
+    persistSession(session);
+  };
+
+  const invokeModelWithControl = async ({ turn, stepKey, messages, spec, ctx }) => {
+    const wave4Ready = hasWave4LongRunColumns();
+    if (wave4Ready) {
+      const preBudget = simulationControl.checkAndConsumeBudget(db, session.id, {
+        llmCalls: 1,
+        tokens: 0,
+        costUsd: 0,
+      });
+      if (!preBudget.allowed) {
+        pauseForBudget(turn, preBudget);
+        return { budgetExhausted: true, result: null };
+      }
+      session.usedLlmCalls = Number(preBudget.used.llm_calls ?? session.usedLlmCalls);
+      session.usedTokens = Number(preBudget.used.tokens ?? session.usedTokens);
+      session.usedCostUsd = Number(preBudget.used.cost_usd ?? session.usedCostUsd);
+      session.budgets = {
+        ...session.budgets,
+        ...buildSessionBudgetPayload(session),
+      };
+    }
+
+    const callStart = Date.now();
+    let result = null;
+    let replayed = false;
+    if (session.replayMode === 'replay' && wave4Ready) {
+      const sourceSimId = session.replaySourceSessionId || session.id;
+      const cassette = simulationControl.findLlmCassette(db, {
+        sessionId: sourceSimId,
+        turnIndex: turn,
+        stepKey,
+      });
+      if (cassette) {
+        replayed = true;
+        const resp = cassette.response && typeof cassette.response === 'object' ? cassette.response : {};
+        result = {
+          finalContent: resp.finalContent ?? resp.text ?? '',
+          text: resp.text ?? resp.finalContent ?? '',
+          modelName: resp.modelName || cassette.model || 'cassette-replay',
+          toolEvents: Array.isArray(resp.toolEvents) ? resp.toolEvents : [],
+          outcome: resp.outcome || { status: 'completed' },
+          usage: resp.usage || {
+            prompt_tokens: Number(cassette.prompt_tokens || 0),
+            completion_tokens: Number(cassette.completion_tokens || 0),
+            total_tokens: Number(cassette.prompt_tokens || 0) + Number(cassette.completion_tokens || 0),
+            cost_usd: Number(cassette.cost_usd || 0),
+          },
+          replayed: true,
+        };
+      }
+    }
+
+    if (!result) {
+      result = await runner(messages, spec, ctx);
+    }
+
+    const durationMs = Date.now() - callStart;
+    const { promptTokens, completionTokens, totalTokens, costUsd } = extractUsageAndCost(result);
+    const modelName = result?.modelName || spec?.modelOverride?.model || (typeof spec?.modelOverride === 'string' ? spec.modelOverride : '') || 'default';
+
+    if (wave4Ready && (totalTokens > 0 || costUsd > 0)) {
+      const postBudget = simulationControl.checkAndConsumeBudget(db, session.id, {
+        llmCalls: 0,
+        tokens: totalTokens,
+        costUsd,
+      });
+      if (!postBudget.allowed) {
+        // Still record actual usage on in-memory session and pause safely
+        session.usedTokens = Number(session.usedTokens || 0) + totalTokens;
+        session.usedCostUsd = Math.round((Number(session.usedCostUsd || 0) + costUsd) * 1000000) / 1000000;
+        session.budgets = { ...session.budgets, ...buildSessionBudgetPayload(session) };
+        pauseForBudget(turn, postBudget);
+        return { budgetExhausted: true, result };
+      }
+      session.usedLlmCalls = Number(postBudget.used.llm_calls ?? session.usedLlmCalls);
+      session.usedTokens = Number(postBudget.used.tokens ?? session.usedTokens);
+      session.usedCostUsd = Number(postBudget.used.cost_usd ?? session.usedCostUsd);
+      session.budgets = { ...session.budgets, ...buildSessionBudgetPayload(session) };
+    }
+
+    if (wave4Ready && session.replayMode === 'record' && !replayed) {
+      try {
+        simulationControl.recordLlmCassette(db, {
+          sessionId: session.id,
+          bookId: book.id,
+          turnIndex: turn,
+          stepKey,
+          model: modelName,
+          prompt: { role: spec?.role || '', messages },
+          response: {
+            finalContent: result?.finalContent ?? result?.text ?? '',
+            text: result?.text ?? result?.finalContent ?? '',
+            modelName,
+            toolEvents: Array.isArray(result?.toolEvents) ? result.toolEvents : [],
+            outcome: result?.outcome || { status: 'completed' },
+            usage: result?.usage || { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: totalTokens, cost_usd: costUsd },
+          },
+          promptTokens,
+          completionTokens,
+          costUsd,
+        });
+      } catch (_) {
+        // Best-effort cassette recording
+      }
+    }
+
+    if (!replayed) {
+      recordSimulationLlmCall({
+        bookId: book.id,
+        simId: session.id,
+        role: spec?.role || 'simulation',
+        modelName,
+        promptTokens,
+        completionTokens,
+        costUsd,
+        durationMs,
+        status: result?.outcome?.status === 'failed' ? 'error' : 'ok',
+      });
+    }
+
+    return { budgetExhausted: false, result, replayed };
+  };
 
   const checkPauseBoundary = (turn, { midTurn = false } = {}) => {
     if (!session.pauseRequested) return false;
     if (midTurn) {
       session.scratchpad.rollbackTurn(turn);
-      session.currentTurn = Math.max(0, turn - 1);
+      session.currentTurn = Math.min(session.currentTurn, Math.max(0, turn - 1));
     }
     session.status = 'paused';
     session.reason = session.pauseReason || 'user_paused';
+    session.pauseReason = session.reason;
     session.pauseRequested = false;
-    session.pauseReason = null;
+    session.budgets.elapsedDurationMs = elapsedMs();
     session.emit('simulation_paused', {
       turn: session.currentTurn,
       ...(midTurn ? { pausedAtTurn: turn } : {}),
@@ -2244,9 +2778,26 @@ function executeSimulationLoop(session, {
       // Seed Turn 0 BDI snapshot from read-only epistemic state before Turn 1.
       seedInitialCharacterBdi(session, characters, { chapterScope, chapterId, branchId });
 
-      const historySummary = session.transcript.map(
-        t => `第 ${t.turn} 回合：${String(t.resolution || '').slice(0, 300)}`
-      );
+      // Per-character attended history summary (#74 presence gate):
+      // Characters only ever see summaries of turns in which they were actually present.
+      const historyByCharId = new Map();
+      for (const c of characters) {
+        historyByCharId.set(Number(c.id), []);
+      }
+      const historySummary = [];
+      for (const t of session.transcript) {
+        const line = `第 ${t.turn} 回合：${String(t.resolution || '').slice(0, 300)}`;
+        historySummary.push(line);
+        const presentInPastTurn = Array.isArray(t.presentCharacterIds) && t.presentCharacterIds.length
+          ? new Set(t.presentCharacterIds.map(Number))
+          : (Array.isArray(t.actions) && t.actions.length
+            ? new Set(t.actions.map(a => Number(a.characterId)))
+            : new Set(characters.map(c => Number(c.id))));
+        for (const cid of presentInPastTurn) {
+          if (!historyByCharId.has(cid)) historyByCharId.set(cid, []);
+          historyByCharId.get(cid).push(line);
+        }
+      }
 
       for (let turn = startTurn; turn <= session.turns; turn += 1) {
         if (session.controller.signal.aborted) {
@@ -2261,15 +2812,21 @@ function executeSimulationLoop(session, {
         if (isTimedOut()) {
           session.status = 'paused';
           session.reason = 'time_budget';
+          session.pauseReason = 'time_budget';
+          session.budgets.elapsedDurationMs = elapsedMs();
           session.emit('simulation_paused', { turn, reason: session.reason });
           return session.toJSON();
         }
 
-        session.currentTurn = turn;
+        // Defer advancing session.currentTurn until turn commits so interrupted turns are never skipped on resume (#78).
+        session.currentTurnIndex = turn;
+        session.currentPhase = 'observing';
         session.emit('turn_started', {
           turn,
           storyTimeOrder,
           storyTimeLabel,
+          worldClockDay: session.worldClockDay,
+          worldClockMinute: session.worldClockMinute,
         });
 
         // Activate current beat if beatSheet is present.
@@ -2333,14 +2890,19 @@ function executeSimulationLoop(session, {
             : '';
           const beatPromptBlock = formatActiveBeatPrompt(session.beatState);
 
+          // Presence gate (#74): filter to only characters present on this turn.
+          const presentSet = resolvePresentCharacterIdsForTurn(session, characters, turn);
+          const presentCharacters = characters.filter(c => presentSet.has(Number(c.id)));
+          const effectivePool = presentCharacters.length > 0 ? presentCharacters : characters;
+
           // Proactive mode dynamic character scheduling (#70 AC1)
-          const scheduled = scheduleCharactersForTurn(session, characters, {
+          const scheduled = scheduleCharactersForTurn(session, effectivePool, {
             chapterScope,
             chapterId,
             numericBranchId,
             storyTimeOrder: scopeStoryTimeOrder,
           });
-          const turnCharacters = scheduled.ordered;
+          let turnCharacters = scheduled.ordered;
           if (scheduled.schedule && turnRetry === 0) {
             session.emit('proactive_schedule', {
               turn,
@@ -2348,12 +2910,58 @@ function executeSimulationLoop(session, {
             });
           }
 
+          // Check if resuming a turn that was interrupted AFTER 'decided' and BEFORE commit (#78 AC2).
+          const resumingDecidedTurn = Boolean(
+            activeResumeCheckpoint
+            && activeResumeCheckpoint.phase === 'decided'
+            && Number(activeResumeCheckpoint.turn_index) === turn
+            && turnRetry === 0
+          );
+
+          let observations = [];
+          let gmObsToolEvents = [];
+          let canonicalObservations = [];
+          let observationText = '';
+          let actions = [];
+          let pendingBdiRows = [];
+          let stagedRepetitionGuards = [];
+          let stagedPlanTransitions = [];
+          let stagedMentalMutations = [];
+          let canonicalActions = [];
+          let actionIntents = [];
+          let adjudicationVerdicts = [];
+          let stateDeltas = [];
+
+          if (resumingDecidedTurn) {
+            const snap = activeResumeCheckpoint.state_snapshot || {};
+            if (Array.isArray(snap.present_character_ids) && snap.present_character_ids.length) {
+              const snapPresent = new Set(snap.present_character_ids.map(Number));
+              const matched = characters.filter(c => snapPresent.has(Number(c.id)));
+              if (matched.length) turnCharacters = matched;
+            }
+            canonicalObservations = Array.isArray(snap.observations) ? snap.observations : [];
+            observations = canonicalObservations;
+            observationText = typeof snap.observation_text === 'string'
+              ? snap.observation_text
+              : (canonicalObservations.length === 1
+                ? canonicalObservations[0].text
+                : canonicalObservations.map(o => `${o.characterName}：${o.text}`).join('\n'));
+            canonicalActions = Array.isArray(snap.actions) ? snap.actions : [];
+            actions = canonicalActions;
+            actionIntents = Array.isArray(snap.action_intents) ? snap.action_intents : [];
+            adjudicationVerdicts = Array.isArray(snap.adjudication_verdicts) ? snap.adjudication_verdicts : [];
+            stateDeltas = Array.isArray(snap.state_deltas) ? snap.state_deltas : [];
+            pendingBdiRows = Array.isArray(snap.pending_bdi_rows) ? snap.pending_bdi_rows : [];
+            stagedPlanTransitions = Array.isArray(snap.staged_plan_transitions) ? snap.staged_plan_transitions : [];
+            stagedRepetitionGuards = Array.isArray(snap.staged_repetition_guards) ? snap.staged_repetition_guards : [];
+            gmObsToolEvents = Array.isArray(snap.gm_obs_tool_events) ? snap.gm_obs_tool_events : [];
+            session.currentPhase = 'decided';
+            activeResumeCheckpoint = null;
+          } else {
           // Step 1: Game Master frames private per-character observations for this turn,
           // followed by deterministic GM secret interception before delivering to character (#67 AC3).
-          const observations = [];
           const observationsByCharId = new Map();
           const gatedSecretsByCharId = new Map();
-          const gmObsToolEvents = [];
           const canonicalParticipantLabel = [...turnCharacters]
             .sort((a, b) => Number(a.id) - Number(b.id))
             .map(c => `${c.name}(id=${c.id})`)
@@ -2371,6 +2979,8 @@ function executeSimulationLoop(session, {
             if (isTimedOut()) {
               session.status = 'paused';
               session.reason = 'time_budget';
+              session.pauseReason = 'time_budget';
+              session.budgets.elapsedDurationMs = elapsedMs();
               session.emit('simulation_paused', { turn, reason: session.reason });
               return session.toJSON();
             }
@@ -2381,6 +2991,7 @@ function executeSimulationLoop(session, {
               storyTimeOrder: scopeStoryTimeOrder,
               targetCharacterId: char.id,
             });
+            const charAttendedHistory = historyByCharId.get(Number(char.id)) || [];
             const obsPrompt = [
               premise
                 ? `【场景前提】${premise}`
@@ -2390,13 +3001,15 @@ function executeSimulationLoop(session, {
               beatPromptBlock,
               steeringBlock,
               gmObsEpistemicCues,
-              historySummary.length ? `【前序回合摘要】\n${historySummary.join('\n')}` : '【前序回合摘要】本回合为第 1 回合。',
+              charAttendedHistory.length ? `【前序回合摘要】\n${charAttendedHistory.join('\n')}` : '【前序回合摘要】本回合为该角色首次在场回合。',
               `请作为主持人（Game Master），仅从「${char.name}」的视角描述第 ${turn} 回合该角色能够观察到的当前局面与线索；不得向其泄露其他角色的私密认知或未见证的秘密。`,
             ].filter(Boolean).join('\n\n');
 
-            const gmObsResult = await runner(
-              [{ role: 'user', content: obsPrompt }],
-              {
+            const gmObsCall = await invokeModelWithControl({
+              turn,
+              stepKey: `gm_obs:c${char.id}:r${turnRetry}`,
+              messages: [{ role: 'user', content: obsPrompt }],
+              spec: {
                 role: 'game_master',
                 systemPrompt: GM_SYSTEM_PROMPT,
                 modelOverride: modelOverrides.game_master,
@@ -2418,8 +3031,12 @@ function executeSimulationLoop(session, {
                 turn,
                 onEvent: (evt) => session.emit('agent_event', { turn, phase: 'observation', characterId: char.id, ...evt }),
               },
-              turnContext
-            );
+              ctx: turnContext,
+            });
+            if (gmObsCall.budgetExhausted) {
+              return session.toJSON();
+            }
+            const gmObsResult = gmObsCall.result;
 
             if (handleRunnerOutcome(gmObsResult, turn)) {
               return session.toJSON();
@@ -2493,19 +3110,14 @@ function executeSimulationLoop(session, {
             });
           }
 
-          const canonicalObservations = [...observations].sort((a, b) => Number(a.characterId || 0) - Number(b.characterId || 0));
-          const observationText = canonicalObservations.length === 1
+          canonicalObservations = [...observations].sort((a, b) => Number(a.characterId || 0) - Number(b.characterId || 0));
+          observationText = canonicalObservations.length === 1
             ? canonicalObservations[0].text
             : canonicalObservations.map(o => `${o.characterName}：${o.text}`).join('\n');
 
           // Step 2: Each participating character queries canon via read-only 'character' profile (NO scratchpad access)
           // against the pinned pre-tick snapshot and proposes dual-channel output based ONLY on their compiled
           // decision input, private GM observation, own latest persisted BDI/plan state, and own private feedback.
-          const actions = [];
-          const pendingBdiRows = [];
-          const stagedRepetitionGuards = [];
-          const stagedPlanTransitions = [];
-          const stagedMentalMutations = [];
           for (const char of turnCharacters) {
             if (session.controller.signal.aborted) {
               session.status = 'cancelled';
@@ -2569,6 +3181,7 @@ function executeSimulationLoop(session, {
             let rawProvenance = normalizeProvenance(null);
             let planRevisions = [];
             let mentalStateUpdates = [];
+            let charTransmissions = [];
             let updatedBdi = cloneBdi(prevBdi);
             let verification = null;
             let monologueAudit = null;
@@ -2605,9 +3218,11 @@ function executeSimulationLoop(session, {
             let disclosureAttemptsUsed = 0;
             for (let loopIdx = 0; loopIdx <= maxLoopAttempts; loopIdx += 1) {
               attempts = loopIdx + 1;
-              charResult = await runner(
-                promptMessages,
-                {
+              const charCall = await invokeModelWithControl({
+                turn,
+                stepKey: `char_act:c${char.id}:r${turnRetry}:a${attempts}`,
+                messages: promptMessages,
+                spec: {
                   role: 'character',
                   systemPrompt: compiled.systemPrompt,
                   modelOverride: modelOverrides.character,
@@ -2631,8 +3246,12 @@ function executeSimulationLoop(session, {
                   actor: `character:${char.id}`,
                   onEvent: (evt) => session.emit('agent_event', { turn, phase: 'character_action', characterId: char.id, ...evt }),
                 },
-                charTurnContext
-              );
+                ctx: charTurnContext,
+              });
+              if (charCall.budgetExhausted) {
+                return session.toJSON();
+              }
+              charResult = charCall.result;
 
               if (handleRunnerOutcome(charResult, turn)) {
                 return session.toJSON();
@@ -2647,6 +3266,7 @@ function executeSimulationLoop(session, {
               rawProvenance = parsedDual.provenance;
               planRevisions = parsedDual.planRevisions || [];
               mentalStateUpdates = parsedDual.mentalStateUpdates || [];
+              charTransmissions = parsedDual.transmissions || [];
               updatedBdi = parsedDual.bdi;
 
               const peerListenerIds = turnCharacters
@@ -2976,6 +3596,7 @@ function executeSimulationLoop(session, {
               rawActionIntent,
               provenance: validatedProvenance,
               planRevisions,
+              transmissions: charTransmissions,
               innerMonologue,
               bdiState: {
                 beliefs: updatedBdi.beliefs,
@@ -3032,7 +3653,7 @@ function executeSimulationLoop(session, {
 
           // Canonicalize Step 2 actions by (character_id, action_id) before adjudication and Step 3 resolvePrompt
           // to guarantee swap-order invariance regardless of input characterIds order (#69).
-          const canonicalActions = [...actions].sort((a, b) => {
+          canonicalActions = [...actions].sort((a, b) => {
             const cidDiff = Number(a.characterId) - Number(b.characterId);
             if (cidDiff !== 0) return cidDiff;
             return String(a.action_id || '').localeCompare(String(b.action_id || ''));
@@ -3055,9 +3676,9 @@ function executeSimulationLoop(session, {
             storyTimeOrder,
             storyTimeLabel,
           });
-          const actionIntents = adjudicationOutcome.action_intents;
-          const adjudicationVerdicts = adjudicationOutcome.adjudication_verdicts;
-          const stateDeltas = adjudicationOutcome.state_deltas;
+          actionIntents = adjudicationOutcome.action_intents;
+          adjudicationVerdicts = adjudicationOutcome.adjudication_verdicts;
+          stateDeltas = adjudicationOutcome.state_deltas;
 
           if (stateDeltas.length > 0) {
             session.scratchpad.registerAdjudicatedTurn(turn, stateDeltas, adjudicationVerdicts, {
@@ -3079,6 +3700,54 @@ function executeSimulationLoop(session, {
             });
           }
 
+          // Phase Checkpoint 1 ('decided'): persisted AFTER character decisions & adjudication, BEFORE world commit (#78 AC2).
+          session.currentPhase = 'decided';
+          saveCheckpointForSession(session, {
+            turnIndex: turn,
+            phase: 'decided',
+            stateSnapshot: {
+              turn,
+              world_day: session.worldClockDay,
+              world_minute: session.worldClockMinute,
+              present_character_ids: turnCharacters.map(c => Number(c.id)),
+              observations: canonicalObservations,
+              observation_text: observationText,
+              actions: canonicalActions,
+              action_intents: actionIntents,
+              adjudication_verdicts: adjudicationVerdicts,
+              state_deltas: stateDeltas,
+              pending_bdi_rows: pendingBdiRows,
+              staged_plan_transitions: stagedPlanTransitions,
+              staged_repetition_guards: stagedRepetitionGuards,
+              gm_obs_tool_events: gmObsToolEvents,
+              deltas: buildCheckpointDeltas(session, stateDeltas, turn),
+              rejected_delta_ids: session.scratchpad.snapshot().rejectedDeltaIds || [],
+            },
+          });
+          if (typeof onPhaseCheckpoint === 'function') {
+            await onPhaseCheckpoint({ phase: 'decided', turn, session });
+          }
+          const shouldInterruptDecided = (
+            interruptAfterPhase === 'decided'
+            && (interruptAtTurn == null || Number(interruptAtTurn) === turn)
+          );
+          if (shouldInterruptDecided || session.pauseRequested) {
+            session.status = 'paused';
+            session.reason = shouldInterruptDecided ? 'interrupted_after_decided' : (session.pauseReason || 'user_paused');
+            session.pauseReason = session.reason;
+            session.pauseRequested = false;
+            session.budgets.elapsedDurationMs = elapsedMs();
+            session.emit('simulation_paused', {
+              turn: session.currentTurn,
+              pausedAtTurn: turn,
+              phase: 'decided',
+              reason: session.reason,
+            });
+            persistSession(session);
+            return session.toJSON();
+          }
+          } // end if (!resumingDecidedTurn)
+
           // Step 3: Game Master resolves the turn outcome and emits any sandboxed state deltas.
           // STRICT EPISTEMIC ISOLATION: resolvePrompt receives ONLY public action (a.action)
           // and authoritative adjudication verdicts/deltas, NEVER any character's innerMonologue or private BDI.
@@ -3099,9 +3768,11 @@ function executeSimulationLoop(session, {
               : '请作为主持人（Game Master）裁决本回合的结果与局势变化（公开裁决仅描述公开可见结果，不要复述未公开的私人观察；若存在前置确定性裁决结果，必须严格以裁决结果为准，不得宣称已被拒绝的行动成功），并在回复末尾附带结构化行动结果 JSON：{"action_outcomes":[{"character_id":1,"status":"succeeded|partial|blocked|failed","blocker_reason":"","world_constraint":""}]}；如有需要沉淀的人物状态或关系变化，请通过 propose_story_event / propose_relation_change 记录到沙盒暂存区；如本回合出现秘密揭示、误信形成或欺骗导致角色一阶/二阶认知变化，请调用 propose_belief_update 暂存认知更新提案（严禁直接修改正典）。',
           ].filter(Boolean).join('\n\n');
 
-          const gmResolveResult = await runner(
-            [{ role: 'user', content: resolvePrompt }],
-            {
+          const gmResolveCall = await invokeModelWithControl({
+            turn,
+            stepKey: `gm_resolve:r${turnRetry}`,
+            messages: [{ role: 'user', content: resolvePrompt }],
+            spec: {
               role: 'game_master',
               systemPrompt: GM_SYSTEM_PROMPT,
               modelOverride: modelOverrides.game_master,
@@ -3122,8 +3793,12 @@ function executeSimulationLoop(session, {
               turn,
               onEvent: (evt) => session.emit('agent_event', { turn, phase: 'resolution', ...evt }),
             },
-            turnContext
-          );
+            ctx: turnContext,
+          });
+          if (gmResolveCall.budgetExhausted) {
+            return session.toJSON();
+          }
+          const gmResolveResult = gmResolveCall.result;
 
           if (handleRunnerOutcome(gmResolveResult, turn)) {
             return session.toJSON();
@@ -3216,9 +3891,11 @@ function executeSimulationLoop(session, {
               '请输出 JSON 裁决：{"action":"approve"|"steer_next_turn"|"retry_turn"|"pause_for_author","reason":"理由","directive":"导演指令"}',
             ].filter(Boolean).join('\n\n');
 
-            const criticResult = await runner(
-              [{ role: 'user', content: criticPrompt }],
-              {
+            const criticCall = await invokeModelWithControl({
+              turn,
+              stepKey: `critic:r${turnRetry}`,
+              messages: [{ role: 'user', content: criticPrompt }],
+              spec: {
                 role: 'critic',
                 systemPrompt: CRITIC_SYSTEM_PROMPT,
                 modelOverride: modelOverrides.critic,
@@ -3236,8 +3913,12 @@ function executeSimulationLoop(session, {
                 signal: session.controller.signal,
                 turn,
               },
-              turnContext
-            );
+              ctx: turnContext,
+            });
+            if (criticCall.budgetExhausted) {
+              return session.toJSON();
+            }
+            const criticResult = criticCall.result;
 
             if (handleRunnerOutcome(criticResult, turn)) {
               return session.toJSON();
@@ -3374,44 +4055,300 @@ function executeSimulationLoop(session, {
             }
           }
 
+          // Idempotent action ledger protection (#78 AC2): state deltas, epistemic transmissions & turn event commit.
+          const wave4ReadyForCommit = hasWave4LongRunColumns();
+          const appliedStateDeltas = [];
+          for (let dIdx = 0; dIdx < stateDeltas.length; dIdx += 1) {
+            const sd = stateDeltas[dIdx];
+            if (!sd || typeof sd !== 'object') continue;
+            if (wave4ReadyForCommit) {
+              const rec = simulationControl.recordActionOnce(db, {
+                sessionId: session.id,
+                bookId: book.id,
+                turnIndex: turn,
+                phase: 'commit',
+                idempotencyKey: `${session.id}:t${turn}:delta:${dIdx}:${sd.change_kind || ''}:${sd.subject_ref || ''}:${sd.field_key || ''}`,
+                actionType: sd.change_kind || 'state_delta',
+                resourceDeducted: 1,
+                eventDelivered: 0,
+                payload: {
+                  change_kind: sd.change_kind || '',
+                  subject_ref: String(sd.subject_ref ?? ''),
+                  field_key: String(sd.field_key ?? ''),
+                  old_value: sd.old_value ?? null,
+                  new_value: sd.new_value ?? null,
+                },
+              });
+              if (rec.duplicate) continue;
+            }
+            appliedStateDeltas.push(sd);
+          }
+
+          // Record structured epistemic transmissions from present speakers to present listeners (#74 AC1/AC2).
+          const recordedTransmissions = [];
+          const presentIdSetForTurn = new Set(turnCharacters.map(c => Number(c.id)));
+          for (const act of canonicalActions) {
+            const txList = Array.isArray(act.transmissions) ? act.transmissions : [];
+            for (let txIdx = 0; txIdx < txList.length; txIdx += 1) {
+              const tx = txList[txIdx];
+              if (!tx || !tx.fact_key) continue;
+              const targetListeners = tx.listener_id
+                ? (presentIdSetForTurn.has(Number(tx.listener_id)) && Number(tx.listener_id) !== Number(act.characterId)
+                  ? [Number(tx.listener_id)]
+                  : [])
+                : [...presentIdSetForTurn].filter(id => id !== Number(act.characterId)).sort((a, b) => a - b);
+              for (const listenerId of targetListeners) {
+                if (wave4ReadyForCommit) {
+                  const txLedger = simulationControl.recordActionOnce(db, {
+                    sessionId: session.id,
+                    bookId: book.id,
+                    turnIndex: turn,
+                    phase: 'commit',
+                    idempotencyKey: `${session.id}:t${turn}:tx:${act.characterId}:${listenerId}:${tx.fact_key}:${txIdx}`,
+                    actionType: 'epistemic_transmission',
+                    resourceDeducted: 0,
+                    eventDelivered: 1,
+                    payload: {
+                      speaker_id: Number(act.characterId),
+                      listener_id: listenerId,
+                      fact_key: tx.fact_key,
+                      distortion_type: tx.distortion_type || 'truthful',
+                    },
+                  });
+                  if (txLedger.duplicate) continue;
+                }
+                try {
+                  const txRes = epistemic.recordTransmission(db, book.id, {
+                    branch_id: numericBranchId,
+                    speaker_id: Number(act.characterId),
+                    listener_id: listenerId,
+                    fact_id: tx.fact_id,
+                    fact_key: tx.fact_key,
+                    source_transmission_id: tx.source_transmission_id,
+                    source_type: tx.source_type || 'hearsay',
+                    source_event_id: tx.source_event_id,
+                    world_day: session.worldClockDay,
+                    world_minute: session.worldClockMinute,
+                    chapter_id: chapterId,
+                    story_time_order: storyTimeOrder ?? session.worldClockDay,
+                    speaker_believed_content: tx.speaker_believed_content,
+                    stated_content: tx.stated_content || act.action,
+                    distortion_type: tx.distortion_type || 'truthful',
+                    deception_motive: tx.deception_motive || '',
+                  }, 'simulation');
+                  recordedTransmissions.push(txRes);
+                  session.emit('epistemic_transmission_recorded', {
+                    turn,
+                    speakerId: Number(act.characterId),
+                    listenerId,
+                    factKey: tx.fact_key,
+                    distortionType: tx.distortion_type || 'truthful',
+                    transmissionId: txRes.transmission?.id ?? null,
+                    adoptionOutcome: txRes.adoption?.adoption_outcome ?? txRes.transmission?.adoption_outcome ?? null,
+                  });
+                } catch (_) {
+                  // Best-effort transmission recording
+                }
+              }
+            }
+          }
+
+          let turnCommitRecorded = true;
+          if (wave4ReadyForCommit) {
+            const commitRec = simulationControl.recordActionOnce(db, {
+              sessionId: session.id,
+              bookId: book.id,
+              turnIndex: turn,
+              phase: 'commit',
+              idempotencyKey: `${session.id}:t${turn}:turn_commit`,
+              actionType: 'turn_commit',
+              resourceDeducted: 0,
+              eventDelivered: 1,
+              payload: {
+                turn,
+                world_day: Number(session.worldClockDay ?? 1),
+                world_minute: Number(session.worldClockMinute ?? 0),
+                action_ids: canonicalActions.map(a => a.action_id),
+                resolution_preview: resolutionText.slice(0, 200),
+              },
+            });
+            turnCommitRecorded = commitRec.recorded;
+          }
+
+          // Multi-day world clock progression + offscreen evolution (#71) + memory salience decay (#74).
+          let offscreenSummary = null;
+          let discoveredCluesForTurn = [];
+          const prevWorldDay = Number(session.worldClockDay ?? 1);
+          const dayStep = Number(session.daysPerTurn || 0);
+          if (dayStep > 0) {
+            const nextWorldDay = prevWorldDay + dayStep;
+            if (session.offscreenEnabled !== false && wave4ReadyForCommit) {
+              try {
+                const offRes = offscreenEngine.runOffscreenEvolution(db, {
+                  bookId: book.id,
+                  branchId: numericBranchId,
+                  fromDay: prevWorldDay,
+                  toDay: nextWorldDay,
+                  offscreenEnabled: true,
+                  scopeKey: `sim:${session.id}`,
+                });
+                offscreenSummary = {
+                  from_day: prevWorldDay,
+                  to_day: nextWorldDay,
+                  executed: Boolean(offRes.executed),
+                  skipped_by_watermark: Boolean(offRes.skipped_by_watermark),
+                  event_count: Array.isArray(offRes.events) ? offRes.events.length : 0,
+                  clue_count: Array.isArray(offRes.clues) ? offRes.clues.length : 0,
+                  llm_calls: Number(offRes.llm_calls || 0),
+                  estimated_cost_usd: Number(offRes.estimated_cost_usd || 0),
+                  tier_breakdown: offRes.tier_breakdown || {},
+                };
+                if (Array.isArray(offRes.events) && offRes.events.length) {
+                  session.offscreenEvents.push(...offRes.events);
+                }
+                session.emit('offscreen_evolution_tick', {
+                  turn,
+                  ...offscreenSummary,
+                });
+                if (session.protagonistId && session.protagonistLocationId) {
+                  const disc = offscreenEngine.discoverOffscreenClues(db, {
+                    bookId: book.id,
+                    branchId: numericBranchId,
+                    characterId: session.protagonistId,
+                    locationId: session.protagonistLocationId,
+                    currentDay: nextWorldDay,
+                  });
+                  if (Array.isArray(disc.clues) && disc.clues.length) {
+                    discoveredCluesForTurn = disc.clues;
+                    session.discoveredClues.push(...disc.clues);
+                    session.emit('offscreen_clues_discovered', {
+                      turn,
+                      characterId: session.protagonistId,
+                      locationId: session.protagonistLocationId,
+                      discoveredCount: disc.discovered_count,
+                      clues: disc.clues,
+                    });
+                  }
+                }
+              } catch (_) {
+                // Best-effort offscreen evolution
+              }
+            }
+            if (wave4ReadyForCommit) {
+              try {
+                epistemic.decayBeliefSalience(db, book.id, {
+                  branchId: numericBranchId,
+                  currentDay: nextWorldDay,
+                  persist: true,
+                });
+              } catch (_) {
+                // Non-destructive salience decay
+              }
+            }
+            session.worldClockDay = nextWorldDay;
+          }
+
           const turnEntry = {
             turn,
             storyTimeOrder,
             story_time_order: storyTimeOrder,
             storyTimeLabel,
             story_time_label: storyTimeLabel,
+            worldClockDay: session.worldClockDay,
+            worldClockMinute: session.worldClockMinute,
+            presentCharacterIds: turnCharacters.map(c => Number(c.id)),
             observation: observationText,
             observations: canonicalObservations,
             actions: canonicalActions.map(({ rawActionIntent: _raw, ...cleanAction }) => cleanAction),
             action_intents: actionIntents,
             adjudication_verdicts: adjudicationVerdicts,
-            state_deltas: stateDeltas,
+            state_deltas: appliedStateDeltas,
+            transmissions: recordedTransmissions.map(r => r.transmission).filter(Boolean),
+            ...(offscreenSummary ? { offscreen: offscreenSummary } : {}),
+            ...(discoveredCluesForTurn.length ? { discoveredClues: discoveredCluesForTurn } : {}),
             actionOutcomes: [...outcomeByCharId.values()],
             resolution: resolutionText,
             gmModelName: gmResolveResult.modelName,
             gmToolEvents: [...gmObsToolEvents, ...(gmResolveResult.toolEvents || [])],
             outcome: gmResolveResult.outcome,
           };
-          if (stateDeltas.length > 0) {
-            session.sandboxDeltas.push(...stateDeltas);
+          if (appliedStateDeltas.length > 0) {
+            session.sandboxDeltas.push(...appliedStateDeltas);
           }
           session.transcript.push(turnEntry);
-          historySummary.push(`第 ${turn} 回合：${resolutionText.slice(0, 300)}`);
+          const turnSummaryLine = `第 ${turn} 回合：${resolutionText.slice(0, 300)}`;
+          historySummary.push(turnSummaryLine);
+          for (const c of turnCharacters) {
+            const cid = Number(c.id);
+            if (!historyByCharId.has(cid)) historyByCharId.set(cid, []);
+            historyByCharId.get(cid).push(turnSummaryLine);
+          }
 
-          session.emit('gm_resolution', {
-            turn,
-            storyTimeOrder,
-            storyTimeLabel,
-            text: resolutionText,
-            actionOutcomes: turnEntry.actionOutcomes,
-            adjudicationVerdicts,
-            stateDeltas,
-            modelName: gmResolveResult.modelName,
-            proposalCount: session.scratchpad.snapshot().proposals.length,
-          });
-          session.emit('turn_finished', { turn, storyTimeOrder, storyTimeLabel });
+          // Update durable long-run state (completedActions, actorPlans, currentTurn, currentPhase)
+          for (const a of canonicalActions) {
+            const key = `t${turn}:${a.action_id}`;
+            if (!session.completedActions.includes(key)) {
+              session.completedActions.push(key);
+            }
+          }
+          session.actorPlans = pendingBdiRows.map(r => ({
+            actor_id: Number(r.characterId),
+            name: r.characterName,
+            plan_status: r.planState?.status || 'active',
+            active_goal_id: r.planState?.active_goal_id ?? null,
+            intentions: Array.isArray(r.intentions) ? [...r.intentions] : [],
+          }));
+          session.currentTurn = turn;
+          session.currentTurnIndex = turn;
+          session.currentPhase = 'committed';
+          session.budgets.elapsedDurationMs = elapsedMs();
+
+          if (turnCommitRecorded) {
+            session.emit('gm_resolution', {
+              turn,
+              storyTimeOrder,
+              storyTimeLabel,
+              text: resolutionText,
+              actionOutcomes: turnEntry.actionOutcomes,
+              adjudicationVerdicts,
+              stateDeltas: appliedStateDeltas,
+              modelName: gmResolveResult.modelName,
+              proposalCount: session.scratchpad.snapshot().proposals.length,
+            });
+            session.emit('turn_finished', {
+              turn,
+              storyTimeOrder,
+              storyTimeLabel,
+              worldClockDay: session.worldClockDay,
+              worldClockMinute: session.worldClockMinute,
+            });
+          }
           persistTurn(simId, turnEntry);
           persistSession(session);
+
+          // Phase Checkpoint 2 ('committed'): deterministic snapshot for replay equivalence verification (#78 AC2).
+          saveCheckpointForSession(session, {
+            turnIndex: turn,
+            phase: 'committed',
+            stateSnapshot: {
+              turn,
+              world_day: Number(session.worldClockDay ?? 1),
+              world_minute: Number(session.worldClockMinute ?? 0),
+              resolution: resolutionText,
+              actions: canonicalActions.map(a => ({
+                action_id: a.action_id,
+                character_id: Number(a.characterId),
+                action_type: a.actionType,
+                action: a.action,
+              })),
+              state_deltas: appliedStateDeltas,
+              deltas: buildCheckpointDeltas(session, appliedStateDeltas, turn),
+              rejected_delta_ids: session.scratchpad.snapshot().rejectedDeltaIds || [],
+            },
+          });
+          if (typeof onPhaseCheckpoint === 'function') {
+            await onPhaseCheckpoint({ phase: 'committed', turn, session });
+          }
 
           if (checkPauseBoundary(turn, { midTurn: false })) {
             return session.toJSON();
@@ -3420,6 +4357,7 @@ function executeSimulationLoop(session, {
           if (shouldPauseForAuthor) {
             session.status = 'paused';
             session.reason = 'critic_pause';
+            session.pauseReason = 'critic_pause';
             session.emit('simulation_paused', {
               turn,
               reason: 'critic_pause',
@@ -3430,6 +4368,9 @@ function executeSimulationLoop(session, {
             return session.toJSON();
           }
 
+          break;
+        }
+        if (session.horizonDays != null && session.worldClockDay >= session.startWorldDay + session.horizonDays) {
           break;
         }
       }
@@ -3460,6 +4401,7 @@ function executeSimulationLoop(session, {
       }
       return session.toJSON();
     } finally {
+      session.budgets.elapsedDurationMs = elapsedMs();
       session.finishedAt = new Date().toISOString();
       session.lastAccessedAt = Date.now();
       persistSession(session);
@@ -3473,8 +4415,42 @@ function startSimulation(options = {}) {
   const { book, characters } = loadBookAndCharacters(options.bookId, rawCharIds, { skipLifecycleGuard: true });
   const premise = String(options.premise || '').trim();
   const proactiveMode = Boolean(options.proactiveMode ?? options.proactive_mode);
-  const turnsRaw = options.turns === undefined ? DEFAULT_TURNS : Number(options.turns);
+  const rawHorizonDays = options.horizonDays ?? options.horizon_days;
+  const horizonDaysNum = rawHorizonDays !== undefined && rawHorizonDays !== null && rawHorizonDays !== ''
+    ? Number(rawHorizonDays)
+    : null;
+  const horizonDays = horizonDaysNum !== null && Number.isFinite(horizonDaysNum) && horizonDaysNum >= 1
+    ? Math.min(MAX_HORIZON_DAYS, Math.floor(horizonDaysNum))
+    : null;
+  const rawDaysPerTurn = options.daysPerTurn ?? options.days_per_turn;
+  const daysPerTurnNum = rawDaysPerTurn !== undefined && rawDaysPerTurn !== null && rawDaysPerTurn !== ''
+    ? Number(rawDaysPerTurn)
+    : null;
+  const daysPerTurn = daysPerTurnNum !== null && Number.isFinite(daysPerTurnNum) && daysPerTurnNum >= 0
+    ? daysPerTurnNum
+    : (horizonDays != null ? 1 : 0);
+  const turnsInput = options.maxTurns ?? options.max_turns ?? options.turns;
+  const turnsRaw = turnsInput === undefined || turnsInput === null || turnsInput === ''
+    ? (horizonDays != null ? Math.ceil(horizonDays / Math.max(1, daysPerTurn || 1)) : DEFAULT_TURNS)
+    : Number(turnsInput);
   const turns = Number.isInteger(turnsRaw) && turnsRaw >= 1 ? Math.min(MAX_TURNS, turnsRaw) : DEFAULT_TURNS;
+  const worldClockDayRaw = options.worldClockDay ?? options.world_clock_day;
+  const worldClockDay = Number.isFinite(Number(worldClockDayRaw)) && Number(worldClockDayRaw) >= 1
+    ? Math.floor(Number(worldClockDayRaw))
+    : 1;
+  const worldClockMinuteRaw = options.worldClockMinute ?? options.world_clock_minute;
+  const worldClockMinute = Number.isFinite(Number(worldClockMinuteRaw)) && Number(worldClockMinuteRaw) >= 0
+    ? Math.floor(Number(worldClockMinuteRaw))
+    : 0;
+  const rawReplayMode = String(options.replayMode ?? options.replay_mode ?? 'live').trim().toLowerCase();
+  const replayMode = VALID_REPLAY_MODES.has(rawReplayMode) ? rawReplayMode : 'live';
+  const replaySourceSessionId = String(options.replaySourceSessionId ?? options.replay_source_session_id ?? '').trim() || null;
+  const offscreenEnabled = options.offscreenEnabled !== undefined
+    ? Boolean(options.offscreenEnabled)
+    : (options.offscreen_enabled !== undefined ? Boolean(options.offscreen_enabled) : true);
+  const protagonistId = parsePositiveInt(options.protagonistId ?? options.protagonist_id);
+  const protagonistLocationId = parsePositiveInt(options.protagonistLocationId ?? options.protagonist_location_id);
+  const presentCharacterIds = options.presentCharacterIds ?? options.present_character_ids ?? null;
   const rawChapterId = parsePositiveInt(options.chapterId ?? options.chapter_id);
   const rawBranchId = parseBranchId(options.branchId ?? options.branch_id);
   const rawSceneId = parsePositiveInt(options.sceneId ?? options.scene_id);
@@ -3566,11 +4542,31 @@ function startSimulation(options = {}) {
   const simId = typeof options.simId === 'string' && options.simId.trim() ? options.simId.trim() : newSimId();
   const modelOverrides = options.modelOverrides && typeof options.modelOverrides === 'object' ? options.modelOverrides : {};
   const rawBudgets = options.budgets && typeof options.budgets === 'object' ? options.budgets : {};
+  const parseOptionalBudgetInt = (v) => {
+    if (v === undefined || v === null || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+  };
+  const parseOptionalBudgetNum = (v) => {
+    if (v === undefined || v === null || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+  const maxLlmCalls = parseOptionalBudgetInt(
+    options.maxLlmCalls ?? options.max_llm_calls ?? rawBudgets.maxLlmCalls ?? rawBudgets.max_llm_calls
+  );
+  const maxTokens = parseOptionalBudgetInt(
+    options.maxTokens ?? options.max_tokens ?? rawBudgets.maxTokens ?? rawBudgets.max_tokens
+  );
+  const maxCostUsd = parseOptionalBudgetNum(
+    options.maxCostUsd ?? options.max_cost_usd ?? rawBudgets.maxCostUsd ?? rawBudgets.max_cost_usd
+  );
   const budgets = {
     maxSteps: rawBudgets.maxSteps ?? runPolicy.DEFAULT_MAX_STEPS,
     maxResultChars: rawBudgets.maxResultChars ?? runPolicy.DEFAULT_MAX_RESULT_CHARS,
     maxDurationMs: rawBudgets.maxDurationMs ?? runPolicy.DEFAULT_MAX_DURATION_MS,
     turnMaxDurationMs: rawBudgets.turnMaxDurationMs ?? rawBudgets.maxDurationMs ?? runPolicy.DEFAULT_MAX_DURATION_MS,
+    elapsedDurationMs: 0,
   };
 
   // Acquire ONLY simulation-scoped (and optional branch-scoped) locks; NEVER book:write:<bookId>.
@@ -3588,6 +4584,10 @@ function startSimulation(options = {}) {
     sceneId, storyTimeOrder, storyTimeLabel, beatSheet, beatState,
     modelOverrides, budgets, includeCritic: options.includeCritic, maxTurnRetries,
     proactiveMode, maxBlockedRetries,
+    horizonDays, daysPerTurn, worldClockDay, worldClockMinute,
+    maxLlmCalls, maxTokens, maxCostUsd,
+    replayMode, replaySourceSessionId,
+    offscreenEnabled, protagonistId, protagonistLocationId, presentCharacterIds,
   });
   sessions.set(simId, session);
   persistSession(session);
@@ -3609,6 +4609,9 @@ function startSimulation(options = {}) {
     chapterScope,
     maxTurnRetries,
     isResume: false,
+    onPhaseCheckpoint: options.onPhaseCheckpoint,
+    interruptAfterPhase: options.interruptAfterPhase ?? options.interrupt_after_phase ?? null,
+    interruptAtTurn: options.interruptAtTurn ?? options.interrupt_at_turn ?? null,
   });
   // Prevent unhandled rejection when caller uses fire-and-forget mode
   session.promise.catch(() => {});
@@ -3826,18 +4829,82 @@ function resumeSimulation(simId, options = {}) {
     });
   }
 
+  const latestCp = hasWave4LongRunColumns()
+    ? simulationControl.getLatestCheckpoint(db, session.id)
+    : null;
+  const resumeCheckpoint = latestCp
+    && latestCp.phase === 'decided'
+    && Number(latestCp.turn_index) > Number(session.currentTurn)
+    ? latestCp
+    : null;
+  const startTurn = resumeCheckpoint ? Number(resumeCheckpoint.turn_index) : (Number(session.currentTurn) + 1);
+
   const addRaw = parsePositiveInt(options.additionalTurns ?? options.additional_turns);
-  const explicitTurns = parsePositiveInt(options.turns);
+  const explicitTurns = parsePositiveInt(options.maxTurns ?? options.max_turns ?? options.turns);
   if (addRaw) {
     session.turns = Math.min(MAX_TURNS, Math.max(session.turns, session.currentTurn) + addRaw);
   } else if (explicitTurns) {
-    session.turns = Math.min(MAX_TURNS, Math.max(session.currentTurn + 1, explicitTurns));
-  } else if (session.currentTurn >= session.turns) {
-    session.turns = Math.min(MAX_TURNS, session.currentTurn + 1);
+    session.turns = Math.min(MAX_TURNS, Math.max(startTurn, explicitTurns));
+  } else if (startTurn > session.turns) {
+    session.turns = Math.min(MAX_TURNS, startTurn);
+  }
+
+  const rawHorizonDays = options.horizonDays ?? options.horizon_days;
+  if (rawHorizonDays !== undefined && rawHorizonDays !== null && rawHorizonDays !== '') {
+    const hn = Number(rawHorizonDays);
+    if (Number.isFinite(hn) && hn >= 1) {
+      session.horizonDays = Math.min(MAX_HORIZON_DAYS, Math.floor(hn));
+    }
+  }
+  const rawDaysPerTurn = options.daysPerTurn ?? options.days_per_turn;
+  if (rawDaysPerTurn !== undefined && rawDaysPerTurn !== null && rawDaysPerTurn !== '') {
+    const dn = Number(rawDaysPerTurn);
+    if (Number.isFinite(dn) && dn >= 0) {
+      session.daysPerTurn = dn;
+    }
   }
 
   if (options.budgets && typeof options.budgets === 'object') {
-    session.budgets = { ...session.budgets, ...options.budgets };
+    const prevElapsed = Math.max(0, Number(session.budgets?.elapsedDurationMs || 0));
+    session.budgets = {
+      ...session.budgets,
+      ...options.budgets,
+      elapsedDurationMs: options.budgets.elapsedDurationMs !== undefined
+        ? Math.max(prevElapsed, Number(options.budgets.elapsedDurationMs) || 0)
+        : prevElapsed,
+    };
+  }
+  const optMaxCalls = options.maxLlmCalls ?? options.max_llm_calls ?? options.budgets?.maxLlmCalls ?? options.budgets?.max_llm_calls;
+  if (optMaxCalls !== undefined && optMaxCalls !== null && optMaxCalls !== '' && Number.isFinite(Number(optMaxCalls)) && Number(optMaxCalls) >= 0) {
+    session.maxLlmCalls = Math.floor(Number(optMaxCalls));
+  }
+  const optMaxTokens = options.maxTokens ?? options.max_tokens ?? options.budgets?.maxTokens ?? options.budgets?.max_tokens;
+  if (optMaxTokens !== undefined && optMaxTokens !== null && optMaxTokens !== '' && Number.isFinite(Number(optMaxTokens)) && Number(optMaxTokens) >= 0) {
+    session.maxTokens = Math.floor(Number(optMaxTokens));
+  }
+  const optMaxCost = options.maxCostUsd ?? options.max_cost_usd ?? options.budgets?.maxCostUsd ?? options.budgets?.max_cost_usd;
+  if (optMaxCost !== undefined && optMaxCost !== null && optMaxCost !== '' && Number.isFinite(Number(optMaxCost)) && Number(optMaxCost) >= 0) {
+    session.maxCostUsd = Number(optMaxCost);
+  }
+  const optReplayMode = options.replayMode ?? options.replay_mode;
+  if (optReplayMode !== undefined && optReplayMode !== null && VALID_REPLAY_MODES.has(String(optReplayMode).trim().toLowerCase())) {
+    session.replayMode = String(optReplayMode).trim().toLowerCase();
+  }
+  const optReplaySource = options.replaySourceSessionId ?? options.replay_source_session_id;
+  if (optReplaySource !== undefined) {
+    session.replaySourceSessionId = String(optReplaySource || '').trim() || null;
+  }
+  if (options.offscreenEnabled !== undefined || options.offscreen_enabled !== undefined) {
+    session.offscreenEnabled = Boolean(options.offscreenEnabled ?? options.offscreen_enabled);
+  }
+  if (options.protagonistId !== undefined || options.protagonist_id !== undefined) {
+    session.protagonistId = parsePositiveInt(options.protagonistId ?? options.protagonist_id);
+  }
+  if (options.protagonistLocationId !== undefined || options.protagonist_location_id !== undefined) {
+    session.protagonistLocationId = parsePositiveInt(options.protagonistLocationId ?? options.protagonist_location_id);
+  }
+  if (options.presentCharacterIds !== undefined || options.present_character_ids !== undefined) {
+    session.presentCharacterIds = options.presentCharacterIds ?? options.present_character_ids ?? null;
   }
   if (options.modelOverrides && typeof options.modelOverrides === 'object') {
     session.modelOverrides = { ...session.modelOverrides, ...options.modelOverrides };
@@ -3892,11 +4959,15 @@ function resumeSimulation(simId, options = {}) {
     runner,
     scopes,
     ownerId,
-    startTurn: session.currentTurn + 1,
+    startTurn,
     gateConfig,
     chapterScope,
     maxTurnRetries,
     isResume: true,
+    resumeCheckpoint,
+    onPhaseCheckpoint: options.onPhaseCheckpoint,
+    interruptAfterPhase: options.interruptAfterPhase ?? options.interrupt_after_phase ?? null,
+    interruptAtTurn: options.interruptAtTurn ?? options.interrupt_at_turn ?? null,
   });
   session.promise.catch(() => {});
 
@@ -4047,6 +5118,117 @@ function promoteSimulationProposals(simId, options = {}) {
   return result;
 }
 
+function listSimulationCheckpoints(simId) {
+  const session = getSessionRecord(simId);
+  return simulationControl.listSimulationCheckpoints(db, session.id);
+}
+
+function getSimulationDiff(simId, options = {}) {
+  const session = getSessionRecord(simId);
+  return simulationControl.buildSimulationDiff(db, session.id, {
+    checkpointId: options.checkpointId ?? options.checkpoint_id,
+  });
+}
+
+function rejectSimulationDeltas(simId, options = {}) {
+  const session = getSessionRecord(simId);
+  const reason = String(options.reason || '').trim();
+  const rawList = Array.isArray(options.deltaIds ?? options.delta_ids)
+    ? (options.deltaIds ?? options.delta_ids)
+    : [options.deltaId ?? options.delta_id ?? options.id];
+  const ids = [...new Set(rawList.map(v => String(v ?? '').trim()).filter(Boolean))];
+  if (!ids.length) {
+    throw new DomainError('VALIDATION_ERROR', 'deltaId / delta_id 不能为空', 400, { field: 'deltaId' });
+  }
+  let lastResult = null;
+  for (const id of ids) {
+    lastResult = simulationControl.rejectSimulationDelta(db, session.id, id, reason);
+    if (session.scratchpad && typeof session.scratchpad.rejectDelta === 'function') {
+      session.scratchpad.rejectDelta(id, reason);
+    }
+  }
+  return {
+    session_id: session.id,
+    rejected_delta_id: ids[0],
+    rejected_delta_ids: ids,
+    reason,
+    diff: lastResult ? lastResult.diff : simulationControl.buildSimulationDiff(db, session.id),
+  };
+}
+
+function branchSimulationFromCheckpoint(simId, options = {}) {
+  const session = getSessionRecord(simId);
+  return branches.createBranchFromCheckpoint(
+    db,
+    session.bookId,
+    {
+      sessionId: session.id,
+      checkpointId: options.checkpointId ?? options.checkpoint_id,
+      name: options.name,
+      description: options.description,
+      fork_chapter_id: options.forkChapterId ?? options.fork_chapter_id ?? session.chapterId,
+      fork_scene_id: options.forkSceneId ?? options.fork_scene_id ?? session.sceneId,
+      fork_story_time_order: options.forkStoryTimeOrder ?? options.fork_story_time_order,
+      fork_event_id: options.forkEventId ?? options.fork_event_id,
+      created_by: options.createdBy ?? options.created_by ?? options.actor,
+    },
+    options.actor || 'author'
+  );
+}
+
+async function replaySimulationFromCassette(simId, options = {}) {
+  const source = getSessionRecord(simId);
+  const sourceCheckpoints = hasWave4LongRunColumns()
+    ? simulationControl.listSimulationCheckpoints(db, source.id)
+    : [];
+  const initialWorldDay = sourceCheckpoints.length > 0
+    ? Number(sourceCheckpoints[0].world_day ?? 1)
+    : Number(source.startWorldDay ?? 1);
+  const started = startSimulation({
+    bookId: source.bookId,
+    premise: source.premise,
+    characterIds: (source.characters || []).map(c => c.id),
+    turns: options.turns ?? options.maxTurns ?? options.max_turns ?? source.turns,
+    horizonDays: options.horizonDays ?? options.horizon_days ?? source.horizonDays,
+    daysPerTurn: options.daysPerTurn ?? options.days_per_turn ?? source.daysPerTurn,
+    worldClockDay: initialWorldDay,
+    worldClockMinute: 0,
+    chapterId: source.chapterId,
+    branchId: source.branchId,
+    sceneId: source.sceneId,
+    storyTimeOrder: source.storyTimeOrder,
+    storyTimeLabel: source.storyTimeLabel,
+    beatSheet: source.beatSheet,
+    proactiveMode: source.proactiveMode,
+    maxTurnRetries: source.maxTurnRetries,
+    maxBlockedRetries: source.maxBlockedRetries,
+    modelOverrides: source.modelOverrides,
+    budgets: options.budgets ?? source.budgets,
+    includeCritic: source.includeCritic,
+    offscreenEnabled: options.offscreenEnabled ?? options.offscreen_enabled ?? source.offscreenEnabled,
+    protagonistId: source.protagonistId,
+    protagonistLocationId: source.protagonistLocationId,
+    presentCharacterIds: source.presentCharacterIds,
+    replayMode: 'replay',
+    replaySourceSessionId: source.id,
+    headlessRunner: options.headlessRunner,
+  });
+  if (options.wait === false) {
+    return {
+      simulation: started.session,
+      promise: started.promise,
+      sourceSessionId: source.id,
+    };
+  }
+  const completed = await started.promise;
+  const comparison = simulationControl.compareReplayTrajectories(db, source.id, completed.id);
+  return {
+    simulation: completed,
+    sourceSessionId: source.id,
+    comparison,
+  };
+}
+
 function clearSessions() {
   for (const session of sessions.values()) {
     if (session.status === 'running' && !session.controller.signal.aborted) {
@@ -4076,6 +5258,11 @@ module.exports = {
   diffSimulationInputs,
   runCounterfactualDiff,
   promoteSimulationProposals,
+  listSimulationCheckpoints,
+  getSimulationDiff,
+  rejectSimulationDeltas,
+  branchSimulationFromCheckpoint,
+  replaySimulationFromCassette,
   clearSessions,
   evictExpiredSessions,
   setSessionTtlMs,
