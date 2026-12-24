@@ -387,10 +387,24 @@ function getAsOfState(bookId, query = {}) {
               ? Number(ev.effective_story_time_order)
               : null);
           const sameAnchor = prev && prev.effective_chapter_id === effCh && prev.story_time_order === effSto;
-          const nextVer = sameAnchor ? prev.version : (beliefVersions.get(bKey) || 0) + 1;
+          const contradictingId = value.contradicting_evidence_id != null
+            ? Number(value.contradicting_evidence_id)
+            : (value.contradicted_by_event_id != null ? Number(value.contradicted_by_event_id) : null);
+          const hasSubstantiveChange = Boolean(
+            prev && (
+              value.force_new_version === true
+              || value.status !== prev.status
+              || String(value.belief_claim || '') !== String(prev.belief_claim || '')
+              || (beliefOrder === 2 ? (value.attributed_status || null) : null) !== (prev.attributed_status || null)
+              || (contradictingId != null && contradictingId !== prev.contradicting_evidence_id)
+              || value.revision_reason === 'corrected'
+            )
+          );
+          const advanceVersion = !sameAnchor || hasSubstantiveChange;
+          const nextVer = advanceVersion ? (beliefVersions.get(bKey) || 0) + 1 : prev.version;
           beliefVersions.set(bKey, nextVer);
           beliefStates.set(bKey, {
-            id: prev && sameAnchor ? prev.id : Number(ch.id),
+            id: !advanceVersion && prev ? prev.id : Number(ch.id),
             book_id: bid,
             character_id: cid,
             belief_order: beliefOrder,
@@ -408,11 +422,23 @@ function getAsOfState(bookId, query = {}) {
             effective_chapter_id: effCh,
             story_time_order: effSto,
             version: nextVer,
+            belief_version: nextVer,
             confidence: value.confidence !== undefined && value.confidence !== null ? Number(value.confidence) : 1.0,
             note: value.note || '',
             revision_reason: value.revision_reason || '',
             source_character_id: value.source_character_id != null ? Number(value.source_character_id) : null,
-            supersedes_belief_id: prev && !sameAnchor ? prev.id : (prev ? prev.supersedes_belief_id : null),
+            supersedes_belief_id: advanceVersion && prev ? prev.id : (prev ? prev.supersedes_belief_id : null),
+            contradicting_evidence_id: contradictingId,
+            contradicted_by_event_id: contradictingId,
+            is_current: 1,
+            salience: value.salience !== undefined && value.salience !== null ? Number(value.salience) : 1.0,
+            decay_rate: value.decay_rate !== undefined && value.decay_rate !== null ? Number(value.decay_rate) : 0.05,
+            last_recalled_day: value.last_recalled_day != null ? Number(value.last_recalled_day) : null,
+            transmission_id: value.transmission_id != null ? Number(value.transmission_id) : null,
+            relation_public_id: value.relation_public_id || null,
+            trust_score_at_adoption: value.trust_score_at_adoption != null ? Number(value.trust_score_at_adoption) : null,
+            adoption_outcome: value.adoption_outcome || null,
+            adoption_rationale: value.adoption_rationale || '',
             last_event_id: Number(ev.id),
             branch_id: ev.branch_id != null ? Number(ev.branch_id) : null,
           });

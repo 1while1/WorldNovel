@@ -6,8 +6,11 @@ const { listChapterPositions } = require('./chapterNavigation');
 const WITNESS_ROLES = new Set(['direct', 'overheard', 'reported', 'inferred']);
 const WITNESS_VISIBILITIES = new Set(['public', 'covert', 'private']);
 const BELIEF_STATUSES = new Set(['known', 'suspected', 'false_belief', 'unknown']);
-const SUBJECT_KINDS = new Set(['event', 'relation', 'character_state', 'fact']);
+const SUBJECT_KINDS = new Set(['event', 'relation', 'character_state', 'world_entity_state', 'fact']);
 const BELIEF_OPS = new Set(['upsert', 'delete', 'reveal']);
+const TRANSMISSION_SOURCE_TYPES = new Set(['direct_witness', 'hearsay', 'inference', 'document']);
+const DISTORTION_TYPES = new Set(['truthful', 'lie', 'exaggeration', 'omission']);
+const ADOPTION_OUTCOMES = new Set(['accepted', 'suspected', 'rejected', 'false_belief']);
 
 const CHRONOLOGICAL_ORDER_SQL = `CASE WHEN COALESCE(e.story_time_order, sc.story_time_order) IS NULL THEN 1 ELSE 0 END,
        COALESCE(e.story_time_order, sc.story_time_order),
@@ -200,6 +203,10 @@ function resolveActiveBeliefs(rows, chapterRanks, { allowedSet = null, storyTime
 
 function decorateBelief(row) {
   if (!row) return null;
+  const ver = Number(row.version || row.belief_version || 1);
+  const contradictingId = row.contradicting_evidence_id != null
+    ? Number(row.contradicting_evidence_id)
+    : (row.contradicted_by_event_id != null ? Number(row.contradicted_by_event_id) : null);
   return {
     ...row,
     belief_order: Number(row.belief_order || 1),
@@ -208,10 +215,24 @@ function decorateBelief(row) {
     revision_reason: row.revision_reason || '',
     source_character_id: row.source_character_id != null ? Number(row.source_character_id) : null,
     supersedes_belief_id: row.supersedes_belief_id != null ? Number(row.supersedes_belief_id) : null,
+    superseded_by: row.superseded_by != null ? Number(row.superseded_by) : null,
+    contradicting_evidence_id: contradictingId,
+    contradicted_by_event_id: contradictingId,
+    is_current: row.is_current !== undefined && row.is_current !== null ? Number(row.is_current) : 1,
+    salience: row.salience !== undefined && row.salience !== null ? Number(row.salience) : 1.0,
+    last_recalled_day: row.last_recalled_day != null ? Number(row.last_recalled_day) : null,
+    last_recalled_at: row.last_recalled_at || null,
+    decay_rate: row.decay_rate !== undefined && row.decay_rate !== null ? Number(row.decay_rate) : 0.05,
+    transmission_id: row.transmission_id != null ? Number(row.transmission_id) : null,
+    relation_public_id: row.relation_public_id || null,
+    trust_score_at_adoption: row.trust_score_at_adoption != null ? Number(row.trust_score_at_adoption) : null,
+    adoption_outcome: row.adoption_outcome || null,
+    adoption_rationale: row.adoption_rationale || '',
     last_event_id: row.last_event_id != null ? Number(row.last_event_id) : null,
     branch_id: row.branch_id != null ? Number(row.branch_id) : null,
     effective_chapter_id: beliefEffectiveChapterId(row),
-    version: Number(row.version || 1),
+    version: ver,
+    belief_version: ver,
     secret_keywords: parseKeywords(row.secret_keywords_json !== undefined ? row.secret_keywords_json : row.secret_keywords),
   };
 }
@@ -378,6 +399,21 @@ function normalizeBeliefChange(bookId, raw, _options = {}) {
     merged.secret_keywords !== undefined ? merged.secret_keywords : merged.secret_keywords_json
   );
   const revisionReason = text(merged.revision_reason) || (op === 'reveal' ? 'revealed' : '');
+  const rawContradicting = merged.contradicting_evidence_id !== undefined && merged.contradicting_evidence_id !== null && merged.contradicting_evidence_id !== ''
+    ? merged.contradicting_evidence_id
+    : merged.contradicted_by_event_id;
+  const contradictingEvidenceId = rawContradicting !== undefined && rawContradicting !== null && rawContradicting !== ''
+    ? positiveId(rawContradicting, 'contradicting_evidence_id')
+    : null;
+  const salience = merged.salience !== undefined && merged.salience !== null && merged.salience !== ''
+    ? Math.max(0, Math.min(1, Number(merged.salience)))
+    : 1.0;
+  const decayRate = merged.decay_rate !== undefined && merged.decay_rate !== null && merged.decay_rate !== ''
+    ? Math.max(0, Number(merged.decay_rate))
+    : 0.05;
+  const lastRecalledDay = merged.last_recalled_day !== undefined && merged.last_recalled_day !== null && merged.last_recalled_day !== ''
+    ? Number(merged.last_recalled_day)
+    : null;
 
   return {
     change_kind: 'belief_update',
@@ -403,6 +439,16 @@ function normalizeBeliefChange(bookId, raw, _options = {}) {
       note: text(merged.note),
       revision_reason: revisionReason,
       source_character_id: sourceCharacterId,
+      ...(contradictingEvidenceId != null ? { contradicting_evidence_id: contradictingEvidenceId, contradicted_by_event_id: contradictingEvidenceId } : {}),
+      salience,
+      decay_rate: decayRate,
+      ...(lastRecalledDay != null ? { last_recalled_day: lastRecalledDay } : {}),
+      ...(merged.transmission_id != null ? { transmission_id: Number(merged.transmission_id) } : {}),
+      ...(merged.relation_public_id ? { relation_public_id: String(merged.relation_public_id) } : {}),
+      ...(merged.trust_score_at_adoption != null ? { trust_score_at_adoption: Number(merged.trust_score_at_adoption) } : {}),
+      ...(merged.adoption_outcome ? { adoption_outcome: String(merged.adoption_outcome) } : {}),
+      ...(merged.adoption_rationale ? { adoption_rationale: String(merged.adoption_rationale) } : {}),
+      ...(merged.force_new_version ? { force_new_version: true } : {}),
       ...(merged.link_source_event ? { link_source_event: true } : {}),
     },
     metadata: raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {},
@@ -446,57 +492,153 @@ function upsertBeliefRowInProjection(bookId, payload, eventId = null, eventConte
   const confidence = payload.confidence === undefined || payload.confidence === null ? 1.0 : Number(payload.confidence);
   const now = new Date().toISOString();
 
+  const hasV048Cols = db.all('PRAGMA table_info(character_beliefs)').some(c => c.name === 'contradicting_evidence_id');
+
   const existingSameAnchor = db.get(
-    `SELECT id, version, supersedes_belief_id FROM character_beliefs
-     WHERE book_id = ? AND character_id = ? AND belief_order = ?
-       AND about_character_id IS ? AND fact_key = ? AND branch_id IS ?
-       AND effective_chapter_id IS ? AND story_time_order IS ?
-     ORDER BY id DESC LIMIT 1`,
+    hasV048Cols
+      ? `SELECT id, version, supersedes_belief_id, status, attributed_status, belief_claim,
+                contradicting_evidence_id, contradicted_by_event_id
+         FROM character_beliefs
+         WHERE book_id = ? AND character_id = ? AND belief_order = ?
+           AND about_character_id IS ? AND fact_key = ? AND branch_id IS ?
+           AND effective_chapter_id IS ? AND story_time_order IS ?
+         ORDER BY version DESC, id DESC LIMIT 1`
+      : `SELECT id, version, supersedes_belief_id, status, attributed_status, belief_claim
+         FROM character_beliefs
+         WHERE book_id = ? AND character_id = ? AND belief_order = ?
+           AND about_character_id IS ? AND fact_key = ? AND branch_id IS ?
+           AND effective_chapter_id IS ? AND story_time_order IS ?
+         ORDER BY version DESC, id DESC LIMIT 1`,
     [bookId, charId, beliefOrder, aboutCharId, factKey, branchId, effectiveChapterId, storyTimeOrder]
   );
 
+  const contradictingEvidenceId = payload.contradicting_evidence_id != null
+    ? Number(payload.contradicting_evidence_id)
+    : (payload.contradicted_by_event_id != null ? Number(payload.contradicted_by_event_id) : null);
+  const salience = payload.salience !== undefined && payload.salience !== null ? Number(payload.salience) : 1.0;
+  const decayRate = payload.decay_rate !== undefined && payload.decay_rate !== null ? Number(payload.decay_rate) : 0.05;
+  const lastRecalledDay = payload.last_recalled_day !== undefined && payload.last_recalled_day !== null
+    ? Number(payload.last_recalled_day)
+    : null;
+  const transmissionId = payload.transmission_id != null ? Number(payload.transmission_id) : null;
+  const relationPublicId = payload.relation_public_id ? String(payload.relation_public_id) : null;
+  const trustScoreAtAdoption = payload.trust_score_at_adoption != null ? Number(payload.trust_score_at_adoption) : null;
+  const adoptionOutcome = payload.adoption_outcome ? String(payload.adoption_outcome) : null;
+  const adoptionRationale = payload.adoption_rationale ? String(payload.adoption_rationale) : '';
+
+  const hasSubstantiveSameAnchorChange = Boolean(
+    hasV048Cols && existingSameAnchor && (
+      payload.force_new_version === true
+      || payload.status !== existingSameAnchor.status
+      || String(payload.belief_claim || '') !== String(existingSameAnchor.belief_claim || '')
+      || attributedStatus !== (existingSameAnchor.attributed_status || null)
+      || (contradictingEvidenceId != null && contradictingEvidenceId !== existingSameAnchor.contradicting_evidence_id)
+      || payload.revision_reason === 'corrected'
+    )
+  );
+
   let targetId;
-  if (existingSameAnchor) {
-    db.run(
-      `UPDATE character_beliefs
-       SET subject_kind = ?,
-           subject_ref = ?,
-           status = ?,
-           attributed_status = ?,
-           belief_claim = ?,
-           secret_keywords_json = ?,
-           source_event_id = ?,
-           updated_chapter_id = ?,
-           effective_chapter_id = ?,
-           story_time_order = ?,
-           confidence = ?,
-           note = ?,
-           revision_reason = ?,
-           source_character_id = ?,
-           last_event_id = ?,
-           updated_at = ?
-       WHERE id = ? AND book_id = ?`,
-      [
-        payload.subject_kind || 'fact',
-        payload.subject_ref || '',
-        payload.status,
-        attributedStatus,
-        payload.belief_claim || '',
-        JSON.stringify(keywords),
-        sourceEventId,
-        effectiveChapterId,
-        effectiveChapterId,
-        storyTimeOrder,
-        confidence,
-        payload.note || '',
-        payload.revision_reason || '',
-        payload.source_character_id != null ? Number(payload.source_character_id) : null,
-        eventId != null ? Number(eventId) : null,
-        now,
-        existingSameAnchor.id,
-        bookId,
-      ]
-    );
+  if (existingSameAnchor && !hasSubstantiveSameAnchorChange) {
+    if (hasV048Cols) {
+      db.run(
+        `UPDATE character_beliefs
+         SET subject_kind = ?,
+             subject_ref = ?,
+             status = ?,
+             attributed_status = ?,
+             belief_claim = ?,
+             secret_keywords_json = ?,
+             source_event_id = ?,
+             updated_chapter_id = ?,
+             effective_chapter_id = ?,
+             story_time_order = ?,
+             confidence = ?,
+             note = ?,
+             revision_reason = ?,
+             source_character_id = ?,
+             salience = ?,
+             decay_rate = ?,
+             last_recalled_day = COALESCE(?, last_recalled_day),
+             transmission_id = COALESCE(?, transmission_id),
+             relation_public_id = COALESCE(?, relation_public_id),
+             trust_score_at_adoption = COALESCE(?, trust_score_at_adoption),
+             adoption_outcome = COALESCE(?, adoption_outcome),
+             adoption_rationale = CASE WHEN ? != '' THEN ? ELSE adoption_rationale END,
+             last_event_id = ?,
+             updated_at = ?
+         WHERE id = ? AND book_id = ?`,
+        [
+          payload.subject_kind || 'fact',
+          payload.subject_ref || '',
+          payload.status,
+          attributedStatus,
+          payload.belief_claim || '',
+          JSON.stringify(keywords),
+          sourceEventId,
+          effectiveChapterId,
+          effectiveChapterId,
+          storyTimeOrder,
+          confidence,
+          payload.note || '',
+          payload.revision_reason || '',
+          payload.source_character_id != null ? Number(payload.source_character_id) : null,
+          salience,
+          decayRate,
+          lastRecalledDay,
+          transmissionId,
+          relationPublicId,
+          trustScoreAtAdoption,
+          adoptionOutcome,
+          adoptionRationale,
+          adoptionRationale,
+          eventId != null ? Number(eventId) : null,
+          now,
+          existingSameAnchor.id,
+          bookId,
+        ]
+      );
+    } else {
+      db.run(
+        `UPDATE character_beliefs
+         SET subject_kind = ?,
+             subject_ref = ?,
+             status = ?,
+             attributed_status = ?,
+             belief_claim = ?,
+             secret_keywords_json = ?,
+             source_event_id = ?,
+             updated_chapter_id = ?,
+             effective_chapter_id = ?,
+             story_time_order = ?,
+             confidence = ?,
+             note = ?,
+             revision_reason = ?,
+             source_character_id = ?,
+             last_event_id = ?,
+             updated_at = ?
+         WHERE id = ? AND book_id = ?`,
+        [
+          payload.subject_kind || 'fact',
+          payload.subject_ref || '',
+          payload.status,
+          attributedStatus,
+          payload.belief_claim || '',
+          JSON.stringify(keywords),
+          sourceEventId,
+          effectiveChapterId,
+          effectiveChapterId,
+          storyTimeOrder,
+          confidence,
+          payload.note || '',
+          payload.revision_reason || '',
+          payload.source_character_id != null ? Number(payload.source_character_id) : null,
+          eventId != null ? Number(eventId) : null,
+          now,
+          existingSameAnchor.id,
+          bookId,
+        ]
+      );
+    }
     targetId = existingSameAnchor.id;
   } else {
     const prevLatest = db.get(
@@ -509,44 +651,114 @@ function upsertBeliefRowInProjection(bookId, payload, eventId = null, eventConte
     const nextVersion = (prevLatest && prevLatest.version != null ? Number(prevLatest.version) : 0) + 1;
     const supersedesBeliefId = prevLatest ? Number(prevLatest.id) : null;
 
-    const inserted = db.run(
-      `INSERT INTO character_beliefs
-       (book_id, character_id, subject_kind, subject_ref, fact_key, status,
-        belief_claim, secret_keywords_json, source_event_id, updated_chapter_id,
-        effective_chapter_id, story_time_order, version,
-        confidence, note, belief_order, about_character_id, attributed_status,
-        revision_reason, source_character_id, supersedes_belief_id, last_event_id, branch_id,
-        created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        bookId,
-        charId,
-        payload.subject_kind || 'fact',
-        payload.subject_ref || '',
-        factKey,
-        payload.status,
-        payload.belief_claim || '',
-        JSON.stringify(keywords),
-        sourceEventId,
-        effectiveChapterId,
-        effectiveChapterId,
-        storyTimeOrder,
-        nextVersion,
-        confidence,
-        payload.note || '',
-        beliefOrder,
-        aboutCharId,
-        attributedStatus,
-        payload.revision_reason || '',
-        payload.source_character_id != null ? Number(payload.source_character_id) : null,
-        supersedesBeliefId,
-        eventId != null ? Number(eventId) : null,
-        branchId,
-        now,
-        now,
-      ]
-    );
+    if (hasV048Cols && prevLatest) {
+      db.run(
+        `UPDATE character_beliefs
+         SET is_current = 0, updated_at = ?
+         WHERE book_id = ? AND character_id = ? AND belief_order = ?
+           AND about_character_id IS ? AND fact_key = ? AND branch_id IS ? AND is_current = 1`,
+        [now, bookId, charId, beliefOrder, aboutCharId, factKey, branchId]
+      );
+    }
+
+    const inserted = hasV048Cols
+      ? db.run(
+        `INSERT INTO character_beliefs
+         (book_id, character_id, subject_kind, subject_ref, fact_key, status,
+          belief_claim, secret_keywords_json, source_event_id, updated_chapter_id,
+          effective_chapter_id, story_time_order, version, belief_version,
+          confidence, note, belief_order, about_character_id, attributed_status,
+          revision_reason, source_character_id, supersedes_belief_id,
+          contradicting_evidence_id, contradicted_by_event_id, is_current,
+          salience, last_recalled_day, last_recalled_at, decay_rate,
+          transmission_id, relation_public_id, trust_score_at_adoption,
+          adoption_outcome, adoption_rationale, last_event_id, branch_id,
+          created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          bookId,
+          charId,
+          payload.subject_kind || 'fact',
+          payload.subject_ref || '',
+          factKey,
+          payload.status,
+          payload.belief_claim || '',
+          JSON.stringify(keywords),
+          sourceEventId,
+          effectiveChapterId,
+          effectiveChapterId,
+          storyTimeOrder,
+          nextVersion,
+          nextVersion,
+          confidence,
+          payload.note || '',
+          beliefOrder,
+          aboutCharId,
+          attributedStatus,
+          payload.revision_reason || '',
+          payload.source_character_id != null ? Number(payload.source_character_id) : null,
+          supersedesBeliefId,
+          contradictingEvidenceId,
+          contradictingEvidenceId,
+          salience,
+          lastRecalledDay,
+          lastRecalledDay != null ? now : null,
+          decayRate,
+          transmissionId,
+          relationPublicId,
+          trustScoreAtAdoption,
+          adoptionOutcome,
+          adoptionRationale,
+          eventId != null ? Number(eventId) : null,
+          branchId,
+          now,
+          now,
+        ]
+      )
+      : db.run(
+        `INSERT INTO character_beliefs
+         (book_id, character_id, subject_kind, subject_ref, fact_key, status,
+          belief_claim, secret_keywords_json, source_event_id, updated_chapter_id,
+          effective_chapter_id, story_time_order, version,
+          confidence, note, belief_order, about_character_id, attributed_status,
+          revision_reason, source_character_id, supersedes_belief_id,
+          last_event_id, branch_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          bookId,
+          charId,
+          payload.subject_kind || 'fact',
+          payload.subject_ref || '',
+          factKey,
+          payload.status,
+          payload.belief_claim || '',
+          JSON.stringify(keywords),
+          sourceEventId,
+          effectiveChapterId,
+          effectiveChapterId,
+          storyTimeOrder,
+          nextVersion,
+          confidence,
+          payload.note || '',
+          beliefOrder,
+          aboutCharId,
+          attributedStatus,
+          payload.revision_reason || '',
+          payload.source_character_id != null ? Number(payload.source_character_id) : null,
+          supersedesBeliefId,
+          eventId != null ? Number(eventId) : null,
+          branchId,
+          now,
+          now,
+        ]
+      );
     targetId = inserted.lastInsertRowid;
+    if (hasV048Cols && prevLatest) {
+      db.run(
+        'UPDATE character_beliefs SET superseded_by = ?, is_current = 0, updated_at = ? WHERE id = ? AND book_id = ?',
+        [targetId, now, prevLatest.id, bookId]
+      );
+    }
   }
 
   const row = db.get(
@@ -1646,12 +1858,22 @@ function getViewerEpistemicState(bookId, viewerCharacterId, options = {}) {
   const knownRelationIds = new Set();
   const hiddenRelationIds = new Set();
   const hiddenStateKeys = new Set();
+  const hiddenEntityStateKeys = new Set();
+  const hiddenOffscreenEventIds = new Set();
+  const discoveredOffscreenEventIds = new Set();
   const secretKeywordSet = new Set();
   const falseBeliefs = [];
   const suspectedBeliefs = [];
   const knownBeliefs = [];
   const unknownBeliefs = [];
   const secondOrderBeliefs = [];
+
+  const minSalience = options.minSalience !== undefined && options.minSalience !== null
+    ? Number(options.minSalience)
+    : null;
+  const currentDay = options.currentDay !== undefined && options.currentDay !== null
+    ? Number(options.currentDay)
+    : null;
 
   for (const b of beliefRows) {
     // Strictly partition 2nd-order beliefs so they NEVER leak into 1st-order arrays or secretKeywords
@@ -1660,10 +1882,25 @@ function getViewerEpistemicState(bookId, viewerCharacterId, options = {}) {
       continue;
     }
 
-    if (b.status === 'false_belief') falseBeliefs.push(b);
-    else if (b.status === 'suspected') suspectedBeliefs.push(b);
-    else if (b.status === 'known') knownBeliefs.push(b);
-    else if (b.status === 'unknown') unknownBeliefs.push(b);
+    const effectiveSalience = currentDay != null
+      ? computeMemorySalience({
+        salience: b.salience,
+        decayRate: b.decay_rate,
+        lastRecalledDay: b.last_recalled_day,
+        currentDay,
+      })
+      : (b.salience !== undefined && b.salience !== null ? Number(b.salience) : 1.0);
+    const enrichedBelief = { ...b, effective_salience: effectiveSalience };
+
+    if (minSalience != null && b.status === 'known' && effectiveSalience < minSalience) {
+      // Low-salience faded memory drops from active recall without modifying objective facts or becoming a secret leak
+      continue;
+    }
+
+    if (b.status === 'false_belief') falseBeliefs.push(enrichedBelief);
+    else if (b.status === 'suspected') suspectedBeliefs.push(enrichedBelief);
+    else if (b.status === 'known') knownBeliefs.push(enrichedBelief);
+    else if (b.status === 'unknown') unknownBeliefs.push(enrichedBelief);
 
     if (b.status === 'unknown' || b.status === 'false_belief') {
       for (const kw of (b.secret_keywords || [])) {
@@ -1682,7 +1919,67 @@ function getViewerEpistemicState(bookId, viewerCharacterId, options = {}) {
       else hiddenRelationIds.add(b.subject_ref);
     } else if (b.subject_kind === 'character_state' && b.subject_ref) {
       if (b.status === 'unknown' || b.status === 'false_belief') hiddenStateKeys.add(b.subject_ref);
+    } else if (b.subject_kind === 'world_entity_state' && b.subject_ref) {
+      if (b.status === 'unknown' || b.status === 'false_belief') hiddenEntityStateKeys.add(b.subject_ref);
     }
+
+    if (String(b.fact_key || '').startsWith('offscreen_event:') && (b.status === 'known' || b.status === 'suspected')) {
+      const oid = Number(String(b.fact_key).slice('offscreen_event:'.length));
+      if (Number.isInteger(oid) && oid > 0) discoveredOffscreenEventIds.add(oid);
+    }
+  }
+
+  // Isolate undiscovered offscreen_events and their entity/state deltas in POV mode
+  try {
+    const offscreenRows = branchId != null
+      ? db.all(
+        `SELECT id, actor_type, actor_id, location_id, participants_json, state_deltas_json, resource_deltas_json, visibility
+         FROM offscreen_events
+         WHERE book_id = ? AND (branch_id IS NULL OR branch_id = ?) AND origin = 'offscreen'`,
+        [bid, branchId]
+      )
+      : db.all(
+        `SELECT id, actor_type, actor_id, location_id, participants_json, state_deltas_json, resource_deltas_json, visibility
+         FROM offscreen_events
+         WHERE book_id = ? AND branch_id IS NULL AND origin = 'offscreen'`,
+        [bid]
+      );
+    if (offscreenRows.length) {
+      const clueRows = db.all(
+        'SELECT offscreen_event_id, discovered_by_json FROM offscreen_clues WHERE book_id = ?',
+        [bid]
+      );
+      for (const c of clueRows) {
+        const list = parseJson(c.discovered_by_json) || [];
+        if (Array.isArray(list) && list.map(Number).includes(Number(viewer.id))) {
+          discoveredOffscreenEventIds.add(Number(c.offscreen_event_id));
+        }
+      }
+      for (const oe of offscreenRows) {
+        const oeId = Number(oe.id);
+        const participants = parseJson(oe.participants_json) || [];
+        const isParticipant = Array.isArray(participants) && participants.some(p => {
+          if (typeof p === 'number' || typeof p === 'string') return Number(p) === Number(viewer.id);
+          return p && p.actor_type === 'character' && Number(p.actor_id) === Number(viewer.id);
+        });
+        const isSelf = oe.actor_type === 'character' && Number(oe.actor_id) === Number(viewer.id);
+        if (isSelf || isParticipant || discoveredOffscreenEventIds.has(oeId)) continue;
+        hiddenOffscreenEventIds.add(oeId);
+        const stateDeltas = parseJson(oe.state_deltas_json) || {};
+        const resourceDeltas = parseJson(oe.resource_deltas_json) || {};
+        const entityId = oe.actor_type === 'faction' ? oe.actor_id : oe.location_id;
+        if (entityId != null) {
+          for (const fk of Object.keys(stateDeltas)) {
+            hiddenEntityStateKeys.add(`${entityId}:${fk}`);
+          }
+          for (const fk of Object.keys(resourceDeltas)) {
+            hiddenEntityStateKeys.add(`${entityId}:${fk}`);
+          }
+        }
+      }
+    }
+  } catch (_) {
+    // Table may not exist in legacy test fixtures before migration 048
   }
 
   for (const hid of hiddenEventIds) witnessedEventIds.delete(hid);
@@ -1697,6 +1994,9 @@ function getViewerEpistemicState(bookId, viewerCharacterId, options = {}) {
     knownRelationIds,
     hiddenRelationIds,
     hiddenStateKeys,
+    hiddenEntityStateKeys,
+    hiddenOffscreenEventIds,
+    discoveredOffscreenEventIds,
     secretKeywords: [...secretKeywordSet],
     falseBeliefs,
     suspectedBeliefs,
@@ -2240,12 +2540,694 @@ function getKnowledgeMatrix(bookId, options = {}) {
   return result;
 }
 
+// ---------- Issue #74: Transmissions, Trust Adoption, Correction & Salience Decay ----------
+
+function isDbLike(candidate) {
+  return Boolean(candidate && typeof candidate === 'object' && typeof candidate.get === 'function' && typeof candidate.run === 'function');
+}
+
+function evaluateTrustAdoption({
+  trustScore = 0.5,
+  distortionType = 'truthful',
+  adoptThreshold = 0.6,
+  suspectThreshold = 0.35,
+} = {}) {
+  const trust = Math.max(0, Math.min(1, Number(trustScore ?? 0.5)));
+  const distortion = DISTORTION_TYPES.has(distortionType) ? distortionType : 'truthful';
+  if (trust >= adoptThreshold) {
+    const isTruthful = distortion === 'truthful';
+    const outcome = isTruthful ? 'accepted' : 'false_belief';
+    const beliefStatus = isTruthful ? 'known' : 'false_belief';
+    const confidence = Math.round(Math.min(1, 0.5 + trust * 0.5) * 10000) / 10000;
+    return {
+      adopted: 1,
+      adoption_outcome: outcome,
+      belief_status: beliefStatus,
+      adoption_confidence: confidence,
+      adoption_reason: `听者对说话者的定向信任度 ${trust.toFixed(2)} >= ${adoptThreshold.toFixed(2)}，采信转述内容（${isTruthful ? '真实转述' : `失真类型=${distortion}，形成误信`}）`,
+    };
+  }
+  if (trust >= suspectThreshold) {
+    const confidence = Math.round(trust * 10000) / 10000;
+    return {
+      adopted: 0,
+      adoption_outcome: 'suspected',
+      belief_status: 'suspected',
+      adoption_confidence: confidence,
+      adoption_reason: `听者对说话者的定向信任度 ${trust.toFixed(2)} 处于存疑区间 [${suspectThreshold.toFixed(2)}, ${adoptThreshold.toFixed(2)})，仅记录怀疑`,
+    };
+  }
+  const confidence = Math.round(trust * 10000) / 10000;
+  return {
+    adopted: 0,
+    adoption_outcome: 'rejected',
+    belief_status: null,
+    adoption_confidence: confidence,
+    adoption_reason: `听者对说话者的定向信任度 ${trust.toFixed(2)} < ${suspectThreshold.toFixed(2)}，拒绝采信该转述`,
+  };
+}
+
+function decorateTransmission(row) {
+  if (!row) return null;
+  return {
+    ...row,
+    id: Number(row.id),
+    book_id: Number(row.book_id),
+    branch_id: row.branch_id != null ? Number(row.branch_id) : null,
+    speaker_id: Number(row.speaker_id),
+    listener_id: Number(row.listener_id),
+    source_transmission_id: row.source_transmission_id != null ? Number(row.source_transmission_id) : null,
+    world_day: row.world_day != null ? Number(row.world_day) : null,
+    world_minute: row.world_minute != null ? Number(row.world_minute) : null,
+    chapter_id: row.chapter_id != null ? Number(row.chapter_id) : null,
+    story_time_order: row.story_time_order != null ? Number(row.story_time_order) : null,
+    source_event_id: row.source_event_id != null ? Number(row.source_event_id) : null,
+    speaker_belief_id: row.speaker_belief_id != null ? Number(row.speaker_belief_id) : null,
+    trust_score_used: Number(row.trust_score_used ?? 0.5),
+    adopted: Number(row.adopted || 0),
+    adoption_confidence: Number(row.adoption_confidence ?? 0.5),
+  };
+}
+
+function recordTransmission(dbOrBookId, bookIdOrInput, maybeInput, maybeActor = 'author') {
+  const usingDb = isDbLike(dbOrBookId);
+  let bookId;
+  let input;
+  let actor;
+  if (usingDb) {
+    if (bookIdOrInput && typeof bookIdOrInput === 'object') {
+      input = bookIdOrInput;
+      bookId = input.book_id ?? input.bookId;
+      actor = typeof maybeInput === 'string' ? maybeInput : 'author';
+    } else {
+      bookId = bookIdOrInput;
+      input = maybeInput || {};
+      actor = maybeActor || 'author';
+    }
+  } else {
+    bookId = dbOrBookId;
+    input = bookIdOrInput || {};
+    actor = typeof maybeInput === 'string' ? maybeInput : 'author';
+  }
+
+  const bid = ensureBook(bookId);
+  const speaker = ensureCharacter(
+    bid,
+    input.speaker_id ?? input.speakerId ?? input.speaker_character_id ?? input.speakerCharacterId,
+    'speaker_id'
+  );
+  const listener = ensureCharacter(
+    bid,
+    input.listener_id ?? input.listenerId ?? input.listener_character_id ?? input.listenerCharacterId,
+    'listener_id'
+  );
+  if (speaker.id === listener.id) {
+    throw new DomainError('VALIDATION_ERROR', '说话者与听者不能为同一角色', 400);
+  }
+  const factKey = text(input.fact_key ?? input.factKey);
+  if (!factKey) {
+    throw new DomainError('VALIDATION_ERROR', 'fact_key 不能为空', 400, { field: 'fact_key' });
+  }
+  const sourceType = text(input.source_type ?? input.sourceType) || 'hearsay';
+  if (!TRANSMISSION_SOURCE_TYPES.has(sourceType)) {
+    throw new DomainError('VALIDATION_ERROR', `source_type 无效：${sourceType}`, 400, { field: 'source_type' });
+  }
+  const rawDistortion = text(input.distortion_type ?? input.distortionType) || 'truthful';
+  const distortionType = rawDistortion === 'none' ? 'truthful' : rawDistortion;
+  if (!DISTORTION_TYPES.has(distortionType)) {
+    throw new DomainError('VALIDATION_ERROR', `distortion_type 无效：${distortionType}`, 400, { field: 'distortion_type' });
+  }
+  const rawBranchId = input.branch_id ?? input.branchId;
+  const branch = rawBranchId !== undefined && rawBranchId !== null && rawBranchId !== ''
+    ? ensureBranch(bid, rawBranchId, 'branch_id')
+    : null;
+  const branchId = branch ? branch.id : null;
+
+  const rawChapterId = input.chapter_id ?? input.chapterId;
+  const chapter = rawChapterId !== undefined && rawChapterId !== null && rawChapterId !== ''
+    ? ensureChapter(bid, rawChapterId, 'chapter_id')
+    : null;
+  const chapterId = chapter ? chapter.id : null;
+
+  const rawSourceEventId = input.source_event_id ?? input.sourceEventId;
+  const sourceEvent = rawSourceEventId !== undefined && rawSourceEventId !== null && rawSourceEventId !== ''
+    ? ensureEvent(bid, rawSourceEventId, 'source_event_id')
+    : null;
+  const sourceEventId = sourceEvent ? sourceEvent.id : null;
+
+  const rawSourceTransId = input.source_transmission_id ?? input.sourceTransmissionId ?? input.parent_transmission_id;
+  let sourceTransmissionId = null;
+  if (rawSourceTransId !== undefined && rawSourceTransId !== null && rawSourceTransId !== '') {
+    const sid = positiveId(rawSourceTransId, 'source_transmission_id');
+    const parentRow = db.get('SELECT id, book_id FROM epistemic_transmissions WHERE id = ? AND book_id = ?', [sid, bid]);
+    if (!parentRow) {
+      throw new DomainError('TRANSMISSION_NOT_FOUND', '上游转述记录不存在或不属于当前书籍', 404, { field: 'source_transmission_id' });
+    }
+    sourceTransmissionId = sid;
+  }
+
+  const worldDay = input.world_day !== undefined && input.world_day !== null && input.world_day !== ''
+    ? Number(input.world_day)
+    : (input.worldDay !== undefined && input.worldDay !== null ? Number(input.worldDay) : null);
+  const worldMinute = input.world_minute !== undefined && input.world_minute !== null && input.world_minute !== ''
+    ? Number(input.world_minute)
+    : (input.worldMinute !== undefined && input.worldMinute !== null ? Number(input.worldMinute) : null);
+  const storyTimeOrder = optionalFiniteNumber(
+    input.story_time_order !== undefined ? input.story_time_order : input.storyTimeOrder,
+    'story_time_order'
+  );
+
+  const speakerBelievedContent = text(input.speaker_believed_content ?? input.speakerBelievedContent ?? input.speaker_believed_claim);
+  const statedContent = text(input.stated_content ?? input.statedContent ?? input.stated_claim);
+  const deceptionMotive = text(input.deception_motive ?? input.deceptionMotive ?? input.motive);
+  const factId = input.fact_id !== undefined && input.fact_id !== null ? String(input.fact_id) : (input.factId != null ? String(input.factId) : null);
+  const speakerBeliefId = input.speaker_belief_id != null ? positiveId(input.speaker_belief_id, 'speaker_belief_id') : null;
+
+  const relationsDomain = require('./relations');
+  const trustInfo = relationsDomain.getDirectionalTrust(bid, listener.id, speaker.id);
+  const trustScoreUsed = input.trust_score_override !== undefined && input.trust_score_override !== null
+    ? Math.max(0, Math.min(1, Number(input.trust_score_override)))
+    : trustInfo.trust_score;
+
+  const adoption = evaluateTrustAdoption({
+    trustScore: trustScoreUsed,
+    distortionType,
+    adoptThreshold: input.adopt_threshold ?? input.adoptThreshold ?? 0.6,
+    suspectThreshold: input.suspect_threshold ?? input.suspectThreshold ?? 0.35,
+  });
+
+  const now = new Date().toISOString();
+  return db.transaction(() => {
+    const inserted = db.run(
+      `INSERT INTO epistemic_transmissions
+       (book_id, branch_id, speaker_id, listener_id, fact_id, fact_key,
+        source_transmission_id, source_type, world_day, world_minute, chapter_id,
+        story_time_order, source_event_id, speaker_belief_id,
+        speaker_believed_content, stated_content, distortion_type, deception_motive,
+        trust_score_used, relation_public_id, adopted, adoption_outcome,
+        adoption_confidence, adoption_reason, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        bid,
+        branchId,
+        speaker.id,
+        listener.id,
+        factId,
+        factKey,
+        sourceTransmissionId,
+        sourceType,
+        worldDay,
+        worldMinute,
+        chapterId,
+        storyTimeOrder,
+        sourceEventId,
+        speakerBeliefId,
+        speakerBelievedContent,
+        statedContent,
+        distortionType,
+        deceptionMotive,
+        trustScoreUsed,
+        trustInfo.relation_public_id || null,
+        adoption.adopted,
+        adoption.adoption_outcome,
+        adoption.adoption_confidence,
+        adoption.adoption_reason,
+        now,
+      ]
+    );
+    const transmissionId = Number(inserted.lastInsertRowid);
+    const transmission = decorateTransmission(
+      db.get('SELECT * FROM epistemic_transmissions WHERE id = ?', [transmissionId])
+    );
+
+    let belief = null;
+    const shouldWriteBelief = adoption.adopted === 1
+      || (adoption.adoption_outcome === 'suspected' && input.record_suspected !== false);
+    if (shouldWriteBelief && adoption.belief_status) {
+      const ledger = require('./storyLedger');
+      const change = normalizeBeliefChange(bid, {
+        change_kind: 'belief_update',
+        op: 'upsert',
+        character_id: listener.id,
+        subject_kind: text(input.subject_kind) || (sourceEventId ? 'event' : 'fact'),
+        subject_ref: text(input.subject_ref) || (sourceEventId ? String(sourceEventId) : ''),
+        fact_key: factKey,
+        status: adoption.belief_status,
+        belief_order: 1,
+        belief_claim: statedContent || speakerBelievedContent,
+        source_event_id: sourceEventId,
+        effective_chapter_id: chapterId,
+        story_time_order: storyTimeOrder,
+        confidence: adoption.adoption_confidence,
+        note: adoption.adoption_reason,
+        revision_reason: distortionType === 'truthful' ? 'hearsay_adopted' : `hearsay_${distortionType}`,
+        source_character_id: speaker.id,
+        transmission_id: transmissionId,
+        relation_public_id: trustInfo.relation_public_id || null,
+        trust_score_at_adoption: trustScoreUsed,
+        adoption_outcome: adoption.adoption_outcome,
+        adoption_rationale: adoption.adoption_reason,
+        last_recalled_day: worldDay,
+        salience: input.salience !== undefined ? Number(input.salience) : 1.0,
+        decay_rate: input.decay_rate !== undefined ? Number(input.decay_rate) : 0.05,
+        force_new_version: true,
+      });
+
+      const commitRes = ledger.commitEventInTransaction(bid, {
+        title: `信息转述：${speaker.name} → ${listener.name}（${factKey}）`,
+        summary: statedContent || `${speaker.name} 向 ${listener.name} 转述 ${factKey}`,
+        chapter_id: chapterId,
+        story_time_order: storyTimeOrder,
+        branch_id: branchId,
+        origin: 'manual',
+        changes: [change],
+      }, actor, { checkOld: false, skipWorldRules: true, branchId });
+
+      if (branchId !== null) {
+        applyBeliefProjectionInTransaction(bid, commitRes.event.id, change, {
+          chapter_id: chapterId,
+          story_time_order: storyTimeOrder,
+          branch_id: branchId,
+        });
+      }
+
+      belief = decorateBelief(db.get(
+        `SELECT cb.*, c.name AS character_name, ac.name AS about_character_name
+         FROM character_beliefs cb
+         JOIN characters c ON c.id = cb.character_id
+         LEFT JOIN characters ac ON ac.id = cb.about_character_id
+         WHERE cb.book_id = ? AND cb.character_id = ? AND cb.fact_key = ?
+           AND cb.transmission_id = ?
+         ORDER BY cb.id DESC LIMIT 1`,
+        [bid, listener.id, factKey, transmissionId]
+      ));
+    }
+
+    return {
+      transmission,
+      belief,
+      adoption,
+      trust_used: trustScoreUsed,
+      relation_public_id: trustInfo.relation_public_id || null,
+    };
+  });
+}
+
+function listTransmissions(bookId, filters = {}) {
+  const bid = ensureBook(bookId);
+  const clauses = ['t.book_id = ?'];
+  const params = [bid];
+  const rawBranchId = filters.branch_id ?? filters.branchId;
+  if (rawBranchId !== undefined && rawBranchId !== null && rawBranchId !== '') {
+    const branch = ensureBranch(bid, rawBranchId, 'branch_id');
+    clauses.push('(t.branch_id IS NULL OR t.branch_id = ?)');
+    params.push(branch.id);
+  } else {
+    clauses.push('t.branch_id IS NULL');
+  }
+  if (filters.fact_key) {
+    clauses.push('t.fact_key = ?');
+    params.push(text(filters.fact_key));
+  }
+  if (filters.speaker_id !== undefined && filters.speaker_id !== '') {
+    clauses.push('t.speaker_id = ?');
+    params.push(positiveId(filters.speaker_id, 'speaker_id'));
+  }
+  if (filters.listener_id !== undefined && filters.listener_id !== '') {
+    clauses.push('t.listener_id = ?');
+    params.push(positiveId(filters.listener_id, 'listener_id'));
+  }
+  if (filters.source_event_id !== undefined && filters.source_event_id !== '') {
+    clauses.push('t.source_event_id = ?');
+    params.push(positiveId(filters.source_event_id, 'source_event_id'));
+  }
+  return db.all(
+    `SELECT t.*, sp.name AS speaker_name, li.name AS listener_name
+     FROM epistemic_transmissions t
+     JOIN characters sp ON sp.id = t.speaker_id
+     JOIN characters li ON li.id = t.listener_id
+     WHERE ${clauses.join(' AND ')}
+     ORDER BY t.id ASC`,
+    params
+  ).map(decorateTransmission);
+}
+
+function getTransmissionChain(bookId, transmissionId) {
+  const bid = ensureBook(bookId);
+  const tid = positiveId(transmissionId, 'transmission_id');
+  const chain = [];
+  const seen = new Set();
+  let cursor = tid;
+  while (cursor != null && !seen.has(cursor)) {
+    seen.add(cursor);
+    const row = db.get(
+      `SELECT t.*, sp.name AS speaker_name, li.name AS listener_name
+       FROM epistemic_transmissions t
+       JOIN characters sp ON sp.id = t.speaker_id
+       JOIN characters li ON li.id = t.listener_id
+       WHERE t.id = ? AND t.book_id = ?`,
+      [cursor, bid]
+    );
+    if (!row) break;
+    chain.push(decorateTransmission(row));
+    cursor = row.source_transmission_id != null ? Number(row.source_transmission_id) : null;
+  }
+  if (!chain.length) {
+    throw new DomainError('TRANSMISSION_NOT_FOUND', '转述记录不存在', 404);
+  }
+  chain.reverse();
+  return {
+    book_id: bid,
+    target_transmission_id: tid,
+    origin_transmission_id: chain[0].id,
+    hop_count: chain.length,
+    has_distortion: chain.some(t => t.distortion_type !== 'truthful'),
+    chain,
+  };
+}
+
+function correctBelief(dbOrBookId, bookIdOrInput, maybeInput, maybeActor = 'author') {
+  const usingDb = isDbLike(dbOrBookId);
+  let bookId;
+  let input;
+  let actor;
+  if (usingDb) {
+    if (bookIdOrInput && typeof bookIdOrInput === 'object') {
+      input = bookIdOrInput;
+      bookId = input.book_id ?? input.bookId;
+      actor = typeof maybeInput === 'string' ? maybeInput : 'author';
+    } else {
+      bookId = bookIdOrInput;
+      input = maybeInput || {};
+      actor = maybeActor || 'author';
+    }
+  } else {
+    bookId = dbOrBookId;
+    input = bookIdOrInput || {};
+    actor = typeof maybeInput === 'string' ? maybeInput : 'author';
+  }
+
+  const bid = ensureBook(bookId);
+  const char = ensureCharacter(bid, input.character_id ?? input.characterId, 'character_id');
+  const factKey = text(input.fact_key ?? input.factKey);
+  if (!factKey) {
+    throw new DomainError('VALIDATION_ERROR', 'fact_key 不能为空', 400, { field: 'fact_key' });
+  }
+  const rawBranchId = input.branch_id ?? input.branchId;
+  const branch = rawBranchId !== undefined && rawBranchId !== null && rawBranchId !== ''
+    ? ensureBranch(bid, rawBranchId, 'branch_id')
+    : null;
+  const branchId = branch ? branch.id : null;
+
+  const previousRow = db.get(
+    `SELECT cb.*, c.name AS character_name, ac.name AS about_character_name
+     FROM character_beliefs cb
+     JOIN characters c ON c.id = cb.character_id
+     LEFT JOIN characters ac ON ac.id = cb.about_character_id
+     WHERE cb.book_id = ? AND cb.character_id = ? AND cb.fact_key = ?
+       AND cb.belief_order = 1 AND cb.branch_id IS ?
+     ORDER BY cb.version DESC, cb.id DESC LIMIT 1`,
+    [bid, char.id, factKey, branchId]
+  );
+
+  const contradictingEvidenceId = input.contradicting_evidence_id ?? input.contradicted_by_event_id ?? input.evidence_event_id ?? null;
+  const effectiveChapterId = input.effective_chapter_id ?? input.chapter_id ?? (previousRow ? previousRow.effective_chapter_id : null);
+  const storyTimeOrder = input.story_time_order !== undefined
+    ? input.story_time_order
+    : (previousRow ? previousRow.story_time_order : null);
+
+  const commitResult = commitBeliefViaLedger(bid, {
+    character_id: char.id,
+    subject_kind: text(input.subject_kind) || (previousRow ? previousRow.subject_kind : 'fact'),
+    subject_ref: text(input.subject_ref) || (previousRow ? previousRow.subject_ref : ''),
+    fact_key: factKey,
+    status: text(input.new_status ?? input.status) || 'known',
+    belief_claim: text(input.new_claim ?? input.belief_claim),
+    source_event_id: input.source_event_id ?? contradictingEvidenceId ?? (previousRow ? previousRow.source_event_id : null),
+    effective_chapter_id: effectiveChapterId,
+    story_time_order: storyTimeOrder,
+    branch_id: branchId,
+    confidence: input.confidence !== undefined ? Number(input.confidence) : 1.0,
+    note: text(input.note) || '新证据纠错更新',
+    revision_reason: text(input.revision_reason) || 'corrected',
+    contradicting_evidence_id: contradictingEvidenceId,
+    last_recalled_day: input.world_day ?? input.last_recalled_day ?? null,
+    salience: input.salience !== undefined ? Number(input.salience) : 1.0,
+    decay_rate: input.decay_rate !== undefined ? Number(input.decay_rate) : (previousRow ? Number(previousRow.decay_rate ?? 0.05) : 0.05),
+    force_new_version: true,
+  }, actor);
+
+  const refreshedPrev = previousRow
+    ? decorateBelief(db.get(
+      `SELECT cb.*, c.name AS character_name, ac.name AS about_character_name
+       FROM character_beliefs cb
+       JOIN characters c ON c.id = cb.character_id
+       LEFT JOIN characters ac ON ac.id = cb.about_character_id
+       WHERE cb.id = ?`,
+      [previousRow.id]
+    ))
+    : null;
+
+  const history = listBeliefHistory(bid, {
+    character_id: char.id,
+    fact_key: factKey,
+    branch_id: branchId,
+  });
+
+  return {
+    previous_belief: refreshedPrev,
+    current_belief: commitResult.belief,
+    belief: commitResult.belief,
+    history,
+    event_id: commitResult.event_id,
+  };
+}
+
+function getBeliefHistory(bookId, filters = {}) {
+  return listBeliefHistory(bookId, filters);
+}
+
+function computeMemorySalience({
+  salience = 1.0,
+  decayRate = 0.05,
+  elapsedDays = 0,
+  importance = 1.0,
+  lastRecalledDay = null,
+  currentDay = null,
+} = {}) {
+  const base = Math.max(0, Math.min(1, Number(salience ?? 1.0)));
+  const rate = Math.max(0, Number(decayRate ?? 0.05));
+  const imp = Math.max(0.25, Number(importance ?? 1.0));
+  const days = currentDay !== null && currentDay !== undefined && lastRecalledDay !== null && lastRecalledDay !== undefined
+    ? Math.max(0, Number(currentDay) - Number(lastRecalledDay))
+    : Math.max(0, Number(elapsedDays || 0));
+  if (days <= 0 || rate <= 0) return Math.round(base * 10000) / 10000;
+  const decayed = base * Math.exp(-(rate / imp) * days);
+  return Math.round(Math.max(0, Math.min(1, decayed)) * 10000) / 10000;
+}
+
+function decayBeliefSalience(dbOrBookId, bookIdOrOptions, maybeOptions = {}) {
+  const usingDb = isDbLike(dbOrBookId);
+  let bookId;
+  let options;
+  if (usingDb) {
+    if (bookIdOrOptions && typeof bookIdOrOptions === 'object') {
+      options = bookIdOrOptions;
+      bookId = options.book_id ?? options.bookId;
+    } else {
+      bookId = bookIdOrOptions;
+      options = maybeOptions || {};
+    }
+  } else {
+    bookId = dbOrBookId;
+    options = bookIdOrOptions || {};
+  }
+
+  const bid = ensureBook(bookId);
+  const clauses = ['cb.book_id = ?', 'cb.is_current = 1'];
+  const params = [bid];
+  const rawBranchId = options.branch_id ?? options.branchId;
+  if (rawBranchId !== undefined && rawBranchId !== null && rawBranchId !== '') {
+    const branch = ensureBranch(bid, rawBranchId, 'branch_id');
+    clauses.push('(cb.branch_id IS NULL OR cb.branch_id = ?)');
+    params.push(branch.id);
+  } else {
+    clauses.push('cb.branch_id IS NULL');
+  }
+  const rawCharId = options.character_id ?? options.characterId;
+  if (rawCharId !== undefined && rawCharId !== null && rawCharId !== '') {
+    clauses.push('cb.character_id = ?');
+    params.push(positiveId(rawCharId, 'character_id'));
+  }
+
+  const rows = db.all(
+    `SELECT cb.*, c.name AS character_name, ac.name AS about_character_name
+     FROM character_beliefs cb
+     JOIN characters c ON c.id = cb.character_id
+     LEFT JOIN characters ac ON ac.id = cb.about_character_id
+     WHERE ${clauses.join(' AND ')}
+     ORDER BY cb.id ASC`,
+    params
+  );
+
+  const currentDay = options.current_day ?? options.currentDay ?? null;
+  const elapsedDays = options.elapsed_days ?? options.elapsedDays ?? 0;
+  const minSalience = options.min_salience ?? options.minSalience ?? 0.25;
+  const persist = options.persist !== false;
+  const importanceByFactKey = options.importance_by_fact_key || options.importanceByFactKey || {};
+  const defaultImportance = options.importance ?? 1.0;
+  const now = new Date().toISOString();
+
+  const updatedBeliefs = [];
+  let updatedCount = 0;
+
+  for (const row of rows) {
+    const imp = importanceByFactKey[row.fact_key] ?? defaultImportance;
+    const nextSalience = computeMemorySalience({
+      salience: row.salience !== undefined && row.salience !== null ? Number(row.salience) : 1.0,
+      decayRate: row.decay_rate !== undefined && row.decay_rate !== null ? Number(row.decay_rate) : 0.05,
+      elapsedDays,
+      importance: imp,
+      lastRecalledDay: row.last_recalled_day != null ? Number(row.last_recalled_day) : null,
+      currentDay: currentDay != null ? Number(currentDay) : null,
+    });
+    if (persist && nextSalience !== Number(row.salience ?? 1.0)) {
+      // Strictly updates subjective character_beliefs.salience only — never touches story_events or world_entity_state
+      db.run(
+        'UPDATE character_beliefs SET salience = ?, updated_at = ? WHERE id = ? AND book_id = ?',
+        [nextSalience, now, row.id, bid]
+      );
+      updatedCount += 1;
+    }
+    const decorated = decorateBelief({ ...row, salience: nextSalience });
+    updatedBeliefs.push({
+      ...decorated,
+      effective_salience: nextSalience,
+      faded: nextSalience < minSalience,
+    });
+  }
+
+  updatedBeliefs.sort((a, b) => b.effective_salience - a.effective_salience || a.id - b.id);
+  return {
+    book_id: bid,
+    current_day: currentDay != null ? Number(currentDay) : null,
+    elapsed_days: Number(elapsedDays || 0),
+    min_salience: Number(minSalience),
+    updated_count: updatedCount,
+    beliefs: updatedBeliefs,
+    active_recall: updatedBeliefs.filter(b => !b.faded),
+    faded_beliefs: updatedBeliefs.filter(b => b.faded),
+  };
+}
+
+function compareTransmissionAblation(dbOrBookId, bookIdOrOptions, maybeOptions = {}) {
+  const usingDb = isDbLike(dbOrBookId);
+  let bookId;
+  let options;
+  if (usingDb) {
+    if (bookIdOrOptions && typeof bookIdOrOptions === 'object') {
+      options = bookIdOrOptions;
+      bookId = options.book_id ?? options.bookId;
+    } else {
+      bookId = bookIdOrOptions;
+      options = maybeOptions || {};
+    }
+  } else {
+    bookId = dbOrBookId;
+    options = bookIdOrOptions || {};
+  }
+
+  const bid = ensureBook(bookId);
+  const factKey = text(options.fact_key ?? options.factKey);
+  const rawBranchId = options.branch_id ?? options.branchId;
+  const branchId = rawBranchId !== undefined && rawBranchId !== null && rawBranchId !== ''
+    ? ensureBranch(bid, rawBranchId, 'branch_id').id
+    : null;
+
+  const allTransmissions = listTransmissions(bid, {
+    ...(factKey ? { fact_key: factKey } : {}),
+    ...(branchId != null ? { branch_id: branchId } : {}),
+  });
+
+  const explicitRemoveIds = Array.isArray(options.remove_transmission_ids ?? options.removeTransmissionIds)
+    ? new Set((options.remove_transmission_ids ?? options.removeTransmissionIds).map(Number))
+    : null;
+  const removeSpeakerId = options.remove_speaker_id ?? options.removeSpeakerId;
+
+  // Compute transitive set of ablated transmissions (removing a hop also removes downstream hops)
+  const removedIds = new Set();
+  if (explicitRemoveIds) {
+    for (const id of explicitRemoveIds) removedIds.add(id);
+  } else if (removeSpeakerId != null) {
+    for (const t of allTransmissions) {
+      if (Number(t.speaker_id) === Number(removeSpeakerId)) removedIds.add(t.id);
+    }
+  } else {
+    for (const t of allTransmissions) removedIds.add(t.id);
+  }
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const t of allTransmissions) {
+      if (!removedIds.has(t.id) && t.source_transmission_id != null && removedIds.has(Number(t.source_transmission_id))) {
+        removedIds.add(t.id);
+        changed = true;
+      }
+    }
+  }
+
+  const allBeliefs = listBeliefHistory(bid, {
+    ...(factKey ? { fact_key: factKey } : {}),
+    ...(branchId != null ? { branch_id: branchId } : {}),
+  }).filter(b => b.belief_order === 1);
+
+  const byChar = new Map();
+  for (const b of allBeliefs) {
+    if (!byChar.has(b.character_id)) byChar.set(b.character_id, []);
+    byChar.get(b.character_id).push(b);
+  }
+
+  const diffs = [];
+  for (const [charId, history] of byChar.entries()) {
+    const withTrans = history[history.length - 1] || null;
+    const withoutHistory = history.filter(b => b.transmission_id == null || !removedIds.has(Number(b.transmission_id)));
+    const withoutTrans = withoutHistory[withoutHistory.length - 1] || null;
+    const withStatus = withTrans ? withTrans.status : 'unknown';
+    const withoutStatus = withoutTrans ? withoutTrans.status : 'unknown';
+    const withClaim = withTrans ? withTrans.belief_claim : '';
+    const withoutClaim = withoutTrans ? withoutTrans.belief_claim : '';
+    if (withStatus !== withoutStatus || withClaim !== withoutClaim) {
+      diffs.push({
+        character_id: charId,
+        character_name: withTrans?.character_name || withoutTrans?.character_name || '',
+        fact_key: withTrans?.fact_key || withoutTrans?.fact_key || factKey,
+        with_transmission: { status: withStatus, belief_claim: withClaim, belief_id: withTrans?.id || null },
+        without_transmission: { status: withoutStatus, belief_claim: withoutClaim, belief_id: withoutTrans?.id || null },
+      });
+    }
+  }
+
+  return {
+    book_id: bid,
+    branch_id: branchId,
+    fact_key: factKey || null,
+    total_transmissions: allTransmissions.length,
+    ablated_transmission_ids: [...removedIds],
+    affected_character_count: diffs.length,
+    diffs,
+  };
+}
+
 module.exports = {
   WITNESS_ROLES,
   WITNESS_VISIBILITIES,
   BELIEF_STATUSES,
   SUBJECT_KINDS,
   BELIEF_OPS,
+  TRANSMISSION_SOURCE_TYPES,
+  DISTORTION_TYPES,
+  ADOPTION_OUTCOMES,
   beliefCompositeKey,
   compareBeliefReplayRows,
   buildChapterRankMap,
@@ -2269,11 +3251,20 @@ module.exports = {
   upsertSecondOrderBelief,
   getSecondOrderBeliefs,
   listBeliefHistory,
+  getBeliefHistory,
   listBeliefs,
   getBelief,
   deleteBelief,
   deleteBeliefViaLedger,
   revealFactToCharacter,
+  evaluateTrustAdoption,
+  recordTransmission,
+  listTransmissions,
+  getTransmissionChain,
+  correctBelief,
+  computeMemorySalience,
+  decayBeliefSalience,
+  compareTransmissionAblation,
   getViewerEpistemicState,
   isRelationVisibleToViewer,
   isEventVisibleToViewer,

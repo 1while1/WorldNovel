@@ -55,6 +55,7 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
       { version: 'relock_pending_v1' },
       { version: 'simulation_bdi_beats_renders_v1' },
       { version: 'simulation_sessions_v1' },
+      { version: 'social_propagation_offscreen_longrun_v1' },
       { version: 'style_packs_v1' },
       { version: 'style_rules_general_v1' },
       { version: 'temporal_belief_versioning_v1' },
@@ -110,6 +111,14 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
     'action_execution_snapshots',
     'causal_propagation_runs',
     'branch_causal_invalidations',
+    'epistemic_transmissions',
+    'actor_evolution_profiles',
+    'offscreen_events',
+    'offscreen_clues',
+    'offscreen_watermarks',
+    'simulation_checkpoints',
+    'simulation_action_ledger',
+    'simulation_llm_cassettes',
   ]) {
     assert.equal(tables.has(name), true, `missing table ${name}`);
   }
@@ -161,7 +170,7 @@ test('migration is idempotent and seedBook initializes books created later', asy
   db.close();
   await db.init({ filePath: location.filePath });
 
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 46);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 47);
   assert.equal(
     db.get('SELECT COUNT(*) AS n FROM state_field_definitions WHERE book_id = ?', [location.bookId]).n,
     8

@@ -5,7 +5,7 @@ const { queryInChunks } = require('./batchQuery');
 const graphIndex = require('../evidence/graphIndex');
 
 const IMPORTANCE = new Set(['low', 'normal', 'high', 'critical']);
-const ORIGINS = new Set(['manual', 'proposal', 'advisor', 'import', 'cascade']);
+const ORIGINS = new Set(['manual', 'proposal', 'advisor', 'import', 'cascade', 'offscreen']);
 const VALUE_TYPES = new Set(['text', 'enum', 'list', 'level', 'entity_ref', 'number', 'resource']);
 const EVENT_AGENCIES = new Set(['intentional_action', 'natural_event', 'accidental_event', 'system_consequence']);
 

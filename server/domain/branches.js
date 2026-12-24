@@ -740,11 +740,111 @@ function promoteBranchEvents(bookId, branchId, options = {}, actor = 'author') {
   });
 }
 
+function createBranchFromCheckpoint(dbOrBookId, bookIdOrInput, maybeInput, maybeActor = 'author') {
+  const usingDb = Boolean(dbOrBookId && typeof dbOrBookId === 'object' && typeof dbOrBookId.get === 'function' && typeof dbOrBookId.run === 'function');
+  const conn = usingDb ? dbOrBookId : db;
+  let bookId;
+  let input;
+  let actor;
+  if (usingDb) {
+    if (bookIdOrInput && typeof bookIdOrInput === 'object') {
+      input = bookIdOrInput;
+      bookId = input.bookId ?? input.book_id;
+      actor = typeof maybeInput === 'string' ? maybeInput : 'author';
+    } else {
+      bookId = bookIdOrInput;
+      input = maybeInput || {};
+      actor = maybeActor || 'author';
+    }
+  } else {
+    bookId = dbOrBookId;
+    input = bookIdOrInput || {};
+    actor = typeof maybeInput === 'string' ? maybeInput : 'author';
+  }
+
+  const bid = ensureBook(bookId);
+  const sessionId = text(input.sessionId ?? input.session_id);
+  const checkpointId = positiveId(input.checkpointId ?? input.checkpoint_id, 'checkpoint_id', true);
+  const simControl = require('./simulationControl');
+
+  let checkpoint = checkpointId != null
+    ? simControl.getCheckpointById(conn, checkpointId)
+    : (sessionId ? simControl.getLatestCheckpoint(conn, sessionId) : null);
+  if (!checkpoint) {
+    throw new DomainError('CHECKPOINT_NOT_FOUND', '指定的推演检查点不存在', 404);
+  }
+  if (Number(checkpoint.book_id) !== bid) {
+    throw new DomainError('CROSS_BOOK_REFERENCE', '检查点不属于当前书籍', 400);
+  }
+  const resolvedSessionId = sessionId || checkpoint.session_id;
+  const name = text(input.name) || `推演分支_${resolvedSessionId}_cp${checkpoint.seq}`;
+  const description = text(input.description) || `从推演 ${resolvedSessionId} 检查点 #${checkpoint.seq}（第 ${checkpoint.world_day} 日）分叉`;
+
+  const branch = createBranch(bid, {
+    name,
+    description,
+    fork_chapter_id: input.fork_chapter_id ?? null,
+    fork_scene_id: input.fork_scene_id ?? null,
+    fork_story_time_order: input.fork_story_time_order ?? checkpoint.world_day,
+    fork_event_id: input.fork_event_id ?? null,
+    created_by: text(input.created_by) || actor,
+  }, actor);
+
+  conn.run(
+    `UPDATE timeline_branches
+     SET source_sim_id = ?, source_checkpoint_id = ?, source_turn = ?, updated_at = ?
+     WHERE id = ? AND book_id = ?`,
+    [resolvedSessionId, checkpoint.id, checkpoint.turn_index, new Date().toISOString(), branch.id, bid]
+  );
+
+  const snap = checkpoint.state_snapshot || {};
+  const rejectedIds = new Set(Array.isArray(snap.rejected_delta_ids) ? snap.rejected_delta_ids.map(String) : []);
+  const deltas = Array.isArray(snap.deltas) ? snap.deltas.filter(d => !rejectedIds.has(String(d.id ?? ''))) : [];
+  const writtenEvents = [];
+
+  // Write checkpoint snapshot summary + non-rejected deltas strictly into the new branch (never mutates main canon)
+  const snapshotEvent = commitBranchEvent(bid, branch.id, {
+    title: `检查点分叉快照（第${checkpoint.world_day}日 / seq #${checkpoint.seq}）`,
+    summary: JSON.stringify({
+      source_sim_id: resolvedSessionId,
+      source_checkpoint_id: checkpoint.id,
+      world_day: checkpoint.world_day,
+      world_minute: checkpoint.world_minute,
+      pending_queue: checkpoint.pending_queue,
+      actor_plans: checkpoint.actor_plans,
+      completed_actions: checkpoint.completed_actions,
+      deltas,
+    }),
+    story_time_order: checkpoint.world_day,
+    origin: 'manual',
+    changes: [],
+  }, actor);
+  writtenEvents.push(snapshotEvent.event);
+
+  for (const delta of deltas) {
+    const ev = commitBranchEvent(bid, branch.id, {
+      title: text(delta.title || delta.summary) || `分支增量：${delta.target || delta.kind || 'delta'}`,
+      summary: text(delta.summary) || JSON.stringify(delta),
+      story_time_order: delta.world_day ?? checkpoint.world_day,
+      origin: 'manual',
+      changes: [],
+    }, actor);
+    writtenEvents.push(ev.event);
+  }
+
+  return {
+    branch: getBranch(bid, branch.id),
+    checkpoint,
+    written_events: writtenEvents,
+  };
+}
+
 module.exports = {
   BRANCH_STATUSES,
   getBranch,
   listBranches,
   createBranch,
+  createBranchFromCheckpoint,
   updateBranch,
   archiveBranch,
   commitBranchEvent,

@@ -912,6 +912,75 @@ function deleteEntityLink(bookId, linkId) {
   return { deleted: true, id: existing.id };
 }
 
+function adjustEntityNumericResource(bookId, entityId, fieldKey, delta, options = {}) {
+  const bid = ensureBook(bookId);
+  const entity = getEntity(bid, entityId);
+  const key = text(fieldKey);
+  if (!key) {
+    throw new DomainError('INVALID_STATE_FIELD', '实体状态字段不能为空', 400, { field: 'field_key' });
+  }
+  const definition = db.get(
+    `SELECT * FROM entity_field_definitions
+     WHERE book_id = ? AND entity_type = ? AND field_key = ? AND enabled = 1`,
+    [bid, entity.entity_type, key]
+  );
+  if (!definition) {
+    throw new DomainError('STATE_FIELD_NOT_FOUND', `实体字段「${key}」不存在或未启用`, 404, { field: 'field_key' });
+  }
+  if (definition.value_type !== 'number' && definition.value_type !== 'resource') {
+    throw new DomainError('VALIDATION_ERROR', `字段「${key}」不是数值/资源类型（${definition.value_type}）`, 400, { field: 'field_key' });
+  }
+  const deltaNum = Number(delta);
+  if (!Number.isFinite(deltaNum)) {
+    throw new DomainError('VALIDATION_ERROR', '资源变化量必须是有限数字', 400, { field: 'delta' });
+  }
+  const current = entityStateProjection(bid, entity.id, key);
+  const prevValue = current && Number.isFinite(Number(current.value)) ? Number(current.value) : 0;
+  const nextValue = Math.round((prevValue + deltaNum) * 10000) / 10000;
+  if (definition.value_type === 'resource' && nextValue < 0 && options.allowNegative !== true) {
+    throw new DomainError('RESOURCE_INSUFFICIENT', `资源「${definition.label}」不足（当前 ${prevValue}，变化 ${deltaNum}）`, 409, {
+      entity_id: entity.id,
+      field_key: key,
+      previous_value: prevValue,
+      delta: deltaNum,
+    });
+  }
+  const normalized = normalizeEntityStateChange(bid, {
+    subject_ref: String(entity.id),
+    field_key: key,
+    old_value: current ? current.value : null,
+    new_value: nextValue,
+  }, { checkOld: false });
+  if (options.commit !== false) {
+    const ledger = require('./storyLedger');
+    const committed = ledger.commitEvent(bid, {
+      title: options.title || `${entity.name} 资源变化：${definition.label} ${deltaNum >= 0 ? '+' : ''}${deltaNum}`,
+      summary: options.summary || `${entity.name} 的 ${definition.label} 从 ${prevValue} 变为 ${nextValue}`,
+      chapter_id: options.chapter_id || null,
+      story_time_order: options.story_time_order,
+      branch_id: options.branch_id || null,
+      origin: options.origin || 'manual',
+      changes: [normalized],
+    }, options.actor || 'author');
+    return {
+      entity_id: entity.id,
+      field_key: key,
+      previous_value: prevValue,
+      delta: deltaNum,
+      new_value: nextValue,
+      event_id: committed.event.id,
+    };
+  }
+  return {
+    entity_id: entity.id,
+    field_key: key,
+    previous_value: prevValue,
+    delta: deltaNum,
+    new_value: nextValue,
+    change: normalized,
+  };
+}
+
 module.exports = {
   ENTITY_TYPES,
   VALUE_TYPES,
@@ -929,6 +998,7 @@ module.exports = {
   getEntityCurrentStates,
   normalizeEntityStateChange,
   applyEntityStateProjection,
+  adjustEntityNumericResource,
   entityStateChecksum,
   updateEntityStateWatermark,
   rebuildEntityStateProjectionInternal,

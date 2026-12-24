@@ -22,7 +22,18 @@ const MUTABLE_FIELDS = new Set([
   'lifecycle',
   'secrecy',
   'note',
+  'trust_a_to_b',
+  'trust_b_to_a',
 ]);
+
+function normalizeTrustScore(value, field = 'trust_score', fallback = 0.5) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0 || num > 1) {
+    throw new DomainError('VALIDATION_ERROR', `${field} 必须是 0.0 到 1.0 之间的数字`, 400, { field });
+  }
+  return Math.round(num * 10000) / 10000;
+}
 
 function text(value) {
   return value === undefined || value === null ? '' : String(value).trim();
@@ -87,6 +98,8 @@ function snapshotFromRow(row) {
     lifecycle: row.lifecycle,
     secrecy: row.secrecy,
     note: row.note || '',
+    trust_a_to_b: row.trust_a_to_b !== undefined && row.trust_a_to_b !== null ? Number(row.trust_a_to_b) : 0.5,
+    trust_b_to_a: row.trust_b_to_a !== undefined && row.trust_b_to_a !== null ? Number(row.trust_b_to_a) : 0.5,
   };
 }
 
@@ -208,6 +221,22 @@ function validateSnapshot(bookId, value, publicId, current = null, context = nul
       }
     }
   }
+  const rawTrustAtoB = swapped && (value.endpoint_a === undefined || value.endpoint_b === undefined)
+    ? value.trust_b_to_a
+    : value.trust_a_to_b;
+  const rawTrustBtoA = swapped && (value.endpoint_a === undefined || value.endpoint_b === undefined)
+    ? value.trust_a_to_b
+    : value.trust_b_to_a;
+  const trustAtoB = normalizeTrustScore(
+    rawTrustAtoB,
+    'trust_a_to_b',
+    current && current.trust_a_to_b !== undefined ? Number(current.trust_a_to_b) : 0.5
+  );
+  const trustBtoA = normalizeTrustScore(
+    rawTrustBtoA,
+    'trust_b_to_a',
+    current && current.trust_b_to_a !== undefined ? Number(current.trust_b_to_a) : 0.5
+  );
   return {
     endpoint_a: endpointA,
     endpoint_b: endpointB,
@@ -218,11 +247,19 @@ function validateSnapshot(bookId, value, publicId, current = null, context = nul
     lifecycle,
     secrecy,
     note: value.note === undefined ? (current ? current.note || '' : '') : text(value.note),
+    trust_a_to_b: trustAtoB,
+    trust_b_to_a: trustBtoA,
   };
 }
 
 function same(left, right) {
-  return JSON.stringify(left) === JSON.stringify(right);
+  if (JSON.stringify(left) === JSON.stringify(right)) return true;
+  if (left && right && typeof left === 'object' && typeof right === 'object' && !Array.isArray(left) && !Array.isArray(right)) {
+    const lNorm = { trust_a_to_b: 0.5, trust_b_to_a: 0.5, ...left };
+    const rNorm = { trust_a_to_b: 0.5, trust_b_to_a: 0.5, ...right };
+    return JSON.stringify(lNorm) === JSON.stringify(rNorm);
+  }
+  return false;
 }
 
 function normalizeRelationChange(bookId, raw, options = {}) {
@@ -293,8 +330,9 @@ function applyRelationProjection(bookId, eventId, change) {
   db.run(
     `INSERT INTO character_relations
      (public_id, book_id, endpoint_a, endpoint_b, relation_type_id, direction,
-      strength, polarity, lifecycle, secrecy, note, source_event_id, last_event_id, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      strength, polarity, lifecycle, secrecy, note, trust_a_to_b, trust_b_to_a,
+      source_event_id, last_event_id, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(public_id) DO UPDATE SET
        endpoint_a = excluded.endpoint_a,
        endpoint_b = excluded.endpoint_b,
@@ -305,6 +343,8 @@ function applyRelationProjection(bookId, eventId, change) {
        lifecycle = excluded.lifecycle,
        secrecy = excluded.secrecy,
        note = excluded.note,
+       trust_a_to_b = excluded.trust_a_to_b,
+       trust_b_to_a = excluded.trust_b_to_a,
        last_event_id = excluded.last_event_id,
        updated_at = excluded.updated_at`,
     [
@@ -319,6 +359,8 @@ function applyRelationProjection(bookId, eventId, change) {
       next.lifecycle,
       next.secrecy,
       next.note,
+      next.trust_a_to_b,
+      next.trust_b_to_a,
       currentRow ? currentRow.source_event_id : eventId,
       eventId,
       new Date().toISOString(),
@@ -331,7 +373,8 @@ function applyRelationProjection(bookId, eventId, change) {
 function relationChecksum(bookId) {
   const rows = db.all(
     `SELECT public_id, endpoint_a, endpoint_b, relation_type_id, direction,
-       strength, polarity, lifecycle, secrecy, note, source_event_id, last_event_id
+       strength, polarity, lifecycle, secrecy, note, trust_a_to_b, trust_b_to_a,
+       source_event_id, last_event_id
      FROM character_relations WHERE book_id = ? ORDER BY public_id`,
     [bookId]
   );
@@ -453,8 +496,9 @@ function rebuildRelationProjectionInternal(bookId) {
       db.run(
         `INSERT INTO character_relations
          (public_id, book_id, endpoint_a, endpoint_b, relation_type_id, direction,
-          strength, polarity, lifecycle, secrecy, note, source_event_id, last_event_id, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          strength, polarity, lifecycle, secrecy, note, trust_a_to_b, trust_b_to_a,
+          source_event_id, last_event_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           rel.public_id,
           bookId,
@@ -467,6 +511,8 @@ function rebuildRelationProjectionInternal(bookId) {
           rel.lifecycle,
           rel.secrecy,
           rel.note,
+          rel.trust_a_to_b !== undefined ? rel.trust_a_to_b : 0.5,
+          rel.trust_b_to_a !== undefined ? rel.trust_b_to_a : 0.5,
           rel.source_event_id,
           rel.last_event_id,
           updatedAt,
@@ -735,6 +781,166 @@ function recordRelationChange(bookId, input = {}, actor = 'author') {
   }, actor);
 }
 
+function isDbLike(candidate) {
+  return Boolean(candidate && typeof candidate === 'object' && typeof candidate.get === 'function' && typeof candidate.run === 'function');
+}
+
+function getDirectionalTrust(dbOrBookId, bookIdOrFrom, fromOrTo, maybeTo) {
+  const conn = isDbLike(dbOrBookId) ? dbOrBookId : db;
+  const bookId = isDbLike(dbOrBookId) ? bookIdOrFrom : dbOrBookId;
+  const fromCharId = isDbLike(dbOrBookId) ? fromOrTo : bookIdOrFrom;
+  const toCharId = isDbLike(dbOrBookId) ? maybeTo : fromOrTo;
+
+  const bid = ensureBook(bookId);
+  const fromId = positiveId(fromCharId, 'from_character_id');
+  const toId = positiveId(toCharId, 'to_character_id');
+  if (fromId === toId) {
+    return {
+      book_id: bid,
+      from_character_id: fromId,
+      to_character_id: toId,
+      trust_score: 1.0,
+      trust: 1.0,
+      relation_public_id: null,
+      exists: true,
+    };
+  }
+  const endpointA = Math.min(fromId, toId);
+  const endpointB = Math.max(fromId, toId);
+  const row = conn.get(
+    `SELECT public_id, endpoint_a, endpoint_b, trust_a_to_b, trust_b_to_a, lifecycle, strength
+     FROM character_relations
+     WHERE book_id = ? AND endpoint_a = ? AND endpoint_b = ?
+     ORDER BY CASE WHEN lifecycle = 'active' THEN 0 ELSE 1 END, strength DESC, public_id ASC
+     LIMIT 1`,
+    [bid, endpointA, endpointB]
+  );
+  if (!row) {
+    return {
+      book_id: bid,
+      from_character_id: fromId,
+      to_character_id: toId,
+      trust_score: 0.5,
+      trust: 0.5,
+      relation_public_id: null,
+      exists: false,
+    };
+  }
+  const score = fromId === Number(row.endpoint_a)
+    ? (row.trust_a_to_b !== undefined && row.trust_a_to_b !== null ? Number(row.trust_a_to_b) : 0.5)
+    : (row.trust_b_to_a !== undefined && row.trust_b_to_a !== null ? Number(row.trust_b_to_a) : 0.5);
+  return {
+    book_id: bid,
+    from_character_id: fromId,
+    to_character_id: toId,
+    trust_score: score,
+    trust: score,
+    trust_a_to_b: row.trust_a_to_b !== undefined && row.trust_a_to_b !== null ? Number(row.trust_a_to_b) : 0.5,
+    trust_b_to_a: row.trust_b_to_a !== undefined && row.trust_b_to_a !== null ? Number(row.trust_b_to_a) : 0.5,
+    relation_public_id: row.public_id,
+    exists: true,
+  };
+}
+
+function setDirectionalTrust(dbOrBookId, bookIdOrFrom, fromOrTo, toOrScore, maybeScore, maybeOptions = {}) {
+  const usingExplicitDb = isDbLike(dbOrBookId);
+  const conn = usingExplicitDb ? dbOrBookId : db;
+  const bookId = usingExplicitDb ? bookIdOrFrom : dbOrBookId;
+  const fromCharId = usingExplicitDb ? fromOrTo : bookIdOrFrom;
+  const toCharId = usingExplicitDb ? toOrScore : fromOrTo;
+  const rawScore = usingExplicitDb ? maybeScore : toOrScore;
+  const options = usingExplicitDb ? (maybeOptions || {}) : (maybeScore && typeof maybeScore === 'object' ? maybeScore : {});
+
+  const bid = ensureBook(bookId);
+  const fromChar = getCharacter(bid, fromCharId, 'from_character_id');
+  const toChar = getCharacter(bid, toCharId, 'to_character_id');
+  if (fromChar.id === toChar.id) {
+    throw new DomainError('VALIDATION_ERROR', '不能设置人物对自身的定向信任度', 400);
+  }
+  const score = normalizeTrustScore(rawScore, 'trust_score', 0.5);
+  const endpointA = Math.min(fromChar.id, toChar.id);
+  const endpointB = Math.max(fromChar.id, toChar.id);
+  const targetCol = fromChar.id === endpointA ? 'trust_a_to_b' : 'trust_b_to_a';
+
+  let row = options.relation_public_id
+    ? conn.get('SELECT * FROM character_relations WHERE book_id = ? AND public_id = ?', [bid, String(options.relation_public_id)])
+    : conn.get(
+      `SELECT * FROM character_relations
+       WHERE book_id = ? AND endpoint_a = ? AND endpoint_b = ?
+       ORDER BY CASE WHEN lifecycle = 'active' THEN 0 ELSE 1 END, strength DESC, public_id ASC
+       LIMIT 1`,
+      [bid, endpointA, endpointB]
+    );
+
+  const now = new Date().toISOString();
+  if (!row) {
+    let typeRow = options.relation_type_id
+      ? getRelationType(bid, options.relation_type_id)
+      : conn.get(
+        `SELECT * FROM relation_type_definitions
+         WHERE book_id = ?
+         ORDER BY CASE WHEN type_key = 'acquaintance' THEN 0 WHEN type_key = 'ally' THEN 1 ELSE 2 END, sort_order, id
+         LIMIT 1`,
+        [bid]
+      );
+    if (!typeRow) {
+      typeRow = createRelationType(bid, {
+        type_key: 'trust_link',
+        forward_label: '认识',
+        reverse_label: '认识',
+        default_direction: 'both',
+        default_polarity: 'neutral',
+      });
+    }
+    const trustAtoB = targetCol === 'trust_a_to_b' ? score : 0.5;
+    const trustBtoA = targetCol === 'trust_b_to_a' ? score : 0.5;
+    recordRelationChange(bid, {
+      event: {
+        chapter_id: options.chapter_id ?? null,
+        story_time_order: options.story_time_order,
+        title: `建立定向信任：${fromChar.name} -> ${toChar.name}`,
+        summary: `设置定向信任度为 ${score}`,
+      },
+      relation: {
+        character_a_id: endpointA,
+        character_b_id: endpointB,
+        relation_type_id: typeRow.id,
+        direction: 'both',
+        strength: 3,
+        polarity: 'neutral',
+        lifecycle: 'active',
+        secrecy: 'public',
+        trust_a_to_b: trustAtoB,
+        trust_b_to_a: trustBtoA,
+      },
+    }, options.actor || 'author');
+    row = conn.get(
+      `SELECT * FROM character_relations
+       WHERE book_id = ? AND endpoint_a = ? AND endpoint_b = ?
+       ORDER BY updated_at DESC, public_id DESC
+       LIMIT 1`,
+      [bid, endpointA, endpointB]
+    );
+  } else {
+    conn.run(
+      `UPDATE character_relations SET ${targetCol} = ?, updated_at = ? WHERE book_id = ? AND public_id = ?`,
+      [score, now, bid, row.public_id]
+    );
+    row = conn.get('SELECT * FROM character_relations WHERE book_id = ? AND public_id = ?', [bid, row.public_id]);
+  }
+
+  return {
+    book_id: bid,
+    from_character_id: fromChar.id,
+    to_character_id: toChar.id,
+    trust_score: score,
+    trust: score,
+    trust_a_to_b: Number(row.trust_a_to_b),
+    trust_b_to_a: Number(row.trust_b_to_a),
+    relation_public_id: row.public_id,
+  };
+}
+
 module.exports = {
   normalizeRelationChange,
   applyRelationProjection,
@@ -747,6 +953,8 @@ module.exports = {
   listBookRelations,
   getRelations,
   recordRelationChange,
+  getDirectionalTrust,
+  setDirectionalTrust,
   generatePublicId,
   snapshotFromRow,
   MUTABLE_FIELDS,

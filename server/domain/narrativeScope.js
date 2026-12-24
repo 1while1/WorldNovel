@@ -394,6 +394,18 @@ function allowsHit(scope, hit) {
   if (scope.epistemicMode === 'pov' && scope.epistemic) {
     if (hit.sourceType === 'event' || hit.sourceType === 'story_event') {
       if (!isEventVisibleToViewer(hit.sourceId, scope.epistemic)) return false;
+    } else if (hit.sourceType === 'offscreen_event') {
+      if (scope.epistemic.hiddenOffscreenEventIds && scope.epistemic.hiddenOffscreenEventIds.has(Number(hit.sourceId))) {
+        return false;
+      }
+    } else if (hit.sourceType === 'entity_state' || hit.sourceType === 'world_entity_state') {
+      const key = hit.fieldKey ? `${hit.sourceId}:${hit.fieldKey}` : String(hit.sourceId);
+      if (scope.epistemic.hiddenEntityStateKeys && (
+        scope.epistemic.hiddenEntityStateKeys.has(key)
+        || scope.epistemic.hiddenEntityStateKeys.has(String(hit.sourceId))
+      )) {
+        return false;
+      }
     } else if (hit.sourceType === 'relation') {
       const isSecret = hit.secrecy === 'secret' || String(hit.context || '').includes('secret');
       if (!isRelationVisibleToViewer({ public_id: hit.sourceId, secrecy: isSecret ? 'secret' : 'public' }, scope.epistemic)) {

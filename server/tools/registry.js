@@ -204,6 +204,16 @@ function filterEventChangesForScope(changes, scope) {
       const key = `${change.subject_ref}:${change.field_key}`;
       return !scope.epistemic.hiddenStateKeys.has(key);
     }
+    if (change.change_kind === 'world_entity_state') {
+      const key = `${change.subject_ref}:${change.field_key}`;
+      if (scope.epistemic.hiddenEntityStateKeys && (
+        scope.epistemic.hiddenEntityStateKeys.has(key)
+        || scope.epistemic.hiddenEntityStateKeys.has(String(change.subject_ref))
+      )) {
+        return false;
+      }
+      return true;
+    }
     if (change.change_kind === 'relation') {
       const val = change.new_value && typeof change.new_value === 'object' ? change.new_value : null;
       const secrecy = val && val.secrecy ? val.secrecy : 'public';
@@ -1881,4 +1891,4 @@ function listAllTools() {
   return [...registry.values()];
 }
 
-module.exports = { register, descriptor, listTools, listAllTools, profiles, objectSchema, promptDescription, firstSentence };
+module.exports = { register, descriptor, listTools, listAllTools, profiles, objectSchema, promptDescription, firstSentence, filterEventChangesForScope };
