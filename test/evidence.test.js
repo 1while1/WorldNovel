@@ -149,3 +149,75 @@ test('parseAnchor and anchor builders support all world-model prefixes and rejec
     assert.equal(parseAnchor(invalid), null, `invalid anchor ${invalid} must parse as null`);
   }
 });
+
+test('extracted proposal evidence_anchor resolves via GET /api/books/:bookId/evidence/anchors/:anchor with stale=false', async t => {
+  const { createApp } = require('../server/app');
+  const { listen, json } = require('./helpers/http');
+  const { extractChapterProposals } = require('../server/domain/chapterSummaryProposals');
+  const location = createTempLocation();
+  await db.init({ filePath: location.filePath });
+  const server = await listen(createApp());
+  t.after(async () => {
+    await server.close();
+    cleanup(location);
+  });
+
+  const bookId = createBook('锚点解析验证');
+  const hero = characters.createCharacter(bookId, { name: '林栖' }).character;
+  const chapterId = db.run(
+    `INSERT INTO chapters (book_id, title, content, sort_order, locked)
+     VALUES (?, '第1章 雨夜来信', ?, 1, 0)`,
+    [
+      bookId,
+      '窗外细雨绵绵，油灯摇曳不定。\n\n林栖折好密信，将旧铜印收入袖中，决定今夜动身前往南渡。\n\n门外忽然传来急促的马蹄声。',
+    ]
+  ).lastInsertRowid;
+
+  const book = db.get('SELECT * FROM books WHERE id = ?', [bookId]);
+  const chapter = db.get('SELECT * FROM chapters WHERE id = ?', [chapterId]);
+
+  const extractResult = await extractChapterProposals(
+    book,
+    chapter,
+    '林栖今夜动身前往南渡。',
+    async () => ({
+      content: JSON.stringify({
+        proposals: [
+          {
+            title: '林栖前往南渡',
+            summary: '林栖决定今夜动身前往南渡。',
+            source_quote: '将旧铜印收入袖中，决定今夜动身前往南渡',
+            changes: [
+              {
+                change_kind: 'character_state',
+                subject_ref: String(hero.id),
+                field_key: 'location',
+                new_value: '南渡',
+              },
+            ],
+          },
+        ],
+      }),
+    })
+  );
+
+  assert.equal(extractResult.proposals.length, 1);
+  const anchor = extractResult.proposals[0].evidence_anchor;
+  assert.ok(anchor, 'extracted proposal must have evidence_anchor');
+  const parsed = parseAnchor(anchor);
+  assert.equal(parsed.type, 'chapter');
+  assert.equal(parsed.id, chapterId);
+  assert.equal(parsed.paragraphIndex, 1);
+  assert.ok(parsed.hashPrefix && parsed.hashPrefix.length === 8);
+
+  const res = await json(
+    server.baseUrl,
+    'GET',
+    `/api/books/${bookId}/evidence/anchors/${encodeURIComponent(anchor)}`
+  );
+  assert.equal(res.status, 200);
+  assert.equal(res.body.anchor, anchor);
+  assert.equal(res.body.stale, false);
+  assert.match(String(res.body.quote || ''), /旧铜印/);
+});
+

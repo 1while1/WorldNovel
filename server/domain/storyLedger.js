@@ -441,8 +441,8 @@ function insertEventRows(event, actor, applyProjection) {
     const causalGraph = require('./causalGraph');
     for (const edge of event.causal_edges) {
       causalGraph.createCausalEdgeInTransaction(event.book_id, {
-        source_event_id: edge.source_event_id,
-        target_event_id: edge.target_event_id || eventId,
+        source_event_id: edge.source_event_id === 'self' || !edge.source_event_id ? eventId : edge.source_event_id,
+        target_event_id: edge.target_event_id === 'self' || !edge.target_event_id ? eventId : edge.target_event_id,
         edge_type: edge.edge_type,
         note: edge.note,
         branch_id: event.branch_id === undefined ? null : event.branch_id,

@@ -47,6 +47,7 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
       { version: 'polish_history_fk_v1' },
       { version: 'proposal_discard_ledger_v1' },
       { version: 'proposal_governance_v1' },
+      { version: 'proposal_ontology_staging_v1' },
       { version: 'read_evidence_v1' },
       { version: 'relock_pending_v1' },
       { version: 'simulation_sessions_v1' },
@@ -137,7 +138,7 @@ test('migration is idempotent and seedBook initializes books created later', asy
   db.close();
   await db.init({ filePath: location.filePath });
 
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 39);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 40);
   assert.equal(
     db.get('SELECT COUNT(*) AS n FROM state_field_definitions WHERE book_id = ?', [location.bookId]).n,
     8
@@ -913,5 +914,40 @@ test('temporal_belief_versioning_v1：角色认知表无损迁移、多版本时
   );
   assert.equal(db.get('PRAGMA foreign_keys').foreign_keys, 1);
 });
+
+test('proposal_ontology_staging_v1：提案本体暂存列就位、兼容旧行与幂等性（迁移 041）', async t => {
+  const location = await createLegacySeed();
+  t.after(() => cleanup(location));
+  await db.init({ filePath: location.filePath });
+
+  assert.equal(
+    db.get("SELECT COUNT(*) AS n FROM schema_versions WHERE version = 'proposal_ontology_staging_v1'").n,
+    1
+  );
+  const cols = new Set(db.all('PRAGMA table_info(event_proposals)').map(c => c.name));
+  for (const col of ['suggested_scene_json', 'belief_changes_json', 'causal_edges_json', 'evidence_anchor']) {
+    assert.equal(cols.has(col), true, `event_proposals 缺少列 ${col}`);
+  }
+
+  // 插入模拟旧行（未显式写新列），验证默认值与 getProposal 向后兼容
+  const now = new Date().toISOString();
+  const propId = db.run(
+    `INSERT INTO event_proposals (book_id, title, summary, source_type, status, dedupe_key, created_at)
+     VALUES (?, '旧版提案', '兼容验证', 'manual', 'pending', 'legacy-041-key', ?)`,
+    [location.bookId, now]
+  ).lastInsertRowid;
+  const proposalsDomain = require('../server/domain/proposals');
+  const loaded = proposalsDomain.getProposal(location.bookId, propId);
+  assert.equal(loaded.suggested_scene, null);
+  assert.deepEqual(loaded.belief_changes, []);
+  assert.deepEqual(loaded.causal_edges, []);
+  assert.equal(loaded.evidence_anchor, '');
+
+  // 幂等重跑 041 不报错且保留已有提案行
+  const m041 = require('../server/migrations/041-proposal-ontology-staging');
+  assert.doesNotThrow(() => m041.up(db));
+  assert.equal(db.get('SELECT id FROM event_proposals WHERE id = ?', [propId]).id, propId);
+});
+
 
 

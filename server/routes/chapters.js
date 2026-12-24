@@ -456,6 +456,79 @@ router.post('/:bookId/chapters/:id/summary', async (req, res, next) => {
   }
 });
 
+// POST /:bookId/chapters/:id/extract-proposals
+router.post('/:bookId/chapters/:id/extract-proposals', async (req, res, next) => {
+  try {
+    const bookId = Number(req.params.bookId);
+    const id = Number(req.params.id);
+    const book = Number.isInteger(bookId) && bookId > 0
+      ? db.get('SELECT * FROM books WHERE id = ?', [bookId])
+      : null;
+    if (!book) {
+      return res.status(404).json({ error: '书籍不存在', code: 'BOOK_NOT_FOUND' });
+    }
+    const chapter = Number.isInteger(id) && id > 0
+      ? db.get('SELECT * FROM chapters WHERE id = ? AND book_id = ?', [id, book.id])
+      : null;
+    if (!chapter) {
+      return res.status(404).json({ error: '章节不存在', code: 'CHAPTER_NOT_FOUND' });
+    }
+    if (!chapter.content || !String(chapter.content).trim()) {
+      return res.status(400).json({ error: '章节内容为空，无法抽取提案', code: 'VALIDATION_ERROR' });
+    }
+
+    const body = req.body || {};
+    const {
+      extractChapterProposals,
+      scheduleChapterExtraction,
+      discardNote,
+    } = require('../domain/chapterSummaryProposals');
+
+    if (body.mode === 'schedule' || body.async === true) {
+      const delayMs = body.delay_ms !== undefined ? Math.max(0, Number(body.delay_ms) || 0) : 6000;
+      const extraction = scheduleChapterExtraction(book.id, chapter.id, delayMs);
+      return res.status(202).json({ extraction });
+    }
+
+    const backfill = require('../domain/backfill');
+    const { revision } = require('../evidence/draftLexical');
+    const revisionHash = revision(chapter.content);
+    backfill.recordExtractionRun(book.id, chapter.id, revisionHash, 'chapter_summary', '', { status: 'running' });
+    try {
+      const result = await extractChapterProposals(book, chapter, String(chapter.summary || '').trim(), null, {
+        sourceType: 'chapter_summary',
+      });
+      const discarded = result.discarded || [];
+      backfill.recordExtractionRun(book.id, chapter.id, revisionHash, 'chapter_summary', '', {
+        status: discarded.length ? 'failed' : 'success',
+        proposal_count: (result.proposals || []).length,
+        error: discarded.length ? discardNote(discarded) : (result.warning || ''),
+      });
+      return res.json({
+        proposals: result.proposals || [],
+        warning: result.warning || null,
+        skippedChanges: result.skippedChanges || 0,
+        discarded,
+      });
+    } catch (err) {
+      backfill.recordExtractionRun(book.id, chapter.id, revisionHash, 'chapter_summary', '', {
+        status: 'failed',
+        error: err.message,
+      });
+      throw err;
+    }
+  } catch (err) {
+    if (err.code && err.status) {
+      return res.status(err.status).json({
+        error: err.message,
+        code: err.code,
+        ...(err.details !== undefined ? { details: err.details } : {}),
+      });
+    }
+    next(err);
+  }
+});
+
 router.post('/:bookId/chapters/:id/versions/:versionId/restore', (req, res, next) => {
   try {
     const result = versions.restoreChapterVersion(
