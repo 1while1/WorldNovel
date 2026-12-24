@@ -554,7 +554,7 @@ export function streamKey(runId, actorId) {
 
 export function createEnvelope(input) {
 	const src = input || {};
-	return {
+	const env = {
 		version: src.version ?? ENVELOPE_VERSION,
 		runId: String(
 			src.runId == null || src.runId === "" ? "default" : src.runId,
@@ -568,6 +568,28 @@ export function createEnvelope(input) {
 		payload: src.payload !== undefined ? src.payload : {},
 		ts: typeof src.ts === "number" ? src.ts : Date.now(),
 	};
+	if (src.ephemeral === true) env.ephemeral = true;
+	return env;
+}
+
+function resolveActorId(raw, payloadObj, d) {
+	if (raw.actorId != null && raw.actorId !== "") return raw.actorId;
+	if (raw.actor_id != null && raw.actor_id !== "") return raw.actor_id;
+	if (payloadObj && typeof payloadObj === "object") {
+		if (payloadObj.actorId != null && payloadObj.actorId !== "")
+			return payloadObj.actorId;
+		if (payloadObj.actor_id != null && payloadObj.actor_id !== "")
+			return payloadObj.actor_id;
+		if (payloadObj.actor != null && payloadObj.actor !== "")
+			return payloadObj.actor;
+		if (payloadObj.characterId != null && payloadObj.characterId !== "")
+			return payloadObj.characterId;
+		if (payloadObj.character_id != null && payloadObj.character_id !== "")
+			return payloadObj.character_id;
+		if (payloadObj.role != null && payloadObj.role !== "")
+			return payloadObj.role;
+	}
+	return d.actorId ?? "default";
 }
 
 export function normalizeEnvelope(raw, defaults) {
@@ -584,29 +606,51 @@ export function normalizeEnvelope(raw, defaults) {
 	const hasEnvelopePayload =
 		Object.hasOwn(raw, "payload") &&
 		(Object.hasOwn(raw, "runId") ||
+			Object.hasOwn(raw, "simId") ||
+			Object.hasOwn(raw, "sim_id") ||
 			Object.hasOwn(raw, "actorId") ||
 			Object.hasOwn(raw, "seq") ||
 			Object.hasOwn(raw, "version"));
 	if (hasEnvelopePayload) {
+		const payloadObj =
+			raw.payload && typeof raw.payload === "object" ? raw.payload : null;
+		const ephemeral = Boolean(raw.ephemeral || payloadObj?.ephemeral);
 		return createEnvelope({
 			version: raw.version ?? ENVELOPE_VERSION,
-			runId: raw.runId ?? d.runId,
+			runId: raw.runId ?? raw.run_id ?? raw.simId ?? raw.sim_id ?? d.runId,
 			seq: raw.seq ?? d.seq,
-			actorId: raw.actorId ?? d.actorId,
+			actorId: resolveActorId(raw, payloadObj, d),
 			type: raw.type,
 			payload: raw.payload,
 			ts: raw.ts,
+			...(ephemeral ? { ephemeral: true } : {}),
 		});
 	}
 	return createEnvelope({
 		version: ENVELOPE_VERSION,
-		runId: raw.runId ?? raw.run_id ?? d.runId ?? "default",
+		runId:
+			raw.runId ??
+			raw.run_id ??
+			raw.simId ??
+			raw.sim_id ??
+			d.runId ??
+			"default",
 		seq: typeof raw.seq === "number" ? raw.seq : (d.seq ?? null),
-		actorId: raw.actorId ?? raw.actor_id ?? d.actorId ?? "default",
+		actorId: resolveActorId(raw, raw, d),
 		type: raw.type || "event",
 		payload: raw,
 		ts: raw.ts,
+		...(raw.ephemeral ? { ephemeral: true } : {}),
 	});
+}
+
+function appendTranscriptBlock(state, text) {
+	if (typeof text !== "string" || !text) return;
+	if (!state.content) {
+		state.content = text;
+	} else if (!state.content.endsWith(text)) {
+		state.content += state.content.endsWith("\n") ? text : `\n${text}`;
+	}
 }
 
 function foldEnvelopeIntoTranscript(state, env) {
@@ -668,6 +712,85 @@ function foldEnvelopeIntoTranscript(state, env) {
 		case "phase":
 			state.phase = p.label || p.name || p.kind || "";
 			break;
+		case "simulation_started":
+			state.status = "running";
+			state.phase = "simulation_started";
+			break;
+		case "turn_started":
+			state.status = "running";
+			if (p.turn != null) state.turn = p.turn;
+			state.phase = p.turn != null ? `turn:${p.turn}` : "turn_started";
+			break;
+		case "agent_event":
+			if (p.type === "text_delta" || p.type === "text-delta") {
+				state.content += p.text ?? p.delta ?? "";
+			} else if (
+				p.type === "reasoning" ||
+				p.type === "reasoning_delta" ||
+				p.type === "reasoning-delta"
+			) {
+				state.reasoning += p.text ?? p.delta ?? "";
+			} else if (p.type === "tool" || p.type === "tool_call") {
+				state.tools.push({
+					name: p.name || p.toolName,
+					args: p.args ?? p.input,
+					result: p.result ?? p.output ?? null,
+				});
+			} else if (p.phase) {
+				state.phase = p.phase;
+			}
+			break;
+		case "gm_observation":
+			state.phase = "observation";
+			appendTranscriptBlock(state, p.text ?? "");
+			break;
+		case "character_action":
+			state.phase = "character_action";
+			appendTranscriptBlock(state, p.action ?? p.text ?? "");
+			break;
+		case "gm_resolution":
+			state.phase = "resolution";
+			appendTranscriptBlock(state, p.text ?? "");
+			break;
+		case "turn_finished":
+			if (p.turn != null) state.turn = p.turn;
+			state.phase =
+				p.turn != null ? `turn_finished:${p.turn}` : "turn_finished";
+			break;
+		case "critic_review":
+			state.phase = "critic_review";
+			if (typeof p.text === "string") {
+				state.criticNotes = p.text;
+				appendTranscriptBlock(state, p.text);
+			}
+			break;
+		case "simulation_paused":
+			state.status = "paused";
+			state.phase = "paused";
+			if (p.reason) state.reason = p.reason;
+			break;
+		case "simulation_finished":
+			state.done = true;
+			state.status = "finished";
+			state.phase = "finished";
+			break;
+		case "simulation_cancelled":
+			state.done = true;
+			state.status = "cancelled";
+			state.phase = "cancelled";
+			if (p.reason) state.reason = p.reason;
+			break;
+		case "simulation_error":
+			state.done = true;
+			state.status = "error";
+			state.phase = "error";
+			state.errors.push(normalizeError(p.error || p.message || p));
+			break;
+		case "proposals_promoted":
+			state.phase = "proposals_promoted";
+			state.promotedProposals =
+				p.proposals || p.proposalIds || p.promoted || [];
+			break;
 		case "done":
 		case "finish":
 			state.done = true;
@@ -694,6 +817,7 @@ function foldEnvelopeIntoTranscript(state, env) {
 
 export function createStreamStore() {
 	const lanes = new Map();
+	const runLastSeq = new Map();
 	const listeners = new Set();
 
 	function ensureLane(runId, actorId) {
@@ -735,7 +859,17 @@ export function createStreamStore() {
 	}
 
 	function applyNow(lane, env) {
+		if (env.ephemeral) {
+			foldEnvelopeIntoTranscript(lane.transcript, env);
+			lane.events.push(env);
+			notify(env, lane);
+			return env;
+		}
 		lane.lastSeq = typeof env.seq === "number" ? env.seq : lane.lastSeq + 1;
+		const prevRunSeq = runLastSeq.get(lane.runId) || 0;
+		if (lane.lastSeq > prevRunSeq) {
+			runLastSeq.set(lane.runId, lane.lastSeq);
+		}
 		const stamped =
 			typeof env.seq === "number" ? env : { ...env, seq: lane.lastSeq };
 		foldEnvelopeIntoTranscript(lane.transcript, stamped);
@@ -747,12 +881,17 @@ export function createStreamStore() {
 	function ingest(rawOrEnvelope, defaults) {
 		const env = normalizeEnvelope(rawOrEnvelope, defaults);
 		const lane = ensureLane(env.runId, env.actorId);
+		if (env.ephemeral) {
+			const applied = [applyNow(lane, env)];
+			return { applied, buffered: false, duplicate: false, lane };
+		}
 		if (typeof env.seq === "number" && Number.isFinite(env.seq)) {
 			if (env.seq <= lane.lastSeq) {
 				return { applied: [], buffered: false, duplicate: true, lane };
 			}
-			const expected = lane.lastSeq + 1;
-			if (env.seq > expected) {
+			const expectedLane = lane.lastSeq + 1;
+			const expectedRun = (runLastSeq.get(lane.runId) || 0) + 1;
+			if (env.seq > expectedLane && env.seq !== expectedRun) {
 				lane.pending.set(env.seq, env);
 				return { applied: [], buffered: true, duplicate: false, lane };
 			}
@@ -817,6 +956,7 @@ export function createStreamStore() {
 
 	function clearRun(runId) {
 		const rid = String(runId == null || runId === "" ? "default" : runId);
+		runLastSeq.delete(rid);
 		for (const [k, lane] of lanes.entries()) {
 			if (lane.runId === rid) lanes.delete(k);
 		}
@@ -824,6 +964,7 @@ export function createStreamStore() {
 
 	function reset() {
 		lanes.clear();
+		runLastSeq.clear();
 		listeners.clear();
 	}
 

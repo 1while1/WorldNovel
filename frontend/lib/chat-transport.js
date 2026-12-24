@@ -334,12 +334,26 @@ export function createChatTransport(deps) {
 			const runAbort = hubApi.createAbort();
 			activeLane.currentAbort = runAbort;
 			try {
-				const res = await fetchImpl(item.streamOpts.endpoint, {
-					method: item.streamOpts.method || "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify(body),
+				const method = String(item.streamOpts.method || "POST").toUpperCase();
+				const isBodyless = method === "GET" || method === "HEAD";
+				const fetchOpts = {
+					method,
 					signal: runAbort.signal,
-				});
+				};
+				if (
+					item.streamOpts.headers &&
+					typeof item.streamOpts.headers === "object"
+				) {
+					fetchOpts.headers = { ...item.streamOpts.headers };
+				}
+				if (!isBodyless) {
+					fetchOpts.headers = {
+						"Content-Type": "application/json",
+						...(fetchOpts.headers || {}),
+					};
+					fetchOpts.body = JSON.stringify(body);
+				}
+				const res = await fetchImpl(item.streamOpts.endpoint, fetchOpts);
 				if (!res.ok || !res.body) throw new Error(STREAM_FAIL_ERROR);
 				return await hubApi.consumeMultiplexedStream(res, {
 					store: item.streamOpts.store,

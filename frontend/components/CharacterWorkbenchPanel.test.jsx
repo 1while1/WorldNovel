@@ -12,7 +12,7 @@
 
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setAppForTests } from "../lib/app-runtime.js";
 import { setWorkspaceStateForTests } from "../lib/workspace-state.js";
 import { CharacterWorkbenchPanel } from "./CharacterWorkbenchPanel.jsx";
@@ -956,5 +956,152 @@ describe("CharacterWorkbenchPanel 组件（范式 A·判定 C 旧名桥）", () 
 		expect(
 			document.querySelector("#workbench-content .workbench-error").textContent,
 		).toBe("网络故障");
+	});
+
+	it("A14 关系图谱拉取全书 allRelations 支持 2-hop 展开，且滑块快速切换防乱序覆写与卸载清定时器", async () => {
+		const rel1Hop = {
+			public_id: "rel-ab",
+			endpoint_a: { id: 5, name: "林晚" },
+			endpoint_b: { id: 6, name: "顾行舟" },
+			relation_type: {
+				id: 1,
+				key: "ally",
+				forward_label: "盟友",
+				reverse_label: "盟友",
+				label_from_focus: "盟友",
+			},
+			direction: "both",
+			strength: 4,
+			polarity: "positive",
+			lifecycle: "active",
+			secrecy: "public",
+		};
+		const rel2Hop = {
+			public_id: "rel-bc",
+			endpoint_a: { id: 6, name: "顾行舟" },
+			endpoint_b: { id: 9, name: "周砚之" },
+			relation_type: {
+				id: 1,
+				key: "ally",
+				forward_label: "师徒",
+				reverse_label: "师徒",
+				label_from_focus: "师徒",
+			},
+			direction: "both",
+			strength: 3,
+			polarity: "neutral",
+			lifecycle: "active",
+			secrecy: "public",
+		};
+		let resolveSlowCh1;
+		const slowCh1 = new Promise((r) => {
+			resolveSlowCh1 = r;
+		});
+		const prevApi = window.App.api;
+		window.App.api = vi.fn((method, path, body) => {
+			if (method === "GET" && path === `${BASE}/chapters`) {
+				return Promise.resolve({
+					chapters: [
+						{ id: 101, title: "第一章" },
+						{ id: 102, title: "第二章" },
+					],
+				});
+			}
+			if (
+				method === "GET" &&
+				path.startsWith(`${BASE}/characters/5/relations`)
+			) {
+				apiCalls.push({ method, path, body });
+				if (path.includes("as_of_chapter=101")) return slowCh1;
+				if (path.includes("as_of_chapter=102")) {
+					return Promise.resolve({ items: [{ ...rel1Hop, strength: 5 }] });
+				}
+				return Promise.resolve({ items: [rel1Hop] });
+			}
+			if (method === "GET" && path.startsWith(`${BASE}/relations`)) {
+				apiCalls.push({ method, path, body });
+				if (path.includes("as_of_chapter=101")) return slowCh1;
+				if (path.includes("as_of_chapter=102")) {
+					return Promise.resolve({
+						items: [{ ...rel1Hop, strength: 5 }, rel2Hop],
+					});
+				}
+				return Promise.resolve({ items: [rel1Hop, rel2Hop] });
+			}
+			return prevApi(method, path, body);
+		});
+
+		const page = await showAndLoad({ ...ROUTE, tab: "relations" });
+		for (let i = 0; i < 6; i++) {
+			await act(async () => {
+				await Promise.resolve();
+			});
+		}
+		// 切换到 2-hop 视图后应看到 2-hop 邻居「周砚之」
+		const hop2Btn = page.querySelector('[data-hop-filter="2"]');
+		expect(hop2Btn).not.toBeNull();
+		await act(async () => {
+			hop2Btn.click();
+		});
+		expect(page.querySelector("#relation-map-panel").textContent).toContain(
+			"周砚之",
+		);
+
+		// 快速拖动章节滑块：先触发 ch101（idx=0，慢响应），再触发 ch102（idx=1，快响应），最后 ch101 返回不得覆写 ch102
+		const slider = page.querySelector('[data-as-of-slider="1"]');
+		expect(slider).not.toBeNull();
+		const setter = Object.getOwnPropertyDescriptor(
+			window.HTMLInputElement.prototype,
+			"value",
+		).set;
+		await act(async () => {
+			setter.call(slider, "0");
+			slider.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		await act(async () => {
+			setter.call(slider, "1");
+			slider.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		for (let i = 0; i < 4; i++) {
+			await act(async () => {
+				await Promise.resolve();
+			});
+		}
+		// 此时迟到的 ch101 返回空数组，但不得覆盖 ch102 的结果
+		await act(async () => {
+			resolveSlowCh1({ items: [] });
+			await Promise.resolve();
+		});
+		for (let i = 0; i < 4; i++) {
+			await act(async () => {
+				await Promise.resolve();
+			});
+		}
+		expect(page.querySelector("#relation-map-panel").textContent).toContain(
+			"周砚之",
+		);
+
+		// 搜索防抖定时器在卸载时被清理，卸载后不会触发过期 /characters 请求
+		vi.useFakeTimers();
+		try {
+			const searchInput = page.querySelector("#character-search");
+			const callsBefore = apiCalls.length;
+			await act(async () => {
+				setter.call(searchInput, "卸载前输入");
+				searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+			});
+			await act(async () => {
+				if (currentRoot) {
+					currentRoot.unmount();
+					currentRoot = null;
+				}
+			});
+			await act(async () => {
+				vi.advanceTimersByTime(300);
+			});
+			expect(apiCalls.length).toBe(callsBefore);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

@@ -1206,4 +1206,130 @@ describe("LedgerWorkbenchPanel 组件（范式 A·判定 C 旧名桥）", () => 
 		expect(batchCall.body.action).toBe("accept");
 		expect(batchCall.body.proposal_ids).toEqual([501, 502]);
 	});
+
+	it("L17 批量拒绝必须填写 review_note，影响预览读取 res.impact.events，时间线传入 characters 渲染人物名", async () => {
+		proposalsPage1 = [
+			{
+				id: 601,
+				source_type: "ai_extract",
+				title: "误抽取提案",
+				summary: "需要拒绝",
+				revision: 1,
+				supersedes_event_id: 77,
+				changes: [
+					{
+						change_kind: "state",
+						subject_ref: 5,
+						field_key: "location",
+						old_value: "北门",
+						new_value: "南港",
+					},
+				],
+			},
+		];
+		proposalsTotal = 1;
+		const prevApi = window.App.api;
+		window.App.api = vi.fn((method, path, body) => {
+			if (
+				method === "GET" &&
+				path === "/api/books/B1/ledger/events/77/impact"
+			) {
+				apiCalls.push({ method, path, body });
+				return Promise.resolve({
+					impact: {
+						events: [{ id: 88, title: "下游级联事件" }],
+					},
+				});
+			}
+			if (
+				method === "POST" &&
+				path === "/api/books/B1/ledger/proposals/batch-review"
+			) {
+				apiCalls.push({ method, path, body });
+				return Promise.resolve({
+					results: body.proposal_ids.map((id) => ({ id, ok: true })),
+				});
+			}
+			if (method === "GET" && path.startsWith("/api/books/B1/ledger/events?")) {
+				return Promise.resolve({
+					items: [
+						{
+							id: 901,
+							chapter_title: "第1章",
+							title: "林晚入城",
+							changes: [
+								{
+									change_kind: "state",
+									subject_ref: 5,
+									field_key: "location",
+									old_value: "城外",
+									new_value: "北门",
+								},
+							],
+						},
+					],
+				});
+			}
+			if (method === "GET" && path === "/api/books/B1/ledger/causal-edges") {
+				return Promise.resolve({ items: [] });
+			}
+			return prevApi(method, path, body);
+		});
+
+		const page = await showAndLoad({ ...ROUTE, tab: "proposals" });
+		// 1) 影响预览读取 res.impact.events
+		await act(async () => {
+			page.querySelector('[data-impact="601"]').click();
+		});
+		for (let i = 0; i < 4; i++) {
+			await act(async () => {
+				await Promise.resolve();
+			});
+		}
+		expect(
+			page.querySelector('[data-impact-preview="601"]').textContent,
+		).toContain("下游级联事件");
+
+		// 2) 批量拒绝打开弹窗并校验 review_note 非空
+		await act(async () => {
+			page.querySelector('input[data-select-proposal="601"]').click();
+		});
+		await act(async () => {
+			page.querySelector("[data-batch-reject]").click();
+		});
+		expect(lastModal).toBeTruthy();
+		const modalBody = document.createElement("div");
+		modalBody.innerHTML = lastModal.bodyHTML;
+		// 空理由拦截
+		const blankRes = await act(async () => lastModal.onOk(modalBody));
+		expect(blankRes).toBe(false);
+		expect(
+			apiCalls.some(
+				(c) => c.path === "/api/books/B1/ledger/proposals/batch-review",
+			),
+		).toBe(false);
+		// 填写理由后提交
+		modalBody.querySelector("#batch-reject-note").value = "批量误抽取";
+		await act(async () => {
+			await lastModal.onOk(modalBody);
+		});
+		const batchRejectCall = apiCalls.find(
+			(c) =>
+				c.method === "POST" &&
+				c.path === "/api/books/B1/ledger/proposals/batch-review",
+		);
+		expect(batchRejectCall).toBeTruthy();
+		expect(batchRejectCall.body.action).toBe("reject");
+		expect(batchRejectCall.body.review_note).toBe("批量误抽取");
+
+		// 3) 切换到 timeline tab：应传入 characters 渲染真实人物名而非 人物#5
+		const timelinePage = await showAndLoad({ ...ROUTE, tab: "timeline" });
+		for (let i = 0; i < 6; i++) {
+			await act(async () => {
+				await Promise.resolve();
+			});
+		}
+		expect(timelinePage.textContent).toContain("林晚");
+		expect(timelinePage.textContent).not.toContain("人物#5");
+	});
 });

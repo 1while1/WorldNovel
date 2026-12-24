@@ -2,7 +2,9 @@ const express = require('express');
 const { searchEvidence } = require('../evidence/search');
 const { parseAnchor } = require('../evidence/anchors');
 const draftLexical = require('../evidence/draftLexical');
-const { narrativeScope } = require('../domain/narrativeScope');
+const { narrativeScope, allowsHit, containsSecretKeyword } = require('../domain/narrativeScope');
+const { isEventVisibleToViewer, isRelationVisibleToViewer } = require('../domain/epistemic');
+const { auditCharacterStates, ISSUE_TYPES } = require('../domain/stateAudit');
 const db = require('../db');
 
 const router = express.Router({ mergeParams: true });
@@ -10,6 +12,41 @@ const router = express.Router({ mergeParams: true });
 const ALLOWED_CHARACTER_FIELDS = new Set([
   'name', 'role', 'intro', 'appearance', 'personality', 'background', 'note',
 ]);
+
+function readOptionalParam(obj, ...keys) {
+  if (!obj) return undefined;
+  for (const key of keys) {
+    if (obj[key] !== undefined && obj[key] !== null && obj[key] !== '') {
+      return obj[key];
+    }
+  }
+  return undefined;
+}
+
+function renderJsonValue(rawJson) {
+  let parsed = rawJson;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch (_) {
+    // keep raw string
+  }
+  let text = '';
+  if (parsed === null || parsed === undefined) {
+    text = '';
+  } else if (Array.isArray(parsed)) {
+    text = parsed.map(v => String(v)).join('、');
+  } else if (typeof parsed === 'object') {
+    text = JSON.stringify(parsed);
+  } else {
+    text = String(parsed);
+  }
+  return { parsed, text };
+}
+
+function hasSecretLeak(scope, text) {
+  if (!scope || scope.epistemicMode !== 'pov' || !scope.epistemic) return false;
+  return containsSecretKeyword(text, scope.epistemic.secretKeywords);
+}
 
 router.post('/:bookId/evidence/search', async (req, res, next) => {
   try {
@@ -51,6 +88,20 @@ router.get('/:bookId/evidence/anchors/:anchor', (req, res, next) => {
       return res.status(400).json({ error: { code: 'INVALID_ANCHOR', message: '证据锚点无效' } });
     }
 
+    const q = req.query || {};
+    const rawChapterId = readOptionalParam(q, 'chapter_id', 'chapterId', 'as_of_chapter', 'asOfChapter');
+    const chapterId = rawChapterId !== undefined ? Number(rawChapterId) : null;
+    const viewerCharacterId = readOptionalParam(q, 'viewer_character_id', 'viewerCharacterId');
+    const epistemicMode = readOptionalParam(q, 'epistemic_mode', 'epistemicMode');
+    const rawBranchId = readOptionalParam(q, 'branch_id', 'branchId');
+    const branchId = rawBranchId !== undefined ? Number(rawBranchId) : null;
+
+    let scope = null;
+    if (chapterId != null || viewerCharacterId !== undefined || epistemicMode !== undefined) {
+      scope = narrativeScope(bookId, chapterId, null, { viewerCharacterId, epistemicMode });
+    }
+    const isPov = scope?.epistemicMode === 'pov' && Boolean(scope.epistemic);
+
     if (value.type === 'chapter') {
       const chapter = db.get(
         'SELECT id, title, content, locked, updated_at, revision FROM chapters WHERE id = ? AND book_id = ?',
@@ -61,11 +112,21 @@ router.get('/:bookId/evidence/anchors/:anchor', (req, res, next) => {
       const paragraph = paras[value.paragraphIndex];
       const currentHashPrefix = draftLexical.revision(chapter.content).slice(0, 8);
       const hashMismatch = Boolean(value.hashPrefix) && value.hashPrefix !== currentHashPrefix;
+      const quote = paragraph ? paragraph.text : '';
+      if (scope && !allowsHit(scope, {
+        sourceType: chapter.locked ? 'chapter_final' : 'chapter_draft',
+        sourceId: String(chapter.id),
+        title: chapter.title,
+        quote,
+        location: { chapterId: chapter.id },
+      })) {
+        return notFound(res);
+      }
       return res.json({
         anchor: rawAnchor,
         type: 'chapter',
         title: `${chapter.locked ? '定稿' : '草稿'} · ${chapter.title} · 第 ${value.paragraphIndex + 1} 段`,
-        quote: paragraph ? paragraph.text : '',
+        quote,
         metadata: {
           chapterId: chapter.id,
           chapterTitle: chapter.title,
@@ -90,6 +151,9 @@ router.get('/:bookId/evidence/anchors/:anchor', (req, res, next) => {
         [character.id]
       ).map(r => r.alias);
       const fieldValue = String(character[value.field] || '');
+      if (hasSecretLeak(scope, `${character.name} ${fieldValue}`)) {
+        return notFound(res);
+      }
       return res.json({
         anchor: rawAnchor,
         type: 'character',
@@ -120,9 +184,25 @@ router.get('/:bookId/evidence/anchors/:anchor', (req, res, next) => {
         [value.id, bookId]
       );
       if (!rel) return notFound(res);
-      const lastEvent = rel.last_event_id
-        ? db.get('SELECT chapter_id FROM story_events WHERE id = ? AND book_id = ?', [rel.last_event_id, bookId])
+      const refEventId = rel.last_event_id || rel.source_event_id;
+      const lastEvent = refEventId
+        ? db.get('SELECT chapter_id FROM story_events WHERE id = ? AND book_id = ?', [refEventId, bookId])
         : null;
+      const location = lastEvent && lastEvent.chapter_id ? { chapterId: lastEvent.chapter_id } : null;
+      if (isPov && !isRelationVisibleToViewer(rel, scope.epistemic)) {
+        return notFound(res);
+      }
+      if (scope && !allowsHit(scope, {
+        sourceType: 'relation',
+        sourceId: rel.public_id,
+        secrecy: rel.secrecy,
+        title: `${rel.a_name} ↔ ${rel.b_name} · ${rel.forward_label}`,
+        quote: rel.note || '',
+        context: `${rel.polarity} / ${rel.lifecycle} / ${rel.secrecy}`,
+        location,
+      })) {
+        return notFound(res);
+      }
       return res.json({
         anchor: rawAnchor,
         type: 'relation',
@@ -143,7 +223,7 @@ router.get('/:bookId/evidence/anchors/:anchor', (req, res, next) => {
           lastEventId: rel.last_event_id,
           updatedAt: rel.updated_at || null,
         },
-        location: lastEvent && lastEvent.chapter_id ? { chapterId: lastEvent.chapter_id } : null,
+        location,
         stale: rel.lifecycle === 'ended',
       });
     }
@@ -154,6 +234,35 @@ router.get('/:bookId/evidence/anchors/:anchor', (req, res, next) => {
         [value.id, bookId]
       );
       if (!event) return notFound(res);
+      if (branchId != null) {
+        if (event.branch_id != null && Number(event.branch_id) !== branchId) {
+          return notFound(res);
+        }
+        const tombstoned = db.get(
+          'SELECT 1 AS t FROM branch_event_tombstones WHERE book_id = ? AND branch_id = ? AND canonical_event_id = ?',
+          [bookId, branchId, event.id]
+        );
+        if (tombstoned) return notFound(res);
+      }
+      const location = event.chapter_id ? {
+        chapterId: event.chapter_id,
+        paragraphIndex: event.paragraph_index,
+        revisionHash: event.source_revision_hash || '',
+        ...(event.story_time_order != null ? { storyTimeOrder: event.story_time_order } : {}),
+      } : null;
+      if (isPov && !isEventVisibleToViewer(event.id, scope.epistemic)) {
+        return notFound(res);
+      }
+      if (scope && !allowsHit(scope, {
+        sourceType: 'event',
+        sourceId: String(event.id),
+        title: event.title,
+        quote: event.source_quote || event.summary || event.title,
+        context: event.summary || '',
+        location,
+      })) {
+        return notFound(res);
+      }
       const supersededBy = db.get(
         'SELECT id FROM story_events WHERE book_id = ? AND supersedes_event_id = ? AND branch_id IS NULL ORDER BY id DESC LIMIT 1',
         [bookId, event.id]
@@ -198,6 +307,17 @@ router.get('/:bookId/evidence/anchors/:anchor', (req, res, next) => {
         [value.id, bookId]
       );
       if (!thread) return notFound(res);
+      const location = thread.opened_chapter_id ? { chapterId: thread.opened_chapter_id } : null;
+      if (scope && !allowsHit(scope, {
+        sourceType: 'thread',
+        sourceId: String(thread.id),
+        title: thread.title,
+        quote: thread.summary || thread.title,
+        context: `${thread.type} / ${thread.status}`,
+        location,
+      })) {
+        return notFound(res);
+      }
       const characterIds = db.all(
         'SELECT character_id FROM story_thread_characters WHERE thread_id = ? ORDER BY character_id ASC',
         [thread.id]
@@ -218,7 +338,7 @@ router.get('/:bookId/evidence/anchors/:anchor', (req, res, next) => {
           characterIds,
           updatedAt: thread.updated_at || null,
         },
-        location: thread.opened_chapter_id ? { chapterId: thread.opened_chapter_id } : null,
+        location,
         stale: thread.status === 'abandoned',
       });
     }
@@ -229,6 +349,9 @@ router.get('/:bookId/evidence/anchors/:anchor', (req, res, next) => {
         [value.id, bookId]
       );
       if (!entry) return notFound(res);
+      if (hasSecretLeak(scope, `${entry.title} ${entry.content || ''}`)) {
+        return notFound(res);
+      }
       const empty = !String(entry.title || '').trim() && !String(entry.content || '').trim();
       return res.json({
         anchor: rawAnchor,
@@ -250,6 +373,9 @@ router.get('/:bookId/evidence/anchors/:anchor', (req, res, next) => {
         [value.id, bookId]
       );
       if (!msg) return notFound(res);
+      if (hasSecretLeak(scope, msg.content || '')) {
+        return notFound(res);
+      }
       return res.json({
         anchor: rawAnchor,
         type: 'message',
@@ -268,8 +394,207 @@ router.get('/:bookId/evidence/anchors/:anchor', (req, res, next) => {
       });
     }
 
+    if (value.type === 'belief') {
+      const belief = db.get(
+        `SELECT cb.*, c.name AS character_name, e.chapter_id AS source_event_chapter_id
+         FROM character_beliefs cb
+         JOIN characters c ON c.id = cb.character_id
+         LEFT JOIN story_events e ON e.id = cb.source_event_id
+         WHERE cb.id = ? AND cb.book_id = ?`,
+        [value.id, bookId]
+      );
+      if (!belief) return notFound(res);
+      const effectiveChapterId = belief.updated_chapter_id || belief.source_event_chapter_id || null;
+      if (isPov && Number(belief.character_id) !== Number(scope.viewerCharacterId)) {
+        return notFound(res);
+      }
+      if (scope?.allowedIdSet) {
+        if (effectiveChapterId != null) {
+          if (!scope.allowedIdSet.has(Number(effectiveChapterId))) return notFound(res);
+        } else if (scope.historical) {
+          return notFound(res);
+        }
+      }
+      return res.json({
+        anchor: rawAnchor,
+        type: 'belief',
+        title: `角色认知 · ${belief.character_name} · ${belief.fact_key}`,
+        quote: belief.belief_claim || belief.note || `${belief.fact_key} (${belief.status})`,
+        metadata: {
+          beliefId: belief.id,
+          characterId: belief.character_id,
+          characterName: belief.character_name,
+          subjectKind: belief.subject_kind,
+          subjectRef: belief.subject_ref,
+          factKey: belief.fact_key,
+          status: belief.status,
+          confidence: belief.confidence,
+          sourceEventId: belief.source_event_id || null,
+          updatedChapterId: belief.updated_chapter_id || null,
+          updatedAt: belief.updated_at || null,
+        },
+        location: effectiveChapterId ? { chapterId: effectiveChapterId } : null,
+        stale: false,
+      });
+    }
+
+    if (value.type === 'character_state') {
+      const row = db.get(
+        `SELECT csv.*, c.name AS character_name, c.archived_at AS character_archived_at,
+                e.chapter_id AS event_chapter_id
+         FROM character_state_values csv
+         JOIN characters c ON c.id = csv.character_id
+         LEFT JOIN story_events e ON e.id = csv.last_event_id
+         WHERE csv.book_id = ? AND csv.character_id = ? AND csv.field_key = ?`,
+        [bookId, value.id, value.field]
+      );
+      if (!row || row.character_archived_at) return notFound(res);
+      const { parsed, text } = renderJsonValue(row.value_json);
+      if (isPov) {
+        const stateKey = `${row.character_id}:${row.field_key}`;
+        if (scope.epistemic.hiddenStateKeys && scope.epistemic.hiddenStateKeys.has(stateKey)) {
+          return notFound(res);
+        }
+        if (hasSecretLeak(scope, `${row.character_name} ${row.field_key} ${text}`)) {
+          return notFound(res);
+        }
+      }
+      if (scope?.allowedIdSet) {
+        if (row.event_chapter_id != null) {
+          if (!scope.allowedIdSet.has(Number(row.event_chapter_id))) return notFound(res);
+        } else if (scope.historical) {
+          return notFound(res);
+        }
+      }
+      return res.json({
+        anchor: rawAnchor,
+        type: 'character_state',
+        title: `人物状态 · ${row.character_name} · ${row.field_key}`,
+        quote: text,
+        metadata: {
+          characterId: row.character_id,
+          characterName: row.character_name,
+          fieldKey: row.field_key,
+          value: parsed,
+          sourceEventId: row.source_event_id || null,
+          lastEventId: row.last_event_id || null,
+          updatedAt: row.updated_at || null,
+        },
+        location: row.event_chapter_id ? { chapterId: row.event_chapter_id } : null,
+        stale: false,
+      });
+    }
+
+    if (value.type === 'world_entity') {
+      const entity = db.get(
+        'SELECT * FROM world_entities WHERE id = ? AND book_id = ?',
+        [value.id, bookId]
+      );
+      if (!entity || entity.archived_at) return notFound(res);
+
+      if (value.field) {
+        const st = db.get(
+          `SELECT esv.*, e.chapter_id AS event_chapter_id
+           FROM entity_state_values esv
+           LEFT JOIN story_events e ON e.id = esv.last_event_id
+           WHERE esv.book_id = ? AND esv.entity_id = ? AND esv.field_key = ?`,
+          [bookId, entity.id, value.field]
+        );
+        if (!st) return notFound(res);
+        const { parsed, text } = renderJsonValue(st.value_json);
+        if (hasSecretLeak(scope, `${entity.name} ${entity.summary || ''} ${st.field_key} ${text}`)) {
+          return notFound(res);
+        }
+        if (scope?.allowedIdSet) {
+          if (st.event_chapter_id != null) {
+            if (!scope.allowedIdSet.has(Number(st.event_chapter_id))) return notFound(res);
+          } else if (scope.historical) {
+            return notFound(res);
+          }
+        }
+        return res.json({
+          anchor: rawAnchor,
+          type: 'world_entity',
+          title: `世界实体状态 · ${entity.name} · ${st.field_key}`,
+          quote: text,
+          metadata: {
+            entityId: entity.id,
+            name: entity.name,
+            entityType: entity.entity_type,
+            fieldKey: st.field_key,
+            value: parsed,
+            isUnique: Boolean(entity.is_unique),
+            sourceEventId: st.source_event_id || null,
+            lastEventId: st.last_event_id || null,
+            updatedAt: st.updated_at || null,
+          },
+          location: st.event_chapter_id ? { chapterId: st.event_chapter_id } : null,
+          stale: false,
+        });
+      }
+
+      if (hasSecretLeak(scope, `${entity.name} ${entity.summary || ''}`)) {
+        return notFound(res);
+      }
+      return res.json({
+        anchor: rawAnchor,
+        type: 'world_entity',
+        title: `世界实体 · ${entity.name}`,
+        quote: entity.summary || entity.name,
+        metadata: {
+          entityId: entity.id,
+          name: entity.name,
+          entityType: entity.entity_type,
+          parentEntityId: entity.parent_entity_id || null,
+          isUnique: Boolean(entity.is_unique),
+          updatedAt: entity.updated_at || null,
+        },
+        location: null,
+        stale: false,
+      });
+    }
+
+    if (value.type === 'ledger_audit') {
+      if (!ISSUE_TYPES.has(value.kind)) return notFound(res);
+      const audit = auditCharacterStates(bookId, { issue_types: [value.kind], limit: 20 });
+      let items = audit.items;
+      if (scope?.allowedIdSet) {
+        items = items.filter(item => item.chapter_id == null || scope.allowedIdSet.has(Number(item.chapter_id)));
+      }
+      if (isPov) {
+        items = items.filter(item => {
+          if (item.event_id != null && !isEventVisibleToViewer(item.event_id, scope.epistemic)) return false;
+          if (item.character_id != null && item.field_key && scope.epistemic.hiddenStateKeys?.has(`${item.character_id}:${item.field_key}`)) {
+            return false;
+          }
+          if (hasSecretLeak(scope, item.message || '')) return false;
+          return true;
+        });
+      }
+      const firstChapterId = items.find(i => i.chapter_id != null)?.chapter_id || null;
+      return res.json({
+        anchor: rawAnchor,
+        type: 'ledger_audit',
+        title: `台账体检 · ${value.kind}`,
+        quote: items.length
+          ? items.slice(0, 3).map(i => i.message).join('；')
+          : `当前无 ${value.kind} 类型异常`,
+        metadata: {
+          issueKind: value.kind,
+          total: items.length,
+          bySeverity: audit.summary.by_severity,
+          items,
+        },
+        location: firstChapterId ? { chapterId: firstChapterId } : null,
+        stale: items.length === 0,
+      });
+    }
+
     return notFound(res);
   } catch (err) {
+    if (err && err.code && err.status) {
+      return res.status(err.status).json({ error: { code: err.code, message: err.message } });
+    }
     return next(err);
   }
 });

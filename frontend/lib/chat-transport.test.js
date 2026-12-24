@@ -1160,4 +1160,65 @@ describe("抗短连 E：streamChatOnce 流 POST 网络级重试一次（STREAM_F
 		expect(t.transport.isBusy()).toBe(false);
 		expect(t.calls.commit.at(-1).content).toBe("正文");
 	});
+
+	it("M4 多路复用 GET/HEAD 流不附加 body 与 Content-Type 请求头（防 Fetch TypeError）", async () => {
+		const store = hubModule.createStreamStore();
+		const captured = [];
+		const t = setup({
+			fetchImpl: (url, opts) => {
+				captured.push({ url, opts });
+				if (
+					(opts.method === "GET" || opts.method === "HEAD") &&
+					opts.body !== undefined
+				) {
+					throw new TypeError("Request with GET/HEAD method cannot have body.");
+				}
+				return Promise.resolve(
+					sseResponse([
+						ev({
+							simId: "sim-get-1",
+							seq: 1,
+							type: "simulation_started",
+							payload: { bookId: 1, turns: 1 },
+						}),
+						ev({
+							simId: "sim-get-1",
+							seq: 2,
+							type: "gm_observation",
+							payload: { turn: 1, characterId: 7, text: "雾色渐浓" },
+						}),
+						ev({
+							simId: "sim-get-1",
+							seq: 3,
+							type: "simulation_finished",
+							payload: { turns: 1 },
+						}),
+					]),
+				);
+			},
+		});
+
+		await t.transport.sendStream(
+			{ ignored: true },
+			{
+				bookId: 1,
+				runId: "sim-get-1",
+				endpoint: "/api/books/1/simulations/sim-get-1/stream",
+				method: "GET",
+				store,
+			},
+		);
+
+		expect(captured.length).toBe(1);
+		expect(captured[0].url).toBe("/api/books/1/simulations/sim-get-1/stream");
+		expect(captured[0].opts.method).toBe("GET");
+		expect(captured[0].opts.body).toBeUndefined();
+		expect(captured[0].opts.headers?.["Content-Type"]).toBeUndefined();
+		expect(store.getStream("sim-get-1", "7").transcript.content).toBe(
+			"雾色渐浓",
+		);
+		expect(store.getStream("sim-get-1", "default").transcript.status).toBe(
+			"finished",
+		);
+	});
 });

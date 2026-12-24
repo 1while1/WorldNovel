@@ -40,7 +40,7 @@ router.get('/:bookId/chapters', (req, res, next) => {
               c.volume_id, c.beat, c.drift_status, c.drift_note, c.locked, c.locked_at,
               c.relock_pending, c.revision,
               v.title AS volume_title, COALESCE(v.sort_order, 2147483647) AS volume_sort_order,
-              EXISTS(SELECT 1 FROM embeddings e WHERE e.chapter_id = c.id) AS indexed,
+              EXISTS(SELECT 1 FROM embeddings e WHERE e.chapter_id = c.id AND e.source_type = 'chapter_final') AS indexed,
               COALESCE(SUBSTR(c.content, 1, 100), '') AS content,
               COALESCE(LENGTH(c.content), 0) AS content_length
        FROM chapters c LEFT JOIN volumes v ON v.id = c.volume_id
@@ -132,6 +132,15 @@ router.put('/:bookId/chapters/:id', (req, res, next) => {
       book_summary_stale: bookSummaryStale,
       ...(applied.verification ? { verification: applied.verification } : {}),
     });
+
+    if (applied.changed && applied.contentChanged && applied.chapter && !applied.chapter.locked && String(applied.chapter.content || '').trim()) {
+      const indexer = require('../vector/indexer');
+      if (typeof indexer.indexDraftChapter === 'function') {
+        indexer.indexDraftChapter(Number(applied.chapter.id)).catch(err => {
+          console.error('[vector] 草稿索引失败:', err && err.message ? err.message : err);
+        });
+      }
+    }
   } catch (err) {
     if (err.code && err.status) {
       return res.status(err.status).json({
@@ -262,17 +271,24 @@ router.post('/:bookId/chapters/reindex', (req, res, next) => {
     const missing = db.get(
       `SELECT COUNT(*) AS n FROM chapters c
        WHERE c.book_id = ? AND c.locked = 1 AND c.content != ''
-         AND NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.chapter_id = c.id)`,
+         AND NOT EXISTS (
+           SELECT 1 FROM embeddings e
+           WHERE e.chapter_id = c.id AND e.source_type = 'chapter_final'
+         )`,
       [bookId]
     ).n;
     // execute:false 供测试/预览只查缺口不真正跑模型
-    const execute = !req.body || req.body.execute !== false;
-    if (missing > 0 && execute) {
-      require('../vector/indexer').indexBookMissing(bookId)
+    const body = req.body || {};
+    const execute = body.execute !== false;
+    const includeDrafts = body.include_drafts === true || body.includeDrafts === true;
+    const includeWorldEntries = body.include_world_entries === true || body.includeWorldEntries === true;
+    const shouldStart = execute && (missing > 0 || includeDrafts || includeWorldEntries);
+    if (shouldStart) {
+      require('../vector/indexer').indexBookMissing(bookId, { includeDrafts, includeWorldEntries })
         .then(r => console.log(`[vector] 手动重建完成 book=${bookId} chapters=${r.chapters} chunks=${r.chunks}`))
         .catch(e => console.error('[vector] 手动重建失败:', e.message));
     }
-    res.json({ started: missing > 0 && execute, missing });
+    res.json({ started: shouldStart, missing });
   } catch (err) {
     next(err);
   }

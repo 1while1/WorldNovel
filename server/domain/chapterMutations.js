@@ -93,7 +93,7 @@ function applyChapterMutationInTransaction({
   }
 
   if (Object.keys(changes).length === 0) {
-    return { chapter: existing, changed: false, autoUnlocked: false, invalidated: null, summaryStale: false, structureChanged: false, projection: null, verification: null };
+    return { chapter: existing, changed: false, contentChanged: false, autoUnlocked: false, invalidated: null, summaryStale: false, structureChanged: false, projection: null, verification: null };
   }
 
   const contentChanged = 'content' in changes;
@@ -168,6 +168,7 @@ function applyChapterMutationInTransaction({
   return {
     chapter: currentChapter(id),
     changed: true,
+    contentChanged,
     autoUnlocked,
     invalidated,
     summaryStale,

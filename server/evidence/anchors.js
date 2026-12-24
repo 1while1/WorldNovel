@@ -1,11 +1,15 @@
 const PATTERNS = [
   ['character', /^char:(\d+):([a-z][a-z0-9_]*)$/],
-  ['relation', /^rel:(rel_[a-zA-Z0-9_-]+)$/],
+  ['relation', /^(?:rel|relation):([a-zA-Z0-9_-]+)$/],
   ['event', /^event:(\d+)$/],
   ['thread', /^thread:(\d+)$/],
   ['chapter', /^ch:(\d+):p(\d+):([a-f0-9]+)$/],
   ['world', /^world:(\d+)$/],
   ['message', /^msg:(\d+)$/],
+  ['belief', /^belief:(\d+)$/],
+  ['character_state', /^character_state:(\d+):([a-z][a-z0-9_]*)$/],
+  ['world_entity', /^world_entity:(\d+)(?::([a-z][a-z0-9_]*))?$/],
+  ['ledger_audit', /^ledger_audit:([a-z][a-z0-9_]*)$/],
 ];
 
 function parseAnchor(anchor) {
@@ -13,8 +17,14 @@ function parseAnchor(anchor) {
   for (const [type, pattern] of PATTERNS) {
     const match = value.match(pattern);
     if (!match) continue;
-    if (type === 'character') return { type, id: Number(match[1]), field: match[2] };
+    if (type === 'character' || type === 'character_state') {
+      return { type, id: Number(match[1]), field: match[2] };
+    }
+    if (type === 'world_entity') {
+      return { type, id: Number(match[1]), field: match[2] || null };
+    }
     if (type === 'relation') return { type, id: match[1] };
+    if (type === 'ledger_audit') return { type, kind: match[1] };
     if (type === 'chapter') {
       return { type, id: Number(match[1]), paragraphIndex: Number(match[2]), hashPrefix: match[3] };
     }
@@ -36,4 +46,8 @@ module.exports = {
   thread: id => `thread:${id}`,
   world: id => `world:${id}`,
   message: id => `msg:${id}`,
+  belief: id => `belief:${id}`,
+  characterState: (id, field) => `character_state:${id}:${field}`,
+  worldEntity: (id, field) => (field ? `world_entity:${id}:${field}` : `world_entity:${id}`),
+  ledgerAudit: kind => `ledger_audit:${kind}`,
 };
