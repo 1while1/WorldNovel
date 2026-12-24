@@ -11,6 +11,25 @@ function toTrimmedString(value) {
   return String(value).trim();
 }
 
+function scheduleWorldEntryIndex(entryId) {
+  const id = Number(entryId);
+  if (!Number.isInteger(id) || id <= 0) return;
+  const indexer = require('../vector/indexer');
+  if (typeof indexer.indexWorldEntry !== 'function') return;
+  indexer.indexWorldEntry(id).catch(err => {
+    console.error('[vector] 世界观索引失败:', err && err.message ? err.message : err);
+  });
+}
+
+function removeWorldEntryIndex(entryId) {
+  const id = Number(entryId);
+  if (!Number.isInteger(id) || id <= 0) return;
+  const vectorStore = require('../vector/store');
+  if (typeof vectorStore.deleteWorldEntry === 'function') {
+    vectorStore.deleteWorldEntry(id);
+  }
+}
+
 function handle(res, next, work, status = 200) {
   try {
     res.status(status).json(work());
@@ -28,9 +47,13 @@ router.get('/:bookId/world/entities', (req, res, next) => {
 });
 
 router.post('/:bookId/world/entities', (req, res, next) => {
-  handle(res, next, () => ({
-    entity: worldEntities.createEntity(req.params.bookId, req.body || {}),
-  }), 201);
+  handle(res, next, () => {
+    const entity = worldEntities.createEntity(req.params.bookId, req.body || {});
+    if (entity && entity.legacy_world_entry_id) {
+      scheduleWorldEntryIndex(entity.legacy_world_entry_id);
+    }
+    return { entity };
+  }, 201);
 });
 
 router.get('/:bookId/world/entities/:entityId', (req, res, next) => {
@@ -41,16 +64,23 @@ router.get('/:bookId/world/entities/:entityId', (req, res, next) => {
 });
 
 router.patch('/:bookId/world/entities/:entityId', (req, res, next) => {
-  handle(res, next, () => ({
-    entity: worldEntities.updateEntity(req.params.bookId, req.params.entityId, req.body || {}),
-  }));
+  handle(res, next, () => {
+    const entity = worldEntities.updateEntity(req.params.bookId, req.params.entityId, req.body || {});
+    if (entity && entity.legacy_world_entry_id) {
+      scheduleWorldEntryIndex(entity.legacy_world_entry_id);
+    }
+    return { entity };
+  });
 });
 
 router.delete('/:bookId/world/entities/:entityId', (req, res, next) => {
-  handle(res, next, () => ({
-    entity: worldEntities.archiveEntity(req.params.bookId, req.params.entityId),
-    ok: true,
-  }));
+  handle(res, next, () => {
+    const entity = worldEntities.archiveEntity(req.params.bookId, req.params.entityId);
+    if (entity && entity.legacy_world_entry_id) {
+      removeWorldEntryIndex(entity.legacy_world_entry_id);
+    }
+    return { entity, ok: true };
+  });
 });
 
 router.get('/:bookId/world/entities/:entityId/states', (req, res, next) => {
@@ -131,6 +161,7 @@ router.post('/:bookId/world', (req, res, next) => {
       const mirrored = worldEntities.syncFromWorldEntry(req.params.bookId, created);
       return { entry: created, entity: mirrored };
     });
+    scheduleWorldEntryIndex(entry.id);
     return res.json({ entry, entity });
   } catch (err) {
     return next(err);
@@ -171,6 +202,7 @@ router.put('/:bookId/world/:id', (req, res, next) => {
       const mirrored = worldEntities.syncFromWorldEntry(req.params.bookId, updated);
       return { entry: updated, entity: mirrored };
     });
+    scheduleWorldEntryIndex(entry.id);
     return res.json({ entry, entity });
   } catch (err) {
     return next(err);
@@ -191,6 +223,7 @@ router.delete('/:bookId/world/:id', (req, res, next) => {
         [req.params.id, req.params.bookId]
       );
     });
+    removeWorldEntryIndex(existing.id);
     return res.json({ ok: true });
   } catch (err) {
     return next(err);
