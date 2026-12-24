@@ -36,11 +36,13 @@ export default function AgentSpace({
 	messages,
 	composer,
 	legacyBar,
+	domRefs,
 }) {
 	const t = topbar || {};
 	const p = preview || {};
 	const c = composer || {};
 	const lb = legacyBar || {};
+	const refs = domRefs || {};
 	return (
 		<>
 			<header className="topbar">
@@ -146,8 +148,13 @@ export default function AgentSpace({
 						</button>
 					</div>
 					{/* 叶容器：内容经 RunStatus 命令式写入（本片不管理其 children） */}
-					<div id="agent-run-card" className="run-card hidden" role="status" />
-					<AgentMessageList {...(messages || {})} />
+					<div
+						id="agent-run-card"
+						className="run-card hidden"
+						role="status"
+						ref={refs.runCardRef}
+					/>
+					<AgentMessageList {...(messages || {})} listRef={refs.messagesRef} />
 					<AgentPickBar {...(pickBar || {})} />
 					<form
 						id="agent-form"
@@ -159,6 +166,7 @@ export default function AgentSpace({
 					>
 						<textarea
 							id="agent-text"
+							ref={refs.textRef}
 							rows={3}
 							placeholder="例如：这本书埋了哪些伏笔？之前剧情里主角走到哪了？…（Ctrl+Enter 发送）"
 							value={c.value == null ? "" : c.value}

@@ -5,7 +5,7 @@
 // 结算态存内部 state：受控重渲不得把已结算卡打回 pending（T7-8）；需要按 status prop 强制换态时
 // 由父层给 key（remount，T7-3）。依赖全注入（deps：fetchImpl／toast／forgetPending／onResume／
 // pendingConversationId／sessionId），组件零全局读取、零 window.* 写入。
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
 	actionStatusMeta,
 	buildConfirmBody,
@@ -65,6 +65,15 @@ export default function AgentActionCard({
 	deps,
 }) {
 	const d = deps || {};
+	const depsRef = useRef(d);
+	depsRef.current = d;
+	const mountedRef = useRef(true);
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
 	const model = confirmCardModel({ conf, toolName, args, status });
 	// 结算中／结算后：key＝null 表示沿用 props 推导的 statusKey；text＝null 表示用状态表文案
 	const [settleState, setSettleState] = useState({
@@ -81,10 +90,24 @@ export default function AgentActionCard({
 			: actionStatusMeta(statusKey).text;
 
 	// :1753／:1760／:1766／:1776 ＋ :1754／:1761／:1767／:1779／:1785
-	function applyOutcome(oc) {
+	function applyOutcome(oc, origin) {
+		if (!mountedRef.current) return;
+		const latest = depsRef.current || {};
+		const currentActiveConv =
+			typeof latest.getActiveConversationId === "function"
+				? latest.getActiveConversationId()
+				: undefined;
+		const conversationSwitched =
+			origin.activeConv !== undefined &&
+			currentActiveConv !== undefined &&
+			currentActiveConv !== origin.activeConv;
+		const sessionChanged =
+			origin.sessionId !== undefined &&
+			latest.sessionId !== undefined &&
+			latest.sessionId !== origin.sessionId;
+		if (conversationSwitched || sessionChanged) return;
+
 		const cid = conf ? conf.id : null;
-		if (oc.forget && typeof d.forgetPending === "function")
-			d.forgetPending(cid);
 		// key='fail' 是「结算失败复位」哨兵（不是状态表键）：:1721 setConfirmCardStatus(ui,'pending')
 		// 把卡打回 pending（类名 status-pending），文案另写「确认失败」
 		setSettleState({
@@ -92,31 +115,59 @@ export default function AgentActionCard({
 			text: oc.statusText,
 			busy: false,
 		});
-		if (oc.toast && typeof d.toast === "function") d.toast(oc.toast);
-		// :1788 无论同意/拒绝/失败，都以系统事件 resume（串行由 hook 的 resumeAction 兜）
-		if (oc.shouldResume && typeof d.onResume === "function") d.onResume(cid);
+		if (oc.toast && typeof latest.toast === "function") latest.toast(oc.toast);
+		// :1788 无论同意/拒绝/失败，都以系统事件 resume（串行由 hook 的 resumeAction 兜）；
+		// 先发起 onResume 再清理 pending 存储，避免 resume 读不到 pendingConversationId 或丢失挂起态
+		if (oc.shouldResume && typeof latest.onResume === "function") {
+			const res = latest.onResume(cid);
+			if (oc.forget && typeof latest.forgetPending === "function") {
+				if (res && typeof res.then === "function") {
+					res.then(
+						() => latest.forgetPending(cid),
+						() => {
+							/* resume 失败时保留 pending 以便重试/恢复 */
+						},
+					);
+				} else {
+					latest.forgetPending(cid);
+				}
+			}
+			return;
+		}
+		if (oc.forget && typeof latest.forgetPending === "function") {
+			latest.forgetPending(cid);
+		}
 	}
 
 	async function doSettle(approve) {
 		if (busyRef.current) return; // 双保险：结算中不重复发起
 		busyRef.current = true;
+		const latestStart = depsRef.current || {};
 		const cid = conf ? conf.id : null;
+		const pendingConv =
+			typeof latestStart.pendingConversationId === "function"
+				? latestStart.pendingConversationId(cid)
+				: null;
+		const origin = {
+			pendingConv,
+			activeConv:
+				typeof latestStart.getActiveConversationId === "function"
+					? latestStart.getActiveConversationId()
+					: undefined,
+			sessionId: latestStart.sessionId,
+		};
 		// :1730-1732 点按即时：按钮禁用＋文案「执行中…」/「已拒绝」
 		setSettleState({ key: null, text: settleStartText(approve), busy: true });
 		let resp = null;
 		let data = null;
 		try {
-			const pendingConv =
-				typeof d.pendingConversationId === "function"
-					? d.pendingConversationId(cid)
-					: null;
-			const fetchImpl = d.fetchImpl || globalThis.fetch;
+			const fetchImpl = latestStart.fetchImpl || globalThis.fetch;
 			// :1737-1743 有会话 → conversation_id；否则回落 session_id
 			resp = await fetchImpl(`/api/agent/actions/${cid}/confirm`, {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify(
-					buildConfirmBody(approve, pendingConv, d.sessionId),
+					buildConfirmBody(approve, pendingConv, latestStart.sessionId),
 				),
 			});
 			try {
@@ -127,10 +178,12 @@ export default function AgentActionCard({
 		} catch (e) {
 			// :1745-1748 网络错误 → failConfirm(ui, e.message)
 			busyRef.current = false;
-			applyOutcome(settleOutcome({ error: e }));
+			if (!mountedRef.current) return;
+			applyOutcome(settleOutcome({ error: e }), origin);
 			return;
 		}
 		busyRef.current = false;
+		if (!mountedRef.current) return;
 		applyOutcome(
 			settleOutcome({
 				ok: Boolean(resp.ok),
@@ -138,6 +191,7 @@ export default function AgentActionCard({
 				errCode: data?.error?.code || "",
 				data: data,
 			}),
+			origin,
 		);
 	}
 

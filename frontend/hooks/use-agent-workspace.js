@@ -91,7 +91,7 @@ function messageOf(e) {
 }
 
 // 控制器：状态＋动作（React 只订阅快照）——所有异步链路都在这里，读 state 即最新值
-function createAgentController(depsRef, handoffRef) {
+function createAgentController(depsRef, handoffRef, domRefsRef) {
 	const el = (id) =>
 		typeof document === "undefined" ? null : document.getElementById(id);
 	const dep = (name) => (depsRef.current ? depsRef.current[name] : undefined);
@@ -150,7 +150,7 @@ function createAgentController(depsRef, handoffRef) {
 		return dep("runStatus");
 	}
 	function scrollBottom() {
-		scrollMessagesToBottom();
+		scrollMessagesToBottom(domRefsRef?.current?.messagesRef?.current);
 	}
 
 	// :23-35 sending/inited ＋:30-35 稳定 session id
@@ -161,6 +161,11 @@ function createAgentController(depsRef, handoffRef) {
 	let roundSeq = 0;
 	let sessionGen = 0;
 	let disposed = false;
+	let booksReqSeq = 0;
+	let convReqSeq = 0;
+	let boundaryReqSeq = 0;
+	let narrativeReqSeq = 0;
+	let historyReqSeq = 0;
 	let resourceReqSeq = 0;
 	let previewReqSeq = 0;
 	let lastLoadedMessageId = null; // :1186
@@ -210,6 +215,7 @@ function createAgentController(depsRef, handoffRef) {
 	};
 	const listeners = new Set();
 	function setState(patch) {
+		if (disposed) return;
 		state = { ...state, ...patch };
 		sending = state.sending;
 		for (const cb of listeners) cb();
@@ -265,6 +271,11 @@ function createAgentController(depsRef, handoffRef) {
 		disposed = true;
 		unsubscribeNarrativeScope();
 		sessionGen += 1;
+		booksReqSeq += 1;
+		convReqSeq += 1;
+		boundaryReqSeq += 1;
+		narrativeReqSeq += 1;
+		historyReqSeq += 1;
 		resourceReqSeq += 1;
 		previewReqSeq += 1;
 		if (agentAbort) {
@@ -323,7 +334,8 @@ function createAgentController(depsRef, handoffRef) {
 	// :2021-2035 统一任务卡（叶容器内容经 RunStatus 命令式写入）
 	function renderAgentRunCard() {
 		const RS = runStatus();
-		const host = el("agent-run-card");
+		const host =
+			domRefsRef?.current?.runCardRef?.current || el("agent-run-card");
 		if (!RS || !host) return null;
 		const model = RS.cardModel(
 			runCardInput({
@@ -374,10 +386,14 @@ function createAgentController(depsRef, handoffRef) {
 	// ---------- 只读取数 ----------
 	async function loadBooks() {
 		// :235-240
+		const reqSeq = ++booksReqSeq;
+		const reqGen = sessionGen;
 		try {
 			const data = await api("GET", "/api/books");
+			if (disposed || reqSeq !== booksReqSeq || reqGen !== sessionGen) return;
 			setState({ books: data?.books || [] });
 		} catch (_e) {
+			if (disposed || reqSeq !== booksReqSeq || reqGen !== sessionGen) return;
 			setState({ books: [] });
 		}
 	}
@@ -390,12 +406,17 @@ function createAgentController(depsRef, handoffRef) {
 
 	async function loadConversations() {
 		// :549-567
+		const reqSeq = ++convReqSeq;
+		const reqGen = sessionGen;
+		let list = [];
 		try {
 			const data = await api("GET", "/api/conversations?kind=agent");
-			setState({ conversations: Array.isArray(data) ? data : [] });
+			list = Array.isArray(data) ? data : [];
 		} catch (_e) {
-			setState({ conversations: [] });
+			list = [];
 		}
+		if (disposed || reqSeq !== convReqSeq || reqGen !== sessionGen) return;
+		setState({ conversations: list });
 		const saved = readKey(CONVERSATION_KEY);
 		let hit = null;
 		for (const c of state.conversations) {
@@ -414,6 +435,7 @@ function createAgentController(depsRef, handoffRef) {
 
 	async function loadBoundaryChapters() {
 		// :243-254
+		const reqSeq = ++boundaryReqSeq;
 		if (state.scope.kind !== "book") {
 			setState({ boundaryChapters: [], boundaryChapterId: null });
 			return;
@@ -432,6 +454,7 @@ function createAgentController(depsRef, handoffRef) {
 		}
 		if (
 			disposed ||
+			reqSeq !== boundaryReqSeq ||
 			reqGen !== sessionGen ||
 			state.scope.kind !== "book" ||
 			state.scope.bookId !== reqBookId
@@ -448,6 +471,7 @@ function createAgentController(depsRef, handoffRef) {
 	}
 
 	async function loadNarrativeScopeOptions(chapterOverride) {
+		const reqSeq = ++narrativeReqSeq;
 		if (state.scope.kind !== "book") {
 			setState({
 				branches: [],
@@ -476,6 +500,7 @@ function createAgentController(depsRef, handoffRef) {
 		]);
 		if (
 			disposed ||
+			reqSeq !== narrativeReqSeq ||
 			reqGen !== sessionGen ||
 			state.scope.kind !== "book" ||
 			state.scope.bookId !== reqBookId
@@ -505,6 +530,7 @@ function createAgentController(depsRef, handoffRef) {
 		// :1377-1391（失败不阻塞）
 		try {
 			const data = await api("GET", "/api/agent/tools");
+			if (disposed) return;
 			setState({ tools: data?.tools || [] });
 		} catch (_e) {
 			/* 忽略 */
@@ -627,9 +653,10 @@ function createAgentController(depsRef, handoffRef) {
 		}
 	}
 
-	// :621-656 服务端历史（整段重绘；sending 期不动，迟到结果按目标与 sessionGen 丢弃）
+	// :621-656 服务端历史（整段重绘；sending 期不动，迟到结果按目标与 sessionGen/historyReqSeq 丢弃）
 	async function renderServerHistory() {
 		const myGen = sessionGen;
+		const reqSeq = ++historyReqSeq;
 		setState({ picks: [] }); // :624-626 历史整段重绘 = 勾选作废
 		const conv = state.currentConversation;
 		if (!conv) {
@@ -649,6 +676,7 @@ function createAgentController(depsRef, handoffRef) {
 		} catch (e) {
 			if (
 				disposed ||
+				reqSeq !== historyReqSeq ||
 				myGen !== sessionGen ||
 				sending ||
 				!state.currentConversation ||
@@ -660,6 +688,7 @@ function createAgentController(depsRef, handoffRef) {
 		}
 		if (
 			disposed ||
+			reqSeq !== historyReqSeq ||
 			myGen !== sessionGen ||
 			!state.currentConversation ||
 			state.currentConversation.id !== convId
@@ -771,9 +800,11 @@ function createAgentController(depsRef, handoffRef) {
 	// :2085-2089 顶部「新会话」按钮（成功/失败都 toast）
 	async function newConversationFromButton() {
 		try {
-			await newConversation();
+			const created = await newConversation();
+			if (disposed || !created) return;
 			toast("已在当前范围开始新会话（原会话历史保留，可从会话列表切回）");
 		} catch (e) {
+			if (disposed) return;
 			toast(`新会话创建失败：${messageOf(e)}`);
 		}
 	}
@@ -865,18 +896,32 @@ function createAgentController(depsRef, handoffRef) {
 			)
 		)
 			return;
+		const convId = state.currentConversation.id;
+		const myGen = sessionGen;
 		try {
 			toast("正在压缩…");
 			const result = await api(
 				"POST",
-				`/api/conversations/${state.currentConversation.id}/compress`,
+				`/api/conversations/${convId}/compress`,
 				{ expectedLastMessageId: lastLoadedMessageId },
 			);
+			if (
+				disposed ||
+				myGen !== sessionGen ||
+				state.currentConversation?.id !== convId
+			)
+				return;
 			toast(
 				`已归档 ${result.coveredMessageIds.length} 条早期对话（估算 ${result.usageEstimate} tokens，真实占用以最近一次对话 usage 为准）`,
 			);
 			await renderServerHistory();
 		} catch (e) {
+			if (
+				disposed ||
+				myGen !== sessionGen ||
+				state.currentConversation?.id !== convId
+			)
+				return;
 			toast(`压缩失败：${messageOf(e)}`);
 		}
 	}
@@ -884,14 +929,28 @@ function createAgentController(depsRef, handoffRef) {
 	async function restoreConversation() {
 		// :1203-1212
 		if (!state.currentConversation) return;
+		const convId = state.currentConversation.id;
+		const myGen = sessionGen;
 		try {
 			const r = await api(
 				"POST",
-				`/api/conversations/${state.currentConversation.id}/compress/restore`,
+				`/api/conversations/${convId}/compress/restore`,
 			);
+			if (
+				disposed ||
+				myGen !== sessionGen ||
+				state.currentConversation?.id !== convId
+			)
+				return;
 			toast(`已还原 ${r.restored} 条归档对话`);
 			await renderServerHistory();
 		} catch (e) {
+			if (
+				disposed ||
+				myGen !== sessionGen ||
+				state.currentConversation?.id !== convId
+			)
+				return;
 			toast(`还原失败：${messageOf(e)}`);
 		}
 	}
@@ -953,6 +1012,8 @@ function createAgentController(depsRef, handoffRef) {
 			toast: (m) => toast(m),
 			forgetPending: (id) => forgetPendingStore(storage(), id), // :1300-1302
 			onResume: (cid) => resumeAction(cid),
+			getActiveConversationId: () =>
+				state.currentConversation ? state.currentConversation.id : null,
 			pendingConversationId: (cid) =>
 				pendingConversationIdOf(
 					storage(),
@@ -971,36 +1032,46 @@ function createAgentController(depsRef, handoffRef) {
 			if (disposed || originGen !== sessionGen) return;
 			pushOp(round, op);
 		};
-		const out = await consumeAgentStream(resp, {
-			onReasoningStart: () => emit(acc.onReasoningStart()),
-			onReasoningDelta: (delta) => emit(acc.onReasoningDelta(delta)),
-			onReasoningEnd: () => emit(acc.onReasoningEnd()),
-			onDelta: (delta) => emit(acc.onDelta(delta)),
-			onTextEnd: () => emit(acc.onTextEnd()),
-			onToolCall: (tc) => emit(acc.onToolCall(tc)),
-			onToolOutput: (to) => {
-				if (disposed || originGen !== sessionGen) return;
-				pushOp(
-					round,
-					acc.onToolOutput(to, {
-						conversationId: originConversationId || null,
-					}),
-				);
-			},
-			onDone: (result) => {
-				const op = acc.onDone(result);
-				emit(op.kind === "noop" ? { kind: "text-end" } : op);
-			},
-			onError: (info) => {
-				if (disposed || originGen !== sessionGen) return;
-				toast(`助手出错：${info.message || "未知错误"}`); // :1494-1496
-			},
-			onToolError: (info) => {
-				if (disposed || originGen !== sessionGen) return;
-				pushOp(round, acc.onToolError(info)); // :1499-1506
-				renderAgentRunCard(); // :1507
-			},
-		});
+		let toastedInStream = false;
+		let out;
+		try {
+			out = await consumeAgentStream(resp, {
+				onReasoningStart: () => emit(acc.onReasoningStart()),
+				onReasoningDelta: (delta) => emit(acc.onReasoningDelta(delta)),
+				onReasoningEnd: () => emit(acc.onReasoningEnd()),
+				onDelta: (delta) => emit(acc.onDelta(delta)),
+				onTextEnd: () => emit(acc.onTextEnd()),
+				onToolCall: (tc) => emit(acc.onToolCall(tc)),
+				onToolOutput: (to) => {
+					if (disposed || originGen !== sessionGen) return;
+					pushOp(
+						round,
+						acc.onToolOutput(to, {
+							conversationId: originConversationId || null,
+						}),
+					);
+				},
+				onDone: (result) => {
+					const op = acc.onDone(result);
+					emit(op.kind === "noop" ? { kind: "text-end" } : op);
+				},
+				onError: (info) => {
+					if (disposed || originGen !== sessionGen) return;
+					toastedInStream = true;
+					toast(`助手出错：${info.message || "未知错误"}`); // :1494-1496
+				},
+				onToolError: (info) => {
+					if (disposed || originGen !== sessionGen) return;
+					pushOp(round, acc.onToolError(info)); // :1499-1506
+					renderAgentRunCard(); // :1507
+				},
+			});
+		} catch (e) {
+			if (toastedInStream && e && typeof e === "object") {
+				e.__agentStreamToasted = true;
+			}
+			throw e;
+		}
 		if (!disposed && originGen === sessionGen && out.run)
 			lastRunSnapshot = out.run; // :1510
 		return {
@@ -1080,15 +1151,17 @@ function createAgentController(depsRef, handoffRef) {
 	}
 
 	// :1807-1880 续跑（串行队列：嵌套确认时后一次等前一次流结束；与 send 共享单飞锁）
-	async function runResume(cid) {
+	async function runResume(cid, capturedConversationId) {
 		if (disposed || sending || agentAbort) return;
 		const originGen = sessionGen;
 		const originConversationId =
-			pendingConversationIdOf(
-				storage(),
-				cid,
-				state.currentConversation ? state.currentConversation.id : null,
-			) || null;
+			capturedConversationId !== undefined
+				? capturedConversationId
+				: pendingConversationIdOf(
+						storage(),
+						cid,
+						state.currentConversation ? state.currentConversation.id : null,
+					) || null;
 		setSending(true);
 		const runAbort = createAbort();
 		agentAbort = runAbort;
@@ -1167,7 +1240,7 @@ function createAgentController(depsRef, handoffRef) {
 				}
 			} else {
 				pushOp(round, { kind: "bubble", text: `续跑出错了：${messageOf(e)}` }); // :1872
-				toast(messageOf(e)); // :1873
+				if (!e?.__agentStreamToasted) toast(messageOf(e)); // :1873
 			}
 		} finally {
 			if (agentAbort === runAbort) {
@@ -1178,6 +1251,7 @@ function createAgentController(depsRef, handoffRef) {
 			}
 		}
 		if (shouldReconcile && !disposed && originGen === sessionGen) {
+			forgetPendingStore(storage(), cid);
 			await renderServerHistory();
 			if (hasNewPending && !disposed && originGen === sessionGen) {
 				rebuildPendingCards();
@@ -1186,8 +1260,14 @@ function createAgentController(depsRef, handoffRef) {
 	}
 
 	function resumeAction(cid) {
-		// :1793-1798
-		const run = () => runResume(cid);
+		// :1793-1798（同步捕获 pendingConversationId，避免后续清理存储导致续跑丢失会话归属）
+		const capturedConversationId =
+			pendingConversationIdOf(
+				storage(),
+				cid,
+				state.currentConversation ? state.currentConversation.id : null,
+			) || null;
+		const run = () => runResume(cid, capturedConversationId);
 		resumeChain = resumeChain.then(run, run);
 		return resumeChain;
 	}
@@ -1302,7 +1382,7 @@ function createAgentController(depsRef, handoffRef) {
 				}
 			} else {
 				pushOp(round, { kind: "bubble", text: `出错了：${messageOf(e)}` }); // :1990
-				toast(messageOf(e)); // :1991
+				if (!e?.__agentStreamToasted) toast(messageOf(e)); // :1991
 			}
 		} finally {
 			if (agentAbort === runAbort) {
@@ -1429,14 +1509,16 @@ function createAgentController(depsRef, handoffRef) {
 	};
 }
 
-export function useAgentWorkspace(deps) {
+export function useAgentWorkspace(deps, domRefs) {
 	const depsRef = useRef(deps);
 	depsRef.current = deps;
+	const domRefsRef = useRef(domRefs);
+	domRefsRef.current = domRefs;
 	// 手交 hook（S5-8 出口件）经 ref 让控制器在回调期读到最新出口面
 	const handoffRef = useRef(null);
 	const ctrlRef = useRef(null);
 	if (!ctrlRef.current)
-		ctrlRef.current = createAgentController(depsRef, handoffRef);
+		ctrlRef.current = createAgentController(depsRef, handoffRef, domRefsRef);
 	const ctrl = ctrlRef.current;
 	// S5-8 出口件：deps 以委托对象传入（挂载时建一次），deps.api 等在被替换后仍读到最新值
 	const handoffDepsRef = useRef(null);

@@ -92,31 +92,60 @@ export async function parseResponseError(res, fallback) {
 	return error(msg, code, details, res.status);
 }
 
-// 任意错误载荷（Error 实例 / SSE error 事件的 error 字段 / 字符串）→ {message, code?, details?}
-export function normalizeError(err) {
-	if (err == null) return { message: "未知错误" };
-	if (typeof err === "string") return { message: err };
-	if (err instanceof Error) {
-		const out = { message: err.message || String(err) };
-		if (err.code !== undefined) out.code = err.code;
-		if (err.details !== undefined) out.details = err.details;
-		return out;
-	}
-	if (typeof err === "object") {
-		return {
-			message: err.message || err.errorText || err.msg || JSON.stringify(err),
-			code: err.code,
-			details: err.details,
-		};
-	}
-	return { message: String(err) };
-}
-
 // SDK 的 UI-Stream 把工具失败放在 tool-output-error / tool-input-error / tool-output-denied
 // 三个分片里（Vercel AI SDK：tool-error → tool-output-error）。服务端错误文案统一格式
 // `[CODE] 说明`（见 server/tools/adapters/ai-sdk.js 的 toolErrorText），这里把码与说明拆开，
 // 不靠猜：解析不到码就只给说明文本。此前这些分片被整段忽略，工具被拒绝的原因传不到页面。
 const CODE_PREFIX = /^\[([A-Z0-9_]{3,64})\]\s*(.*)$/;
+
+function parseErrorCodePrefix(text) {
+	if (typeof text !== "string") return null;
+	const m = CODE_PREFIX.exec(text.trim());
+	if (!m) return null;
+	return { code: m[1], message: m[2] || m[1] };
+}
+
+// 任意错误载荷（Error 实例 / SSE error 事件的 error 字段 / 字符串）→ {message, code?, details?}
+export function normalizeError(err) {
+	if (err == null) return { message: "未知错误" };
+	if (typeof err === "string") {
+		const parsed = parseErrorCodePrefix(err);
+		if (parsed) return { message: parsed.message, code: parsed.code };
+		return { message: err };
+	}
+	if (err instanceof Error) {
+		const out = { message: err.message || String(err) };
+		if (err.code !== undefined) {
+			out.code = err.code;
+		} else {
+			const parsed = parseErrorCodePrefix(out.message);
+			if (parsed) {
+				out.code = parsed.code;
+				out.message = parsed.message;
+			}
+		}
+		if (err.details !== undefined) out.details = err.details;
+		return out;
+	}
+	if (typeof err === "object") {
+		let message =
+			err.message || err.errorText || err.msg || JSON.stringify(err);
+		let code = err.code;
+		if (code == null || code === "") {
+			const parsed = parseErrorCodePrefix(message);
+			if (parsed) {
+				code = parsed.code;
+				message = parsed.message;
+			}
+		}
+		return {
+			message,
+			code,
+			details: err.details,
+		};
+	}
+	return { message: String(err) };
+}
 
 export function parseToolErrorText(text) {
 	const raw = String(text == null ? "" : text);
@@ -445,7 +474,22 @@ export async function consumeAgentStream(response, handlers) {
 					call(h.onDone, [{ text: text, run: run }], "onDone");
 					break;
 				case "error": {
-					const errInfo = normalizeError(part.errorText || part.error);
+					let errInfo;
+					if (part.error && typeof part.error === "object") {
+						const structured = normalizeError(part.error);
+						if (typeof part.errorText === "string" && part.errorText) {
+							const fromText = normalizeError(part.errorText);
+							errInfo = {
+								message: structured.message || fromText.message,
+								code: structured.code ?? fromText.code,
+								details: structured.details,
+							};
+						} else {
+							errInfo = structured;
+						}
+					} else {
+						errInfo = normalizeError(part.errorText || part.error);
+					}
 					streamError = errInfo;
 					call(h.onError, [errInfo], "onError");
 					break;
@@ -837,7 +881,7 @@ export function createStreamStore() {
 					actorId == null || actorId === "" ? "default" : actorId,
 				),
 				transcript,
-				lastSeq: 0,
+				lastSeq: -1,
 				pending: new Map(),
 				events: [],
 			};
@@ -865,17 +909,19 @@ export function createStreamStore() {
 			notify(env, lane);
 			return env;
 		}
-		lane.lastSeq = typeof env.seq === "number" ? env.seq : lane.lastSeq + 1;
-		const prevRunSeq = runLastSeq.get(lane.runId) || 0;
-		if (lane.lastSeq > prevRunSeq) {
-			runLastSeq.set(lane.runId, lane.lastSeq);
+		if (typeof env.seq === "number" && Number.isFinite(env.seq)) {
+			lane.lastSeq = env.seq;
+			const prevRunSeq = runLastSeq.has(lane.runId)
+				? runLastSeq.get(lane.runId)
+				: -1;
+			if (lane.lastSeq > prevRunSeq) {
+				runLastSeq.set(lane.runId, lane.lastSeq);
+			}
 		}
-		const stamped =
-			typeof env.seq === "number" ? env : { ...env, seq: lane.lastSeq };
-		foldEnvelopeIntoTranscript(lane.transcript, stamped);
-		lane.events.push(stamped);
-		notify(stamped, lane);
-		return stamped;
+		foldEnvelopeIntoTranscript(lane.transcript, env);
+		lane.events.push(env);
+		notify(env, lane);
+		return env;
 	}
 
 	function ingest(rawOrEnvelope, defaults) {
@@ -886,12 +932,20 @@ export function createStreamStore() {
 			return { applied, buffered: false, duplicate: false, lane };
 		}
 		if (typeof env.seq === "number" && Number.isFinite(env.seq)) {
-			if (env.seq <= lane.lastSeq) {
+			if (lane.lastSeq >= 0 && env.seq <= lane.lastSeq) {
 				return { applied: [], buffered: false, duplicate: true, lane };
 			}
-			const expectedLane = lane.lastSeq + 1;
-			const expectedRun = (runLastSeq.get(lane.runId) || 0) + 1;
-			if (env.seq > expectedLane && env.seq !== expectedRun) {
+			const expectedRun = runLastSeq.has(lane.runId)
+				? runLastSeq.get(lane.runId) + 1
+				: null;
+			const isImmediate =
+				lane.lastSeq < 0
+					? env.seq === 0 ||
+						env.seq === 1 ||
+						(expectedRun !== null && env.seq === expectedRun)
+					: env.seq === lane.lastSeq + 1 ||
+						(expectedRun !== null && env.seq === expectedRun);
+			if (!isImmediate) {
 				lane.pending.set(env.seq, env);
 				return { applied: [], buffered: true, duplicate: false, lane };
 			}
@@ -994,10 +1048,12 @@ export async function consumeMultiplexedStream(response, opts) {
 		runId: o.runId || "default",
 		actorId: o.actorId || "default",
 	};
+	const seenRunIds = new Set();
 	let aborted = false;
 	try {
 		await readSSE(response, (raw) => {
 			const res = store.ingest(raw, defaults);
+			if (res.lane?.runId) seenRunIds.add(res.lane.runId);
 			for (const env of res.applied) {
 				call(o.onEnvelope, [env, res.lane], "onEnvelope");
 			}
@@ -1005,20 +1061,48 @@ export async function consumeMultiplexedStream(response, opts) {
 	} catch (e) {
 		if (isAbortError(e)) {
 			aborted = true;
-			const run = store.getRun(defaults.runId);
-			for (const lane of run.actors) {
-				lane.transcript.aborted = true;
-				lane.transcript.status = "aborted";
+			const abortRunIds = seenRunIds.size
+				? [...seenRunIds]
+				: [String(defaults.runId)];
+			for (const rid of abortRunIds) {
+				const run = store.getRun(rid);
+				for (const lane of run.actors) {
+					lane.transcript.aborted = true;
+					lane.transcript.status = "aborted";
+				}
 			}
 		} else {
 			throw e;
 		}
 	}
-	store.flushPending(defaults.runId);
+	const targetRunIds = seenRunIds.size
+		? [...seenRunIds]
+		: [String(defaults.runId)];
+	for (const rid of targetRunIds) {
+		const flushed = store.flushPending(rid);
+		for (const env of flushed) {
+			const lane = store.getStream(env.runId, env.actorId);
+			call(o.onEnvelope, [env, lane], "onEnvelope");
+		}
+	}
+	const primaryRunId =
+		o.runId != null && o.runId !== ""
+			? String(o.runId)
+			: targetRunIds[0] || String(defaults.runId);
+	const actors = [];
+	const seenLaneKeys = new Set();
+	for (const rid of targetRunIds) {
+		for (const lane of store.getRun(rid).actors) {
+			if (!seenLaneKeys.has(lane.key)) {
+				seenLaneKeys.add(lane.key);
+				actors.push(lane);
+			}
+		}
+	}
 	const snapshot = {
-		runId: String(defaults.runId),
+		runId: primaryRunId,
 		aborted,
-		actors: store.getRun(defaults.runId).actors,
+		actors,
 	};
 	call(o.onDone, [snapshot], "onDone");
 	return snapshot;

@@ -23,19 +23,30 @@ const TOOL_RESULT_MAX = 800;
 export const FOLLOW_THROTTLE_MS = 200;
 
 let lastFollowAt = 0;
+let activeMessagesEl = null;
 
 function call(fn, ...args) {
 	if (typeof fn === "function") fn(...args);
 }
 
-export function scrollMessagesToBottom() {
-	if (typeof document === "undefined") return;
-	scrollToBottom(document.getElementById("agent-messages"));
+function resolveMessagesEl(target) {
+	if (target?.isConnected) return target;
+	if (
+		activeMessagesEl?.isConnected &&
+		activeMessagesEl.id === "agent-messages"
+	) {
+		return activeMessagesEl;
+	}
+	if (typeof document === "undefined") return null;
+	return document.getElementById("agent-messages");
 }
 
-export function followMessagesBottom() {
-	if (typeof document === "undefined") return;
-	const el = document.getElementById("agent-messages");
+export function scrollMessagesToBottom(target) {
+	scrollToBottom(resolveMessagesEl(target));
+}
+
+export function followMessagesBottom(target) {
+	const el = resolveMessagesEl(target);
 	if (!el) return;
 	const now = Date.now();
 	if (now >= lastFollowAt && now - lastFollowAt < FOLLOW_THROTTLE_MS) return;
@@ -99,11 +110,25 @@ export default function AgentMessageList({
 	onTogglePick,
 	pendingSlot,
 	liveSlot,
+	listRef,
 }) {
 	const ref = useRef(null);
-	useEffect(() => attachBottomFollow(ref.current), []);
+	const setNodeRef = (node) => {
+		ref.current = node;
+		if (typeof listRef === "function") listRef(node);
+		else if (listRef && typeof listRef === "object") listRef.current = node;
+	};
+	useEffect(() => {
+		const el = ref.current;
+		activeMessagesEl = el;
+		const detach = attachBottomFollow(el);
+		return () => {
+			if (activeMessagesEl === el) activeMessagesEl = null;
+			if (typeof detach === "function") detach();
+		};
+	}, []);
 	return (
-		<div id="agent-messages" className="chat-messages" ref={ref}>
+		<div id="agent-messages" className="chat-messages" ref={setNodeRef}>
 			{(items || []).map((m, i) => messageNode(m, i, picks, onTogglePick))}
 			{pendingSlot}
 			{liveSlot}

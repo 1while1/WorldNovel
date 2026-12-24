@@ -1196,4 +1196,166 @@ describe("chat-event-hub 引擎（逐字移植，镜像 Node 侧冻结口径）"
 			store2.getStream("sim-e", "default").transcript.errors[0].message,
 		).toBe("执行超时");
 	});
+
+	it("M5 接受 seq=0 且未编号帧不推进 lastSeq/runLastSeq，避免与后续编号帧冲突", () => {
+		const store = hub.createStreamStore();
+		// 1) 0-based 序列：seq=0 必须被接受而非丢弃，重复 seq=0 才判重
+		const r0 = store.ingest({
+			runId: "r-zero",
+			actorId: "a",
+			seq: 0,
+			type: "content",
+			payload: { text: "零" },
+		});
+		expect(r0.duplicate).toBe(false);
+		expect(r0.buffered).toBe(false);
+		expect(r0.applied.length).toBe(1);
+
+		const r0Dup = store.ingest({
+			runId: "r-zero",
+			actorId: "a",
+			seq: 0,
+			type: "content",
+			payload: { text: "重" },
+		});
+		expect(r0Dup.duplicate).toBe(true);
+
+		const r1 = store.ingest({
+			runId: "r-zero",
+			actorId: "a",
+			seq: 1,
+			type: "content",
+			payload: { text: "一" },
+		});
+		expect(r1.duplicate).toBe(false);
+		expect(store.getStream("r-zero", "a").transcript.content).toBe("零一");
+
+		// 2) 未编号帧（seq == null）不得推进 lastSeq/runLastSeq，后续 seq=0/seq=1 均不被误判重复
+		const rUnseq = store.ingest({
+			runId: "r-unseq",
+			actorId: "a",
+			type: "content",
+			payload: { text: "序前" },
+		});
+		expect(rUnseq.applied[0].seq).toBeNull();
+		expect(store.getStream("r-unseq", "a").lastSeq).toBe(-1);
+
+		const rFirstSeq = store.ingest({
+			runId: "r-unseq",
+			actorId: "a",
+			seq: 1,
+			type: "content",
+			payload: { text: "正一" },
+		});
+		expect(rFirstSeq.duplicate).toBe(false);
+		expect(rFirstSeq.buffered).toBe(false);
+		expect(store.getStream("r-unseq", "a").transcript.content).toBe("序前正一");
+	});
+
+	it("M6 consumeMultiplexedStream 追踪真实信封 runId、flushPending 回调 onEnvelope 并正确处理中止", async () => {
+		// 1) 未传 opts.runId 时，追踪信封自带 simId，且流结束时 flushPending 的信封必须回调 onEnvelope
+		const store = hub.createStreamStore();
+		const received = [];
+		const res = sseResponse([
+			`data: ${JSON.stringify({ simId: "sim-real-1", actorId: "alpha", seq: 3, type: "content", payload: { text: "迟到乱序帧" } })}\n\n`,
+		]);
+		const snap = await hub.consumeMultiplexedStream(res, {
+			store,
+			onEnvelope: (env) =>
+				received.push(`${env.runId}:${env.actorId}:${env.seq}`),
+		});
+		expect(snap.runId).toBe("sim-real-1");
+		expect(snap.actors.length).toBe(1);
+		expect(snap.actors[0].transcript.content).toBe("迟到乱序帧");
+		expect(received).toEqual(["sim-real-1:alpha:3"]);
+
+		// 2) 中止时标记真实信封 runId 对应的通道为 aborted
+		const store2 = hub.createStreamStore();
+		const abortErr = new Error("aborted");
+		abortErr.name = "AbortError";
+		let chunkCount = 0;
+		const abortingRes = new Response(
+			new ReadableStream({
+				pull(controller) {
+					if (chunkCount === 0) {
+						chunkCount += 1;
+						controller.enqueue(
+							new TextEncoder().encode(
+								`data: ${JSON.stringify({ simId: "sim-abort-9", actorId: "beta", seq: 1, type: "content", payload: { text: "半句" } })}\n\n`,
+							),
+						);
+						return;
+					}
+					controller.error(abortErr);
+				},
+			}),
+			{ status: 200, headers: { "Content-Type": "text/event-stream" } },
+		);
+		const snapAbort = await hub.consumeMultiplexedStream(abortingRes, {
+			store: store2,
+		});
+		expect(snapAbort.aborted).toBe(true);
+		expect(snapAbort.runId).toBe("sim-abort-9");
+		expect(snapAbort.actors.length).toBe(1);
+		expect(snapAbort.actors[0].transcript.aborted).toBe(true);
+		expect(snapAbort.actors[0].transcript.status).toBe("aborted");
+	});
+
+	it("P2 consumeAgentStream 与 normalizeError 保留结构化错误码/details 并解析 [CODE] 前缀", async () => {
+		// 1) 同时存在 errorText 与结构化 error 对象：不让 errorText 覆盖 error.code / error.details
+		const seenStructured = [];
+		await expect(
+			hub.consumeAgentStream(
+				sseResponse([
+					`data: ${JSON.stringify({
+						type: "error",
+						errorText: "[WATCHDOG_TIMEOUT] 运行超时",
+						error: {
+							code: "WATCHDOG_TIMEOUT",
+							message: "运行超时",
+							details: { timeoutMs: 30000 },
+						},
+					})}\n\n`,
+				]),
+				{ onError: (info) => seenStructured.push(info) },
+			),
+		).rejects.toMatchObject({
+			code: "WATCHDOG_TIMEOUT",
+			message: "运行超时",
+			details: { timeoutMs: 30000 },
+		});
+		expect(seenStructured).toEqual([
+			{
+				code: "WATCHDOG_TIMEOUT",
+				message: "运行超时",
+				details: { timeoutMs: 30000 },
+			},
+		]);
+
+		// 2) 仅有 [CODE] 前缀的 errorText：解析出 code 而不是回落到 STREAM_INTERRUPTED
+		const seenPrefixed = [];
+		await expect(
+			hub.consumeAgentStream(
+				sseResponse([
+					`data: ${JSON.stringify({
+						type: "error",
+						errorText: "[RATE_LIMITED] 请求过于频繁",
+					})}\n\n`,
+				]),
+				{ onError: (info) => seenPrefixed.push(info) },
+			),
+		).rejects.toMatchObject({
+			code: "RATE_LIMITED",
+			message: "请求过于频繁",
+		});
+		expect(seenPrefixed).toEqual([
+			{ code: "RATE_LIMITED", message: "请求过于频繁" },
+		]);
+
+		// 3) normalizeError 直接解析字符串/Error/对象中的 [CODE] 前缀
+		expect(hub.normalizeError("[MODEL_OVERLOADED] 模型繁忙")).toEqual({
+			code: "MODEL_OVERLOADED",
+			message: "模型繁忙",
+		});
+	});
 });

@@ -15,7 +15,7 @@
 //      模型与 DOM 一致即视为已处理 ⇒ 两条路恰好一次（lib togglePick 是「按消息 id 置位」幂等）。
 // 依赖注入面：getApp() 五方法／fetch／localStorage／runStatus／BookShell.readWritingReturn。
 
-import { createElement, useEffect, useRef } from "react";
+import { createElement, useEffect, useLayoutEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { useAgentWorkspace } from "../hooks/use-agent-workspace.js";
 import { getApp } from "../lib/app-runtime.js";
@@ -43,8 +43,12 @@ function buildDeps() {
 	};
 }
 
-function AgentWorkspace({ deps, onReady }) {
-	const ws = useAgentWorkspace(deps);
+function AgentWorkspace({ deps, onReady, clearStaticDuplicate }) {
+	const textRef = useRef(null);
+	const messagesRef = useRef(null);
+	const runCardRef = useRef(null);
+	const domRefs = useRef({ textRef, messagesRef, runCardRef }).current;
+	const ws = useAgentWorkspace(deps, domRefs);
 	const submitRef = useRef(ws.submit);
 	submitRef.current = ws.submit;
 	const showRef = useRef(ws.show);
@@ -53,9 +57,23 @@ function AgentWorkspace({ deps, onReady }) {
 	const spRef = useRef(ws.spaceProps);
 	spRef.current = ws.spaceProps;
 	const startedRef = useRef(false);
+	// 当经 AppRouter 渲染到 #app-root 时，清理隐藏静态壳 #page-agent 内的重复 ID 节点，
+	// 避免先序隐藏 DOM 劫持 document.getElementById("agent-*") 查询
+	useLayoutEffect(() => {
+		if (!clearStaticDuplicate || typeof document === "undefined") return;
+		const staticPage = document.getElementById("page-agent");
+		if (
+			staticPage &&
+			!staticPage.__mozhenAgentRoot &&
+			staticPage.classList.contains("hidden") &&
+			(!textRef.current || !staticPage.contains(textRef.current))
+		) {
+			staticPage.replaceChildren();
+		}
+	}, [clearStaticDuplicate]);
 	// :2045-2050 Ctrl/Cmd+Enter → send()（原生直挂；卸载即摘）
 	useEffect(() => {
-		const el = document.getElementById("agent-text");
+		const el = textRef.current || document.getElementById("agent-text");
 		if (!el) return;
 		const onKeyDown = (ev) => {
 			if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
@@ -69,13 +87,14 @@ function AgentWorkspace({ deps, onReady }) {
 	// 命令式写值兜底（元素级原生监听，挂载期注册、卸载/重挂即摘）
 	useEffect(() => {
 		let mounted = true;
-		const ta = document.getElementById("agent-text");
+		const ta = textRef.current || document.getElementById("agent-text");
 		const onInput = () => {
 			const c = spRef.current?.composer;
 			if (c && typeof c.onChange === "function") c.onChange(ta.value);
 		};
 		if (ta) ta.addEventListener("input", onInput);
-		const list = document.getElementById("agent-messages");
+		const list =
+			messagesRef.current || document.getElementById("agent-messages");
 		const onNativeChange = (ev) => {
 			const t = ev.target;
 			if (t?.type !== "checkbox" || !t.dataset) return;
@@ -103,19 +122,20 @@ function AgentWorkspace({ deps, onReady }) {
 			if (list) list.removeEventListener("change", onNativeChange);
 		};
 	}, []);
-	// show 序列每次挂载只跑一次；onReady 让调用方（AppRouter 模块直取 showAgentWorkspace，AppRouter.jsx:98）能 await 整个装载序列（P6-2 前＝window.AgentPage.show() 旧名桥路径）
+	// show 序列每次挂载只跑一次；无 onReady（如 AppRouter 直接渲染 AgentWorkspaceView）时也必须触发启动序列
 	useEffect(() => {
 		if (startedRef.current) return;
 		startedRef.current = true;
-		if (typeof onReady === "function") onReady(showRef.current());
+		const p = showRef.current();
+		if (typeof onReady === "function") onReady(p);
 	}, [onReady]);
-	return <AgentSpace {...ws.spaceProps} />;
+	return <AgentSpace {...ws.spaceProps} domRefs={domRefs} />;
 }
 
 export function AgentWorkspaceView() {
 	const depsRef = useRef(null);
 	if (!depsRef.current) depsRef.current = buildDeps();
-	return <AgentWorkspace deps={depsRef.current} />;
+	return <AgentWorkspace deps={depsRef.current} clearStaticDuplicate />;
 }
 
 // 挂载（#page-agent 缺失即 no-op）；返回「本次 show 序列完成」的 promise

@@ -7,11 +7,12 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { act } from "react";
+import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setAppForTests } from "../lib/app-runtime.js";
 import { runStatus } from "../lib/run-status.js";
 import { updateAgentReturnLink } from "../pages/BookShell.jsx";
-import { showAgentWorkspace } from "./AgentWorkspace.jsx";
+import { AgentWorkspaceView, showAgentWorkspace } from "./AgentWorkspace.jsx";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -579,5 +580,73 @@ describe("T5 AgentWorkspace（挂载件）", () => {
 		});
 		expect(el("agent-messages").textContent).not.toContain("旧挂载迟到帧");
 		expect(el("agent-messages").textContent).not.toContain("（已停止生成）");
+	});
+
+	it("T5-11 AgentWorkspaceView（#/agent 声明式路由）：无 onReady 也自动启动加载，且清理先序隐藏静态 #page-agent 重复 ID", async () => {
+		await boot();
+		// 模拟真实 index.html：先序存在隐藏的静态 #page-agent（含 40 个重复 #agent-* ID），
+		// AppRouter 在其后的 #app-root 中声明式渲染 AgentWorkspaceView
+		const staticPage = el("page-agent");
+		expect(staticPage.classList.contains("hidden")).toBe(true);
+		const appRoot = document.createElement("div");
+		appRoot.id = "app-root";
+		document.body.appendChild(appRoot);
+		const viewRoot = createRoot(appRoot);
+		try {
+			await act(async () => {
+				viewRoot.render(<AgentWorkspaceView />);
+			});
+			await act(async () => {
+				await new Promise((r) => setTimeout(r, 40));
+			});
+			// 1. 必须自动触发 show() 启动序列，加载 books/conversations/history/tools
+			expect(requests.some((r) => r.url === "/api/books")).toBe(true);
+			expect(
+				requests.some(
+					(r) => r.url.indexOf("/api/conversations?kind=agent") === 0,
+				),
+			).toBe(true);
+			expect(
+				requests.some((r) => r.url.indexOf("/messages?limit=200") > 0),
+			).toBe(true);
+			expect(requests.some((r) => r.url === "/api/agent/tools")).toBe(true);
+			// 2. 先序隐藏静态壳的重复 ID 已清空，全局仅剩活动 React 树中的唯一实例
+			expect(staticPage.children.length).toBe(0);
+			expect(document.querySelectorAll("#agent-text").length).toBe(1);
+			expect(document.querySelectorAll("#agent-messages").length).toBe(1);
+			expect(document.querySelectorAll("#agent-run-card").length).toBe(1);
+			expect(appRoot.contains(el("agent-text"))).toBe(true);
+			expect(appRoot.contains(el("agent-messages"))).toBe(true);
+			expect(appRoot.contains(el("agent-run-card"))).toBe(true);
+			// 3. 历史消息与 Ctrl+Enter 均作用于活动视图而非隐藏静态壳
+			expect(el("agent-messages").textContent).toContain("这是服务端历史回复");
+			await act(async () => {
+				setInputValue(el("agent-text"), "通过 AgentWorkspaceView 发送");
+			});
+			await act(async () => {
+				el("agent-text").dispatchEvent(
+					new KeyboardEvent("keydown", {
+						key: "Enter",
+						ctrlKey: true,
+						bubbles: true,
+						cancelable: true,
+					}),
+				);
+				await new Promise((r) => setTimeout(r, 30));
+			});
+			expect(
+				requests.some(
+					(r) =>
+						r.method === "POST" &&
+						r.url === "/api/agent/chat" &&
+						r.body?.content === "通过 AgentWorkspaceView 发送",
+				),
+			).toBe(true);
+		} finally {
+			await act(async () => {
+				viewRoot.unmount();
+			});
+			appRoot.remove();
+		}
 	});
 });

@@ -380,4 +380,99 @@ describe("T7 AgentActionCard（确认卡）", () => {
 		);
 		expect(deps.forgetPending).toHaveBeenCalledTimes(1);
 	});
+
+	it("T7-9 结算顺序：先发起 onResume 再 forgetPending；异步 onResume 失败时不丢失 pending", async () => {
+		const order = [];
+		let resolveResume;
+		const deps = makeDeps({
+			onResume: vi.fn(
+				() =>
+					new Promise((resolve) => {
+						order.push("onResume:start");
+						resolveResume = () => {
+							order.push("onResume:resolve");
+							resolve();
+						};
+					}),
+			),
+			forgetPending: vi.fn(() => {
+				order.push("forgetPending");
+			}),
+		});
+		await render({ deps, key: "order-ok" });
+		await clickButton("同意执行");
+		// onResume 已发起但尚未完成时，不得提前删除 pending
+		expect(order).toEqual(["onResume:start"]);
+		expect(deps.forgetPending).not.toHaveBeenCalled();
+		await act(async () => {
+			resolveResume();
+			await Promise.resolve();
+		});
+		expect(order).toEqual([
+			"onResume:start",
+			"onResume:resolve",
+			"forgetPending",
+		]);
+
+		// onResume 拒绝时保留 pending，不误删
+		const failDeps = makeDeps({
+			onResume: vi.fn(() => Promise.reject(new Error("resume failed"))),
+			forgetPending: vi.fn(),
+		});
+		await render({ deps: failDeps, key: "order-fail" });
+		await clickButton("同意执行");
+		await act(async () => {
+			await Promise.resolve();
+		});
+		expect(failDeps.onResume).toHaveBeenCalledTimes(1);
+		expect(failDeps.forgetPending).not.toHaveBeenCalled();
+	});
+
+	it("T7-10 生命周期与会话切换守卫：确认飞行中卸载或切会话时，不得跨会话触发 onResume", async () => {
+		// 1) 卸载守卫
+		let resolveConfirm1;
+		const depsUnmount = makeDeps({
+			fetchImpl: vi.fn(
+				() =>
+					new Promise((resolve) => {
+						resolveConfirm1 = () =>
+							resolve(jsonResponse({ status: "approved" }));
+					}),
+			),
+		});
+		await render({ deps: depsUnmount, key: "unmount-guard" });
+		await clickButton("同意执行");
+		await act(async () => {
+			root.render(null);
+		});
+		await act(async () => {
+			resolveConfirm1();
+			await Promise.resolve();
+		});
+		expect(depsUnmount.onResume).not.toHaveBeenCalled();
+		expect(depsUnmount.forgetPending).not.toHaveBeenCalled();
+
+		// 2) 切换会话守卫
+		let activeConv = "c-1";
+		let resolveConfirm2;
+		const depsSwitch = makeDeps({
+			getActiveConversationId: () => activeConv,
+			fetchImpl: vi.fn(
+				() =>
+					new Promise((resolve) => {
+						resolveConfirm2 = () =>
+							resolve(jsonResponse({ status: "approved" }));
+					}),
+			),
+		});
+		await render({ deps: depsSwitch, key: "switch-guard" });
+		await clickButton("同意执行");
+		activeConv = "c-2";
+		await act(async () => {
+			resolveConfirm2();
+			await Promise.resolve();
+		});
+		expect(depsSwitch.onResume).not.toHaveBeenCalled();
+		expect(depsSwitch.forgetPending).not.toHaveBeenCalled();
+	});
 });
