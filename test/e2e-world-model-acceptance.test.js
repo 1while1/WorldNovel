@@ -38,14 +38,21 @@ test('Issue #62 E2E World-Model Acceptance: 2 factions, 3 characters, 30-day off
   const s2 = report.stages.stage2ThirtyDayOffscreen;
   assert.equal(s2.status, 'finished');
   assert.ok(s2.worldDayReached >= 30, `expected >= 30 story days, got ${s2.worldDayReached}`);
+  assert.ok(s2.elapsedDays >= 30, `expected >= 30 elapsed days, got ${s2.elapsedDays}`);
   assert.ok(s2.offscreenEventsCount > 0, 'must generate offscreen events');
   assert.ok(s2.discoveredCluesCount > 0, 'protagonist must discover offscreen clues');
+  assert.ok(s2.causalEdgeCount > 0, 'must persist branch-scoped event_causal_edges');
   assert.equal(s2.causalChainVerified, true);
+  assert.equal(s2.firstBreakpoint, null);
+  assert.equal(s2.requestedProactiveMode, true);
+  assert.equal(s2.effectiveProactiveMode, true);
+  assert.ok(s2.proactiveScheduleEventCount >= s2.turnsExecuted);
 
   // Stage 3: Independent branch comparison without polluting main branch
   const s3 = report.stages.stage3BranchComparison;
-  assert.equal(s3.outcomesDiverged, true, 'alternate branch must produce divergent outcome');
-  assert.equal(s3.mainBranchUnpolluted, true, 'main branch must remain unpolluted');
+  assert.equal(s3.singleVariableControl, true, 'Stage 3 must isolate only secret_reef_map with identical run config');
+  assert.equal(s3.outcomesDiverged, true, 'alternate branch must produce structured divergent outcome');
+  assert.equal(s3.mainBranchUnpolluted, true, 'all 9 canonical tables must remain unpolluted');
 
   // Stage 4: Interrupt, v5 backup, delete, restore, resume idempotency + behavioral equivalence (#107)
   const s4 = report.stages.stage4BackupRestoreResume;

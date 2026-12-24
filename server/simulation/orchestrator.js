@@ -17,6 +17,7 @@ const disclosureGate = require('../domain/disclosureGate');
 const epistemic = require('../domain/epistemic');
 const scenes = require('../domain/scenes');
 const worldClock = require('../domain/worldClock');
+const causalGraph = require('../domain/causalGraph');
 const actionAdjudicator = require('../domain/actionAdjudicator');
 const storyLedger = require('../domain/storyLedger');
 const simulationControl = require('../domain/simulationControl');
@@ -4872,6 +4873,100 @@ function executeSimulationLoop(session, {
               }
             }
             session.worldClockDay = nextWorldDay;
+            if (wave4ReadyForCommit) {
+              try {
+                worldClock.setWorldClock(db, book.id, {
+                  branchId: numericBranchId,
+                  current_story_time: nextWorldDay,
+                  calendar_unit: 'day',
+                });
+              } catch (_) {
+                // Best-effort world clock persistence
+              }
+            }
+          }
+
+          // Persist branch-scoped causal edges linking previously discovered offscreen clues
+          // to the protagonist's subsequent turn response (Issue #108, idempotent across resume).
+          if (wave4ReadyForCommit && session.protagonistId && session.offscreenEnabled !== false) {
+            const protagonistAction = canonicalActions.find(
+              a => Number(a.characterId) === Number(session.protagonistId)
+            );
+            if (protagonistAction) {
+              try {
+                const discoveryEdges = db.all(
+                  `SELECT e.target_event_id AS discovery_event_id, e.precondition_key,
+                          se.story_time_order AS discovered_day
+                   FROM event_causal_edges e
+                   JOIN story_events se ON se.id = e.target_event_id
+                   WHERE e.book_id = ?
+                     AND COALESCE(e.branch_id, 0) = COALESCE(?, 0)
+                     AND e.edge_type = 'enables'
+                     AND e.precondition_key LIKE 'offscreen_event:%'
+                     AND COALESCE(se.story_time_order, 0) <= ?
+                     AND NOT EXISTS (
+                       SELECT 1 FROM event_causal_edges out_e
+                       WHERE out_e.book_id = e.book_id
+                         AND COALESCE(out_e.branch_id, 0) = COALESCE(e.branch_id, 0)
+                         AND out_e.source_event_id = e.target_event_id
+                         AND out_e.edge_type = 'caused_by'
+                         AND out_e.actor_character_id = ?
+                     )
+                   ORDER BY e.id ASC`,
+                  [book.id, numericBranchId, prevWorldDay, Number(session.protagonistId)]
+                );
+                if (discoveryEdges.length > 0) {
+                  const titlePrefix = `[sim_turn:${session.id}:t${turn}:c${Number(session.protagonistId)}]`;
+                  let responseEvent = db.get(
+                    `SELECT id FROM story_events
+                     WHERE book_id = ? AND COALESCE(branch_id, 0) = COALESCE(?, 0)
+                       AND origin = 'cascade' AND title LIKE ?
+                     ORDER BY id ASC LIMIT 1`,
+                    [book.id, numericBranchId, `${titlePrefix}%`]
+                  );
+                  if (!responseEvent) {
+                    const actionSummary = String(protagonistAction.action || resolutionText || '').trim().slice(0, 400);
+                    const respTitle = `${titlePrefix} ${actionSummary || '主角回应离场线索'}`.slice(0, 180);
+                    const respInserted = db.run(
+                      `INSERT INTO story_events
+                       (book_id, branch_id, title, summary, chapter_id, story_time_order, narrative_sequence,
+                        importance, origin, created_by, created_at)
+                       VALUES (?, ?, ?, ?, NULL, ?, ?, 'normal', 'cascade', 'simulation', ?)`,
+                      [
+                        book.id,
+                        numericBranchId,
+                        respTitle,
+                        actionSummary || resolutionText.slice(0, 400),
+                        Number(session.worldClockDay ?? prevWorldDay),
+                        turn,
+                        new Date().toISOString(),
+                      ]
+                    );
+                    responseEvent = { id: Number(respInserted.lastInsertRowid) };
+                  }
+                  const responseEventId = Number(responseEvent.id);
+                  for (const de of discoveryEdges) {
+                    try {
+                      causalGraph.createCausalEdge(book.id, {
+                        source_event_id: Number(de.discovery_event_id),
+                        target_event_id: responseEventId,
+                        edge_type: 'caused_by',
+                        branch_id: numericBranchId,
+                        actor_character_id: Number(session.protagonistId),
+                        precondition_key: String(de.precondition_key || ''),
+                        note: `第${turn}回合主角基于线索（${de.precondition_key}）作出回应`,
+                      });
+                    } catch (edgeErr) {
+                      if (edgeErr?.code !== 'CAUSAL_EDGE_EXISTS') {
+                        throw edgeErr;
+                      }
+                    }
+                  }
+                }
+              } catch (_) {
+                // Best-effort causal edge persistence
+              }
+            }
           }
 
           const turnEntry = {
@@ -5221,6 +5316,17 @@ function startSimulation(options = {}) {
   });
   sessions.set(simId, session);
   persistSession(session);
+  if (daysPerTurn != null || horizonDays != null || offscreenEnabled || worldClockDayRaw !== undefined) {
+    try {
+      worldClock.setWorldClock(db, book.id, {
+        branchId: numericBranchId,
+        current_story_time: session.worldClockDay,
+        calendar_unit: 'day',
+      });
+    } catch (_) {
+      // Best-effort world clock initialization
+    }
+  }
 
   const gateConfig = options.disclosureGate && typeof options.disclosureGate === 'object'
     ? options.disclosureGate

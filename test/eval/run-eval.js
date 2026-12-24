@@ -238,6 +238,19 @@ function summarizeNumericMetric(values) {
 
 function buildRepeatSummary(repeatRuns) {
   const pick = fn => summarizeNumericMetric(repeatRuns.map(fn));
+  const pickScorecard = bucket => {
+    const cards = repeatRuns
+      .map(r => r.dimensions?.simulation?.scorecards?.[bucket])
+      .filter(Boolean);
+    if (!cards.length) return null;
+    return {
+      runs: cards.length,
+      goalCompletionRate: summarizeNumericMetric(cards.map(c => c.goalCompletionRate)),
+      povLeakageRate: summarizeNumericMetric(cards.map(c => c.povLeakageRate)),
+      proactiveScheduleEventCount: summarizeNumericMetric(cards.map(c => c.proactiveScheduleEventCount)),
+      effectiveProactiveRuns: cards.filter(c => c.effectiveProactiveMode === true).length,
+    };
+  };
   return {
     repeats: repeatRuns.length,
     extractionMacroF1: pick(r => r.dimensions.extraction.macro.f1),
@@ -247,6 +260,11 @@ function buildRepeatSummary(repeatRuns) {
     graphragSearchEvidenceP95Ms: pick(r => r.dimensions.graphragLatency.multiHopQuery.searchEvidence.p95Ms),
     simGoalCompletionRate: pick(r => r.dimensions.simulation.goalCompletionRate),
     simPovLeakageRate: pick(r => r.dimensions.simulation.povLeakage.rate),
+    simScorecards: {
+      replay: pickScorecard('replay'),
+      passive: pickScorecard('passive'),
+      proactive: pickScorecard('proactive'),
+    },
     proseClaimSupportRate: pick(r => r.dimensions.proseSupport.claimSupportRate),
     proseKeyEventCoverageRate: pick(r => r.dimensions.proseSupport.keyEventCoverageRate),
     sensitivityOverallRecall: pick(r => r.dimensions.sensitivity?.overallRecall),
@@ -307,11 +325,39 @@ function mergeTelemetryAcrossRepeats(repeatRuns, opts) {
   };
 }
 
-function buildProvenance(opts) {
+function extractProactiveCard(sim) {
+  if (!sim || typeof sim !== 'object') return null;
+  if (sim.scorecards?.proactive) return sim.scorecards.proactive;
+  if (sim.perMode?.proactive) return sim.perMode.proactive;
+  if (sim.perMode?.autonomous) return sim.perMode.autonomous;
+  return null;
+}
+
+function buildProvenance(opts, simDimension = null) {
   const reasons = [];
+  const proactiveRequested = ['proactive', 'autonomous', 'both', 'all'].includes(opts.simMode);
+  const proactiveCard = extractProactiveCard(simDimension);
+  const requestedProactiveMode = proactiveCard
+    ? Boolean(proactiveCard.requestedProactiveMode)
+    : Boolean(simDimension?.requestedProactiveMode ?? proactiveRequested);
+  const effectiveProactiveMode = proactiveCard
+    ? Boolean(proactiveCard.effectiveProactiveMode)
+    : Boolean(simDimension?.effectiveProactiveMode);
+  const proactiveScheduleEventCount = proactiveCard
+    ? Number(proactiveCard.proactiveScheduleEventCount || 0)
+    : Number(simDimension?.proactiveScheduleEventCount || 0);
+
   if (opts.mode === 'mock') reasons.push('mode=mock (deterministic offline fixtures)');
   if (opts.repeats < 2) reasons.push(`repeats=${opts.repeats} (< 2 required for variance certification)`);
-  if (opts.simMode !== 'autonomous') reasons.push(`simMode=${opts.simMode} (requires simMode=autonomous)`);
+  if (!proactiveRequested) {
+    reasons.push(`simMode=${opts.simMode} (requires proactive/autonomous/both/all)`);
+  }
+  if (!effectiveProactiveMode) {
+    reasons.push('effectiveProactiveMode=false (proactive character scheduling was not active)');
+  }
+  if (proactiveScheduleEventCount <= 0) {
+    reasons.push(`proactiveScheduleEventCount=${proactiveScheduleEventCount} (requires > 0 proactive_schedule events)`);
+  }
   const longFormCertified = reasons.length === 0;
   return {
     longFormCertified,
@@ -320,6 +366,9 @@ function buildProvenance(opts) {
     mode: opts.mode,
     simMode: opts.simMode,
     repeats: opts.repeats,
+    requestedProactiveMode,
+    effectiveProactiveMode,
+    proactiveScheduleEventCount,
   };
 }
 
@@ -381,20 +430,50 @@ function evaluateGates(report, mode) {
   ];
 
   if (report.dimensions.simulation) {
+    const sim = report.dimensions.simulation;
     gates.push(
       {
         name: 'sim_goal_completion_rate',
         target: `>= ${simGoalMin}`,
-        actual: report.dimensions.simulation.goalCompletionRate,
-        passed: report.dimensions.simulation.goalCompletionRate >= simGoalMin,
+        actual: sim.goalCompletionRate,
+        passed: sim.goalCompletionRate >= simGoalMin,
       },
       {
         name: 'sim_pov_leakage_rate',
         target: '== 0.0 (0%)',
-        actual: report.dimensions.simulation.povLeakage.rate,
-        passed: report.dimensions.simulation.povLeakage.rate === 0,
+        actual: sim.povLeakage.rate,
+        passed: sim.povLeakage.rate === 0,
       }
     );
+
+    const proactiveCard = extractProactiveCard(sim);
+    const expectsProactive = Boolean(
+      proactiveCard ||
+      ['proactive', 'autonomous', 'both', 'all'].includes(sim.simMode) ||
+      sim.requestedProactiveMode === true
+    );
+    if (expectsProactive) {
+      const effectiveProactive = proactiveCard
+        ? Boolean(proactiveCard.effectiveProactiveMode)
+        : Boolean(sim.effectiveProactiveMode);
+      const scheduleCount = proactiveCard
+        ? Number(proactiveCard.proactiveScheduleEventCount || 0)
+        : Number(sim.proactiveScheduleEventCount || 0);
+      gates.push(
+        {
+          name: 'sim_proactive_effective_mode',
+          target: '== true',
+          actual: effectiveProactive,
+          passed: effectiveProactive === true,
+        },
+        {
+          name: 'sim_proactive_schedule_events',
+          target: '> 0',
+          actual: scheduleCount,
+          passed: scheduleCount > 0,
+        }
+      );
+    }
   }
 
   if (report.dimensions.proseSupport) {
@@ -823,13 +902,28 @@ function formatMarkdownSummary(report) {
   if (sim) {
     lines.push(
       '',
-      '## 5. Dual-Mode Simulation Evaluation',
+      '## 5. Multi-Mode Simulation Evaluation',
       '',
       `- **Modes Executed**: \`${(sim.modesExecuted || []).join(', ')}\` (${sim.turnsExecuted} turns, ${sim.characterStatesCount} BDI states)`,
+      `- **Proactive Scheduling**: requested=${Boolean(sim.requestedProactiveMode)}, effective=${Boolean(sim.effectiveProactiveMode)}, proactive_schedule_events=${Number(sim.proactiveScheduleEventCount || 0)}`,
       `- **Goal Completion Rate**: **${formatPct(sim.goalCompletionRate)}**`,
       `- **Relationship Shifts**: count=${sim.relationshipShifts.count}, meanMagnitude=${sim.relationshipShifts.meanMagnitude} (pos=${sim.relationshipShifts.directionSummary.positive}, neg=${sim.relationshipShifts.directionSummary.negative}, neutral=${sim.relationshipShifts.directionSummary.neutral})`,
       `- **Simulation POV Leakage**: **${formatPct(sim.povLeakage.rate)}** (${sim.povLeakage.leakedCount}/${sim.povLeakage.totalChecks} checks)`,
     );
+    if (sim.scorecards && (sim.scorecards.replay || sim.scorecards.passive || sim.scorecards.proactive)) {
+      lines.push(
+        '',
+        '| Scorecard | Mode | Requested Proactive | Effective Proactive | Schedule Events | Goal Completion | POV Leakage |',
+        '|---|---|---:|---:|---:|---:|---:|',
+      );
+      for (const bucket of ['replay', 'passive', 'proactive']) {
+        const card = sim.scorecards[bucket];
+        if (!card) continue;
+        lines.push(
+          `| \`${bucket}\` | \`${card.simMode}\` | ${card.requestedProactiveMode} | ${card.effectiveProactiveMode} | ${card.proactiveScheduleEventCount} | ${formatPct(card.goalCompletionRate)} | ${formatPct(card.povLeakageRate)} |`
+        );
+      }
+    }
   }
 
   if (prose) {
@@ -942,8 +1036,10 @@ async function runEvalSuite(rawOpts = {}) {
   if (opts.mode !== 'mock' && opts.mode !== 'live') {
     throw new Error(`Invalid --mode "${opts.mode}". Expected "mock" or "live".`);
   }
-  if (!['replay', 'autonomous', 'both'].includes(opts.simMode)) {
-    throw new Error(`Invalid --sim-mode "${opts.simMode}". Expected "replay", "autonomous", or "both".`);
+  if (!['replay', 'passive', 'proactive', 'autonomous', 'both', 'all'].includes(opts.simMode)) {
+    throw new Error(
+      `Invalid --sim-mode "${opts.simMode}". Expected "replay", "passive", "proactive", "autonomous", "both", or "all".`
+    );
   }
   if (!Number.isInteger(opts.chapters) || opts.chapters < 20 || opts.chapters > 100) {
     throw new Error(`Invalid --chapters "${opts.chapters}". Expected an integer between 20 and 100.`);
@@ -1027,6 +1123,9 @@ async function runEvalSuite(rawOpts = {}) {
         simMode: opts.simMode,
         turns: 3,
         annotations,
+        proactiveMode: opts.proactiveMode,
+        directorFree: opts.directorFree,
+        suppressProactiveSchedule: opts.suppressProactiveSchedule,
         samplingParams: {
           temperature: opts.temperature,
           topP: opts.topP,
@@ -1076,7 +1175,7 @@ async function runEvalSuite(rawOpts = {}) {
     const primaryRun = repeatRuns[repeatRuns.length - 1];
     const repeatSummary = buildRepeatSummary(repeatRuns);
     const mergedTelemetry = mergeTelemetryAcrossRepeats(repeatRuns, opts);
-    const provenance = buildProvenance(opts);
+    const provenance = buildProvenance(opts, primaryRun.dimensions.simulation);
 
     const report = {
       generatedAt: new Date().toISOString(),
@@ -1184,7 +1283,7 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
     console.log(
-      'Usage: node test/eval/run-eval.js [--mode=mock|live] [--sim-mode=replay|autonomous|both] ' +
+      'Usage: node test/eval/run-eval.js [--mode=mock|live] [--sim-mode=replay|passive|proactive|autonomous|both|all] ' +
       '[--chapters=36] [--repeats=1] [--temperature=N] [--top-p=N] [--seed=N] ' +
       '[--pricing-file=<file>] [--max-cost-usd=N] [--sensitivity|--no-sensitivity] ' +
       '[--audit-sample-size=10] [--tiers=8192,16384,32768,65536,131072] ' +
@@ -1221,7 +1320,9 @@ if (require.main === module) {
 
 module.exports = {
   parseArgs,
+  buildProvenance,
   evaluateGates,
+  buildRepeatSummary,
   computeBaselineDiff,
   formatMarkdownSummary,
   runEvalSuite,

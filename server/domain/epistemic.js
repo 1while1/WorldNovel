@@ -3047,10 +3047,12 @@ function decayBeliefSalience(dbOrBookId, bookIdOrOptions, maybeOptions = {}) {
   const clauses = ['cb.book_id = ?', 'cb.is_current = 1'];
   const params = [bid];
   const rawBranchId = options.branch_id ?? options.branchId;
+  let targetBranchId = null;
   if (rawBranchId !== undefined && rawBranchId !== null && rawBranchId !== '') {
     const branch = ensureBranch(bid, rawBranchId, 'branch_id');
+    targetBranchId = Number(branch.id);
     clauses.push('(cb.branch_id IS NULL OR cb.branch_id = ?)');
-    params.push(branch.id);
+    params.push(targetBranchId);
   } else {
     clauses.push('cb.branch_id IS NULL');
   }
@@ -3091,8 +3093,10 @@ function decayBeliefSalience(dbOrBookId, bookIdOrOptions, maybeOptions = {}) {
       lastRecalledDay: row.last_recalled_day != null ? Number(row.last_recalled_day) : null,
       currentDay: currentDay != null ? Number(currentDay) : null,
     });
-    if (persist && nextSalience !== Number(row.salience ?? 1.0)) {
-      // Strictly updates subjective character_beliefs.salience only — never touches story_events or world_entity_state
+    const canPersistRow = targetBranchId === null || (row.branch_id != null && Number(row.branch_id) === targetBranchId);
+    if (persist && canPersistRow && nextSalience !== Number(row.salience ?? 1.0)) {
+      // Strictly updates subjective character_beliefs.salience only — never touches story_events or world_entity_state,
+      // and never mutates canonical (branch_id IS NULL) rows during a child-branch decay tick.
       db.run(
         'UPDATE character_beliefs SET salience = ?, updated_at = ? WHERE id = ? AND book_id = ?',
         [nextSalience, now, row.id, bid]
