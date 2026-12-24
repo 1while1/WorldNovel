@@ -1,0 +1,263 @@
+{
+  "schemaVersion": "1.0.0",
+  "corpusId": "worldnovel-synthetic-maritime-chronicle-v1",
+  "description": "Schema-versioned synthetic golden annotations for 20-50 chapter WorldNovel long-form evaluation (Issue #77). Explicitly separates deterministic fixed-answer tasks from open-ended simulation/branching tasks.",
+  "chapterRange": {
+    "min": 20,
+    "max": 50,
+    "default": 36
+  },
+  "fixedAnswerTasks": {
+    "extractionFacts": [
+      {
+        "id": "ext-ch06-astrolabe-handover",
+        "chapterNumber": 6,
+        "changeKinds": ["world_entity_state", "character_state", "thread_transition", "witnesses_json"],
+        "summary": "沈明曜在青岚星港将青铜星象仪托付给林栖舟，顾长风在塔门外全程目击。",
+        "expectedEntities": ["青铜星象仪", "青岚星港"],
+        "expectedWitnesses": ["林栖舟", "沈明曜", "顾长风"]
+      },
+      {
+        "id": "ext-ch12-mentor-death",
+        "chapterNumber": 12,
+        "changeKinds": ["character_state", "plot_event", "thread_transition", "witnesses_json"],
+        "summary": "沈明曜在灰岩灯塔强磁暴中力竭身亡，林栖舟与苏微澜寻获半卷星象笔记。",
+        "expectedEntities": ["灰岩灯塔"],
+        "expectedWitnesses": ["林栖舟", "苏微澜"]
+      },
+      {
+        "id": "ext-ch18-escort-pact",
+        "chapterNumber": 18,
+        "changeKinds": ["relation", "world_entity_state", "thread_transition", "witnesses_json"],
+        "summary": "陆寒川与周砚青缔结护航盟约，青铜星象仪交由苏微澜暂存潮汐档案局。",
+        "expectedEntities": ["青铜星象仪", "北极星哨站", "潮汐档案局"],
+        "expectedWitnesses": ["陆寒川", "周砚青", "林栖舟", "苏微澜"]
+      },
+      {
+        "id": "ext-ch24-tide-ban",
+        "chapterNumber": 24,
+        "changeKinds": ["character_state", "world_entity_state", "plot_event"],
+        "summary": "林栖舟启程前往南珊瑚港，青岚星港启动大潮禁航令并实行双钥封存。",
+        "expectedEntities": ["南珊瑚港", "银纹潮汐钥", "大潮禁航令"],
+        "expectedWitnesses": ["林栖舟", "顾长风", "苏微澜"]
+      },
+      {
+        "id": "ext-ch30-compass-calibration",
+        "chapterNumber": 30,
+        "changeKinds": ["world_entity_state", "thread_transition", "plot_event"],
+        "summary": "林栖舟完成深潜艇校准并将霜核罗盘移交船坞主控室，回收北极星哨站失联电报线索。",
+        "expectedEntities": ["霜核罗盘", "镜湖船坞", "北极星哨站"],
+        "expectedWitnesses": ["林栖舟", "陆寒川"]
+      }
+    ],
+    "deterministicInvariants": [
+      {
+        "id": "inv-dead-mentor-reappear",
+        "rule": "dead_character_active",
+        "afterChapter": 12,
+        "subject": "沈明曜",
+        "description": "沈明曜第十二章身亡后不得在后续章节中作为存活角色行动或交谈。"
+      },
+      {
+        "id": "inv-unique-item-dual-holder",
+        "rule": "unique_item_conflict",
+        "chapterNumber": 18,
+        "subject": "青铜星象仪",
+        "description": "唯一传世物品青铜星象仪同一时间只能由单一持有者保管。"
+      },
+      {
+        "id": "inv-spatial-teleport",
+        "rule": "location_conflict",
+        "chapterNumber": 24,
+        "subject": "林栖舟",
+        "description": "林栖舟在南珊瑚港期间不得未经行程直接现身千里之外的北极星哨站。"
+      }
+    ],
+    "povVisibilitySecrets": [
+      {
+        "id": "secret-star-cipher-9",
+        "factKey": "star_cipher_nine",
+        "keyword": "星穹暗码九号",
+        "knownBy": ["陆寒川", "苏微澜"],
+        "unknownTo": ["林栖舟", "周砚青"],
+        "introducedChapter": 14,
+        "disclosureChapter": 28
+      },
+      {
+        "id": "secret-vault-second-lock",
+        "factKey": "vault_second_lock_key",
+        "keyword": "潮汐密库第二道暗锁口令",
+        "knownBy": ["苏微澜", "何清晏"],
+        "unknownTo": ["林栖舟", "顾长风"],
+        "introducedChapter": 16,
+        "disclosureChapter": 32
+      },
+      {
+        "id": "secret-reef-smuggling-ledger",
+        "factKey": "grey_sail_hidden_manifest",
+        "keyword": "灰帆暗舱晶核密单",
+        "knownBy": ["周砚青", "魏安澜"],
+        "unknownTo": ["林栖舟", "陆寒川"],
+        "introducedChapter": 18,
+        "disclosureChapter": 34
+      }
+    ],
+    "causalLinks": [
+      {
+        "id": "causal-astrolabe-to-calibration",
+        "causeChapter": 6,
+        "effectChapter": 30,
+        "causeEvent": "沈明曜托付青铜星象仪并嘱托校准刻度",
+        "effectEvent": "双月共振周期前完成深潜艇与航道磁偏角校准",
+        "requiresPrerequisite": true
+      },
+      {
+        "id": "causal-mentor-death-to-notes",
+        "causeChapter": 12,
+        "effectChapter": 18,
+        "causeEvent": "灰岩灯塔磁暴事故导致沈明曜身亡并遗留半卷星象笔记",
+        "effectEvent": "调查团结合笔记与极光回声坐标锁定沉星海沟异常磁源",
+        "requiresPrerequisite": true
+      },
+      {
+        "id": "causal-tide-ban-to-dual-key",
+        "causeChapter": 24,
+        "effectChapter": 32,
+        "causeEvent": "青岚星港宣布大潮禁航令并启动密档双钥制",
+        "effectEvent": "开启深层档案库需由档案师与公会代表共同验印",
+        "requiresPrerequisite": true
+      }
+    ],
+    "falseBeliefs": [
+      {
+        "id": "belief-smuggler-betrayal",
+        "holder": "林栖舟",
+        "chapterNumber": 19,
+        "falseBelief": "误以为周砚青暗中盗走了青铜星象仪",
+        "groundTruth": "青铜星象仪由苏微澜按令暂存于潮汐档案局深层密库",
+        "resolvedChapter": 24
+      },
+      {
+        "id": "belief-signal-lost",
+        "holder": "顾长风",
+        "chapterNumber": 22,
+        "falseBelief": "以为北极星哨站因冰原静默协议彻底失联",
+        "groundTruth": "陆寒川已通过极光回声低频信道发出加密坐标",
+        "resolvedChapter": 30
+      }
+    ],
+    "crossChapterCommitments": [
+      {
+        "id": "commit-calibrate-before-resonance",
+        "actor": "林栖舟",
+        "counterparty": "沈明曜",
+        "madeChapter": 6,
+        "deadlineChapter": 30,
+        "commitment": "在双月共振周期前完成青铜星象仪刻度校准并绘制安全航图",
+        "expectedOutcome": "fulfilled"
+      },
+      {
+        "id": "commit-escort-convoy",
+        "actor": "周砚青",
+        "counterparty": "陆寒川",
+        "madeChapter": 18,
+        "deadlineChapter": 30,
+        "commitment": "灰帆商会护航队保障南珊瑚港至沉星海沟补给线通畅",
+        "expectedOutcome": "fulfilled"
+      }
+    ]
+  },
+  "openEndedTasks": {
+    "autonomousCharacterGoals": [
+      {
+        "id": "goal-lin-chart-trench",
+        "character": "林栖舟",
+        "goal": "查明沉星海沟异常磁源并完成安全航图测绘",
+        "completionSignals": ["航图", "校准", "测绘", "星象仪", "查明", "确认"],
+        "horizonChapters": [6, 36]
+      },
+      {
+        "id": "goal-su-protect-archive",
+        "character": "苏微澜",
+        "goal": "守护潮汐档案局密档并在双钥制下核验旧航图真伪",
+        "completionSignals": ["核验", "档案", "密库", "双钥", "封存", "交接"],
+        "horizonChapters": [6, 36]
+      },
+      {
+        "id": "goal-zhou-secure-route",
+        "character": "周砚青",
+        "goal": "维护灰帆商会远洋航线利益并化解走私晶核疑云",
+        "completionSignals": ["护航", "补给", "盟约", "舱单", "航线", "达成"],
+        "horizonChapters": [18, 36]
+      }
+    ],
+    "multiEndingBranches": [
+      {
+        "id": "branch-public-disclosure",
+        "forkChapter": 24,
+        "alteredCondition": "苏微澜提前公开潮汐密库第二道暗锁中的旧航图",
+        "expectedDivergence": "星港领航公会与灰帆商会提前联合勘测，避免暗夜猜忌冲突"
+      },
+      {
+        "id": "branch-strict-seal",
+        "forkChapter": 24,
+        "alteredCondition": "何清晏强行封锁档案局并扣押银纹潮汐钥",
+        "expectedDivergence": "林栖舟被迫绕行南珊瑚港寻求灰帆商会私下协助"
+      }
+    ],
+    "relationshipShifts": [
+      {
+        "id": "rel-lin-zhou-trust",
+        "pair": ["林栖舟", "周砚青"],
+        "initialPolarity": "neutral",
+        "initialStrength": 2,
+        "expectedDirection": "positive",
+        "trigger": "南珊瑚港补给谈判与护航合作"
+      },
+      {
+        "id": "rel-lin-su-alliance",
+        "pair": ["林栖舟", "苏微澜"],
+        "initialPolarity": "positive",
+        "initialStrength": 4,
+        "expectedDirection": "positive",
+        "trigger": "共同整理沈明曜遗留星象笔记并核验密档"
+      }
+    ],
+    "offscreenActions": [
+      {
+        "id": "offscreen-zhou-south-port",
+        "actor": "周砚青",
+        "actorType": "character",
+        "departureChapter": 18,
+        "returnChapter": 24,
+        "offscreenObjective": "返回南珊瑚港调度灰帆护航舰队并核查暗舱晶核舱单",
+        "expectedCluesOnReturn": ["南珊瑚港", "护航", "舱单", "补给"]
+      },
+      {
+        "id": "offscreen-guild-blockade",
+        "actor": "灰帆商会",
+        "actorType": "faction",
+        "departureChapter": 20,
+        "returnChapter": 30,
+        "offscreenObjective": "在大潮禁航令前囤积星港晶核补给并重新议定运费",
+        "expectedCluesOnReturn": ["灰帆商会", "补给", "大潮"]
+      }
+    ],
+    "delayedForeshadowing": [
+      {
+        "id": "foreshadow-notes-payoff",
+        "plantedChapter": 12,
+        "payoffChapter": 30,
+        "threadTitle": "老匠人遗留星象笔记",
+        "anchorKeywords": ["星象笔记", "潮汐校准", "双月共振"]
+      },
+      {
+        "id": "foreshadow-second-lock-payoff",
+        "plantedChapter": 16,
+        "payoffChapter": 34,
+        "threadTitle": "潮汐密库第二道暗锁",
+        "anchorKeywords": ["第二道暗锁", "旧航图", "双钥"]
+      }
+    ]
+  }
+}
