@@ -39,6 +39,19 @@ function ProposalPreview({ model }) {
 					</div>
 				))}
 			</div>
+			{model.witnesses?.length ? (
+				<div className="preview-meta">目击者：{model.witnesses.join("、")}</div>
+			) : null}
+			{model.beliefChanges?.length ? (
+				<div className="preview-meta">
+					信念变更：{model.beliefChanges.join("；")}
+				</div>
+			) : null}
+			{model.causalEdges?.length ? (
+				<div className="preview-meta">
+					因果边：{model.causalEdges.join("、")}
+				</div>
+			) : null}
 			{model.quote ? <div className="preview-quote">{model.quote}</div> : null}
 		</div>
 	);

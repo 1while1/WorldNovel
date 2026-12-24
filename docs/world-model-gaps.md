@@ -85,9 +85,9 @@
   2. **5 类 `change_kind` 全量校验与放行**：在 `chapterSummaryProposals.js` 中补全 `world_entity_state`（校验 `world_entities.id` 与 `entity_field_definitions`）、`thread_transition`（校验 `story_threads`）与 `plot_event` 的结构化校验与保留逻辑，不再静默丢弃。
   3. **扩展元数据抽取（保持零自动写正典）**：抽取结果可附带 `witnesses`（写入 `event_proposals.witnesses_json`）、建议的 `scene` 元信息（`scene_id` / `story_time_label`）、建议的信念变更（`belief_changes`）与候选因果边（`causal_edges`），全部以 `pending` 提案形态进入账本工作台等待作者审核采纳，并保留 `sourceHashAtCapture` 指纹核验与 `proposal_discards` 墓碑机制。
 - **验收标准**：
-  - [ ] 给定包含道具易主、伏笔推进、新剧情事件及在场目击者的测试章节，`extractChapterProposals` 能稳定产出 `world_entity_state`、`thread_transition`、`plot_event` 及非空 `witnesses_json`，且 `skippedChanges` 不再误丢合法本体变更；
-  - [ ] 提案采纳后，对应 `entity_state_values`、`story_threads`、`event_witnesses` 及（可选）`event_causal_edges` 正确落库；正文在途修改时仍触发 `SOURCE_CHANGED` 整批作废；
-  - [ ] 单章抽取输出受 token 上限与重试护栏约束，解析失败率不高于基线。
+  - [x] 给定包含道具易主、伏笔推进、新剧情事件及在场目击者的测试章节，`extractChapterProposals` 能稳定产出 `world_entity_state`、`thread_transition`、`plot_event` 及非空 `witnesses_json`，且 `skippedChanges` 不再误丢合法本体变更；
+  - [x] 提案采纳后，对应 `entity_state_values`、`story_threads`、`event_witnesses` 及（可选）`event_causal_edges` 正确落库；正文在途修改时仍触发 `SOURCE_CHANGED` 整批作废；
+  - [x] 单章抽取输出受 token 上限与重试护栏约束，解析失败率不高于基线。
 
 ---
 
@@ -237,7 +237,7 @@
 |---|---|---|---|---|---|
 | **Step 0** | 基线规划 | 缺口 7 | 核验 `dev@e7c5f64` 现状，创建 `docs/world-model-gaps.md` 并在 `docs/world-model-blueprint.md` 补充 Phase 5–7 路线图 | `docs/world-model-gaps.md`, `docs/world-model-blueprint.md` | `[x]` |
 | **Step 1** | Phase 5 | 缺口 1 | 主写作链路（Chat/Agent/LLM/Context）与前端写作 UI 端到端接入 `sceneId`、`povCharacterId`/`viewerCharacterId`、`epistemicMode`、`branchId` | `server/routes/chat.js`, `server/routes/agent.js`, `server/llm.js`, `server/context/index.js`, `server/context/providers/scene.js`, `server/domain/narrativeScope.js`, `frontend/lib/chat-transport.js`, `frontend/components/AgentScopeBar.jsx`, `frontend/components/ChatPanel.jsx` | `[x]`（PR #49 / #50 + Wave 2 路由与工具贯通） |
-| **Step 2** | Phase 5 | 缺口 2 | 全本体自动抽取升级：支持 `world_entity_state`、`thread_transition`、`plot_event` 及 `scenes`/`event_witnesses`/`character_beliefs`/`event_causal_edges` 候选提案 | `server/domain/chapterSummaryProposals.js`, `server/domain/proposals.js`, `server/domain/backfill.js` | `[ ]` |
+| **Step 2** | Phase 5 | 缺口 2 | 全本体自动抽取升级：支持 `world_entity_state`、`thread_transition`、`plot_event` 及 `scenes`/`event_witnesses`/`character_beliefs`/`event_causal_edges` 候选提案与 World Studio 提案评审台 | `server/domain/chapterSummaryProposals.js`, `server/domain/proposals.js`, `server/domain/backfill.js`, `frontend/lib/world-model-api.js`, `frontend/lib/proposal-review.js`, `frontend/components/ProposalReviewWorkspace.jsx` | `[x]` |
 | **Step 3** | Phase 6 | 缺口 3 | 新增 `world_entity_links` M2M 关系表/API/UI/GraphRAG 接入，并在 `worldRules.js` 实现安全的声明式 `custom_guard` 运行时求值器 | `server/migrations/041+`, `server/domain/worldEntities.js`, `server/domain/worldRules.js`, `server/routes/world.js`, `server/evidence/graphRag.js`, `frontend/components/WorldOntologyPanel.jsx` | `[ ]` |
 | **Step 4** | Phase 6 | 缺口 4 | `character_beliefs` 全面事件溯源（`belief_update` 变更类型 + 投影重建 + 分支隔离）与二阶心智理论（`belief_order = 2`, `about_character_id`） | `server/migrations/042+`, `server/domain/epistemic.js`, `server/domain/proposals.js`, `server/domain/storyLedger.js`, `server/routes/epistemic.js`, `frontend/components/EpistemicInspectorPanel.jsx` | `[ ]` |
 | **Step 5** | Phase 6 | 缺口 5 | 模拟引擎升级：持久化 BDI 心智与私密内心通道、节拍表与运行中导演控制（`/director-note`、`/resume`）、文风对齐散文渲染器（`/render-prose`） | `server/simulation/orchestrator.js`, `server/simulation/proseRenderer.js`, `server/routes/simulation.js`, `frontend/components/DirectorSimulationPanel.jsx`, `frontend/lib/world-model-api.js` | `[ ]` |

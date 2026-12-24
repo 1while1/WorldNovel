@@ -238,6 +238,13 @@ describe("DirectorSimulationPanel（真实后端推演与 SSE 流）", () => {
 			),
 		).toBe(true);
 
+		// 验证提案评审台直达链接
+		const reviewLink = host.querySelector('[data-open-proposal-review="1"]');
+		expect(reviewLink).not.toBeNull();
+		expect(reviewLink.getAttribute("href")).toBe(
+			"#/book/7/workbench/proposals?source_type=simulation",
+		);
+
 		// 验证采纳沙盒提案
 		await act(async () => {
 			host.querySelector("[data-sim-promote]").click();

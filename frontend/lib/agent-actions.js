@@ -73,22 +73,70 @@ export function proposalPreviewModel(preview) {
 	if (p.importance) metaBits.push(`重要性 ${p.importance}`);
 	if (p.supersedes_event_id)
 		metaBits.push(`替代事件 #${p.supersedes_event_id}`);
+	if (typeof p.confidence === "number" && Number.isFinite(p.confidence)) {
+		const pct =
+			p.confidence <= 1
+				? Math.round(p.confidence * 100)
+				: Math.round(p.confidence);
+		metaBits.push(`置信度 ${pct}%`);
+	}
+	if (p.story_time_label) metaBits.push(`故事时序 ${p.story_time_label}`);
 	const changes = (p.changes || []).map((ch) => {
-		const label =
-			ch.change_kind === "relation"
-				? `关系 ${ch.subject_ref || ""}`
-				: `${ch.field_key || ""}（${ch.subject_ref || ""}）`;
+		const kind = ch.change_kind;
+		let label;
+		if (kind === "relation") {
+			label = `关系 ${ch.subject_ref || ""}`;
+		} else if (kind === "world_entity_state") {
+			label = `世界实体 ${ch.subject_name || ch.subject_ref || ""}·${ch.field_key || ""}`;
+		} else if (kind === "thread_transition") {
+			label = `故事线 ${ch.subject_name || ch.subject_ref || ""}·${ch.field_key || ""}`;
+		} else if (kind === "plot_event") {
+			label = `剧情事件 ${ch.field_key || "plot"}`;
+		} else {
+			label = `${ch.field_key || ""}（${ch.subject_name || ch.subject_ref || ""}）`;
+		}
 		return {
 			text: `${label}：${fmtVal(ch.old_value)} → ${fmtVal(ch.new_value)}`,
 		};
 	});
 	if (!changes.length) changes.push({ text: "（无变化项）" });
+	const witnesses = Array.isArray(p.witnesses)
+		? p.witnesses.map((w) => {
+				const who =
+					w.character_name ||
+					(w.character_id != null ? `人物#${w.character_id}` : "未知");
+				const role = w.witness_role ? `（${w.witness_role}）` : "";
+				return `${who}${role}`;
+			})
+		: [];
+	const beliefChanges = Array.isArray(p.belief_changes)
+		? p.belief_changes.map((b) => {
+				const who =
+					b.character_name ||
+					(b.character_id != null ? `人物#${b.character_id}` : "角色");
+				return `${who} · ${b.fact_key || "事实"} → ${b.status || "known"}`;
+			})
+		: [];
+	const causalEdges = Array.isArray(p.causal_edges)
+		? p.causal_edges.map((e) => {
+				const rel = e.relation || e.edge_type || "caused_by";
+				const target = e.target_ref || e.source_ref || e.to_event_id || "";
+				return `${rel} ${target}`.trim();
+			})
+		: [];
 	return {
 		warn: warn,
 		title: `提案 #${p.proposal_id}：${p.title || "（无标题）"}`,
 		meta: metaBits.join(" · "),
 		summary: p.summary || null,
 		changes: changes,
+		witnesses,
+		beliefChanges,
+		causalEdges,
+		confidence:
+			typeof p.confidence === "number" && Number.isFinite(p.confidence)
+				? p.confidence
+				: null,
 		quote: p.source_quote ? `原文依据：「${p.source_quote}」` : null,
 	};
 }

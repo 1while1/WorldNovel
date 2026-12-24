@@ -35,11 +35,18 @@
 import { useEffect, useReducer, useRef } from "react";
 import { getApp } from "../lib/app-runtime.js";
 import { getWorkspaceState } from "../lib/workspace-state.js";
+import {
+	cancelBackfill,
+	getBackfillStatus,
+	listProposals,
+	startBackfill,
+} from "../lib/world-model-api.js";
 import CausalTimelinePanel from "./CausalTimelinePanel.jsx";
 import ConsistencyVerifierPanel from "./ConsistencyVerifierPanel.jsx";
 import DirectorSimulationPanel from "./DirectorSimulationPanel.jsx";
 import EpistemicInspectorPanel from "./EpistemicInspectorPanel.jsx";
 import ListPager, { slice } from "./ListPager.jsx";
+import ProposalReviewWorkspace from "./ProposalReviewWorkspace.jsx";
 import ScenesBranchesPanel from "./ScenesBranchesPanel.jsx";
 
 // 后端 threads 契约（domain/threads.js TYPES）：type 必须是这五个枚举值，说明字段叫 summary（:19 逐字）
@@ -76,54 +83,8 @@ const TAB_LABELS = {
 	simulation: "导演沙盘",
 };
 
-function detectProposalConflicts(items) {
-	const fieldOwners = new Map();
-	for (const item of items || []) {
-		for (const c of item.changes || []) {
-			const fkey = `${c.change_kind || "state"}:${c.subject_ref}:${c.field_key}`;
-			if (!fieldOwners.has(fkey)) fieldOwners.set(fkey, []);
-			fieldOwners.get(fkey).push(item.id);
-		}
-	}
-	const conflictsByField = new Map();
-	const conflictsByProposal = new Map();
-	for (const [fkey, ids] of fieldOwners.entries()) {
-		const uniq = [...new Set(ids)];
-		if (uniq.length > 1) {
-			conflictsByField.set(fkey, uniq);
-			for (const id of uniq) {
-				if (!conflictsByProposal.has(id)) conflictsByProposal.set(id, []);
-				conflictsByProposal.get(id).push({
-					fieldKey: fkey,
-					otherIds: uniq.filter((x) => x !== id),
-				});
-			}
-		}
-	}
-	return { conflictsByField, conflictsByProposal };
-}
-
-const PROPOSAL_SOURCES = {
-	history_backfill: "回填",
-	chapter_summary: "章总结",
-	advisor: "顾问",
-	manual: "手动",
-};
-
 function esc(value) {
 	return getApp().escapeHtml(value == null ? "" : String(value));
-}
-
-// 旧 fmtVal（:168 逐字）
-function fmtVal(v) {
-	if (v && typeof v === "object") return JSON.stringify(v);
-	return v == null || v === "" ? "（空）" : String(v);
-}
-
-// 旧 isVersionConflict（:169-172 逐字）
-function isVersionConflict(err) {
-	const msg = String(err?.message || err || "");
-	return /版本|VERSION|revision|并发/i.test(msg);
 }
 
 // 旧 backfillText（:117-124 逐字）
@@ -137,6 +98,16 @@ function backfillText(s) {
 	if (s.phase === "interrupted")
 		return "上次回填因服务重启中断，未再自动续跑；重新点「一键回填」即可续跑（已抽取章节会自动跳过）";
 	return "";
+}
+
+function formatBackfillError(errItem) {
+	if (!errItem) return "";
+	if (typeof errItem === "string") return errItem;
+	const ch =
+		errItem.chapter_title ||
+		(errItem.chapter_id != null ? `第 ${errItem.chapter_id} 章` : "");
+	const msg = errItem.error || errItem.message || JSON.stringify(errItem);
+	return ch ? `${ch}：${msg}` : msg;
 }
 
 export function LedgerWorkbenchPanel({ route }) {
@@ -245,7 +216,10 @@ export function LedgerWorkbenchPanel({ route }) {
 				await (
 					{
 						overview,
-						proposals: loadProposals,
+						proposals: async () => {
+							state.error = null;
+							bump();
+						},
 						events: loadEvents,
 						timeline: async (t) => {
 							await loadCharNames();
@@ -286,10 +260,10 @@ export function LedgerWorkbenchPanel({ route }) {
 	async function overview(token) {
 		const result = await Promise.all([
 			api("GET", "/progress"),
-			api("GET", "/proposals?status=pending"),
+			listProposals(route.bookId, { status: "pending" }),
 			api("GET", "/threads?status=open"),
 			api("GET", "/issues"),
-			api("GET", "/backfill"),
+			getBackfillStatus(route.bookId),
 			// /health 失败 catch 返 null → 空健康条不白屏（:105）
 			getApp()
 				.api("GET", `/api/books/${route.bookId}/health`)
@@ -313,28 +287,6 @@ export function LedgerWorkbenchPanel({ route }) {
 		}
 	}
 
-	// 提案（:173-228）
-	async function loadProposals(token) {
-		const pg = state.pagers.proposals;
-		const res = await api(
-			"GET",
-			`/proposals?status=pending&limit=${pg.pageSize}&offset=${(pg.page - 1) * pg.pageSize}`,
-		);
-		// total 取 res.page.total 兜底 items.length（:176）
-		pg.total =
-			res.page && res.page.total != null ? res.page.total : res.items.length;
-		// 末页刚被清空（接受/拒绝完当页最后一条）：自动回退一页再拉，不留空白页（:178）
-		if (!res.items.length && pg.page > 1) {
-			pg.page -= 1;
-			return loadProposals(token);
-		}
-		await loadCharNames();
-		if (!loadCurrent(token)) return;
-		state.proposalItems = res.items;
-		state.error = null;
-		bump();
-	}
-
 	// 人物名缓存（:156-165 逐字）
 	async function loadCharNames() {
 		if (state.charNames) return state.charNames;
@@ -356,54 +308,6 @@ export function LedgerWorkbenchPanel({ route }) {
 			state.charNames = {};
 		}
 		return state.charNames;
-	}
-
-	async function acceptProposal(item) {
-		try {
-			await api("POST", `/proposals/${item.id}/accept`, {
-				expected_revision: item.revision,
-			});
-		} catch (err) {
-			getApp().toast(
-				isVersionConflict(err)
-					? "提案已被并发修改（版本冲突），已为你刷新列表"
-					: `接受失败：${err.message}`,
-			);
-		}
-		await runTabLoad("proposals");
-	}
-
-	function rejectProposal(item) {
-		getApp().openModal({
-			title: `拒绝提案：${item.title || ""}`,
-			okText: "确认拒绝",
-			bodyHTML:
-				'<label>拒绝理由（必填，会随提案留档）<textarea id="reject-note" rows="3" placeholder="例如：与第 12 章剧情矛盾"></textarea></label>',
-			onOk: async (body) => {
-				const note = (body.querySelector("#reject-note").value || "").trim();
-				if (!note) {
-					getApp().toast(
-						"拒绝必须填写理由：留档后作者/Agent 才能知道为什么被拒",
-					);
-					return false;
-				}
-				try {
-					await api("POST", `/proposals/${item.id}/reject`, {
-						review_note: note,
-						expected_revision: item.revision,
-					});
-				} catch (err) {
-					getApp().toast(
-						isVersionConflict(err)
-							? "提案已被并发修改（版本冲突），已为你刷新列表"
-							: `拒绝失败：${err.message}`,
-					);
-					await runTabLoad("proposals");
-					return false;
-				}
-				await runTabLoad("proposals");
-			},
-		});
 	}
 
 	// 事件（:232-265）
@@ -500,13 +404,16 @@ export function LedgerWorkbenchPanel({ route }) {
 		bump();
 	}
 
-	// 回填轮询（:140-155 逐字，pollToken 世代失效＝ref＋effect cleanup）
-	async function pollBackfill(myToken) {
-		// 世代失效（切页/切 tab/show 重入）→ 停止轮询，不打扰其它页面（:141 注释逐字）
+	// 回填轮询：跨台账页签保持轮询，仅在组件卸载时清理 timer（pollToken 世代失效）
+	async function pollBackfill(myToken, jobId = null) {
 		if (myToken !== pollTokenRef.current) return;
+		const activeJobId = jobId || state.backfillStatus?.job_id || null;
 		let res;
 		try {
-			res = await api("GET", "/backfill");
+			res = await getBackfillStatus(
+				route.bookId,
+				activeJobId ? { job_id: activeJobId } : undefined,
+			);
 		} catch (err) {
 			getApp().toast(
 				`回填状态查询失败：${err.message}（回填可能仍在后台进行）`,
@@ -520,7 +427,7 @@ export function LedgerWorkbenchPanel({ route }) {
 		bump();
 		if (s?.running) {
 			pollTimerRef.current = setTimeout(() => {
-				pollBackfill(myToken);
+				pollBackfill(myToken, s.job_id || activeJobId);
 			}, 2500);
 			return;
 		}
@@ -530,31 +437,76 @@ export function LedgerWorkbenchPanel({ route }) {
 		}
 	}
 
+	async function handleCancelBackfill() {
+		const jobId = state.backfillStatus?.job_id;
+		if (!jobId) {
+			getApp().toast("当前没有可取消的回填任务 ID");
+			return;
+		}
+		try {
+			const res = await cancelBackfill(route.bookId, jobId);
+			if (res?.status) {
+				state.backfillStatus = res.status;
+			}
+			getApp().toast("已发送回填取消请求");
+			bump();
+		} catch (err) {
+			getApp().toast(`取消回填失败：${err.message}`);
+		}
+	}
+
 	function openBackfillModal() {
 		getApp().openModal({
 			title: "一键回填历史章节",
 			okText: "开始回填",
 			bodyHTML:
-				"<p>将用 AI 重新抽取本书<strong>所有已定稿章节</strong>的人物事实，生成<strong>待审提案</strong>；已入库的字段会自动跳过，<strong>不会直接修改正典</strong>。</p><p>会消耗 AI 调用，章节多时可能耗时数分钟。完成后请到「待审提案」逐条核对采纳。</p>",
-			onOk: async () => {
-				// 等值旧 :136：按钮即禁用＋「正在启动回填…」；POST 失败恢复可点
+				"<p>将用 AI 重新抽取本书<strong>已定稿章节</strong>的全本体事实，生成<strong>待审提案</strong>；已入库的字段会自动跳过，<strong>不会直接修改正典</strong>。</p>" +
+				'<label>限定章节 ID（可选，逗号分隔，留空表示全部已定稿章节）<input id="backfill-chapter-ids" type="text" placeholder="例如：12,13,14"></label>' +
+				'<label>最多处理章节数 limit（可选，留空不限）<input id="backfill-limit" type="number" min="1" placeholder="例如：10"></label>' +
+				'<label class="director-checkbox"><input id="backfill-force" type="checkbox"> <span>强制重抽（force：包含已成功抽取的章节）</span></label>',
+			onOk: async (body) => {
+				const rawIds = (
+					body?.querySelector("#backfill-chapter-ids")?.value || ""
+				).trim();
+				const rawLimit = (
+					body?.querySelector("#backfill-limit")?.value || ""
+				).trim();
+				const force = Boolean(body?.querySelector("#backfill-force")?.checked);
+				const payload = {};
+				if (rawIds) {
+					const parsed = rawIds
+						.split(/[,，\s]+/)
+						.map((x) => Number(x.trim()))
+						.filter((n) => Number.isInteger(n) && n > 0);
+					if (parsed.length) payload.chapterIds = parsed;
+				}
+				if (rawLimit) {
+					const lim = Number(rawLimit);
+					if (Number.isInteger(lim) && lim > 0) payload.limit = lim;
+				}
+				if (force) payload.force = true;
+
 				state.backfillStarting = true;
 				bump();
+				let started;
 				try {
-					await api("POST", "/backfill", {});
+					started = await startBackfill(route.bookId, payload);
 				} catch (err) {
 					getApp().toast(`回填启动失败：${err.message}`);
 					state.backfillStarting = false;
 					bump();
 					return;
 				}
-				pollBackfill(pollTokenRef.current);
+				pollBackfill(
+					pollTokenRef.current,
+					started?.job_id || started?.status?.job_id || null,
+				);
 			},
 		});
 	}
 
-	// 页签切换（:29-42 等值）：先过 beforeNavigate 守卫，false 留原页签；旧 shell() 的
-	// pollToken++（:28）等价＝世代失效＋清 timer
+	// 页签切换（:29-42 等值）：先过 beforeNavigate 守卫，false 留原页签；
+	// 切换台账子页签时保持回填轮询继续运行（直到组件 unmount 清理 timer）
 	async function switchTab(next) {
 		if (next === state.tab) return;
 		const w = ws();
@@ -564,11 +516,6 @@ export function LedgerWorkbenchPanel({ route }) {
 				to: `ledger:${next}`,
 			});
 			if (!allowed) return;
-		}
-		pollTokenRef.current += 1;
-		if (pollTimerRef.current) {
-			clearTimeout(pollTimerRef.current);
-			pollTimerRef.current = null;
 		}
 		state.tab = next;
 		bump();
@@ -689,20 +636,45 @@ export function LedgerWorkbenchPanel({ route }) {
 					</p>
 				</div>
 				<div className="ledger-backfill-control">
-					<button
-						id="backfill-start"
-						className="btn btn-primary"
-						type="button"
-						disabled={s.backfillStarting || !!s.backfillStatus?.running}
-						onClick={openBackfillModal}
-					>
-						一键回填
-					</button>
+					<div className="ledger-backfill-actions">
+						<button
+							id="backfill-start"
+							className="btn btn-primary"
+							type="button"
+							disabled={s.backfillStarting || !!s.backfillStatus?.running}
+							onClick={openBackfillModal}
+						>
+							一键回填
+						</button>
+						{s.backfillStatus?.running && s.backfillStatus?.job_id ? (
+							<button
+								id="backfill-cancel"
+								className="btn btn-ghost btn-small"
+								type="button"
+								onClick={handleCancelBackfill}
+							>
+								取消回填
+							</button>
+						) : null}
+					</div>
 					<span id="backfill-progress" className="ledger-backfill-progress">
 						{s.backfillStarting
 							? "正在启动回填…"
 							: backfillText(s.backfillStatus)}
 					</span>
+					{Array.isArray(s.backfillStatus?.errors) &&
+					s.backfillStatus.errors.length > 0 ? (
+						<ul
+							className="ledger-backfill-errors"
+							data-backfill-errors="1"
+							aria-label="回填错误明细"
+						>
+							{s.backfillStatus.errors.map((errItem, idx) => (
+								// biome-ignore lint/suspicious/noArrayIndexKey: 回填错误按顺序展示
+								<li key={idx}>{formatBackfillError(errItem)}</li>
+							))}
+						</ul>
+					) : null}
 				</div>
 			</div>
 			<form
@@ -739,355 +711,18 @@ export function LedgerWorkbenchPanel({ route }) {
 		</>
 	) : null;
 
-	function toggleProposalSelect(id) {
-		if (state.selectedProposalIds.has(id)) state.selectedProposalIds.delete(id);
-		else state.selectedProposalIds.add(id);
-		bump();
-	}
-
-	function toggleSelectAllProposals() {
-		const allIds = state.proposalItems.map((p) => p.id);
-		const allSelected =
-			allIds.length > 0 &&
-			allIds.every((id) => state.selectedProposalIds.has(id));
-		state.selectedProposalIds.clear();
-		if (!allSelected) {
-			for (const id of allIds) state.selectedProposalIds.add(id);
-		}
-		bump();
-	}
-
-	async function loadImpactPreview(item) {
-		const id = item.id;
-		if (state.impactByProposal[id]?.open) {
-			state.impactByProposal[id] = {
-				...state.impactByProposal[id],
-				open: false,
-			};
-			bump();
-			return;
-		}
-		const subjects = [
-			...new Set(
-				(item.changes || []).map((c) =>
-					c.change_kind === "relation"
-						? `关系:${c.field_key}`
-						: `${state.charNames?.[String(c.subject_ref)] || `人物#${c.subject_ref}`}.${c.field_key}`,
-				),
-			),
-		];
-		let downstream = [];
-		if (item.supersedes_event_id) {
-			try {
-				const res = await api(
-					"GET",
-					`/events/${item.supersedes_event_id}/impact`,
-				);
-				downstream = res?.impact?.events || res?.impact?.downstream || [];
-			} catch (_e) {
-				downstream = [];
-			}
-		}
-		state.impactByProposal[id] = {
-			open: true,
-			subjects,
-			downstream,
-		};
-		bump();
-	}
-
-	async function executeBatchReview(
-		action,
-		ids,
-		expectedRevisions,
-		reviewNote,
-	) {
-		state.batchBusy = true;
-		bump();
-		try {
-			const payload = {
-				action,
-				proposal_ids: ids,
-				expected_revisions: expectedRevisions,
-			};
-			if (action === "reject") {
-				payload.review_note = reviewNote;
-			}
-			const res = await api("POST", "/proposals/batch-review", payload);
-			const results = Array.isArray(res?.results) ? res.results : [];
-			const okCount = results.filter((r) => r.ok).length;
-			const failCount = results.length - okCount;
-			state.selectedProposalIds.clear();
-			getApp().toast(
-				failCount > 0
-					? `批量${action === "accept" ? "接受" : "拒绝"}完成：成功 ${okCount} 项，失败 ${failCount} 项`
-					: `已批量${action === "accept" ? "接受" : "拒绝"} ${okCount || ids.length} 项提案`,
-			);
-			await runTabLoad("proposals");
-		} catch (err) {
-			getApp().toast(`批量评审失败：${err.message}`);
-		} finally {
-			state.batchBusy = false;
-			bump();
-		}
-	}
-
-	async function batchReviewProposals(action) {
-		const ids = state.proposalItems
-			.filter((p) => state.selectedProposalIds.has(p.id))
-			.map((p) => p.id);
-		if (!ids.length) {
-			getApp().toast("请先勾选至少一条待审提案");
-			return;
-		}
-		const expectedRevisions = {};
-		for (const p of state.proposalItems) {
-			if (state.selectedProposalIds.has(p.id) && p.revision != null) {
-				expectedRevisions[p.id] = p.revision;
-			}
-		}
-		if (action === "reject") {
-			getApp().openModal({
-				title: `批量拒绝 ${ids.length} 条提案`,
-				okText: "确认批量拒绝",
-				bodyHTML:
-					'<label>拒绝理由（必填，会随提案留档）<textarea id="batch-reject-note" rows="3" placeholder="例如：与正文剧情不符"></textarea></label>',
-				onOk: async (body) => {
-					const note = (
-						body.querySelector("#batch-reject-note")?.value || ""
-					).trim();
-					if (!note) {
-						getApp().toast(
-							"拒绝必须填写理由：留档后作者/Agent 才能知道为什么被拒",
-						);
-						return false;
-					}
-					await executeBatchReview("reject", ids, expectedRevisions, note);
-				},
-			});
-			return;
-		}
-		await executeBatchReview(action, ids, expectedRevisions, "");
-	}
-
-	const { conflictsByField, conflictsByProposal } = detectProposalConflicts(
-		s.proposalItems,
-	);
-	const selectedCount = s.proposalItems.filter((p) =>
-		s.selectedProposalIds.has(p.id),
-	).length;
-
-	const proposalCards = s.proposalItems.map((item) => {
-		const src =
-			PROPOSAL_SOURCES[item.source_type] || item.source_type || "提案";
-		const itemConflicts = conflictsByProposal.get(item.id) || [];
-		const impact = s.impactByProposal[item.id];
-		const changes = (item.changes || []).map((c) => {
-			const who =
-				c.change_kind === "relation"
-					? "关系"
-					: s.charNames?.[String(c.subject_ref)] || `人物#${c.subject_ref}`;
-			const fkey = `${c.change_kind || "state"}:${c.subject_ref}:${c.field_key}`;
-			const conflictIds = (conflictsByField.get(fkey) || []).filter(
-				(id) => id !== item.id,
-			);
-			return (
-				<li
-					key={`${c.change_kind}:${c.subject_ref}:${c.field_key}`}
-					className={conflictIds.length ? "is-conflict" : ""}
-				>
-					<span className="proposal-change-who">{who}</span> · {c.field_key}：
-					<s>{fmtVal(c.old_value)}</s> → <strong>{fmtVal(c.new_value)}</strong>
-					{conflictIds.length ? (
-						<span className="proposal-conflict-tag">
-							{`与提案 #${conflictIds.join(", #")} 冲突`}
-						</span>
-					) : null}
-				</li>
-			);
-		});
-		return (
-			<article
-				key={item.id}
-				className={`proposal-card${itemConflicts.length ? " has-conflict" : ""}`}
-				data-proposal-id={item.id}
-			>
-				<div>
-					<div className="proposal-card-top">
-						<label className="proposal-select-box">
-							<input
-								type="checkbox"
-								data-select-proposal={item.id}
-								checked={s.selectedProposalIds.has(item.id)}
-								onChange={() => toggleProposalSelect(item.id)}
-							/>
-							<span className="proposal-kind">
-								{src}
-								{item.chapter_title ? ` · ${item.chapter_title}` : ""}
-								{` · v${item.revision || 1} · `}
-								{item.supersedes_event_id ? (
-									<span
-										className="proposal-supersede"
-										title="该提案用于替换一条既有事件"
-									>
-										{`修正事件 #${item.supersedes_event_id}`}
-									</span>
-								) : null}
-								{item.supersedes_event_id ? " · " : ""}
-								{item.importance || "normal"}
-							</span>
-						</label>
-						{itemConflicts.length ? (
-							<span className="proposal-conflict-badge" role="status">
-								{`字段冲突 (${itemConflicts.length})`}
-							</span>
-						) : null}
-					</div>
-					<h3>{item.title}</h3>
-					{item.summary ? <p>{item.summary}</p> : null}
-					{item.source_quote ? (
-						<blockquote className="proposal-quote">
-							{item.source_quote}
-						</blockquote>
-					) : null}
-					{(item.changes || []).length > 0 ? (
-						<table className="proposal-diff-table" aria-label="字段变更对比">
-							<thead>
-								<tr>
-									<th>主体</th>
-									<th>字段</th>
-									<th>旧值</th>
-									<th>新值</th>
-								</tr>
-							</thead>
-							<tbody>
-								{(item.changes || []).map((c) => {
-									const who =
-										c.change_kind === "relation"
-											? "关系"
-											: s.charNames?.[String(c.subject_ref)] ||
-												`人物#${c.subject_ref}`;
-									const fkey = `${c.change_kind || "state"}:${c.subject_ref}:${c.field_key}`;
-									const isConf = (conflictsByField.get(fkey) || []).length > 1;
-									return (
-										<tr
-											key={`diff:${c.change_kind}:${c.subject_ref}:${c.field_key}`}
-											className={isConf ? "is-conflict" : ""}
-										>
-											<td>{who}</td>
-											<td>{c.field_key}</td>
-											<td className="diff-old">{fmtVal(c.old_value)}</td>
-											<td className="diff-new">{fmtVal(c.new_value)}</td>
-										</tr>
-									);
-								})}
-							</tbody>
-						</table>
-					) : null}
-					<ul className="proposal-changes">{changes}</ul>
-					{impact?.open ? (
-						<div className="proposal-impact-box" data-impact-preview={item.id}>
-							<strong>因果影响预览</strong>
-							<p>
-								涉及状态：
-								{impact.subjects.length
-									? impact.subjects.join("、")
-									: "无直接字段变更"}
-							</p>
-							{impact.downstream.length > 0 ? (
-								<p>
-									下游受影响事件：
-									{impact.downstream
-										.map((e) => e.title || `#${e.id}`)
-										.join("、")}
-								</p>
-							) : (
-								<p>下游受影响事件：未检测到下游级联冲突。</p>
-							)}
-						</div>
-					) : null}
-				</div>
-				<div className="proposal-actions">
-					<button
-						className="btn btn-ghost btn-small"
-						type="button"
-						data-impact={item.id}
-						onClick={() => loadImpactPreview(item)}
-					>
-						{impact?.open ? "收起影响" : "影响预览"}
-					</button>
-					<button
-						className="btn btn-primary btn-small"
-						type="button"
-						data-accept={item.id}
-						onClick={() => acceptProposal(item)}
-					>
-						接受
-					</button>
-					<button
-						className="btn btn-ghost btn-small"
-						type="button"
-						data-reject={item.id}
-						onClick={() => rejectProposal(item)}
-					>
-						拒绝
-					</button>
-				</div>
-			</article>
-		);
-	});
-
 	const proposalsContent = (
-		<>
-			<div className="ledger-list-head">
-				<h3>待审事实提案</h3>
-				<span>{s.pagers.proposals.total} 项</span>
-			</div>
-			{s.proposalItems.length > 0 ? (
-				<div className="ledger-batch-bar">
-					<button
-						type="button"
-						className="btn btn-ghost btn-small"
-						data-batch-select-all="1"
-						onClick={toggleSelectAllProposals}
-					>
-						{selectedCount === s.proposalItems.length ? "取消全选" : "全选本页"}
-					</button>
-					<span className="ledger-batch-count">{`已选 ${selectedCount} 项`}</span>
-					<button
-						type="button"
-						className="btn btn-primary btn-small"
-						data-batch-accept="1"
-						disabled={s.batchBusy || selectedCount === 0}
-						onClick={() => batchReviewProposals("accept")}
-					>
-						批量接受
-					</button>
-					<button
-						type="button"
-						className="btn btn-ghost btn-small"
-						data-batch-reject="1"
-						disabled={s.batchBusy || selectedCount === 0}
-						onClick={() => batchReviewProposals("reject")}
-					>
-						批量拒绝
-					</button>
-				</div>
-			) : null}
-			<div className="ledger-card-list">
-				{proposalCards.length ? (
-					proposalCards
-				) : (
-					<div className="workbench-empty-card">收件箱已清空。</div>
-				)}
-			</div>
-			<div id="ledger-pager-slot">
-				<ListPager
-					st={s.pagers.proposals}
-					onChange={() => runTabLoad("proposals")}
-				/>
-			</div>
-		</>
+		<ProposalReviewWorkspace
+			bookId={route.bookId}
+			route={route}
+			embedded
+			onLookupsLoaded={(lk) => {
+				if (lk?.characters?.length) {
+					state.characters = lk.characters;
+					state.charNames = lk.charNames;
+				}
+			}}
+		/>
 	);
 
 	const eventCards = s.eventItems.map((item) => (

@@ -36,6 +36,9 @@ export const WORKBENCH_LABELS = {
 	world: "世界观工作台",
 };
 export const WORKBENCH_MODULES = Object.keys(WORKBENCH_LABELS);
+export const EXTRA_WORKBENCH_LABELS = {
+	proposals: "事实提案评审台",
+};
 
 // workbench-shell.js:12-24 parse 的内部化（旧名桥 window.WorkbenchShell.parse 同源同实现）
 export function parseWorkbenchRoute(hash) {
@@ -49,16 +52,21 @@ export function parseWorkbenchRoute(hash) {
 		if (
 			segments[0] !== "book" ||
 			segments[2] !== "workbench" ||
-			!WORKBENCH_LABELS[segments[3]]
+			(!WORKBENCH_LABELS[segments[3]] && !EXTRA_WORKBENCH_LABELS[segments[3]])
 		)
 			return null;
 		const query = new URLSearchParams(parts[1] || "");
-		return {
+		const route = {
 			bookId: segments[1],
 			module: segments[3],
 			entityId: segments[4] || null,
 			tab: query.get("tab") || null,
 		};
+		if (query.get("status")) route.status = query.get("status");
+		if (query.get("chapter_id")) route.chapterId = query.get("chapter_id");
+		if (query.get("source_type")) route.sourceType = query.get("source_type");
+		if (query.get("change_kind")) route.changeKind = query.get("change_kind");
+		return route;
 	} catch (_e) {
 		return null;
 	}

@@ -1811,4 +1811,21 @@ describe("ChapterEditorPanel 组件（范式 A·判定 C 旧名桥＋死锚点�
 		expect(modalBody().textContent).toContain("已故角色「李四」");
 		expect(modalBody().textContent).toContain("时间线轻微偏差");
 	});
+
+	it("C23 手动抽取提案按钮 (#btn-extract-proposals) 调用抽取接口并提示结果", async () => {
+		await loadEditor();
+		await selectEditorChapter(101);
+
+		await act(async () => {
+			byId("btn-extract-proposals").click();
+			await new Promise((r) => setTimeout(r, 15));
+		});
+
+		const extractCall = apiCalls.find(
+			(c) =>
+				c.method === "POST" &&
+				c.path === `${BASE}/chapters/101/extract-proposals`,
+		);
+		expect(extractCall).toBeTruthy();
+	});
 });

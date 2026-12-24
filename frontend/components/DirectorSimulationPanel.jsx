@@ -80,6 +80,7 @@ export default function DirectorSimulationPanel({
 	const [laneTick, setLaneTick] = useState(0);
 	const [busyAction, setBusyAction] = useState(false);
 	const [gateDecisionNote, setGateDecisionNote] = useState("");
+	const [selectedProposalIds, setSelectedProposalIds] = useState([]);
 
 	const streamHandleRef = useRef(null);
 	const mountedRef = useRef(true);
@@ -399,10 +400,21 @@ export default function DirectorSimulationPanel({
 
 	async function handlePromoteProposals() {
 		if (!activeSim?.id) return;
+		const idProposals = (activeSim?.scratchpad?.proposals || []).filter(
+			(p) => p?.id != null,
+		);
+		const payload =
+			idProposals.length > 0 && selectedProposalIds.length > 0
+				? { proposalIds: selectedProposalIds }
+				: {};
 		setBusyAction(true);
 		setError(null);
 		try {
-			const res = await promoteSimulationProposals(bookId, activeSim.id, {});
+			const res = await promoteSimulationProposals(
+				bookId,
+				activeSim.id,
+				payload,
+			);
 			if (!mountedRef.current) return;
 			const promotedCount = Array.isArray(res?.promoted)
 				? res.promoted.length
@@ -539,7 +551,17 @@ export default function DirectorSimulationPanel({
 		[participatingActors, store, runId, laneTick],
 	);
 
-	const proposals = activeSim?.scratchpad?.proposals || [];
+	const proposals = useMemo(
+		() => activeSim?.scratchpad?.proposals || [],
+		[activeSim],
+	);
+	useEffect(() => {
+		const ids = proposals.filter((p) => p?.id != null).map((p) => p.id);
+		setSelectedProposalIds(ids);
+	}, [proposals]);
+	const proposalReviewHref = bookId
+		? `#/book/${encodeURIComponent(bookId)}/workbench/proposals?source_type=simulation`
+		: "#/workbench/proposals";
 	const gmEvents = liveEvents.filter(
 		(e) =>
 			e.type === "gm_observation" ||
@@ -827,23 +849,74 @@ export default function DirectorSimulationPanel({
 				<section className="director-proposals-box" aria-label="沙盒暂存提案">
 					<div className="director-proposals-head">
 						<h3>沙盒暂存提案（{proposals.length} 项）</h3>
-						<button
-							type="button"
-							className="btn btn-primary btn-small"
-							data-sim-promote="1"
-							disabled={busyAction}
-							onClick={handlePromoteProposals}
-						>
-							采纳至待审提案
-						</button>
+						<div className="studio-row-actions">
+							<a
+								href={proposalReviewHref}
+								className="btn btn-outline btn-small"
+								data-open-proposal-review="1"
+							>
+								前往提案评审台
+							</a>
+							<button
+								type="button"
+								className="btn btn-primary btn-small"
+								data-sim-promote="1"
+								disabled={
+									busyAction ||
+									(proposals.some((p) => p?.id != null) &&
+										selectedProposalIds.length === 0)
+								}
+								onClick={handlePromoteProposals}
+							>
+								采纳至待审提案
+								{selectedProposalIds.length > 0
+									? `（${selectedProposalIds.length}）`
+									: ""}
+							</button>
+						</div>
 					</div>
 					<ul>
-						{proposals.map((p, idx) => (
-							<li key={p.id || idx}>
-								<strong>{p.title || p.summary || `提案 #${idx + 1}`}</strong>
-								{p.summary && p.title ? <span> — {p.summary}</span> : null}
-							</li>
-						))}
+						{proposals.map((p, idx) => {
+							const hasId = p?.id != null;
+							const checked = hasId && selectedProposalIds.includes(p.id);
+							return (
+								<li key={p.id || idx}>
+									{hasId ? (
+										<label className="director-proposal-item">
+											<input
+												type="checkbox"
+												data-sim-proposal-select={p.id}
+												checked={checked}
+												onChange={() =>
+													setSelectedProposalIds((prev) =>
+														prev.includes(p.id)
+															? prev.filter((id) => id !== p.id)
+															: [...prev, p.id],
+													)
+												}
+											/>
+											<span>
+												<strong>
+													{p.title || p.summary || `提案 #${idx + 1}`}
+												</strong>
+												{p.summary && p.title ? (
+													<span> — {p.summary}</span>
+												) : null}
+											</span>
+										</label>
+									) : (
+										<>
+											<strong>
+												{p.title || p.summary || `提案 #${idx + 1}`}
+											</strong>
+											{p.summary && p.title ? (
+												<span> — {p.summary}</span>
+											) : null}
+										</>
+									)}
+								</li>
+							);
+						})}
 					</ul>
 				</section>
 			) : null}

@@ -134,10 +134,10 @@ describe("T1 HTML 源契约（静态壳单一事实源＝frontend/index.html）"
 		expect(INDEX_HTML.match(/\/app\/entry\.js/g) || []).toHaveLength(1);
 	});
 
-	it("T1-2 壳 DOM 不变量：239 id 各恰一份（含 #btn-verify-consistency；移除静态弹窗内壳后由 Radix 宿主承接）／186 class 词元／12 段注释锚；无静态 #app-root；#toast 具备 live region", () => {
+	it("T1-2 壳 DOM 不变量：240 id 各恰一份（含 #btn-verify-consistency 与 #btn-extract-proposals；移除静态弹窗内壳后由 Radix 宿主承接）／186 class 词元／12 段注释锚；无静态 #app-root；#toast 具备 live region", () => {
 		const ids = [...INDEX_HTML.matchAll(/id="([^"]+)"/g)].map((m) => m[1]);
-		expect(ids).toHaveLength(239);
-		expect(new Set(ids).size).toBe(239);
+		expect(ids).toHaveLength(240);
+		expect(new Set(ids).size).toBe(240);
 		for (const id of ids) {
 			expect(
 				INDEX_HTML.match(new RegExp(`id="${id}"`, "g")) || [],

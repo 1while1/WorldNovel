@@ -160,5 +160,10 @@ describe("ScenesBranchesPanel（场景、时间线分支与双时态台账）", 
 					c.body?.name === "隐匿潜入分支",
 			),
 		).toBe(true);
+		const reviewLink = host.querySelector('[data-open-proposal-review="1"]');
+		expect(reviewLink).not.toBeNull();
+		expect(reviewLink.getAttribute("href")).toBe(
+			"#/book/7/workbench/proposals?source_type=branch_promotion",
+		);
 	});
 });

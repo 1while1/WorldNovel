@@ -331,3 +331,127 @@ export function resolveEvidenceAnchor(bookId, anchor) {
 		`/api/books/${encodeBook(bookId)}/evidence/anchors/${encodeURIComponent(String(anchor))}`,
 	);
 }
+
+// ---- 6. Ledger Proposals, Chapter Extraction & Backfill ----
+
+export function listProposals(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/ledger/proposals${buildQuery(params)}`,
+	);
+}
+
+export function getProposal(bookId, proposalId) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/ledger/proposals/${encodeURIComponent(proposalId)}`,
+	);
+}
+
+export function updateProposal(bookId, proposalId, payload) {
+	return api(
+		"PATCH",
+		`/api/books/${encodeBook(bookId)}/ledger/proposals/${encodeURIComponent(proposalId)}`,
+		payload,
+	);
+}
+
+export function verifyProposal(bookId, proposalId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/ledger/proposals/${encodeURIComponent(proposalId)}/verify`,
+		payload,
+	);
+}
+
+export function acceptProposal(bookId, proposalId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/ledger/proposals/${encodeURIComponent(proposalId)}/accept`,
+		payload,
+	);
+}
+
+export function rejectProposal(bookId, proposalId, payload) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/ledger/proposals/${encodeURIComponent(proposalId)}/reject`,
+		payload,
+	);
+}
+
+export function mergeProposal(bookId, proposalId, payload) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/ledger/proposals/${encodeURIComponent(proposalId)}/merge`,
+		payload,
+	);
+}
+
+export function batchReviewProposals(bookId, payload) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/ledger/proposals/batch-review`,
+		payload,
+	);
+}
+
+export function listProposalRevisions(bookId, proposalId) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/ledger/proposals/${encodeURIComponent(proposalId)}/revisions`,
+	);
+}
+
+export function rejectProposalsByJob(bookId, jobId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/ledger/proposals/jobs/${encodeURIComponent(jobId)}/reject`,
+		payload,
+	);
+}
+
+export function extractChapterProposals(bookId, chapterId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/chapters/${encodeURIComponent(chapterId)}/extract-proposals`,
+		payload,
+	);
+}
+
+export function startBackfill(bookId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/ledger/backfill`,
+		payload,
+	);
+}
+
+export function getBackfillStatus(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/ledger/backfill${buildQuery(params)}`,
+	);
+}
+
+export function cancelBackfill(bookId, jobId) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/ledger/backfill/${encodeURIComponent(jobId)}/cancel`,
+		{},
+	);
+}
+
+export function listProposalDiscards(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/ledger/proposal-discards${buildQuery(params)}`,
+	);
+}
+
+export function listExtractionRuns(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/ledger/extraction-runs${buildQuery(params)}`,
+	);
+}

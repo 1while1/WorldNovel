@@ -250,13 +250,24 @@ function mockApi(method, path, body) {
 	if (method === "GET" && path === `${LG}/issues`) {
 		return Promise.resolve({ items: overviewIssues });
 	}
-	if (method === "GET" && path === `${LG}/backfill`) {
+	if (
+		method === "GET" &&
+		(path === `${LG}/backfill` || path.startsWith(`${LG}/backfill?`))
+	) {
 		if (holdBackfillGet > 0) {
 			holdBackfillGet -= 1;
 			heldBackfill = makeDeferred();
 			return heldBackfill.promise;
 		}
 		return Promise.resolve({ status: backfillFixture });
+	}
+	if (
+		method === "POST" &&
+		/^\/api\/books\/B1\/ledger\/backfill\/[^/]+\/cancel$/.test(path)
+	) {
+		return Promise.resolve({
+			status: { ...backfillFixture, running: false, phase: "cancelled" },
+		});
 	}
 	if (method === "GET" && path === `${BASE}/health`) {
 		if (healthFail) return Promise.reject(new Error("健康查询失败"));
@@ -715,16 +726,17 @@ describe("LedgerWorkbenchPanel 组件（范式 A·判定 C 旧名桥）", () => 
 		expect(card.querySelector(".proposal-supersede").title).toBe(
 			"该提案用于替换一条既有事件",
 		);
-		const changes = card.querySelectorAll(".proposal-changes li");
-		expect(changes.length).toBe(2);
-		expect(changes[0].querySelector(".proposal-change-who").textContent).toBe(
-			"林晚",
-		);
-		expect(changes[0].textContent).toBe("林晚 · 位置：北城 → 古城");
-		expect(changes[1].querySelector(".proposal-change-who").textContent).toBe(
-			"关系",
-		);
-		expect(changes[1].textContent).toBe("关系 · 与角己：陌生 → 同盟");
+		expect(card.querySelector(".proposal-changes")).toBeNull();
+		const diffRows = card.querySelectorAll(".proposal-diff-table tbody tr");
+		expect(diffRows.length).toBe(2);
+		expect(diffRows[0].textContent).toContain("林晚");
+		expect(diffRows[0].textContent).toContain("位置");
+		expect(diffRows[0].textContent).toContain("北城");
+		expect(diffRows[0].textContent).toContain("古城");
+		expect(diffRows[1].textContent).toContain("关系");
+		expect(diffRows[1].textContent).toContain("与角己");
+		expect(diffRows[1].textContent).toContain("陌生");
+		expect(diffRows[1].textContent).toContain("同盟");
 		// 服务端分页 total=25 → ListPager 渲染（:176/:198）
 		expect(
 			page.querySelector("#ledger-pager-slot .list-pager").textContent,
@@ -998,7 +1010,7 @@ describe("LedgerWorkbenchPanel 组件（范式 A·判定 C 旧名桥）", () => 
 			expect(page.querySelector("#backfill-start").disabled).toBe(true);
 			expect(timers.length).toBe(2); // 初始 running 态 1 次＋启动后 1 次
 			expect(timers[1].ms).toBe(2500);
-			// 世代失效：切页签后旧轮询不再拉、不弹完成 toast（:141/:146 等价）
+			// 切页签后后台回填轮询继续存活直到结束（不再因切换台账子页签而中断）
 			backfillFixture = {
 				phase: "done",
 				total: 4,
@@ -1019,8 +1031,8 @@ describe("LedgerWorkbenchPanel 组件（范式 A·判定 C 旧名桥）", () => 
 				apiCalls.filter(
 					(c) => c.method === "GET" && c.path === `${LG}/backfill`,
 				).length,
-			).toBe(pollsBefore);
-			expect(toasts.some((t) => t.includes("回填完成：新增 99"))).toBe(false);
+			).toBe(pollsBefore + 1);
+			expect(toasts.some((t) => t.includes("回填完成：新增 99"))).toBe(true);
 		} finally {
 			window.setTimeout = origSetTimeout;
 		}
@@ -1331,5 +1343,36 @@ describe("LedgerWorkbenchPanel 组件（范式 A·判定 C 旧名桥）", () => 
 		}
 		expect(timelinePage.textContent).toContain("林晚");
 		expect(timelinePage.textContent).not.toContain("人物#5");
+	});
+
+	it("L18 回填面板支持 chapterIds/force/limit 参数、取消按钮与逐章错误列表", async () => {
+		backfillFixture = {
+			running: true,
+			job_id: "job-bf-1",
+			phase: "running",
+			done: 2,
+			total: 5,
+			created: 4,
+			skipped_changes: 1,
+			errors: [{ chapter_id: 3, chapter_title: "第三章", error: "解析超时" }],
+		};
+		const page = await showAndLoad({ ...ROUTE, tab: "overview" });
+		// 显示取消按钮与逐章错误列表
+		expect(page.querySelector("#backfill-cancel")).not.toBeNull();
+		expect(page.querySelector("[data-backfill-errors]").textContent).toContain(
+			"第三章",
+		);
+		expect(page.querySelector("[data-backfill-errors]").textContent).toContain(
+			"解析超时",
+		);
+		await act(async () => {
+			page.querySelector("#backfill-cancel").click();
+		});
+		expect(
+			apiCalls.some(
+				(c) =>
+					c.method === "POST" && c.path === `${LG}/backfill/job-bf-1/cancel`,
+			),
+		).toBe(true);
 	});
 });

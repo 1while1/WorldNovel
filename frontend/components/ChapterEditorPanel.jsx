@@ -28,6 +28,7 @@ import { getApp } from "../lib/app-runtime.js";
 import { createStore } from "../lib/chapter-collapse.js";
 import { bindEditorBridge } from "../lib/editor-bridge.js";
 import { getWorkspaceState } from "../lib/workspace-state.js";
+import { extractChapterProposals } from "../lib/world-model-api.js";
 import { getChapterTarget } from "../lib/writing-prefs.js";
 import { bindEditorDirtyProvider } from "../lib/writing-status.js";
 import { withWritingStatusRefresh } from "../pages/BookShell.jsx";
@@ -868,14 +869,23 @@ function createChapterEditorController({ listEl }) {
 			await chapterEditorApi().saveChapter(true);
 		}
 		try {
-			await App.api(
+			const res = await App.api(
 				"POST",
 				`${basePath()}/${cid}/lock`,
 				lockPayload || undefined,
 			);
 			updateLockBtn(true);
 			updateRelockBanner(false);
-			App.toast(toastText);
+			const ext = res?.extraction;
+			let finalToast = toastText;
+			if (ext?.scheduled) {
+				finalToast = `${toastText}；后台已启动全本体提案抽取`;
+			} else if (ext?.status === "busy" || ext?.busy) {
+				finalToast = `${toastText}；提案抽取任务忙碌中，请稍后手动触发`;
+			} else if (ext?.error) {
+				finalToast = `${toastText}；提案抽取触发失败：${ext.error}`;
+			}
+			App.toast(finalToast);
 			await refreshChapterRevision(cid); // 重新定稿会递增 revision，刷新快照
 			await chapterEditorApi().loadChapters();
 		} catch (e) {
@@ -976,6 +986,44 @@ function createChapterEditorController({ listEl }) {
 			doRelock("已重新定稿，后台重建语义索引中");
 		};
 		$("btn-lock-chapter").onclick = toggleLock;
+
+		const extractBtn = $("btn-extract-proposals");
+		if (extractBtn) {
+			extractBtn.onclick = async function () {
+				const cid = App.state.currentChapterId;
+				const bid = currentBookId();
+				if (!cid || !bid) {
+					App.toast("请先选择章节");
+					return;
+				}
+				this.disabled = true;
+				this.textContent = "抽取中…";
+				try {
+					const res = await extractChapterProposals(bid, cid);
+					if (res?.status === "busy" || res?.busy) {
+						App.toast("本章已有提案抽取任务在运行，请稍后再试");
+					} else if (res?.warning || res?.error) {
+						App.toast(`抽取完成（含提示）：${res.warning || res.error}`);
+					} else {
+						const count =
+							res?.created_count ??
+							res?.created?.length ??
+							res?.proposals?.length ??
+							0;
+						App.toast(
+							count > 0
+								? `已抽取 ${count} 条待审事实提案，可在提案评审台审核`
+								: "已完成抽取，本章暂无新增事实提案",
+						);
+					}
+				} catch (e) {
+					App.toast(`抽取提案失败：${e?.message || e}`);
+				} finally {
+					this.disabled = false;
+					this.textContent = "抽取提案";
+				}
+			};
+		}
 
 		const verifyBtn = $("btn-verify-consistency");
 		if (verifyBtn) {
@@ -1555,6 +1603,14 @@ function EditorShell({ controller }) {
 						title="运行双层一致性核验（Tier 1 正典不变量 + Tier 2 证据锚定校验）"
 					>
 						一致性校验
+					</button>
+					<button
+						id="btn-extract-proposals"
+						className="btn btn-small btn-outline"
+						type="button"
+						title="从本章正文抽取全本体事实提案并送入提案评审台"
+					>
+						抽取提案
 					</button>
 					<button
 						id="btn-gen-summary"
