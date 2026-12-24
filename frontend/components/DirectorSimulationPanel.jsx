@@ -481,23 +481,31 @@ export default function DirectorSimulationPanel({
 		try {
 			const factKey = gate.leakedFactIds?.[0] || `sim_fact_${gate.seq || 1}`;
 			if (decision === "reveal") {
-				await revealFact(bookId, {
+				const res = await revealFact(bookId, {
 					character_id: gate.characterId,
 					fact_key: factKey,
 					belief_claim:
 						gateDecisionNote.trim() || `导演在推演中向该角色揭示 ${factKey}`,
 					note: "来自导演推演保密门禁裁定",
+					mode: "proposal",
 				});
-				setNotice(`已向「${gate.characterName}」揭示事实 ${factKey}。`);
+				const pid = res?.proposal?.id;
+				setNotice(
+					`已暂存向「${gate.characterName}」揭示事实 ${factKey} 的待审提案${pid ? `（#${pid}）` : ""}，请前往「待审提案」审核后生效（正典尚未修改）。`,
+				);
 			} else if (decision === "false_belief") {
-				await upsertBelief(bookId, {
+				const res = await upsertBelief(bookId, {
 					character_id: gate.characterId,
 					fact_key: factKey,
 					status: "false_belief",
 					belief_claim: gateDecisionNote.trim() || `对 ${factKey} 持有误判认知`,
 					note: "来自导演推演保密门禁裁定",
+					mode: "proposal",
 				});
-				setNotice(`已为「${gate.characterName}」写入误信状态（${factKey}）。`);
+				const pid = res?.proposal?.id;
+				setNotice(
+					`已暂存为「${gate.characterName}」写入误信状态（${factKey}）的待审提案${pid ? `（#${pid}）` : ""}，请前往「待审提案」审核后生效（正典尚未修改）。`,
+				);
 			} else {
 				setNotice(`已保留保密隔离并跳过该门禁告警（${factKey}）。`);
 			}
