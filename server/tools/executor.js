@@ -38,10 +38,12 @@ function normalizeContext(context, tool, args, opts = {}) {
     ? args.book_id
     : (args && args.bookId !== undefined ? args.bookId : undefined);
   const argBookId = parsePositiveInt(rawArgBookId);
-  if (tool.mutation !== 'read' && boundBookId && argBookId && argBookId !== boundBookId) {
+  if (boundBookId && argBookId && argBookId !== boundBookId) {
     throw new DomainError(
       'BOOK_SCOPE_MISMATCH',
-      `当前执行已绑定书籍 ${boundBookId}，不能跨书写入书籍 ${argBookId}`,
+      tool.mutation === 'read'
+        ? `当前会话已绑定书籍 ${boundBookId}，不能跨书读取书籍 ${argBookId}`
+        : `当前执行已绑定书籍 ${boundBookId}，不能跨书写入书籍 ${argBookId}`,
       403,
       { boundBookId, requestedBookId: argBookId }
     );

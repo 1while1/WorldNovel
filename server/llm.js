@@ -201,6 +201,17 @@ function buildUpstreamStatusError(res, text) {
   return e;
 }
 
+// 统一构造发往上游 chat/completions 的请求体：
+//   1. 按 settings.disable_thinking_models 决定是否注入 enable_thinking:false；
+//   2. 按模型能力归一化推理模型参数（移除 temperature、max_tokens → max_completion_tokens）。
+// 延迟 require ./runtime/model-options 避免与 model-options.js 顶层 require('../llm') 形成循环依赖。
+function prepareChatRequestBody(body) {
+  const withThinking = applyThinkingMode(body);
+  if (!withThinking || typeof withThinking !== 'object') return withThinking;
+  const { detectModelCapabilities, applyModelCapabilitiesToBody } = require('./runtime/model-options');
+  return applyModelCapabilitiesToBody(withThinking, detectModelCapabilities(withThinking.model));
+}
+
 // 带重试+超时的 chat/completions 请求：返回原始 Response（供流式读 res.body）
 // 超时只覆盖到「响应头到达」，拿到 res 即清除定时器；外部 signal（如流式 stall 检测）合并进内部 AbortController
 async function fetchChatCompletion({ baseUrl, apiKey, body, signal, timeoutMs = REQUEST_TIMEOUT_MS }) {
@@ -219,7 +230,7 @@ async function fetchChatCompletion({ baseUrl, apiKey, body, signal, timeoutMs = 
     }
     try {
       const res = await urlGuard.guardedFetch(`${baseUrl}/chat/completions`, {
-        method: 'POST', headers, body: JSON.stringify(applyThinkingMode(body)), signal: ac.signal,
+        method: 'POST', headers, body: JSON.stringify(prepareChatRequestBody(body)), signal: ac.signal,
       }, { label: 'base_url' });
       clearTimeout(timer); // 响应头到达：清除超时（流式随后由 stall 接管）；外部 signal 桥接保留
       if (!res.ok) {
@@ -260,7 +271,7 @@ async function postChatJson({ baseUrl, apiKey, body, signal, timeoutMs = REQUEST
     }
     try {
       const res = await urlGuard.guardedFetch(`${baseUrl}/chat/completions`, {
-        method: 'POST', headers, body: JSON.stringify(applyThinkingMode(body)), signal: ac.signal,
+        method: 'POST', headers, body: JSON.stringify(prepareChatRequestBody(body)), signal: ac.signal,
       }, { label: 'base_url' });
       clearTimeout(timer); // 响应头到达：清除超时
       if (!res.ok) {
@@ -645,11 +656,26 @@ async function buildChatMessages(book, userContent, chapterId, historyLimit = HI
     ? db.all('SELECT tools_json FROM messages WHERE conversation_id = ? AND tools_json IS NOT NULL ORDER BY id DESC LIMIT ?', [conversationId, HISTORY_MESSAGE_LIMIT]).reverse()
     : db.all('SELECT tools_json FROM messages WHERE book_id = ? AND tools_json IS NOT NULL ORDER BY id DESC LIMIT ?', [book.id, HISTORY_MESSAGE_LIMIT]).reverse();
   const toolHistory = require('./chat/tool-history').historyFacts(factRows, book.id, ctx.narrativeScope);
-  const system = assembled.text + (toolHistory ? '\n<tool_history>\n' + context.escapeXml(toolHistory) + '\n</tool_history>' : '');
+  const summaryBlocks = [];
+  const conversationalHistory = [];
+  for (const m of history) {
+    if (m && m.role === 'system') {
+      if (typeof m.content === 'string' && m.content.trim()) {
+        summaryBlocks.push(m.content);
+      }
+    } else if (m) {
+      conversationalHistory.push(m);
+    }
+  }
+  const system = [
+    assembled.text,
+    toolHistory ? '<tool_history>\n' + context.escapeXml(toolHistory) + '\n</tool_history>' : '',
+    ...summaryBlocks,
+  ].filter(Boolean).join('\n');
 
   // 最近的消息保留全文，更早的长消息截断（标记样式见 trimHistoryText）
-  const recentStart = history.length - HISTORY_RECENT_FULL_COUNT;
-  const trimmed = history.map((m, i) => {
+  const recentStart = conversationalHistory.length - HISTORY_RECENT_FULL_COUNT;
+  const trimmed = conversationalHistory.map((m, i) => {
     const isRecent = i >= recentStart;
     const content = (m.summary || isRecent) ? m.content : trimHistoryText(m.content);
     return { role: m.role, content };

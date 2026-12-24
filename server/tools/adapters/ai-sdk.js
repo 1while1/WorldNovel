@@ -111,9 +111,12 @@ function schemaToZod(schema, z) {
       const parsed = schemaToZod(child, z);
       shape[key] = required.has(key) ? parsed : parsed.optional();
     }
-    const base = z.object(shape);
     const keys = Object.keys(shape);
-    if (!keys.length) return base;
+    if (!keys.length) {
+      if (schema.additionalProperties === false) return z.object({});
+      return typeof z.looseObject === 'function' ? z.looseObject({}) : z.object({}).passthrough();
+    }
+    const base = z.object(shape);
     return z.preprocess(raw => normalizeObjectKeys(raw, keys), base);
   }
   return z.any();

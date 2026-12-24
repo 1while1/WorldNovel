@@ -74,7 +74,7 @@ async function compressConversation({ conversationId, expectedLastMessageId, tar
   const activeRun = runSvc.findActiveRun(conversationId, { excludeRunId });
   if (activeRun) throw fail(409, 'CONVERSATION_ACTIVE_RUN', '会话存在活跃运行，压缩须等运行结束');
   const active = db.all(
-    'SELECT id, role, content, tools_json FROM messages WHERE conversation_id = ? AND COALESCE(compressed,0) != 1 ORDER BY id ASC',
+    'SELECT id, role, content, tools_json FROM messages WHERE conversation_id = ? AND COALESCE(compressed, 0) = 0 ORDER BY id ASC',
     [conversationId]
   );
   if (!active.length) throw fail(400, 'NOTHING_TO_COMPRESS', '会话没有活跃消息，无需压缩');
@@ -129,7 +129,7 @@ async function compressConversation({ conversationId, expectedLastMessageId, tar
   const ids = coveredIds;
   const placeholders = ids.map(() => '?').join(',');
   const summaryId = db.transaction(() => {
-    const currentLast = db.get('SELECT MAX(id) AS id FROM messages WHERE conversation_id = ? AND COALESCE(compressed,0) != 1', [conversationId]);
+    const currentLast = db.get('SELECT MAX(id) AS id FROM messages WHERE conversation_id = ? AND COALESCE(compressed, 0) = 0', [conversationId]);
     const currentSummaries = db.all("SELECT id, content FROM conversation_summaries WHERE conversation_id = ? AND status = 'active' ORDER BY id ASC", [conversationId]);
     if (currentLast?.id !== active[active.length - 1].id
       || JSON.stringify(currentSummaries) !== JSON.stringify(activeSummaries)

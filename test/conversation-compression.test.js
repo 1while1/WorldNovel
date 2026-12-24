@@ -201,8 +201,13 @@ test('HTTP 契约：/api/conversations/:id/compress 与 restore；活跃 run 409
   assert.ok(ok.body.summaryId > 0);
   assert.ok(Array.isArray(ok.body.coveredMessageIds));
 
+  const retrySame = await json(http.baseUrl, 'POST', `/api/conversations/${conv.id}/compress`, { expectedLastMessageId: lastId, targetTokens: 30 });
+  assert.equal(retrySame.status, 400, '归档摘要行不再被计入活跃消息，剩余活跃消息不足以再次压缩');
+  assert.equal(retrySame.body.error.code, 'NOTHING_TO_COMPRESS');
+
+  conversationSvc.appendMessage({ conversationId: conv.id, role: 'user', content: '新增消息触发源版本变化', source: 'agent' });
   const stale = await json(http.baseUrl, 'POST', `/api/conversations/${conv.id}/compress`, { expectedLastMessageId: lastId, targetTokens: 30 });
-  assert.equal(stale.status, 409, '首次压缩已改变会话最后消息，同请求重试被源版本守卫拒绝');
+  assert.equal(stale.status, 409, '追加新活跃消息后，旧 expectedLastMessageId 被源版本守卫拒绝');
   assert.equal(stale.body.error.code, 'SOURCE_CHANGED');
 
   const restored = await json(http.baseUrl, 'POST', `/api/conversations/${conv.id}/compress/restore`);
