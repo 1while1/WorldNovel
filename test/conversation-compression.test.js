@@ -378,3 +378,73 @@ test('运行中禁止从 Agent 与写作入口还原，结束后可以还原', a
     assert.equal(db.get("SELECT COUNT(*) AS n FROM conversation_summaries WHERE conversation_id = ? AND status = 'active'", [conv.id]).n, 0);
   }
 });
+
+test('无损滚动分块路径：超长中文消息首尾关键事实、多字节字符与时间顺序均完整保留', async t => {
+  const compression = loadCompression();
+  assert.ok(compression);
+  const { bookId, stub } = await httpCtx(t, '无损滚动分块');
+  const conv = conversationSvc.createConversation({ kind: 'writing', scope: 'book', bookId });
+
+  const headFact = '【头部关键事实：林青玄在第一章交出青铜古镜🐉】';
+  const midBody = '中段剧情推演与人物心理描写📜'.repeat(280);
+  const tailFact = '【尾部关键事实：沈墨在第三章密室发现星图密匙🗝️】';
+  const longChineseMsg = `${headFact}${midBody}${tailFact}`;
+
+  // 1. 纯函数分块验证：绝不按 500 字截断，按码点安全切分并保持严格先后顺序
+  const chunks = compression.partitionMessagesIntoChunks(
+    [{ id: 101, role: 'user', content: longChineseMsg }],
+    600
+  );
+  assert.ok(chunks.length >= 2, `超长中文消息应拆分为多块（实际 ${chunks.length} 块）`);
+  const joinedText = chunks.map(c => c.text).join('');
+  assert.ok(joinedText.includes(headFact), '分块结果必须完整保留头部关键事实');
+  assert.ok(joinedText.includes(tailFact), '分块结果必须完整保留尾部关键事实');
+  assert.ok(!joinedText.includes('\uFFFD'), '分块切分不得产生 UTF-8 替换字符');
+  for (let i = 0; i < chunks.length; i++) {
+    assert.ok(chunks[i].text.includes(`[分段 ${i + 1}/${chunks.length}]`), `第 ${i + 1} 块应带顺序分段标记`);
+    // 检查每块首尾不存在被劈开的 UTF-16 孤立代理项
+    const firstCode = chunks[i].text.charCodeAt(0);
+    const lastCode = chunks[i].text.charCodeAt(chunks[i].text.length - 1);
+    assert.ok(!(firstCode >= 0xDC00 && firstCode <= 0xDFFF), '块首不得出现孤立低代理项');
+    assert.ok(!(lastCode >= 0xD800 && lastCode <= 0xDBFF), '块尾不得出现孤立高代理项');
+    if (i < chunks.length - 1) {
+      assert.deepEqual(chunks[i].messageIds, [], '非最后子块不得提前标记消息覆盖');
+    } else {
+      assert.deepEqual(chunks[i].messageIds, [101], '仅最后子块完成才标记原消息已覆盖');
+    }
+  }
+  assert.ok(chunks[0].text.indexOf(headFact) >= 0, '头部事实必须位于首块');
+  assert.ok(chunks[chunks.length - 1].text.indexOf(tailFact) >= 0, '尾部事实必须位于末块');
+
+  // 2. 端到端 8K 窗口滚动压缩验证：首尾事实按时间顺序送入摘要模型，无 500 字截断丢失
+  const longRowId = conversationSvc.appendMessage({
+    conversationId: conv.id, role: 'user', content: longChineseMsg, source: 'writing',
+  }).id;
+  conversationSvc.appendMessage({
+    conversationId: conv.id, role: 'assistant', content: '已记录青铜古镜与星图密匙的伏笔顺序。', source: 'writing',
+  });
+  conversationSvc.appendMessage({
+    conversationId: conv.id, role: 'user', content: '保留区最新用户输入', source: 'writing',
+  });
+  conversationSvc.appendMessage({
+    conversationId: conv.id, role: 'assistant', content: '保留区最新助手回复', source: 'writing',
+  });
+
+  // 为每块提供确定性摘要响应
+  for (let i = 0; i < 8; i++) {
+    stub.responders.push(() => summaryJson(`滚动摘要第${i + 1}轮：保留青铜古镜与星图密匙`));
+  }
+  const result = await compression.compressConversation({
+    conversationId: conv.id,
+    targetTokens: 1,
+    contextWindow: 8000,
+  });
+  assert.ok(result.coveredMessageIds.includes(longRowId), '长消息全部分块完成后应被标记覆盖');
+  const sentPrompts = stub.calls.map(c => c.body.messages[1].content);
+  const headCallIdx = sentPrompts.findIndex(p => p.includes(headFact));
+  const tailCallIdx = sentPrompts.findIndex(p => p.includes(tailFact));
+  assert.ok(headCallIdx >= 0, '摘要模型输入必须包含长消息头部关键事实');
+  assert.ok(tailCallIdx >= 0, '摘要模型输入必须包含长消息尾部关键事实');
+  assert.ok(headCallIdx <= tailCallIdx, '头部事实必须不晚于尾部事实送入模型（保持时间顺序）');
+  assert.ok(sentPrompts.every(p => !p.includes('\uFFFD')), '送入摘要模型的各块均不得含损坏字符');
+});

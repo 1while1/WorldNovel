@@ -154,7 +154,12 @@ router.get('/:bookId/context-breakdown', async (req, res, next) => {
     const cfg = llmConfig();
     const cwi = contextWindowInfo(cfg.model);
 
-    // 系统提示：跑一遍与真实写作相同的统一预检组装管道（不调 LLM），取各节占用
+    // 预览语义（与 POST /:bookId/chat 及 /chat/stream 共享同一组装管道 assembleWritingChatMessages）：
+    //   1. 消息选择：selectHistory({ conversationId, bookId, limit: HISTORY_MESSAGE_LIMIT })
+    //   2. 历史裁剪：旧消息按 trimHistoryTextToTokens 裁剪 + 按 effectiveHistoryBudget 保留最新可容纳轮次
+    //   3. 工具定义：allocateInteractiveTokenBudget 按窗口选择分层工具面（<=16K）或全量工具面（>=32K）及对应 TOOL_GUIDE
+    //   4. 输出预留：resolveAdaptiveOutputReserve（8K=1280, 16K=2560, 32K=4096, 64K=8192, 128K=16000）
+    // 以最近一条用户输入模拟下一轮请求（不调 LLM），口径与实际发往 postChat 的首轮载荷逐项一致。
     const lastUser = db.get('SELECT content FROM messages WHERE conversation_id = ? AND role = ? ORDER BY id DESC LIMIT 1', [conv.id, 'user']);
     const assembled = await assembleWritingChatMessages(book, (lastUser && lastUser.content) || '', chapterId, HISTORY_MESSAGE_LIMIT, conv.id, scopeOptions);
     const messages = assembled.messages;

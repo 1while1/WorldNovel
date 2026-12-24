@@ -58,10 +58,14 @@ function formatMessageLine(m) {
 }
 
 /**
- * Legacy helper kept for compatibility: formats messages with optional per-message
- * clipping (default 500 chars) and tail-preserving total limit (default 12000 chars).
- * Wave 2A rolling compaction uses partitionMessagesIntoChunks instead and does not
- * call this helper.
+ * Legacy compatibility helper (exported via routes/chat.js for unit tests; zero
+ * production compaction callers): formats messages with optional per-message
+ * codepoint clipping (default 500 chars with '…' marker; pass null/0 to disable)
+ * and tail-preserving total limit (default 12000 chars, surrogate-pair safe).
+ *
+ * Wave 2A production rolling compaction uses partitionMessagesIntoChunks +
+ * splitTextByTokenBudget instead (lossless token-bounded chunking with zero
+ * 500-char clipping and zero overflow drop) and does not call this helper.
  */
 function buildCompressTranscript(messages, { perMessage = 500, total = 12000 } = {}) {
   const list = Array.isArray(messages) ? messages : [];
@@ -75,7 +79,13 @@ function buildCompressTranscript(messages, { perMessage = 500, total = 12000 } =
     })
     .join('\n');
   if (Number.isFinite(Number(total)) && Number(total) > 0 && transcript.length > Number(total)) {
-    return transcript.slice(transcript.length - Math.floor(Number(total)));
+    let cut = transcript.length - Math.floor(Number(total));
+    // Avoid slicing in the middle of a UTF-16 surrogate pair
+    if (cut > 0 && cut < transcript.length) {
+      const code = transcript.charCodeAt(cut);
+      if (code >= 0xDC00 && code <= 0xDFFF) cut += 1;
+    }
+    return transcript.slice(cut);
   }
   return transcript;
 }
