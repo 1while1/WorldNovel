@@ -259,6 +259,23 @@ Every subsystem preserves the behavioral and governance contracts established in
 
 ---
 
+### Phase 5–7 演进路线图（Post-Phase 4 Roadmap）
+
+> 基于 `dev@e7c5f64` 的全仓代码审计，Phase 1–4 已夯实世界模型的底层存储、领域服务与工作室面板，但主写作链路融合、全本体自动抽取、图谱与规则表达力、二阶心智溯源、导演化推演成稿以及长篇规模化评测仍存在 7 项已核验缺口。完整的现状证据、影响分析、目标架构、验收标准与串行迭代清单（Step 0–6）详见 **[`docs/world-model-gaps.md`](world-model-gaps.md)**。
+
+1. **Phase 5 — 主写作链路融合与全本体自动抽取**：
+   - **主写作链路端到端透传（缺口 1）**：在 `server/routes/chat.js`、`server/routes/agent.js`、`server/llm.js`、`server/context/index.js`、`server/context/providers/scene.js`、`server/domain/narrativeScope.js` 及前端写作/Agent UI 中打通 `sceneId`、`povCharacterId`/`viewerCharacterId`、`epistemicMode` 与 `branchId`，让场景、限知 POV 隔离与时间线分支在日常写作中原生生效。
+   - **全本体自动抽取（缺口 2）**：升级 `server/domain/chapterSummaryProposals.js`，补齐 `world_entity_state`、`thread_transition`、`plot_event` 以及 `scenes`、`event_witnesses`（`witnesses_json`）、`character_beliefs`、`event_causal_edges` 的候选提案抽取，全链路维持「零自动写正典」与正文指纹防漂移机制。
+2. **Phase 6 — 关系图谱、规则求值、事件溯源二阶心智与 BDI 导演/散文模拟管线**：
+   - **多对多实体关系图与声明式规则求值（缺口 3）**：新增 `world_entity_links` M2M 关系表/API/UI 并接入 GraphRAG，同时在 `server/domain/worldRules.js` 实现安全的声明式 `custom_guard` 运行时求值器。
+   - **事件溯源化认知与二阶心智理论（缺口 4）**：将 `character_beliefs` 纳入 `story_event_changes` / `proposals.js` 投影重建与分支隔离闭环，并引入二阶心智（Second-Order ToM，建模「A 认为 B 知道/误以为 X」）。
+   - **BDI 心智、节拍导演控制与散文渲染器（缺口 5）**：在 `server/simulation/orchestrator.js` 中增加持久化 BDI 状态与私密内心通道、支持 Beat Sheet 与运行中导演干预（`/director-note`、`/resume`），并新增文风对齐的散文渲染器（`/render-prose`）打通从沙盒推演到章节草稿的最后一公里。
+3. **Phase 7 — GraphRAG 持久化增量扩展与长篇黄金评测基准**：
+   - **GraphRAG 持久化增量图谱（缺口 6）**：突破 `server/evidence/graphRag.js` 的 `DEFAULT_MAX_NODES = 600` 进程内窗口限制，在本地 `node:sqlite` 中落地持久化增量图谱缓存与动态子图扩展，支撑 1,000+ 实体与 50+ 章规模的低延迟多跳召回。
+   - **长篇黄金评测集（缺口 6）**：建立 `test/eval/` 20–50 章合成长篇基准套件，持续量化回归 Extraction F1、Consistency Recall/Precision、0% POV Leakage 与 1,000+ 实体检索延迟。
+
+---
+
 ## 5. Module-to-Phase Mapping
 
 ### 5.1 Dependency Graph
