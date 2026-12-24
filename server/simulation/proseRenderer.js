@@ -12,6 +12,7 @@ const { getModel } = require('../agent/model');
 const { loadSDK } = require('../agent/sdk');
 const chapterCatalog = require('../domain/chapterCatalog');
 const { applyChapterMutationInTransaction } = require('../domain/chapterMutations');
+const disclosureGate = require('../domain/disclosureGate');
 const scenes = require('../domain/scenes');
 const orchestrator = require('./orchestrator');
 
@@ -98,6 +99,177 @@ function loadCharacterStatesForRange(simId, turnStart, turnEnd) {
   }
 }
 
+function extractPrivateSecretTokens(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return [];
+  const tokens = new Set();
+  const patterns = [
+    /「([^」]{2,32})」/g,
+    /『([^』]{2,32})』/g,
+    /“([^”]{2,32})”/g,
+    /"([^"]{2,32})"/g,
+    /《([^》]{2,32})》/g,
+    /(?:暗号|密码|口令|密信|秘密|真相|代号)[为是：:\s]*([^\s，。！？、；;""''「」『』]{2,24})/g,
+  ];
+  for (const re of patterns) {
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      const candidate = String(m[1] || '').trim();
+      if (candidate.length >= 2) tokens.add(candidate);
+    }
+  }
+  const clauses = raw
+    .split(/[。！？\r\n]+/)
+    .map(s => s.trim())
+    .filter(s => s.length >= 8);
+  for (const c of clauses) {
+    tokens.add(c);
+  }
+  return [...tokens];
+}
+
+function collectVisibleTurnObservations(turn, povCharacter) {
+  const lines = [];
+  const publicObsText = typeof turn?.publicObservation === 'string' && turn.publicObservation.trim()
+    ? turn.publicObservation.trim()
+    : (typeof turn?.public_observation === 'string' && turn.public_observation.trim()
+      ? turn.public_observation.trim()
+      : '');
+  if (publicObsText) {
+    lines.push(`【公开环境观察】${publicObsText}`);
+  }
+
+  const structured = Array.isArray(turn?.observations) ? turn.observations : [];
+  if (structured.length > 0) {
+    for (const obs of structured) {
+      if (!obs || typeof obs !== 'object') continue;
+      const text = String(obs.text || '').trim();
+      if (!text) continue;
+      if (obs.visibility === 'public') {
+        lines.push(`【公开环境观察】${text}`);
+        continue;
+      }
+      if (!povCharacter) {
+        // Objective perspective: NEVER include any character's private or unattributed observation.
+        continue;
+      }
+      const obsCharId = parsePositiveInt(obs.characterId ?? obs.character_id);
+      if (obsCharId != null && obsCharId === Number(povCharacter.id)) {
+        lines.push(`【${povCharacter.name}的私人观察（仅限该POV视角）】${text}`);
+      }
+    }
+  }
+  // Conservative legacy handling: when structured `observations` is missing/empty and only a raw
+  // unattributed `turn.observation` string exists, do NOT pass it to either single-POV or objective
+  // prompts so merged multi-character private observations cannot leak.
+  return lines;
+}
+
+function collectForbiddenPrivateTextsForTurn(allTurns, stateRows, povCharacter, maxTurn) {
+  const texts = [];
+  for (const t of allTurns || []) {
+    if (Number(t.turn) > Number(maxTurn)) continue;
+    const structured = Array.isArray(t.observations) ? t.observations : [];
+    for (const obs of structured) {
+      if (!obs || typeof obs !== 'object' || obs.visibility === 'public') continue;
+      const obsCharId = parsePositiveInt(obs.characterId ?? obs.character_id);
+      if (!povCharacter || obsCharId == null || obsCharId !== Number(povCharacter.id)) {
+        const text = String(obs.text || '').trim();
+        if (text) texts.push(text);
+      }
+    }
+    for (const a of (Array.isArray(t.actions) ? t.actions : [])) {
+      if (!a || typeof a !== 'object') continue;
+      const charId = parsePositiveInt(a.characterId ?? a.character_id);
+      if (!povCharacter || charId == null || charId !== Number(povCharacter.id)) {
+        const mono = String(a.innerMonologue ?? a.inner_monologue ?? '').trim();
+        if (mono) texts.push(mono);
+      }
+    }
+  }
+  for (const row of stateRows || []) {
+    if (Number(row.turn) > Number(maxTurn)) continue;
+    if (!povCharacter || Number(row.character_id) !== Number(povCharacter.id)) {
+      const mono = String(row.inner_monologue || '').trim();
+      if (mono) texts.push(mono);
+    }
+  }
+  return texts;
+}
+
+function collectAllowedVisibleTextUpToTurn(allTurns, povCharacter, maxTurn) {
+  const chunks = [];
+  for (const t of allTurns || []) {
+    if (Number(t.turn) > Number(maxTurn)) continue;
+    if (typeof t.publicObservation === 'string' && t.publicObservation.trim()) {
+      chunks.push(t.publicObservation.trim());
+    }
+    if (typeof t.public_observation === 'string' && t.public_observation.trim()) {
+      chunks.push(t.public_observation.trim());
+    }
+    for (const obs of (Array.isArray(t.observations) ? t.observations : [])) {
+      if (!obs || typeof obs !== 'object') continue;
+      const text = String(obs.text || '').trim();
+      if (!text) continue;
+      const obsCharId = parsePositiveInt(obs.characterId ?? obs.character_id);
+      if (obs.visibility === 'public' || (povCharacter && obsCharId != null && obsCharId === Number(povCharacter.id))) {
+        chunks.push(text);
+      }
+    }
+    for (const a of (Array.isArray(t.actions) ? t.actions : [])) {
+      if (a && typeof a.action === 'string' && a.action.trim()) {
+        chunks.push(a.action.trim());
+      }
+    }
+  }
+  return chunks.join('\n').toLocaleLowerCase('zh-CN');
+}
+
+function sanitizePerspectiveText(rawText, { forbiddenTokens = [], gatedSecrets = [] } = {}) {
+  const text = String(rawText || '').trim();
+  if (!text) return '';
+  const hasForbiddenToken = (segment) => {
+    const low = segment.toLocaleLowerCase('zh-CN');
+    return forbiddenTokens.some(tok => tok && low.includes(tok.toLocaleLowerCase('zh-CN')));
+  };
+  const hasGatedSecret = (segment) => {
+    if (!gatedSecrets.length) return false;
+    try {
+      return Boolean(disclosureGate.checkDeterministic(segment, gatedSecrets).blocked);
+    } catch (_) {
+      return false;
+    }
+  };
+  const isSegmentSafe = (segment) => !hasForbiddenToken(segment) && !hasGatedSecret(segment);
+  if (isSegmentSafe(text)) return text;
+
+  // Split conservatively by sentence/newline boundaries and retain only safe segments.
+  const segments = text
+    .split(/(?<=[。！？\n])/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  const safeSegments = segments.filter(isSegmentSafe);
+  return safeSegments.join('').trim();
+}
+
+function computePrivateOnlyTokens(allTurns, stateRows, povCharacter, maxTurn) {
+  const forbiddenTexts = collectForbiddenPrivateTextsForTurn(allTurns, stateRows, povCharacter, maxTurn);
+  if (!forbiddenTexts.length) return [];
+  const allowedHay = collectAllowedVisibleTextUpToTurn(allTurns, povCharacter, maxTurn);
+  const out = [];
+  const seen = new Set();
+  for (const text of forbiddenTexts) {
+    for (const tok of extractPrivateSecretTokens(text)) {
+      const low = tok.toLocaleLowerCase('zh-CN');
+      if (seen.has(low)) continue;
+      if (allowedHay.includes(low)) continue;
+      seen.add(low);
+      out.push(tok);
+    }
+  }
+  return out;
+}
+
 function normalizeSceneMetadata(rawMeta, defaults = {}) {
   const m = rawMeta && typeof rawMeta === 'object' ? rawMeta : {};
   return {
@@ -180,7 +352,7 @@ async function renderSimulationProse(simId, options = {}) {
       throw new DomainError('VALIDATION_ERROR', '指定回合范围内没有可渲染的推演记录', 400, { turnStart, turnEnd });
     }
 
-    const rawPovId = options.povCharacterId ?? options.pov_character_id;
+    const rawPovId = options.povCharacterId ?? options.pov_character_id ?? options.viewerCharacterId ?? options.viewer_character_id;
     let povCharacter = null;
     if (rawPovId !== undefined && rawPovId !== null && rawPovId !== '') {
       const povId = parsePositiveInt(rawPovId);
@@ -193,18 +365,33 @@ async function renderSimulationProse(simId, options = {}) {
       }
     }
 
-    // Load persisted BDI/monologue rows for the selected turns with STRICT POV isolation.
-    const stateRows = loadCharacterStatesForRange(simKey, turnStart, turnEnd);
+    // Load persisted BDI/monologue rows up to turnEnd for strict POV isolation & leakage filtering.
+    const stateRows = loadCharacterStatesForRange(simKey, minTurn, turnEnd);
     const povMonologueByTurn = new Map();
     if (povCharacter) {
       for (const row of stateRows) {
         if (Number(row.character_id) !== Number(povCharacter.id)) continue;
+        if (Number(row.turn) < turnStart || Number(row.turn) > turnEnd) continue;
         if (row.inner_monologue && String(row.inner_monologue).trim()) {
           povMonologueByTurn.set(Number(row.turn), {
             innerMonologue: String(row.inner_monologue).trim(),
             emotionalState: String(row.emotional_state || '').trim(),
           });
         }
+      }
+    }
+
+    let gatedSecrets = [];
+    if (povCharacter) {
+      try {
+        const numericBranchId = parsePositiveInt(sim.branchId);
+        gatedSecrets = disclosureGate.collectGatedSecrets(bookId, povCharacter.id, {
+          chapterId: sim.chapterId ?? undefined,
+          storyTimeOrder: sim.storyTimeOrder ?? undefined,
+          branchId: numericBranchId ?? undefined,
+        });
+      } catch (_) {
+        gatedSecrets = [];
       }
     }
 
@@ -243,9 +430,11 @@ async function renderSimulationProse(simId, options = {}) {
     ].filter(Boolean).join('\n\n');
 
     const turnBlocks = selectedTurns.map((t) => {
+      const obsLines = collectVisibleTurnObservations(t, povCharacter);
+      const privateOnlyTokens = computePrivateOnlyTokens(transcript, stateRows, povCharacter, Number(t.turn));
       const lines = [
         `### 第 ${t.turn} 回合`,
-        t.observation ? `【场景观察】${t.observation}` : '',
+        ...obsLines,
         '【公开行动与对话】',
         ...(Array.isArray(t.actions) ? t.actions : []).map(a => `- ${a.characterName}：${a.action}`),
       ];
@@ -257,14 +446,26 @@ async function renderSimulationProse(simId, options = {}) {
         }
       }
       if (t.resolution) {
-        lines.push(`【主持人裁决】${t.resolution}`);
+        const safeResolution = sanitizePerspectiveText(t.resolution, {
+          forbiddenTokens: privateOnlyTokens,
+          gatedSecrets,
+        });
+        if (safeResolution) {
+          lines.push(`【主持人裁决】${safeResolution}`);
+        }
       }
       return lines.filter(Boolean).join('\n');
     });
 
+    const premisePrivateTokens = computePrivateOnlyTokens(transcript, stateRows, povCharacter, turnEnd);
+    const safePremise = sanitizePerspectiveText(sim.premise || '', {
+      forbiddenTokens: premisePrivateTokens,
+      gatedSecrets,
+    });
+
     const userPrompt = [
       `【书名】${sim.bookTitle || ''}`,
-      `【推演前提】${sim.premise || ''}`,
+      safePremise ? `【推演前提】${safePremise}` : '',
       `【回合范围】第 ${turnStart} 回合至第 ${turnEnd} 回合`,
       povCharacter ? `【指定 POV 角色】${povCharacter.name} (id=${povCharacter.id})` : '【指定 POV 角色】无（客观第三人称）',
       turnBlocks.join('\n\n'),
@@ -308,7 +509,7 @@ async function renderSimulationProse(simId, options = {}) {
 
     const defaults = {
       title: `${sim.bookTitle || '推演'}·第${turnStart}-${turnEnd}回合草稿`,
-      abstract_act: sim.premise || '',
+      abstract_act: safePremise || '',
       pov_character_id: povCharacter ? povCharacter.id : null,
       location_label: '',
       story_time_label: '',

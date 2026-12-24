@@ -30,7 +30,7 @@ let maxCachedSessions = DEFAULT_MAX_CACHED_SESSIONS;
 const GM_SYSTEM_PROMPT = `你是故事推演沙盒的「主持人（Game Master）」。
 你的职责：
 1. 在每回合开始时，根据场景前提与前序回合结果，向参与角色客观描述当前环境、局势与观察到的线索；严格隔离各角色的私人认知，绝不向角色泄露他人私密认知或未见证秘密。
-2. 收集各角色的行动与台词提案后，结合世界观、既有正典与二阶心智理论（角色对他人知情/误信/不知情的判断）裁决本回合的合理结果，保持叙事一致。
+2. 收集各角色的行动与台词提案后，结合世界观、既有正典与二阶心智理论（角色对他人知情/误信/不知情的判断）裁决本回合的合理结果，保持叙事一致；公开裁决正文应仅描述在场公开可见的结果与局势变化，不要复述尚未公开的某角色私人观察或私密秘密。
 3. 如本回合产生了值得沉淀到故事台账的人物状态变化或关系变化，可调用 propose_story_event 或 propose_relation_change 工具记录到沙盒暂存区；如本回合出现秘密揭示、误信形成或欺骗行为导致角色一阶/二阶认知变化，请调用 propose_belief_update 工具记录认知更新提案（均只写入沙盒暂存区，不会直接修改正典或 character_beliefs，也不会中断推演）。
 4. 回答简洁清晰，使用中文。`;
 
@@ -125,8 +125,144 @@ function newSimId() {
 }
 
 function parsePositiveInt(value) {
+  if (typeof value === 'boolean') return null;
+  if (value === undefined || value === null || value === '') return null;
   const n = Number(value);
   return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function parseOptionalFiniteNumber(value) {
+  if (value === undefined || value === null || value === '' || typeof value === 'boolean') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseBranchId(value) {
+  if (value === undefined || value === null || value === '' || typeof value === 'boolean') return null;
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value > 0 ? value : null;
+  }
+  const trimmed = String(value).trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  }
+  return trimmed;
+}
+
+function parseNumericBranchId(value) {
+  const parsed = parseBranchId(value);
+  return typeof parsed === 'number' ? parsed : null;
+}
+
+function buildSimulationScope(bookId, {
+  chapterId = null,
+  branchId = null,
+  sceneId = null,
+  storyTimeOrder = null,
+  viewerCharacterId = null,
+  epistemicMode = null,
+} = {}) {
+  let resolvedChapterId = parsePositiveInt(chapterId);
+  const resolvedSceneId = parsePositiveInt(sceneId);
+  const normalizedBranchId = parseBranchId(branchId);
+  const numericBranchId = parseNumericBranchId(normalizedBranchId);
+  let explicitStoryTimeOrder = parseOptionalFiniteNumber(storyTimeOrder);
+
+  let sceneRow = null;
+  if (resolvedSceneId != null) {
+    sceneRow = scenes.getScene(bookId, resolvedSceneId);
+    if (resolvedChapterId == null && sceneRow?.chapter_id != null) {
+      resolvedChapterId = parsePositiveInt(sceneRow.chapter_id);
+    }
+    if (explicitStoryTimeOrder == null && sceneRow?.story_time_order !== undefined && sceneRow?.story_time_order !== null) {
+      explicitStoryTimeOrder = parseOptionalFiniteNumber(sceneRow.story_time_order);
+    }
+  }
+
+  const scopeOpts = {};
+  if (numericBranchId != null) scopeOpts.branchId = numericBranchId;
+  if (resolvedSceneId != null) scopeOpts.sceneId = resolvedSceneId;
+  if (explicitStoryTimeOrder != null) scopeOpts.storyTimeOrder = explicitStoryTimeOrder;
+  const parsedViewerId = parsePositiveInt(viewerCharacterId);
+  if (parsedViewerId != null) scopeOpts.viewerCharacterId = parsedViewerId;
+  if (epistemicMode) scopeOpts.epistemicMode = epistemicMode;
+
+  const hasAnyScopeParam = resolvedChapterId != null
+    || numericBranchId != null
+    || resolvedSceneId != null
+    || explicitStoryTimeOrder != null
+    || parsedViewerId != null;
+
+  const scope = hasAnyScopeParam
+    ? narrativeScope(bookId, resolvedChapterId, null, scopeOpts)
+    : null;
+
+  return {
+    scope,
+    sceneRow,
+    chapterId: scope?.chapterId ?? resolvedChapterId ?? null,
+    branchId: normalizedBranchId,
+    numericBranchId: scope?.branchId ?? numericBranchId ?? null,
+    sceneId: scope?.sceneId ?? resolvedSceneId ?? null,
+    storyTimeOrder: scope?.storyTimeOrder ?? explicitStoryTimeOrder ?? null,
+  };
+}
+
+function reconstructTurnObservationsFromEvents(events) {
+  const byTurn = new Map();
+  if (!Array.isArray(events)) return byTurn;
+
+  for (const evt of events) {
+    if (!evt || evt.type !== 'gm_observation' || !evt.payload || typeof evt.payload !== 'object') continue;
+    const p = evt.payload;
+    const turn = Number(p.turn);
+    if (!Number.isInteger(turn) || turn <= 0) continue;
+    const attempt = Number.isInteger(Number(p.attempt)) && Number(p.attempt) > 0 ? Number(p.attempt) : 1;
+    let turnBucket = byTurn.get(turn);
+    if (!turnBucket) {
+      turnBucket = { maxAttempt: 0, attempts: new Map() };
+      byTurn.set(turn, turnBucket);
+    }
+    if (attempt > turnBucket.maxAttempt) turnBucket.maxAttempt = attempt;
+    let list = turnBucket.attempts.get(attempt);
+    if (!list) {
+      list = [];
+      turnBucket.attempts.set(attempt, list);
+    }
+    const charId = parsePositiveInt(p.characterId ?? p.character_id);
+    const visibility = p.visibility === 'public' ? 'public' : (charId != null ? 'private' : 'unknown');
+    list.push({
+      characterId: charId,
+      characterName: String(p.characterName ?? p.character_name ?? '').trim(),
+      visibility,
+      text: String(p.text || ''),
+      ...(p.modelName !== undefined ? { modelName: p.modelName } : {}),
+      ...(p.outcome !== undefined ? { outcome: p.outcome } : {}),
+    });
+  }
+
+  const result = new Map();
+  for (const [turn, bucket] of byTurn.entries()) {
+    const rawList = bucket.attempts.get(bucket.maxAttempt) || [];
+    // Deduplicate by characterId (keeping latest entry in case attempt wasn't tagged on older events)
+    const deduped = [];
+    const indexByCharKey = new Map();
+    for (const item of rawList) {
+      const key = item.visibility === 'public'
+        ? `public:${deduped.length}`
+        : (item.characterId != null ? `char:${item.characterId}` : `anon:${deduped.length}`);
+      if (indexByCharKey.has(key)) {
+        deduped[indexByCharKey.get(key)] = item;
+      } else {
+        indexByCharKey.set(key, deduped.length);
+        deduped.push(item);
+      }
+    }
+    result.set(turn, deduped);
+  }
+  return result;
 }
 
 function loadBookAndCharacters(bookId, characterIds) {
@@ -748,22 +884,30 @@ function persistTurn(simId, turnEntry) {
   }
 }
 
-function loadTurnsFromDb(simId) {
+function loadTurnsFromDb(simId, events = null) {
   if (!hasSimulationTables()) return [];
   try {
     const rows = db.all(
       'SELECT * FROM simulation_turns WHERE sim_id = ? ORDER BY turn ASC',
       [simId]
     );
-    return rows.map(row => ({
-      turn: Number(row.turn),
-      observation: row.observation || '',
-      actions: parseJsonSafe(row.actions_json, []),
-      resolution: row.resolution || '',
-      gmModelName: row.gm_model_name ?? undefined,
-      gmToolEvents: parseJsonSafe(row.gm_tool_events_json, []),
-      outcome: parseJsonSafe(row.outcome_json, null),
-    }));
+    const obsByTurn = Array.isArray(events) && events.length
+      ? reconstructTurnObservationsFromEvents(events)
+      : new Map();
+    return rows.map(row => {
+      const turnNum = Number(row.turn);
+      const reconstructedObs = obsByTurn.get(turnNum);
+      return {
+        turn: turnNum,
+        observation: row.observation || '',
+        ...(reconstructedObs && reconstructedObs.length ? { observations: reconstructedObs } : {}),
+        actions: parseJsonSafe(row.actions_json, []),
+        resolution: row.resolution || '',
+        gmModelName: row.gm_model_name ?? undefined,
+        gmToolEvents: parseJsonSafe(row.gm_tool_events_json, []),
+        outcome: parseJsonSafe(row.outcome_json, null),
+      };
+    });
   } catch (_) {
     return [];
   }
@@ -783,7 +927,7 @@ function hydrateSessionFromDb(simId) {
   const budgets = parseJsonSafe(row.budgets_json, {});
   const scratchpadState = parseJsonSafe(row.scratchpad_json, null);
   const events = parseJsonSafe(row.events_json, []);
-  const transcript = loadTurnsFromDb(row.id);
+  const transcript = loadTurnsFromDb(row.id, events);
   const beatSheet = parseJsonSafe(row.beat_sheet_json, []);
   const rawBeatState = parseJsonSafe(row.beat_state_json, null);
   const beatState = rawBeatState && Array.isArray(rawBeatState.beats) && rawBeatState.beats.length ? rawBeatState : null;
@@ -797,8 +941,9 @@ function hydrateSessionFromDb(simId) {
     premise: row.premise || '',
     turns: Number(row.turns) || DEFAULT_TURNS,
     chapterId: row.chapter_id != null ? Number(row.chapter_id) : null,
-    branchId: row.branch_id ?? null,
-    sceneId: row.scene_id != null ? Number(row.scene_id) : null,
+    branchId: parseBranchId(row.branch_id),
+    sceneId: row.scene_id != null ? Number(row.scene_id) : parsePositiveInt(scratchpadState?.sceneId),
+    storyTimeOrder: parseOptionalFiniteNumber(scratchpadState?.storyTimeOrder),
     beatSheet,
     beatState,
     steeringQueue,
@@ -823,8 +968,8 @@ function hydrateSessionFromDb(simId) {
 }
 
 function sessionRowToJSON(row) {
-  const transcript = loadTurnsFromDb(row.id);
   const events = parseJsonSafe(row.events_json, []);
+  const transcript = loadTurnsFromDb(row.id, events);
   const beatSheet = parseJsonSafe(row.beat_sheet_json, []);
   const rawBeatState = parseJsonSafe(row.beat_state_json, null);
   const beatState = rawBeatState && Array.isArray(rawBeatState.beats) && rawBeatState.beats.length ? rawBeatState : null;
@@ -833,8 +978,10 @@ function sessionRowToJSON(row) {
   const scratchpad = parseJsonSafe(row.scratchpad_json, {
     simId: row.id,
     bookId: Number(row.book_id),
-    branchId: row.branch_id ?? null,
+    branchId: parseBranchId(row.branch_id),
     chapterId: row.chapter_id != null ? Number(row.chapter_id) : null,
+    sceneId: row.scene_id != null ? Number(row.scene_id) : null,
+    storyTimeOrder: null,
     mutations: [],
     proposals: [],
     notes: [],
@@ -848,8 +995,9 @@ function sessionRowToJSON(row) {
     turns: Number(row.turns) || DEFAULT_TURNS,
     currentTurn: Number(row.current_turn) || 0,
     chapterId: row.chapter_id != null ? Number(row.chapter_id) : null,
-    branchId: row.branch_id ?? null,
-    sceneId: row.scene_id != null ? Number(row.scene_id) : null,
+    branchId: parseBranchId(row.branch_id),
+    sceneId: row.scene_id != null ? Number(row.scene_id) : parsePositiveInt(scratchpad?.sceneId),
+    storyTimeOrder: parseOptionalFiniteNumber(scratchpad?.storyTimeOrder),
     beatSheet,
     beatState,
     steeringQueue,
@@ -915,15 +1063,19 @@ function hasInMemorySession(simId) {
 
 function createSessionObject({
   simId, book, characters, premise, turns, chapterId, branchId,
-  sceneId = null, beatSheet = [], beatState = null, steeringQueue = [], characterStates = {},
+  sceneId = null, storyTimeOrder = null, beatSheet = [], beatState = null, steeringQueue = [], characterStates = {},
   modelOverrides, budgets, includeCritic, maxTurnRetries = DEFAULT_MAX_TURN_RETRIES, initialScratchpad = null,
 }) {
   const controller = new AbortController();
+  const normalizedBranchId = parseBranchId(branchId);
+  const normalizedStoryTimeOrder = parseOptionalFiniteNumber(storyTimeOrder);
   const scratchpad = createScratchpad({
     simId,
     bookId: book.id,
-    branchId,
+    branchId: normalizedBranchId,
     chapterId,
+    sceneId,
+    storyTimeOrder: normalizedStoryTimeOrder,
     initialState: initialScratchpad,
   });
   const events = [];
@@ -939,8 +1091,9 @@ function createSessionObject({
     turns,
     currentTurn: 0,
     chapterId,
-    branchId,
+    branchId: normalizedBranchId,
     sceneId: sceneId ?? null,
+    storyTimeOrder: normalizedStoryTimeOrder,
     beatSheet: Array.isArray(beatSheet) ? beatSheet : [],
     beatState: beatState || null,
     steeringQueue: Array.isArray(steeringQueue) ? [...steeringQueue] : [],
@@ -995,6 +1148,7 @@ function createSessionObject({
     chapterId: session.chapterId,
     branchId: session.branchId,
     sceneId: session.sceneId,
+    storyTimeOrder: session.storyTimeOrder ?? null,
     beatSheet: session.beatSheet,
     beatState: session.beatState,
     steeringQueue: session.steeringQueue,
@@ -1027,8 +1181,11 @@ function executeSimulationLoop(session, {
 }) {
   const simId = session.id;
   const premise = session.premise;
-  const chapterId = session.chapterId;
-  const branchId = session.branchId;
+  const chapterId = chapterScope?.chapterId ?? session.chapterId ?? null;
+  const branchId = session.branchId ?? null;
+  const numericBranchId = chapterScope?.branchId ?? parseNumericBranchId(branchId);
+  const sceneId = chapterScope?.sceneId ?? session.sceneId ?? null;
+  const storyTimeOrder = chapterScope?.storyTimeOrder ?? session.storyTimeOrder ?? null;
   const modelOverrides = session.modelOverrides || {};
   const budgets = session.budgets || {
     maxSteps: runPolicy.DEFAULT_MAX_STEPS,
@@ -1142,6 +1299,10 @@ function executeSimulationLoop(session, {
         const turnContext = {
           bookId: book.id,
           chapterId,
+          branchId: numericBranchId,
+          sceneId,
+          storyTimeOrder,
+          narrativeScope: chapterScope,
           sessionId: `sim:${simId}`,
           turn,
         };
@@ -1176,9 +1337,9 @@ function executeSimulationLoop(session, {
             }
 
             const gmObsEpistemicCues = buildGmEpistemicCues(book.id, characters, {
-              chapterId: chapterScope ? chapterScope.chapterId : chapterId,
-              branchId,
-              storyTimeOrder: chapterScope ? chapterScope.storyTimeOrder : null,
+              chapterId,
+              branchId: numericBranchId,
+              storyTimeOrder,
               targetCharacterId: char.id,
             });
             const obsPrompt = [
@@ -1201,6 +1362,11 @@ function executeSimulationLoop(session, {
                 toolProfile: 'agent',
                 autonomyMode: 'sandbox',
                 targetCharacterId: char.id,
+                chapterId,
+                branchId: numericBranchId,
+                sceneId,
+                storyTimeOrder,
+                narrativeScope: chapterScope,
                 scratchpad: session.scratchpad,
                 maxSteps: budgets.maxSteps,
                 maxResultChars: budgets.maxResultChars,
@@ -1221,6 +1387,7 @@ function executeSimulationLoop(session, {
             observations.push({
               characterId: char.id,
               characterName: char.name,
+              visibility: 'private',
               text: charObsText,
               modelName: gmObsResult.modelName,
               outcome: gmObsResult.outcome,
@@ -1230,8 +1397,10 @@ function executeSimulationLoop(session, {
             }
             session.emit('gm_observation', {
               turn,
+              attempt: turnRetry + 1,
               characterId: char.id,
               characterName: char.name,
+              visibility: 'private',
               text: charObsText,
               modelName: gmObsResult.modelName,
               outcome: gmObsResult.outcome,
@@ -1281,6 +1450,25 @@ function executeSimulationLoop(session, {
             let attempts = 0;
             let redacted = false;
 
+            const charScopeInfo = buildSimulationScope(book.id, {
+              chapterId,
+              branchId: numericBranchId,
+              sceneId,
+              storyTimeOrder,
+              viewerCharacterId: char.id,
+              epistemicMode: 'pov',
+            });
+            const charTurnContext = {
+              ...turnContext,
+              chapterId: charScopeInfo.chapterId,
+              branchId: charScopeInfo.numericBranchId,
+              sceneId: charScopeInfo.sceneId,
+              storyTimeOrder: charScopeInfo.storyTimeOrder,
+              viewerCharacterId: char.id,
+              epistemicMode: 'pov',
+              narrativeScope: charScopeInfo.scope,
+            };
+
             for (let attempt = 0; attempt <= maxDisclosureRetries; attempt += 1) {
               attempts = attempt + 1;
               charResult = await runner(
@@ -1291,8 +1479,13 @@ function executeSimulationLoop(session, {
                   modelOverride: modelOverrides.character,
                   toolProfile: 'character',
                   autonomyMode: 'sandbox',
+                  chapterId: charScopeInfo.chapterId,
+                  branchId: charScopeInfo.numericBranchId,
+                  sceneId: charScopeInfo.sceneId,
+                  storyTimeOrder: charScopeInfo.storyTimeOrder,
                   viewerCharacterId: char.id,
                   epistemicMode: 'pov',
+                  narrativeScope: charScopeInfo.scope,
                   scratchpad: session.scratchpad,
                   maxSteps: budgets.maxSteps,
                   maxResultChars: budgets.maxResultChars,
@@ -1302,7 +1495,7 @@ function executeSimulationLoop(session, {
                   actor: `character:${char.id}`,
                   onEvent: (evt) => session.emit('agent_event', { turn, phase: 'character_action', characterId: char.id, ...evt }),
                 },
-                turnContext
+                charTurnContext
               );
 
               if (handleRunnerOutcome(charResult, turn)) {
@@ -1320,9 +1513,9 @@ function executeSimulationLoop(session, {
                 .map(c => Number(c.id));
               // Strict epistemic isolation: blocking disclosure gate validates ONLY public_action.
               verification = await disclosureGate.verifyDisclosure(book.id, char.id, candidateAction, {
-                chapterId: chapterScope ? chapterScope.chapterId : chapterId,
-                storyTimeOrder: chapterScope ? chapterScope.storyTimeOrder : undefined,
-                branchId,
+                chapterId,
+                storyTimeOrder: storyTimeOrder ?? undefined,
+                branchId: numericBranchId,
                 allowedIdSet: chapterScope ? chapterScope.allowedIdSet : undefined,
                 listenerCharacterIds: peerListenerIds,
                 enableLlmCheck: Boolean(gateConfig.enableLlmCheck),
@@ -1388,9 +1581,9 @@ function executeSimulationLoop(session, {
             if (innerMonologue && innerMonologue.trim()) {
               try {
                 const audit = await disclosureGate.verifyDisclosure(book.id, char.id, innerMonologue, {
-                  chapterId: chapterScope ? chapterScope.chapterId : chapterId,
-                  storyTimeOrder: chapterScope ? chapterScope.storyTimeOrder : undefined,
-                  branchId,
+                  chapterId,
+                  storyTimeOrder: storyTimeOrder ?? undefined,
+                  branchId: numericBranchId,
                   allowedIdSet: chapterScope ? chapterScope.allowedIdSet : undefined,
                   listenerCharacterIds: [],
                   enableLlmCheck: Boolean(gateConfig.enableLlmCheck),
@@ -1482,9 +1675,9 @@ function executeSimulationLoop(session, {
           // STRICT EPISTEMIC ISOLATION: resolvePrompt receives ONLY public action (a.action),
           // NEVER any character's innerMonologue or private BDI.
           const gmResolveEpistemicCues = buildGmEpistemicCues(book.id, characters, {
-            chapterId: chapterScope ? chapterScope.chapterId : chapterId,
-            branchId,
-            storyTimeOrder: chapterScope ? chapterScope.storyTimeOrder : null,
+            chapterId,
+            branchId: numericBranchId,
+            storyTimeOrder,
           });
           const resolvePrompt = [
             `【第 ${turn} 回合·初始观察】\n${observationText}`,
@@ -1492,8 +1685,8 @@ function executeSimulationLoop(session, {
             beatPromptBlock,
             gmResolveEpistemicCues,
             activeBeat
-              ? '请作为主持人（Game Master）裁决本回合的结果与局势变化，并在回复末尾附带节拍完成判定 JSON：{"beat_status":"completed"|"in_progress","reason":"简明原因"}；如有需要沉淀的人物状态或关系变化，请通过 propose_story_event / propose_relation_change / propose_belief_update 暂存到沙盒（严禁直接修改正典）。'
-              : '请作为主持人（Game Master）裁决本回合的结果与局势变化；如有需要沉淀的人物状态或关系变化，请通过 propose_story_event / propose_relation_change 记录到沙盒暂存区；如本回合出现秘密揭示、误信形成或欺骗导致角色一阶/二阶认知变化，请调用 propose_belief_update 暂存认知更新提案（严禁直接修改正典）。',
+              ? '请作为主持人（Game Master）裁决本回合的结果与局势变化（公开裁决仅描述公开可见结果，不要复述未公开的私人观察），并在回复末尾附带节拍完成判定 JSON：{"beat_status":"completed"|"in_progress","reason":"简明原因"}；如有需要沉淀的人物状态或关系变化，请通过 propose_story_event / propose_relation_change / propose_belief_update 暂存到沙盒（严禁直接修改正典）。'
+              : '请作为主持人（Game Master）裁决本回合的结果与局势变化（公开裁决仅描述公开可见结果，不要复述未公开的私人观察）；如有需要沉淀的人物状态或关系变化，请通过 propose_story_event / propose_relation_change 记录到沙盒暂存区；如本回合出现秘密揭示、误信形成或欺骗导致角色一阶/二阶认知变化，请调用 propose_belief_update 暂存认知更新提案（严禁直接修改正典）。',
           ].filter(Boolean).join('\n\n');
 
           const gmResolveResult = await runner(
@@ -1504,6 +1697,11 @@ function executeSimulationLoop(session, {
               modelOverride: modelOverrides.game_master,
               toolProfile: 'agent',
               autonomyMode: 'sandbox',
+              chapterId,
+              branchId: numericBranchId,
+              sceneId,
+              storyTimeOrder,
+              narrativeScope: chapterScope,
               scratchpad: session.scratchpad,
               maxSteps: budgets.maxSteps,
               maxResultChars: budgets.maxResultChars,
@@ -1542,6 +1740,11 @@ function executeSimulationLoop(session, {
                 modelOverride: modelOverrides.critic,
                 toolProfile: 'agent-discuss',
                 autonomyMode: 'sandbox',
+                chapterId,
+                branchId: numericBranchId,
+                sceneId,
+                storyTimeOrder,
+                narrativeScope: chapterScope,
                 scratchpad: session.scratchpad,
                 maxSteps: budgets.maxSteps,
                 maxResultChars: budgets.maxResultChars,
@@ -1759,16 +1962,26 @@ function startSimulation(options = {}) {
   }
   const turnsRaw = options.turns === undefined ? DEFAULT_TURNS : Number(options.turns);
   const turns = Number.isInteger(turnsRaw) && turnsRaw >= 1 ? Math.min(MAX_TURNS, turnsRaw) : DEFAULT_TURNS;
-  const chapterId = parsePositiveInt(options.chapterId);
-  const branchId = options.branchId !== undefined && options.branchId !== null && options.branchId !== ''
-    ? String(options.branchId).trim()
-    : null;
-  const sceneId = parsePositiveInt(options.sceneId ?? options.scene_id);
+  const rawChapterId = parsePositiveInt(options.chapterId ?? options.chapter_id);
+  const rawBranchId = parseBranchId(options.branchId ?? options.branch_id);
+  const rawSceneId = parsePositiveInt(options.sceneId ?? options.scene_id);
+  const rawStoryTimeOrder = parseOptionalFiniteNumber(options.storyTimeOrder ?? options.story_time_order);
+  const resolvedScopeInfo = buildSimulationScope(book.id, {
+    chapterId: rawChapterId,
+    branchId: rawBranchId,
+    sceneId: rawSceneId,
+    storyTimeOrder: rawStoryTimeOrder,
+    epistemicMode: 'omniscient',
+  });
+  const chapterId = resolvedScopeInfo.chapterId;
+  const branchId = resolvedScopeInfo.branchId;
+  const sceneId = resolvedScopeInfo.sceneId;
+  const storyTimeOrder = resolvedScopeInfo.storyTimeOrder;
   const rawBeatSheet = options.beatSheet ?? options.beat_sheet ?? options.beats;
   let beatSheet = normalizeBeatSheet(rawBeatSheet);
   if (!beatSheet.length && sceneId) {
     // Strictly read-only scene import; never mutates scenes table.
-    const sceneRow = scenes.getScene(book.id, sceneId);
+    const sceneRow = resolvedScopeInfo.sceneRow || scenes.getScene(book.id, sceneId);
     beatSheet = parseSceneAbstractActToBeats(sceneRow);
   }
   const beatState = createInitialBeatState(beatSheet);
@@ -1799,7 +2012,7 @@ function startSimulation(options = {}) {
   evictExpiredSessions();
   const session = createSessionObject({
     simId, book, characters, premise, turns, chapterId, branchId,
-    sceneId, beatSheet, beatState,
+    sceneId, storyTimeOrder, beatSheet, beatState,
     modelOverrides, budgets, includeCritic: options.includeCritic, maxTurnRetries,
   });
   sessions.set(simId, session);
@@ -1808,7 +2021,7 @@ function startSimulation(options = {}) {
   const gateConfig = options.disclosureGate && typeof options.disclosureGate === 'object'
     ? options.disclosureGate
     : {};
-  const chapterScope = chapterId != null ? narrativeScope(book.id, chapterId) : null;
+  const chapterScope = resolvedScopeInfo.scope;
   const runner = typeof options.headlessRunner === 'function' ? options.headlessRunner : runAgentHeadless;
 
   session.promise = executeSimulationLoop(session, {
@@ -1952,7 +2165,20 @@ function resumeSimulation(simId, options = {}) {
   const gateConfig = options.disclosureGate && typeof options.disclosureGate === 'object'
     ? options.disclosureGate
     : {};
-  const chapterScope = session.chapterId != null ? narrativeScope(book.id, session.chapterId) : null;
+  const resumeStoryTimeOrder = parseOptionalFiniteNumber(
+    options.storyTimeOrder ?? options.story_time_order ?? session.storyTimeOrder
+  );
+  const resolvedScopeInfo = buildSimulationScope(book.id, {
+    chapterId: session.chapterId,
+    branchId: session.branchId,
+    sceneId: session.sceneId,
+    storyTimeOrder: resumeStoryTimeOrder,
+    epistemicMode: 'omniscient',
+  });
+  session.chapterId = resolvedScopeInfo.chapterId;
+  session.sceneId = resolvedScopeInfo.sceneId;
+  session.storyTimeOrder = resolvedScopeInfo.storyTimeOrder;
+  const chapterScope = resolvedScopeInfo.scope;
   const runner = typeof options.headlessRunner === 'function' ? options.headlessRunner : runAgentHeadless;
 
   session.promise = executeSimulationLoop(session, {
