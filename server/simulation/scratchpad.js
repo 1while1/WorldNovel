@@ -3,11 +3,27 @@
 // then promotes selected/all deltas into standard pending event_proposals for author review.
 const proposals = require('../domain/proposals');
 const relations = require('../domain/relations');
+const worldRules = require('../domain/worldRules');
+const { DomainError } = require('../domain/errors');
 const db = require('../db');
 
-function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sceneId = null, storyTimeOrder = null, initialState = null } = {}) {
+function makeAdjudicatedFieldKey(changeKind, subjectRef, fieldKey) {
+  return `${String(changeKind || '').trim()}:${String(subjectRef ?? '').trim()}:${String(fieldKey || '').trim()}`;
+}
+
+function createScratchpad({
+  simId,
+  bookId,
+  branchId = null,
+  chapterId = null,
+  sceneId = null,
+  storyTimeOrder = null,
+  storyTimeLabel = '',
+  initialState = null,
+} = {}) {
   const effectiveSceneId = sceneId ?? initialState?.sceneId ?? null;
   const effectiveStoryTimeOrder = storyTimeOrder ?? initialState?.storyTimeOrder ?? null;
+  const effectiveStoryTimeLabel = String(storyTimeLabel || initialState?.storyTimeLabel || '').trim();
   const mutations = Array.isArray(initialState?.mutations)
     ? initialState.mutations.map(m => ({ ...m }))
     : [];
@@ -16,6 +32,9 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
     : [];
   const notes = Array.isArray(initialState?.notes)
     ? initialState.notes.map(n => ({ ...n }))
+    : [];
+  const adjudicatedLocks = Array.isArray(initialState?.adjudicatedLocks)
+    ? initialState.adjudicatedLocks.map(l => ({ ...l }))
     : [];
   let seq = 0;
   for (const list of [mutations, proposalDeltas, notes]) {
@@ -87,16 +106,163 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
     };
   }
 
+  function registerAdjudicatedTurn(turn, deltas = [], verdicts = [], meta = {}) {
+    const targetTurn = turn !== undefined && turn !== null ? Number(turn) : null;
+    const lockedKeys = [];
+    for (const d of (Array.isArray(deltas) ? deltas : [])) {
+      if (!d || typeof d !== 'object') continue;
+      const key = makeAdjudicatedFieldKey(d.change_kind, d.subject_ref, d.field_key);
+      if (!key || key === '::') continue;
+      const lockEntry = {
+        turn: targetTurn,
+        actionId: d.action_id || null,
+        key,
+        change_kind: d.change_kind,
+        subject_ref: String(d.subject_ref ?? ''),
+        field_key: String(d.field_key ?? ''),
+        old_value: d.old_value ?? null,
+        new_value: d.new_value ?? null,
+      };
+      adjudicatedLocks.push(lockEntry);
+      lockedKeys.push(key);
+    }
+    if (Array.isArray(deltas) && deltas.length > 0 && meta.stageProposal !== false) {
+      const storyOrder = meta.storyTimeOrder ?? meta.story_time_order ?? effectiveStoryTimeOrder ?? null;
+      const storyLabel = String(meta.storyTimeLabel ?? meta.story_time_label ?? effectiveStoryTimeLabel ?? '').trim();
+      addProposalDelta({
+        turn: targetTurn,
+        actionId: meta.actionId || (deltas.length === 1 ? (deltas[0].action_id || null) : null),
+        tool: 'adjudicate_turn_actions',
+        adjudicated: true,
+        title: meta.title || `第 ${targetTurn ?? 0} 回合确定性裁决状态变更`,
+        summary: meta.summary || (Array.isArray(verdicts) && verdicts.length
+          ? verdicts.map(v => `${v.action_id}:${v.status}`).join('；')
+          : '前置确定性规则裁决通过的状态差量'),
+        chapter_id: meta.chapterId ?? chapterId ?? null,
+        story_time_order: storyOrder,
+        story_time_label: storyLabel,
+        changes: deltas.map(d => ({
+          change_kind: d.change_kind,
+          subject_ref: String(d.subject_ref ?? ''),
+          field_key: String(d.field_key ?? ''),
+          old_value: d.old_value ?? null,
+          new_value: d.new_value ?? null,
+        })),
+      });
+    }
+    return lockedKeys;
+  }
+
+  function findAdjudicatedLock(turn, changeKind, subjectRef, fieldKey) {
+    const key = makeAdjudicatedFieldKey(changeKind, subjectRef, fieldKey);
+    const targetTurn = turn !== undefined && turn !== null ? Number(turn) : null;
+    return adjudicatedLocks.find(lock => (
+      lock.key === key && (targetTurn === null || lock.turn === null || Number(lock.turn) === targetTurn)
+    )) || null;
+  }
+
+  function validateRecordAgainstGuards(entry) {
+    if (entry.tool !== 'propose_story_event') return;
+    if (entry.adjudicated || entry.skipWorldRules) return;
+    const rawChanges = Array.isArray(entry.args.changes) ? entry.args.changes : [];
+    if (!rawChanges.length) return;
+
+    // 1) Block unauthorized/duplicate mutations to fields already adjudicated in this turn
+    for (const ch of rawChanges) {
+      if (!ch || typeof ch !== 'object') continue;
+      if (ch.change_kind !== 'world_entity_state' && ch.change_kind !== 'character_state') continue;
+      const lock = findAdjudicatedLock(entry.turn, ch.change_kind, ch.subject_ref, ch.field_key);
+      if (lock) {
+        throw new DomainError(
+          'ADJUDICATED_FIELD_LOCKED',
+          `字段「${ch.field_key}」(${ch.change_kind}:${ch.subject_ref}) 已在本回合完成前置确定性裁决，禁止主持人工具越权或重复扣减`,
+          409,
+          {
+            turn: entry.turn,
+            change_kind: ch.change_kind,
+            subject_ref: String(ch.subject_ref ?? ''),
+            field_key: String(ch.field_key ?? ''),
+            adjudicated_action_id: lock.actionId,
+            adjudicated_new_value: lock.new_value,
+          }
+        );
+      }
+    }
+
+    // 2) Enforce resource_non_negative on resource state fields (zero partial write on violation)
+    const stateChanges = rawChanges.filter(
+      ch => ch && (ch.change_kind === 'world_entity_state' || ch.change_kind === 'character_state')
+    );
+    if (!stateChanges.length || !entry.bookId) return;
+    const bookExists = db.get('SELECT id FROM books WHERE id = ?', [entry.bookId]);
+    if (!bookExists) return;
+
+    for (const ch of stateChanges) {
+      if (!ch.field_key || ch.new_value === null || ch.new_value === undefined) continue;
+      if (ch.change_kind === 'world_entity_state') {
+        require('../domain/worldEntities').normalizeEntityStateChange(entry.bookId, ch, {
+          checkOld: false,
+          branchId: entry.branchId != null && /^\d+$/.test(String(entry.branchId)) ? Number(entry.branchId) : null,
+        });
+        continue;
+      }
+      const def = db.get(
+        'SELECT field_key, label, value_type FROM state_field_definitions WHERE book_id = ? AND field_key = ?',
+        [entry.bookId, String(ch.field_key)]
+      );
+      if (def && def.value_type === 'resource') {
+        const num = typeof ch.new_value === 'number'
+          ? ch.new_value
+          : (typeof ch.new_value === 'string' && ch.new_value.trim() !== '' ? Number(ch.new_value.trim()) : NaN);
+        if (!Number.isFinite(num) || num < 0) {
+          throw new DomainError(
+            'WORLD_RULE_VIOLATION',
+            `资源字段「${def.label || def.field_key}」的值不能为负数（${ch.new_value}）`,
+            400,
+            {
+              rule_key: 'resource_non_negative',
+              field_key: def.field_key,
+              subject_ref: String(ch.subject_ref ?? ''),
+              value: ch.new_value,
+            }
+          );
+        }
+      }
+    }
+
+    // 3) Enforce worldRules.validateEventRules on state changes (zero partial write on violation)
+    const numericBranchId = entry.branchId != null && /^\d+$/.test(String(entry.branchId))
+      ? Number(entry.branchId)
+      : null;
+    worldRules.validateEventRules(
+      entry.bookId,
+      {
+        title: entry.args.title || entry.title || '模拟暂存事件',
+        summary: entry.args.summary || '',
+        chapter_id: entry.args.chapter_id ?? entry.chapterId ?? null,
+        scene_id: entry.args.scene_id ?? entry.sceneId ?? null,
+        story_time_order: entry.args.story_time_order ?? entry.storyTimeOrder ?? null,
+        story_time_label: entry.args.story_time_label ?? entry.storyTimeLabel ?? '',
+        branch_id: numericBranchId,
+      },
+      stateChanges,
+      { branchId: numericBranchId }
+    );
+  }
+
   function addProposalDelta(delta = {}) {
     const entry = {
       id: nextId('prop'),
       mutationId: delta.mutationId || null,
+      actionId: delta.actionId ?? delta.action_id ?? null,
+      adjudicated: Boolean(delta.adjudicated),
       turn: delta.turn ?? null,
       tool: delta.tool || 'propose_story_event',
       title: String(delta.title || '').trim(),
       summary: String(delta.summary || '').trim(),
       chapter_id: delta.chapter_id ?? chapterId ?? null,
       story_time_order: delta.story_time_order ?? effectiveStoryTimeOrder ?? null,
+      story_time_label: String(delta.story_time_label ?? delta.storyTimeLabel ?? effectiveStoryTimeLabel ?? '').trim(),
       importance: delta.importance || 'normal',
       source_quote: String(delta.source_quote || '').trim(),
       changes: Array.isArray(delta.changes) ? delta.changes : [],
@@ -115,6 +281,9 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
   function recordMutation(record = {}) {
     const entry = {
       id: nextId('mut'),
+      actionId: record.actionId ?? record.action_id ?? null,
+      adjudicated: Boolean(record.adjudicated),
+      skipWorldRules: Boolean(record.skipWorldRules),
       tool: record.tool || '',
       title: record.title || record.tool || '',
       capability: record.capability || '',
@@ -125,6 +294,7 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
       chapterId: record.chapterId ?? chapterId ?? null,
       sceneId: record.sceneId ?? effectiveSceneId ?? null,
       storyTimeOrder: record.storyTimeOrder ?? effectiveStoryTimeOrder ?? null,
+      storyTimeLabel: String(record.storyTimeLabel ?? record.story_time_label ?? effectiveStoryTimeLabel ?? '').trim(),
       actor: record.actor || 'agent',
       source: record.source || 'simulation',
       sessionId: record.sessionId || (simId ? `sim:${simId}` : 'sim:anonymous'),
@@ -133,6 +303,7 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
       model: record.model || '',
       createdAt: new Date().toISOString(),
     };
+    validateRecordAgainstGuards(entry);
     mutations.push(entry);
 
     if (entry.tool === 'propose_story_event') {
@@ -148,12 +319,15 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
         .filter(Boolean);
       addProposalDelta({
         mutationId: entry.id,
+        actionId: entry.actionId,
+        adjudicated: entry.adjudicated,
         turn: entry.turn,
         tool: entry.tool,
         title: entry.args.title,
         summary: entry.args.summary,
         chapter_id: entry.args.chapter_id,
         story_time_order: entry.args.story_time_order ?? entry.storyTimeOrder,
+        story_time_label: entry.args.story_time_label ?? entry.storyTimeLabel,
         importance: entry.args.importance,
         source_quote: entry.args.source_quote,
         changes: [...enrichedChanges, ...extraMentalChanges],
@@ -165,11 +339,13 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
     } else if (entry.tool === 'propose_relation_change' && entry.args.relation) {
       addProposalDelta({
         mutationId: entry.id,
+        actionId: entry.actionId,
         turn: entry.turn,
         tool: entry.tool,
         title: entry.args.title,
         summary: entry.args.summary,
         story_time_order: entry.args.story_time_order ?? entry.storyTimeOrder,
+        story_time_label: entry.args.story_time_label ?? entry.storyTimeLabel,
         relation: entry.args.relation,
         model: entry.model,
       });
@@ -182,12 +358,14 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
         : rawUpdates.map(toBeliefUpdateChange).filter(Boolean);
       addProposalDelta({
         mutationId: entry.id,
+        actionId: entry.actionId,
         turn: entry.turn,
         tool: entry.tool,
         title: entry.args.title || '模拟回合认知更新提案',
         summary: entry.args.summary || '',
         chapter_id: entry.args.chapter_id,
         story_time_order: entry.args.story_time_order ?? entry.storyTimeOrder,
+        story_time_label: entry.args.story_time_label ?? entry.storyTimeLabel,
         importance: entry.args.importance,
         source_quote: entry.args.source_quote,
         changes: stagedChanges,
@@ -207,12 +385,14 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
       if (stagedChanges.length > 0) {
         addProposalDelta({
           mutationId: entry.id,
+          actionId: entry.actionId,
           turn: entry.turn,
           tool: 'propose_mental_state_update',
           title: entry.args.title || `模拟第 ${entry.turn ?? 0} 回合心智与计划更新提案`,
           summary: entry.args.summary || '',
           chapter_id: entry.args.chapter_id,
           story_time_order: entry.args.story_time_order ?? entry.storyTimeOrder,
+          story_time_label: entry.args.story_time_label ?? entry.storyTimeLabel,
           importance: entry.args.importance,
           source_quote: entry.args.source_quote,
           changes: stagedChanges,
@@ -225,10 +405,11 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
     return entry;
   }
 
-  function addNote({ turn = null, role = 'game_master', text = '' } = {}) {
+  function addNote({ turn = null, actionId = null, role = 'game_master', text = '' } = {}) {
     const note = {
       id: nextId('note'),
       turn,
+      actionId: actionId ?? null,
       role,
       text: String(text || ''),
       createdAt: new Date().toISOString(),
@@ -285,11 +466,13 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
         const deltaStoryTime = delta.story_time_order !== undefined && delta.story_time_order !== null
           ? Number(delta.story_time_order)
           : (effectiveStoryTimeOrder !== null && effectiveStoryTimeOrder !== undefined ? Number(effectiveStoryTimeOrder) : null);
+        const deltaStoryTimeLabel = String(delta.story_time_label ?? effectiveStoryTimeLabel ?? '').trim();
         const created = proposals.createProposal(targetBookId, {
           title: delta.title,
           summary: delta.summary,
           chapter_id: delta.chapter_id,
           ...(deltaStoryTime !== null && Number.isFinite(deltaStoryTime) ? { story_time_order: deltaStoryTime } : {}),
+          ...(deltaStoryTimeLabel ? { story_time_label: deltaStoryTimeLabel } : {}),
           importance: delta.importance || 'normal',
           source_type: 'advisor',
           source_quote: delta.source_quote || `simulation:${simId || 'headless'}:turn:${delta.turn ?? 0}`,
@@ -363,7 +546,66 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
       }
     }
 
-    return { mutationsRemoved, proposalsRemoved, notesRemoved };
+    let locksRemoved = 0;
+    for (let i = adjudicatedLocks.length - 1; i >= 0; i -= 1) {
+      if (isTargetTurn(adjudicatedLocks[i])) {
+        adjudicatedLocks.splice(i, 1);
+        locksRemoved += 1;
+      }
+    }
+
+    return { mutationsRemoved, proposalsRemoved, notesRemoved, locksRemoved };
+  }
+
+  function rollbackAction(actionId) {
+    const targetActionId = String(actionId || '').trim();
+    if (!targetActionId) {
+      return { mutationsRemoved: 0, proposalsRemoved: 0, notesRemoved: 0, locksRemoved: 0 };
+    }
+    const isTargetAction = (item) => item && String(item.actionId || '') === targetActionId;
+
+    let mutationsRemoved = 0;
+    for (let i = mutations.length - 1; i >= 0; i -= 1) {
+      if (isTargetAction(mutations[i])) {
+        mutations.splice(i, 1);
+        mutationsRemoved += 1;
+      }
+    }
+
+    let proposalsRemoved = 0;
+    for (let i = proposalDeltas.length - 1; i >= 0; i -= 1) {
+      if (isTargetAction(proposalDeltas[i]) && !proposalDeltas[i].promotedProposalId) {
+        proposalDeltas.splice(i, 1);
+        proposalsRemoved += 1;
+      }
+    }
+
+    let notesRemoved = 0;
+    for (let i = notes.length - 1; i >= 0; i -= 1) {
+      if (isTargetAction(notes[i])) {
+        notes.splice(i, 1);
+        notesRemoved += 1;
+      }
+    }
+
+    let locksRemoved = 0;
+    for (let i = adjudicatedLocks.length - 1; i >= 0; i -= 1) {
+      if (isTargetAction(adjudicatedLocks[i])) {
+        adjudicatedLocks.splice(i, 1);
+        locksRemoved += 1;
+      }
+    }
+
+    return { mutationsRemoved, proposalsRemoved, notesRemoved, locksRemoved };
+  }
+
+  function stageAction(actionId, fn) {
+    try {
+      return fn();
+    } catch (err) {
+      rollbackAction(actionId);
+      throw err;
+    }
   }
 
   function snapshot() {
@@ -374,9 +616,11 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
       chapterId: chapterId ?? null,
       sceneId: effectiveSceneId ?? null,
       storyTimeOrder: effectiveStoryTimeOrder ?? null,
+      storyTimeLabel: effectiveStoryTimeLabel || '',
       mutations: mutations.map(m => ({ ...m })),
       proposals: proposalDeltas.map(p => ({ ...p })),
       notes: notes.map(n => ({ ...n })),
+      adjudicatedLocks: adjudicatedLocks.map(l => ({ ...l })),
     };
   }
 
@@ -384,7 +628,10 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, sc
     recordMutation,
     addProposalDelta,
     addNote,
+    registerAdjudicatedTurn,
     rollbackTurn,
+    rollbackAction,
+    stageAction,
     promoteToEventProposals,
     snapshot,
   };
