@@ -72,9 +72,15 @@ router.post('/:bookId/world/entity-fields', (req, res, next) => {
 });
 
 router.get('/:bookId/world/rules', (req, res, next) => {
-  handle(res, next, () => ({
-    items: worldRules.listRules(req.params.bookId, req.query),
-  }));
+  handle(res, next, () => {
+    const filters = { ...(req.query || {}) };
+    if (filters.enabled !== undefined && filters.enabled !== '') {
+      const normalized = String(filters.enabled).trim().toLowerCase();
+      if (normalized === 'false' || normalized === '0') filters.enabled = false;
+      else if (normalized === 'true' || normalized === '1') filters.enabled = true;
+    }
+    return { items: worldRules.listRules(req.params.bookId, filters) };
+  });
 });
 
 router.post('/:bookId/world/rules', (req, res, next) => {

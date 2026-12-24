@@ -581,7 +581,9 @@ function commitEventInTransaction(bookId, input, actor = 'author', options = {})
   const isBranch = event.branch_id !== null && event.branch_id !== undefined;
   const effectiveCheckOld = isBranch ? false : checkOld;
   event.changes = event.changes.map(change => normalizeChange(event.book_id, change, { checkOld: effectiveCheckOld }));
-  if (options.skipWorldRules !== true && !isBranch) {
+  const shouldValidateWorldRules = options.skipWorldRules === false
+    || (options.skipWorldRules !== true && !isBranch);
+  if (shouldValidateWorldRules) {
     require('./worldRules').validateEventRules(event.book_id, event, event.changes);
   }
   const eventId = insertEventRows(event, actor, !isBranch);
@@ -763,13 +765,16 @@ function correctEventInTransaction(bookId, eventId, replacement, actor = 'author
       superseded_by_event_id: original.superseded_by_event_id,
     });
   }
+  const isBranch = original.branch_id !== null && original.branch_id !== undefined;
   const event = normalizeEvent(bid, {
     scene_id: original.scene_id,
     story_time_order: original.story_time_order,
     story_time_label: original.story_time_label,
     ...replacement,
+    branch_id: original.branch_id,
   }, {
     checkOld: false,
+    branchId: original.branch_id,
     supersedesEventId: original.id,
     defaultOrigin: 'manual',
   });
@@ -777,14 +782,17 @@ function correctEventInTransaction(bookId, eventId, replacement, actor = 'author
   const flaggedDownstream = require('./causalGraph').flagDownstreamEvents(
     bid,
     original.id,
-    `因果前置事件 #${original.id}「${original.title}」已被修正为事件 #${replacementId}`
+    `因果前置事件 #${original.id}「${original.title}」已被修正为事件 #${replacementId}`,
+    { branchId: original.branch_id }
   );
-  const projection = {
-    character_state: rebuildStateProjectionInternal(bid),
-    relations: require('./relations').rebuildRelationProjectionInternal(bid),
-    world_entities: require('./worldEntities').rebuildEntityStateProjectionInternal(bid),
-    story_threads: require('./threads').rebuildThreadProjectionInternal(bid),
-  };
+  const projection = isBranch
+    ? null
+    : {
+      character_state: rebuildStateProjectionInternal(bid),
+      relations: require('./relations').rebuildRelationProjectionInternal(bid),
+      world_entities: require('./worldEntities').rebuildEntityStateProjectionInternal(bid),
+      story_threads: require('./threads').rebuildThreadProjectionInternal(bid),
+    };
   return {
     event: getEvent(bid, replacementId),
     superseded_event_id: original.id,
@@ -829,18 +837,22 @@ function retractEventInTransaction(bookId, eventId, options = {}, actor = 'autho
     source_quote: text(options.source_quote),
     changes: [], // 零 changes：撤销不引入任何新状态，只让原事件退出有效重放
   };
+  const isBranch = original.branch_id !== null && original.branch_id !== undefined;
   const retractionId = insertEventRows(retraction, actor, false); // 不做增量投影，改由全量重建
   const flaggedDownstream = require('./causalGraph').flagDownstreamEvents(
     bid,
     original.id,
-    `因果前置事件 #${original.id}「${original.title}」已被撤销`
+    `因果前置事件 #${original.id}「${original.title}」已被撤销`,
+    { branchId: original.branch_id }
   );
-  const projection = {
-    character_state: rebuildStateProjectionInternal(bid),
-    relations: require('./relations').rebuildRelationProjectionInternal(bid),
-    world_entities: require('./worldEntities').rebuildEntityStateProjectionInternal(bid),
-    story_threads: require('./threads').rebuildThreadProjectionInternal(bid),
-  };
+  const projection = isBranch
+    ? null
+    : {
+      character_state: rebuildStateProjectionInternal(bid),
+      relations: require('./relations').rebuildRelationProjectionInternal(bid),
+      world_entities: require('./worldEntities').rebuildEntityStateProjectionInternal(bid),
+      story_threads: require('./threads').rebuildThreadProjectionInternal(bid),
+    };
   return {
     event: getEvent(bid, retractionId),
     retracted_event_id: original.id,

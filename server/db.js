@@ -13,6 +13,7 @@ let retryTimer = null;
 let transactionDepth = 0;
 let dirty = false;
 let saveRetry = 0;
+let connectionGeneration = 0;
 
 // 定时落盘失败时的退避重试上限与间隔（超限后不再自动重试，改由下一次写操作触发）
 const SAVE_RETRY_MAX = 5;
@@ -387,6 +388,7 @@ async function init(options = {}) {
     }
     // 只有「新库」或「确实发生了结构/数据迁移」才执行一次 checkpoint；否则库已就绪。
     if (!fileExisted || structChanged || migrated) save();
+    connectionGeneration += 1;
     return module.exports;
   } catch (err) {
     close({ save: false });
@@ -411,9 +413,14 @@ function close(options = {}) {
   }
   db.close();
   db = null;
+  connectionGeneration += 1;
   transactionDepth = 0;
   dirty = false;
   releaseLock();
+}
+
+function getConnectionGeneration() {
+  return connectionGeneration;
 }
 
 function getFilePath() {
@@ -457,4 +464,4 @@ function gracefulShutdown() {
 process.on('SIGINT', gracefulShutdown);
 process.on('SIGTERM', gracefulShutdown);
 
-module.exports = { init, close, all, get, run, exec, transaction, save, saveNow, getFilePath, getPersistenceStatus };
+module.exports = { init, close, all, get, run, exec, transaction, save, saveNow, getFilePath, getConnectionGeneration, getPersistenceStatus };

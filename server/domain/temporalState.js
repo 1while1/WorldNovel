@@ -250,7 +250,7 @@ function getAsOfState(bookId, query = {}) {
       }
       return Number(ev.effective_story_time_order) <= cutoffStoryTime;
     }
-    if (mode === 'narrative' && cutoffChapterRank !== null) {
+    if (cutoffChapterRank !== null) {
       if (ev.chapter_id == null) return false;
       const evRank = rankById.get(Number(ev.chapter_id));
       if (evRank === undefined || evRank > cutoffChapterRank) return false;
@@ -415,26 +415,119 @@ function getAsOfState(bookId, query = {}) {
       };
     });
 
-  // Threads: include threads opened up to cutoff (or mutated by an event up to cutoff)
+  // Threads: reconstruct creation state from earliest pre-mutation old_value + replay cutoff-filtered threadMutations
   const rawThreads = db.all('SELECT * FROM story_threads WHERE book_id = ? ORDER BY id', [bid]);
+  const includedEventIds = new Set(filteredEvents.map(ev => Number(ev.id)));
+  const canonicalThreadChanges = rawThreads.length > 0
+    ? db.all(
+      `SELECT e.id AS event_id, e.chapter_id, e.narrative_sequence,
+              sc.scene_order AS scene_order,
+              COALESCE(e.story_time_order, sc.story_time_order) AS effective_story_time_order,
+              ec.subject_ref, ec.field_key, ec.old_value_json, ec.sort_order, ec.id AS change_id
+       FROM story_events e
+       LEFT JOIN scenes sc ON sc.id = e.scene_id
+       JOIN story_event_changes ec
+         ON ec.event_id = e.id AND ec.change_kind = 'thread_transition'
+       WHERE e.book_id = ?
+         AND e.branch_id IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM story_events s
+           WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL
+         )`,
+      [bid]
+    ).sort((left, right) => {
+      const cmp = compareChronological(left, right, rankById);
+      if (cmp !== 0) return cmp;
+      if (Number(left.sort_order) !== Number(right.sort_order)) {
+        return Number(left.sort_order) - Number(right.sort_order);
+      }
+      return Number(left.change_id) - Number(right.change_id);
+    })
+    : [];
+
+  const initialThreadFields = new Map(); // threadId -> Map(fieldKey -> initialValue)
+  for (const ch of canonicalThreadChanges) {
+    const tid = Number(ch.subject_ref);
+    if (!initialThreadFields.has(tid)) initialThreadFields.set(tid, new Map());
+    const fields = initialThreadFields.get(tid);
+    const oldVal = parseJson(ch.old_value_json);
+    if (ch.field_key === 'snapshot' && oldVal && typeof oldVal === 'object') {
+      for (const key of ['type', 'title', 'summary', 'status', 'importance', 'opened_chapter_id', 'target_chapter_id', 'resolved_event_id']) {
+        if (!fields.has(key) && Object.hasOwn(oldVal, key)) {
+          fields.set(key, oldVal[key]);
+        }
+      }
+    } else if (!fields.has(ch.field_key) && ch.old_value_json !== null && ch.old_value_json !== undefined) {
+      fields.set(ch.field_key, oldVal);
+    }
+  }
+
+  let chapterMinStoryTime = null;
+  if (mode === 'story_time' && cutoffStoryTime !== null && rawThreads.length > 0) {
+    chapterMinStoryTime = new Map();
+    const recordChapterTime = (chapterId, storyTime) => {
+      if (chapterId == null || storyTime === null || storyTime === undefined) return;
+      const cid = Number(chapterId);
+      const t = Number(storyTime);
+      if (!Number.isFinite(t)) return;
+      const prev = chapterMinStoryTime.get(cid);
+      if (prev === undefined || t < prev) chapterMinStoryTime.set(cid, t);
+    };
+    for (const sc of db.all(
+      'SELECT chapter_id, story_time_order FROM scenes WHERE book_id = ? AND story_time_order IS NOT NULL',
+      [bid]
+    )) {
+      recordChapterTime(sc.chapter_id, sc.story_time_order);
+    }
+    for (const ev of rawEvents) {
+      if (ev.branch_id === null || ev.branch_id === branchId) {
+        recordChapterTime(ev.chapter_id, ev.effective_story_time_order);
+      }
+    }
+  }
+
   const threads = [];
   for (const th of rawThreads) {
     const tid = Number(th.id);
     const mutations = threadMutations.get(tid) || [];
-    if (mode === 'narrative' && cutoffChapterRank !== null && th.opened_chapter_id != null && mutations.length === 0) {
-      const openRank = rankById.get(Number(th.opened_chapter_id));
-      if (openRank !== undefined && openRank > cutoffChapterRank) continue;
+    const initFields = initialThreadFields.get(tid);
+    const initialOpenedChapterId = initFields && initFields.has('opened_chapter_id')
+      ? (initFields.get('opened_chapter_id') != null ? Number(initFields.get('opened_chapter_id')) : null)
+      : (th.opened_chapter_id != null ? Number(th.opened_chapter_id) : null);
+
+    if (mutations.length === 0 && initialOpenedChapterId !== null) {
+      if (cutoffChapterRank !== null) {
+        const openRank = rankById.get(initialOpenedChapterId);
+        if (openRank !== undefined && openRank > cutoffChapterRank) continue;
+      }
+      if (mode === 'story_time' && cutoffStoryTime !== null && chapterMinStoryTime) {
+        const openStoryTime = chapterMinStoryTime.get(initialOpenedChapterId);
+        if (openStoryTime !== undefined && openStoryTime > cutoffStoryTime) continue;
+      }
     }
+
+    const pickInit = (key, fallback) => (initFields && initFields.has(key) ? initFields.get(key) : fallback);
+    const initResolvedRaw = pickInit('resolved_event_id', th.resolved_event_id != null ? Number(th.resolved_event_id) : null);
+    let initResolvedEventId = initResolvedRaw != null ? Number(initResolvedRaw) : null;
+    let initStatus = String(pickInit('status', th.status) || 'open');
+    if (initResolvedEventId !== null && !includedEventIds.has(initResolvedEventId)) {
+      initResolvedEventId = null;
+      if (initStatus === 'resolved') initStatus = 'open';
+    }
+
     const state = {
       id: tid,
-      type: th.type,
-      title: th.title,
-      summary: th.summary || '',
-      status: th.status,
-      importance: th.importance,
-      opened_chapter_id: th.opened_chapter_id != null ? Number(th.opened_chapter_id) : null,
-      target_chapter_id: th.target_chapter_id != null ? Number(th.target_chapter_id) : null,
-      resolved_event_id: th.resolved_event_id != null ? Number(th.resolved_event_id) : null,
+      type: pickInit('type', th.type),
+      title: pickInit('title', th.title),
+      summary: pickInit('summary', th.summary || '') || '',
+      status: initStatus,
+      importance: pickInit('importance', th.importance),
+      opened_chapter_id: initialOpenedChapterId,
+      target_chapter_id: (() => {
+        const v = pickInit('target_chapter_id', th.target_chapter_id != null ? Number(th.target_chapter_id) : null);
+        return v != null ? Number(v) : null;
+      })(),
+      resolved_event_id: initResolvedEventId,
     };
     if (mutations.length > 0) {
       for (const m of mutations) {
