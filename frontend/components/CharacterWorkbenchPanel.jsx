@@ -28,6 +28,7 @@ import { getWorkspaceState } from "../lib/workspace-state.js";
 import CausalTimelinePanel from "./CausalTimelinePanel.jsx";
 import CharacterAdvisorPanel from "./CharacterAdvisorPanel.jsx";
 import { TimelinePanel } from "./CharacterTimelinePanel.jsx";
+import CharacterWorldbuildingSection from "./CharacterWorldbuildingSection.jsx";
 import ListPager, { slice } from "./ListPager.jsx";
 import RelationMap from "./RelationMap.jsx";
 
@@ -639,67 +640,95 @@ export function CharacterWorkbenchPanel({ route }) {
 		<div
 			className={`character-profile-grid${railCollapsedState ? " rail-collapsed" : ""}`}
 		>
-			<form
-				key={s.profileVersion}
-				id="character-profile-form"
-				className="profile-sheet"
-				onSubmit={(e) => {
-					e.preventDefault();
-					saveProfile();
-				}}
-			>
-				<div className="profile-sheet-head">
-					<div className="profile-title-wrap">
-						<span className="workbench-kicker">人物档案</span>
+			<div className="character-profile-main">
+				<form
+					key={s.profileVersion}
+					id="character-profile-form"
+					className="profile-sheet"
+					onSubmit={(e) => {
+						e.preventDefault();
+						saveProfile();
+					}}
+				>
+					<div className="profile-sheet-head">
+						<div className="profile-title-wrap">
+							<span className="workbench-kicker">人物档案</span>
+							<input
+								className="profile-name-input"
+								name="name"
+								defaultValue={s.context.character.name}
+								required
+								aria-label="姓名"
+								title="点击直接修改姓名"
+								onInput={markProfileDirty}
+							/>
+						</div>
+					</div>
+					<label className="field">
+						<span className="field-label">类型</span>
 						<input
-							className="profile-name-input"
-							name="name"
-							defaultValue={s.context.character.name}
-							required
-							aria-label="姓名"
-							title="点击直接修改姓名"
+							name="role"
+							list="character-role-options"
+							defaultValue={s.context.character.role || ""}
+							placeholder="主角、配角、反派…"
 							onInput={markProfileDirty}
 						/>
+						<datalist id="character-role-options">
+							<option value="主角" />
+							<option value="配角" />
+							<option value="反派" />
+							<option value="龙套" />
+						</datalist>
+					</label>
+					<label className="field">
+						<span className="field-label">一句话简介</span>
+						<textarea
+							name="intro"
+							data-autogrow="true"
+							rows={2}
+							placeholder="这个人是谁，他在故事里承担什么作用"
+							defaultValue={s.context.character.intro || ""}
+							onInput={(e) => {
+								markProfileDirty();
+								autogrow(e.target);
+							}}
+						/>
+					</label>
+					<div className="form-grid">
+						<label className="field">
+							<span className="field-label">外貌</span>
+							<textarea
+								name="appearance"
+								data-autogrow="true"
+								rows={3}
+								defaultValue={s.context.character.appearance || ""}
+								onInput={(e) => {
+									markProfileDirty();
+									autogrow(e.target);
+								}}
+							/>
+						</label>
+						<label className="field">
+							<span className="field-label">性格</span>
+							<textarea
+								name="personality"
+								data-autogrow="true"
+								rows={3}
+								defaultValue={s.context.character.personality || ""}
+								onInput={(e) => {
+									markProfileDirty();
+									autogrow(e.target);
+								}}
+							/>
+						</label>
 					</div>
-				</div>
-				<label className="field">
-					<span className="field-label">类型</span>
-					<input
-						name="role"
-						list="character-role-options"
-						defaultValue={s.context.character.role || ""}
-						placeholder="主角、配角、反派…"
-						onInput={markProfileDirty}
-					/>
-					<datalist id="character-role-options">
-						<option value="主角" />
-						<option value="配角" />
-						<option value="反派" />
-						<option value="龙套" />
-					</datalist>
-				</label>
-				<label className="field">
-					<span className="field-label">一句话简介</span>
-					<textarea
-						name="intro"
-						data-autogrow="true"
-						rows={2}
-						placeholder="这个人是谁，他在故事里承担什么作用"
-						defaultValue={s.context.character.intro || ""}
-						onInput={(e) => {
-							markProfileDirty();
-							autogrow(e.target);
-						}}
-					/>
-				</label>
-				<div className="form-grid">
 					<label className="field">
-						<span className="field-label">外貌</span>
+						<span className="field-label">背景</span>
 						<textarea
-							name="appearance"
+							name="background"
 							data-autogrow="true"
-							rows={3}
-							defaultValue={s.context.character.appearance || ""}
+							rows={4}
+							defaultValue={s.context.character.background || ""}
 							onInput={(e) => {
 								markProfileDirty();
 								autogrow(e.target);
@@ -707,67 +736,50 @@ export function CharacterWorkbenchPanel({ route }) {
 						/>
 					</label>
 					<label className="field">
-						<span className="field-label">性格</span>
+						<span className="field-label">创作备注</span>
 						<textarea
-							name="personality"
+							name="note"
 							data-autogrow="true"
 							rows={3}
-							defaultValue={s.context.character.personality || ""}
+							defaultValue={s.context.character.note || ""}
 							onInput={(e) => {
 								markProfileDirty();
 								autogrow(e.target);
 							}}
 						/>
 					</label>
-				</div>
-				<label className="field">
-					<span className="field-label">背景</span>
-					<textarea
-						name="background"
-						data-autogrow="true"
-						rows={4}
-						defaultValue={s.context.character.background || ""}
-						onInput={(e) => {
-							markProfileDirty();
-							autogrow(e.target);
-						}}
-					/>
-				</label>
-				<label className="field">
-					<span className="field-label">创作备注</span>
-					<textarea
-						name="note"
-						data-autogrow="true"
-						rows={3}
-						defaultValue={s.context.character.note || ""}
-						onInput={(e) => {
-							markProfileDirty();
-							autogrow(e.target);
-						}}
-					/>
-				</label>
-				<div className="profile-save-bar">
-					<button
-						id="archive-character"
-						className="btn btn-ghost"
-						type="button"
-						onClick={toggleArchive}
-					>
-						{s.context.character.archived_at ? "恢复人物" : "归档人物"}
-					</button>
-					<span className="save-bar-right">
-						<span
-							id="profile-save-state"
-							className={s.profileDirty ? "save-state dirty" : "save-state"}
+					<div className="profile-save-bar">
+						<button
+							id="archive-character"
+							className="btn btn-ghost"
+							type="button"
+							onClick={toggleArchive}
 						>
-							{s.profileDirty ? "有未保存的修改" : "已保存"}
-						</span>
-						<button className="btn btn-primary" type="submit">
-							保存档案
+							{s.context.character.archived_at ? "恢复人物" : "归档人物"}
 						</button>
-					</span>
-				</div>
-			</form>
+						<span className="save-bar-right">
+							<span
+								id="profile-save-state"
+								className={s.profileDirty ? "save-state dirty" : "save-state"}
+							>
+								{s.profileDirty ? "有未保存的修改" : "已保存"}
+							</span>
+							<button className="btn btn-primary" type="submit">
+								保存档案
+							</button>
+						</span>
+					</div>
+				</form>
+				<CharacterWorldbuildingSection
+					key={`wb-${route.bookId}-${s.context.character.id}`}
+					bookId={route.bookId}
+					characterId={s.context.character.id}
+					characters={s.characters}
+					onSaved={() => {
+						loadProfile().catch(() => {});
+					}}
+				/>
+			</div>
 			<aside className="character-context-rail">
 				<button
 					id="rail-toggle"

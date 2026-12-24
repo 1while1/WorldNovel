@@ -585,3 +585,68 @@ export function listExtractionRuns(bookId, params) {
 		`/api/books/${encodeBook(bookId)}/ledger/extraction-runs${buildQuery(params)}`,
 	);
 }
+
+// ---- 7. Character Worldbuilding Setup & Cross-Session Mental State ----
+
+export function getCharacterWorldbuildingSetup(bookId, characterId) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/characters/${encodeURIComponent(characterId)}/worldbuilding-setup`,
+	);
+}
+
+export function saveCharacterWorldbuildingSetup(bookId, characterId, payload) {
+	return api(
+		"PUT",
+		`/api/books/${encodeBook(bookId)}/characters/${encodeURIComponent(characterId)}/worldbuilding-setup`,
+		payload || {},
+	);
+}
+
+export function getCharacterMentalState(bookId, characterId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/characters/${encodeURIComponent(characterId)}/mental-state${buildQuery(params)}`,
+	);
+}
+
+// ---- 8. Simulation Pre-flight Validation, Preview, Decision Inputs & Diff ----
+
+export function validateSimulationSetup(bookId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/simulations/validate-setup`,
+		payload,
+	);
+}
+
+export function previewSimulationInput(bookId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/simulations/preview-input`,
+		payload,
+	);
+}
+
+export function getSimulationDecisionInputs(bookId, simId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/decision-inputs${buildQuery(params)}`,
+	);
+}
+
+export function diffSimulationInputs(bookId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/simulations/diff-inputs`,
+		payload,
+	);
+}
+
+export function runCounterfactualDiff(bookId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/simulations/counterfactual-diff`,
+		payload,
+	);
+}
