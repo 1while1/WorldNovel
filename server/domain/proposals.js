@@ -12,8 +12,10 @@ const { revision } = require('../evidence/draftLexical');
 const STATUSES = new Set(['pending', 'accepted', 'rejected', 'merged', 'stale']);
 const SOURCES = new Set(['chapter_summary', 'advisor', 'history_backfill', 'manual']);
 const IMPORTANCE = new Set(['low', 'normal', 'high', 'critical']);
+const CHANGE_KINDS = new Set(['character_state', 'relation', 'world_entity_state', 'thread_transition', 'plot_event']);
 // 创建者身份（评审 §3）：区分作者/Agent/抽取器/顾问。003 迁移因 ALTER 不支持 CHECK，枚举在此校验。
 const CREATED_BY = new Set(['author', 'agent', 'extractor', 'advisor']);
+const PROPOSAL_REF_RE = /^proposal:(\d+)$/;
 
 function text(value) {
   return value === undefined || value === null ? '' : String(value).trim();
@@ -54,19 +56,268 @@ function parseJson(value) {
   try { return JSON.parse(value); } catch (_) { return null; }
 }
 
-function normalizeWitnesses(raw) {
-  if (!Array.isArray(raw)) return [];
+function parseKeywords(raw) {
+  if (Array.isArray(raw)) {
+    return [...new Set(raw.map(item => text(item)).filter(Boolean))];
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return [...new Set(parsed.map(item => text(item)).filter(Boolean))];
+    } catch (_) {
+      return [...new Set(raw.split(/[,，、;\n]+/).map(item => item.trim()).filter(Boolean))];
+    }
+  }
+  return [];
+}
+
+function normalizeWitnesses(bookId, raw) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new DomainError('VALIDATION_ERROR', 'witnesses 必须是数组', 400, { field: 'witnesses' });
+  }
+  const epistemic = require('./epistemic');
   const out = [];
+  const seen = new Set();
   for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    const charId = Number(item.character_id);
-    if (!Number.isInteger(charId) || charId <= 0) continue;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new DomainError('VALIDATION_ERROR', 'witness 项必须是对象', 400, { field: 'witnesses' });
+    }
+    const charId = positiveId(item.character_id, 'character_id');
+    const charRow = db.get('SELECT id FROM characters WHERE id = ? AND book_id = ?', [charId, bookId]);
+    if (!charRow) {
+      throw new DomainError('CHARACTER_NOT_FOUND', `见证人物 #${charId} 不存在或不属于当前书籍`, 404, {
+        field: 'witnesses',
+        character_id: charId,
+      });
+    }
+    const role = text(item.witness_role) || 'direct';
+    if (!epistemic.WITNESS_ROLES.has(role)) {
+      throw new DomainError('VALIDATION_ERROR', `witness_role 无效：${role}`, 400, {
+        field: 'witness_role',
+        witness_role: role,
+      });
+    }
+    let chapterId = null;
+    if (item.chapter_id !== undefined && item.chapter_id !== null && item.chapter_id !== '') {
+      chapterId = positiveId(item.chapter_id, 'chapter_id');
+      if (!db.get('SELECT id FROM chapters WHERE id = ? AND book_id = ?', [chapterId, bookId])) {
+        throw new DomainError('CHAPTER_NOT_FOUND', '见证记录的章节不存在或不属于当前书籍', 404, {
+          field: 'witnesses',
+          chapter_id: chapterId,
+        });
+      }
+    }
+    if (seen.has(charId)) continue;
+    seen.add(charId);
     out.push({
       character_id: charId,
-      witness_role: text(item.witness_role) || 'direct',
-      ...(item.chapter_id !== undefined && item.chapter_id !== null && item.chapter_id !== ''
-        ? { chapter_id: Number(item.chapter_id) }
-        : {}),
+      witness_role: role,
+      ...(chapterId !== null ? { chapter_id: chapterId } : {}),
+      ...(text(item.note) ? { note: text(item.note) } : {}),
+    });
+  }
+  return out;
+}
+
+function normalizeSuggestedScene(bookId, raw, defaultChapterId = null) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new DomainError('VALIDATION_ERROR', 'suggested_scene 必须是对象', 400, { field: 'suggested_scene' });
+  }
+  const rawChapterId = raw.chapter_id !== undefined && raw.chapter_id !== null && raw.chapter_id !== ''
+    ? raw.chapter_id
+    : defaultChapterId;
+  const chapterId = positiveId(rawChapterId, 'chapter_id');
+  if (!db.get('SELECT id FROM chapters WHERE id = ? AND book_id = ?', [chapterId, bookId])) {
+    throw new DomainError('CROSS_BOOK_REFERENCE', '建议场景所属章节不存在或不属于当前书籍', 400, {
+      field: 'suggested_scene.chapter_id',
+    });
+  }
+  let povCharacterId = null;
+  if (raw.pov_character_id !== undefined && raw.pov_character_id !== null && raw.pov_character_id !== '') {
+    povCharacterId = positiveId(raw.pov_character_id, 'pov_character_id');
+    if (!db.get('SELECT id FROM characters WHERE id = ? AND book_id = ?', [povCharacterId, bookId])) {
+      throw new DomainError('CROSS_BOOK_REFERENCE', '建议场景的 POV 人物不属于当前书籍', 400, {
+        field: 'suggested_scene.pov_character_id',
+      });
+    }
+  }
+  let locationEntityId = null;
+  if (raw.location_entity_id !== undefined && raw.location_entity_id !== null && raw.location_entity_id !== '') {
+    locationEntityId = positiveId(raw.location_entity_id, 'location_entity_id');
+    if (!db.get('SELECT id FROM world_entities WHERE id = ? AND book_id = ?', [locationEntityId, bookId])) {
+      throw new DomainError('CROSS_BOOK_REFERENCE', '建议场景的地点实体不属于当前书籍', 400, {
+        field: 'suggested_scene.location_entity_id',
+      });
+    }
+  }
+  const storyTimeOrder = optionalFiniteNumber(raw.story_time_order, 'story_time_order');
+  const sceneOrder = raw.scene_order !== undefined && raw.scene_order !== null && raw.scene_order !== ''
+    ? Math.max(0, Math.floor(Number(raw.scene_order) || 0))
+    : null;
+  return {
+    chapter_id: chapterId,
+    title: text(raw.title),
+    pov_character_id: povCharacterId,
+    location_entity_id: locationEntityId,
+    location_label: text(raw.location_label),
+    abstract_act: text(raw.abstract_act),
+    story_time_order: storyTimeOrder,
+    story_time_label: text(raw.story_time_label),
+    ...(sceneOrder !== null ? { scene_order: sceneOrder } : {}),
+  };
+}
+
+function normalizeBeliefChanges(bookId, raw) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new DomainError('VALIDATION_ERROR', 'belief_changes 必须是数组', 400, { field: 'belief_changes' });
+  }
+  const epistemic = require('./epistemic');
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new DomainError('VALIDATION_ERROR', 'belief_changes 项必须是对象', 400, { field: 'belief_changes' });
+    }
+    const charId = positiveId(item.character_id, 'character_id');
+    if (!db.get('SELECT id FROM characters WHERE id = ? AND book_id = ?', [charId, bookId])) {
+      throw new DomainError('CHARACTER_NOT_FOUND', `认知更新人物 #${charId} 不存在或不属于当前书籍`, 404, {
+        field: 'belief_changes',
+        character_id: charId,
+      });
+    }
+    const status = text(item.status);
+    if (!epistemic.BELIEF_STATUSES.has(status)) {
+      throw new DomainError('VALIDATION_ERROR', `belief status 必须是 ${[...epistemic.BELIEF_STATUSES].join('/')}`, 400, {
+        field: 'belief_changes.status',
+      });
+    }
+    const subjectKind = text(item.subject_kind) || 'fact';
+    if (!epistemic.SUBJECT_KINDS.has(subjectKind)) {
+      throw new DomainError('VALIDATION_ERROR', `subject_kind 必须是 ${[...epistemic.SUBJECT_KINDS].join('/')}`, 400, {
+        field: 'belief_changes.subject_kind',
+      });
+    }
+    const subjectRef = text(item.subject_ref);
+    const factKey = text(item.fact_key) || (subjectRef ? `${subjectKind}:${subjectRef}` : '');
+    if (!factKey) {
+      throw new DomainError('VALIDATION_ERROR', 'belief_changes 每项至少需要 fact_key 或 subject_ref', 400, {
+        field: 'belief_changes.fact_key',
+      });
+    }
+    const confidence = item.confidence === undefined || item.confidence === null || item.confidence === ''
+      ? 1.0
+      : Number(item.confidence);
+    if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
+      throw new DomainError('VALIDATION_ERROR', 'belief confidence 必须在 0 到 1 之间', 400, {
+        field: 'belief_changes.confidence',
+      });
+    }
+    const rawChapterId = item.effective_chapter_id !== undefined && item.effective_chapter_id !== null && item.effective_chapter_id !== ''
+      ? item.effective_chapter_id
+      : item.updated_chapter_id;
+    let effectiveChapterId = null;
+    if (rawChapterId !== undefined && rawChapterId !== null && rawChapterId !== '') {
+      effectiveChapterId = positiveId(rawChapterId, 'effective_chapter_id');
+      if (!db.get('SELECT id FROM chapters WHERE id = ? AND book_id = ?', [effectiveChapterId, bookId])) {
+        throw new DomainError('CHAPTER_NOT_FOUND', '认知更新章节不存在或不属于当前书籍', 404, {
+          field: 'belief_changes.effective_chapter_id',
+        });
+      }
+    }
+    const storyTimeOrder = optionalFiniteNumber(item.story_time_order, 'story_time_order');
+    const secretKeywords = parseKeywords(
+      item.secret_keywords !== undefined ? item.secret_keywords : item.secret_keywords_json
+    );
+    out.push({
+      character_id: charId,
+      subject_kind: subjectKind,
+      subject_ref: subjectRef,
+      fact_key: factKey,
+      status,
+      belief_claim: text(item.belief_claim),
+      secret_keywords: secretKeywords,
+      confidence,
+      ...(effectiveChapterId !== null ? { effective_chapter_id: effectiveChapterId } : {}),
+      ...(storyTimeOrder !== null ? { story_time_order: storyTimeOrder } : {}),
+      ...(text(item.note) ? { note: text(item.note) } : {}),
+    });
+  }
+  return out;
+}
+
+function normalizeCausalEndpoint(bookId, value, field, allowSelf = false) {
+  if (value === undefined || value === null || value === '') {
+    return allowSelf ? 'self' : null;
+  }
+  const str = text(value);
+  if (str === 'self') {
+    if (!allowSelf) {
+      throw new DomainError('VALIDATION_ERROR', `${field} 不能为空`, 400, { field });
+    }
+    return 'self';
+  }
+  const propMatch = PROPOSAL_REF_RE.exec(str);
+  if (propMatch) {
+    const refProposalId = Number(propMatch[1]);
+    if (!Number.isInteger(refProposalId) || refProposalId <= 0) {
+      throw new DomainError('VALIDATION_ERROR', `${field} 的提案引用无效`, 400, { field });
+    }
+    const refRow = db.get('SELECT id FROM event_proposals WHERE id = ? AND book_id = ?', [refProposalId, bookId]);
+    if (!refRow) {
+      throw new DomainError('PROPOSAL_NOT_FOUND', `${field} 引用的提案 #${refProposalId} 不存在或不属于当前书籍`, 404, {
+        field,
+        proposal_id: refProposalId,
+      });
+    }
+    return `proposal:${refProposalId}`;
+  }
+  const eventId = positiveId(value, field);
+  if (!db.get('SELECT id FROM story_events WHERE id = ? AND book_id = ?', [eventId, bookId])) {
+    throw new DomainError('EVENT_NOT_FOUND', `${field} 对应的故事事件不存在或不属于当前书籍`, 404, {
+      field,
+      event_id: eventId,
+    });
+  }
+  return eventId;
+}
+
+function normalizeCausalEdges(bookId, raw) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new DomainError('VALIDATION_ERROR', 'causal_edges 必须是数组', 400, { field: 'causal_edges' });
+  }
+  const causalGraph = require('./causalGraph');
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new DomainError('VALIDATION_ERROR', 'causal_edges 项必须是对象', 400, { field: 'causal_edges' });
+    }
+    const edgeType = text(item.edge_type);
+    if (!causalGraph.EDGE_TYPES.has(edgeType)) {
+      throw new DomainError('VALIDATION_ERROR', 'edge_type 无效（仅支持 caused_by, enables, prevents, resolves）', 400, {
+        field: 'causal_edges.edge_type',
+      });
+    }
+    const hasSource = item.source_event_id !== undefined && item.source_event_id !== null && item.source_event_id !== '';
+    const hasTarget = item.target_event_id !== undefined && item.target_event_id !== null && item.target_event_id !== '';
+    if (!hasSource && !hasTarget) {
+      throw new DomainError('VALIDATION_ERROR', 'causal_edges 至少需要 source_event_id 或 target_event_id', 400, {
+        field: 'causal_edges',
+      });
+    }
+    const sourceEventId = normalizeCausalEndpoint(bookId, item.source_event_id, 'source_event_id', true);
+    const targetEventId = normalizeCausalEndpoint(bookId, item.target_event_id, 'target_event_id', true);
+    if (sourceEventId === targetEventId) {
+      throw new DomainError('VALIDATION_ERROR', '因果边的源事件与目标事件不能相同', 400, {
+        field: 'causal_edges',
+      });
+    }
+    out.push({
+      source_event_id: sourceEventId,
+      target_event_id: targetEventId,
+      edge_type: edgeType,
       ...(text(item.note) ? { note: text(item.note) } : {}),
     });
   }
@@ -195,9 +446,29 @@ function normalizeProposal(bookId, input = {}) {
   }
   const sceneRow = validateScene(bid, input.scene_id);
   const sceneId = sceneRow ? sceneRow.id : null;
-  const chapterId = validateChapter(bid, input.chapter_id !== undefined && input.chapter_id !== null && input.chapter_id !== ''
-    ? input.chapter_id
-    : (sceneRow ? sceneRow.chapter_id : null));
+  if (sceneId !== null && input.suggested_scene !== undefined && input.suggested_scene !== null) {
+    throw new DomainError('VALIDATION_ERROR', 'scene_id 与 suggested_scene 不能同时提供', 400, {
+      field: 'suggested_scene',
+    });
+  }
+  const initialChapterId = validateChapter(
+    bid,
+    input.chapter_id !== undefined && input.chapter_id !== null && input.chapter_id !== ''
+      ? input.chapter_id
+      : (sceneRow ? sceneRow.chapter_id : null)
+  );
+  if (sceneRow && initialChapterId !== null && Number(sceneRow.chapter_id) !== Number(initialChapterId)) {
+    throw new DomainError('VALIDATION_ERROR', '提案场景不属于指定的章节', 400, { field: 'scene_id' });
+  }
+  const suggestedScene = normalizeSuggestedScene(bid, input.suggested_scene, initialChapterId);
+  const chapterId = initialChapterId !== null
+    ? initialChapterId
+    : (suggestedScene ? suggestedScene.chapter_id : null);
+  if (suggestedScene && chapterId !== null && Number(suggestedScene.chapter_id) !== Number(chapterId)) {
+    throw new DomainError('VALIDATION_ERROR', '建议场景所属章节与提案章节不一致', 400, {
+      field: 'suggested_scene.chapter_id',
+    });
+  }
   const storyTimeOrder = optionalFiniteNumber(input.story_time_order, 'story_time_order');
   const storyTimeLabel = text(input.story_time_label);
   const sourceBranchId = input.source_branch_id === undefined || input.source_branch_id === null || input.source_branch_id === ''
@@ -206,11 +477,17 @@ function normalizeProposal(bookId, input = {}) {
   const sourceBranchEventId = input.source_branch_event_id === undefined || input.source_branch_event_id === null || input.source_branch_event_id === ''
     ? null
     : positiveId(input.source_branch_event_id, 'source_branch_event_id');
+  const witnesses = normalizeWitnesses(bid, input.witnesses);
+  const beliefChanges = normalizeBeliefChanges(bid, input.belief_changes);
+  const causalEdges = normalizeCausalEdges(bid, input.causal_edges);
   const rawChanges = input.changes === undefined ? [] : input.changes;
-  const isPlotEvent = text(input.event_kind) === 'plot_event'
+  const allowsEmptyChanges = text(input.event_kind) === 'plot_event'
     || text(input.change_kind) === 'plot_event'
-    || sceneId !== null;
-  if (!Array.isArray(rawChanges) || (!rawChanges.length && !isPlotEvent)) {
+    || sceneId !== null
+    || suggestedScene !== null
+    || beliefChanges.length > 0
+    || causalEdges.length > 0;
+  if (!Array.isArray(rawChanges) || (!rawChanges.length && !allowsEmptyChanges)) {
     throw new DomainError('VALIDATION_ERROR', '事件提案至少需要一项变化', 400, { field: 'changes' });
   }
   const changes = rawChanges.map(change => normalizeChange(bid, change));
@@ -226,12 +503,25 @@ function normalizeProposal(bookId, input = {}) {
     throw new DomainError('VALIDATION_ERROR', 'confidence 必须在 0 到 1 之间', 400);
   }
   const sourceRevisionHash = text(input.source_revision_hash);
+  const evidenceAnchor = text(input.evidence_anchor || input.source_anchor);
+  const hasStructuredPayload = changes.length > 0
+    || witnesses.length > 0
+    || suggestedScene !== null
+    || beliefChanges.length > 0
+    || causalEdges.length > 0;
+  const isAutomatedExtraction = chapterId !== null && sourceType !== 'manual' && !supersedesEventId;
+  // 语义去重键：自动抽取且含结构化本体变化时排除易变的 title 与 source_type，确保 chapter_summary 与 history_backfill
+  // 对同一语义事实命中同键；手工/修正提案或纯 plot_event 纳入 sourceType/title/summary 以免误合并。
   const dedupeKey = text(input.dedupe_key) || makeDedupeKey([
-    sourceType,
     String(chapterId || ''),
     sourceRevisionHash,
-    title,
+    String(supersedesEventId || ''),
     JSON.stringify(stable(changes)),
+    JSON.stringify(stable(witnesses)),
+    JSON.stringify(stable(suggestedScene)),
+    JSON.stringify(stable(beliefChanges)),
+    JSON.stringify(stable(causalEdges)),
+    ...((isAutomatedExtraction && hasStructuredPayload) ? [] : [sourceType, title, text(input.summary)]),
   ]);
   return {
     book_id: bid,
@@ -251,6 +541,7 @@ function normalizeProposal(bookId, input = {}) {
     source_type: sourceType,
     source_revision_hash: sourceRevisionHash,
     source_quote: text(input.source_quote),
+    evidence_anchor: evidenceAnchor,
     confidence,
     extraction_model: text(input.extraction_model),
     dedupe_key: dedupeKey,
@@ -260,7 +551,10 @@ function normalizeProposal(bookId, input = {}) {
     created_session_id: text(input.created_session_id),
     created_model: text(input.created_model),
     job_id: text(input.job_id),
-    witnesses: normalizeWitnesses(input.witnesses),
+    witnesses,
+    suggested_scene: suggestedScene,
+    belief_changes: beliefChanges,
+    causal_edges: causalEdges,
     changes,
   };
 }
@@ -277,6 +571,22 @@ function changesFor(proposalId) {
   }));
 }
 
+function hydrateProposalRow(row, changes) {
+  const witnesses = parseJson(row.witnesses_json);
+  const suggestedScene = row.suggested_scene_json ? parseJson(row.suggested_scene_json) : null;
+  const beliefChanges = parseJson(row.belief_changes_json);
+  const causalEdges = parseJson(row.causal_edges_json);
+  return {
+    ...row,
+    evidence_anchor: row.evidence_anchor || '',
+    witnesses: Array.isArray(witnesses) ? witnesses : [],
+    suggested_scene: suggestedScene && typeof suggestedScene === 'object' ? suggestedScene : null,
+    belief_changes: Array.isArray(beliefChanges) ? beliefChanges : [],
+    causal_edges: Array.isArray(causalEdges) ? causalEdges : [],
+    changes,
+  };
+}
+
 function getProposal(bookId, proposalId) {
   const bid = ensureBook(bookId);
   const id = positiveId(proposalId, 'proposal_id');
@@ -287,12 +597,7 @@ function getProposal(bookId, proposalId) {
     [id, bid]
   );
   if (!proposal) throw new DomainError('PROPOSAL_NOT_FOUND', '事件提案不存在', 404);
-  const witnesses = parseJson(proposal.witnesses_json);
-  return {
-    ...proposal,
-    witnesses: Array.isArray(witnesses) ? witnesses : [],
-    changes: changesFor(id),
-  };
+  return hydrateProposalRow(proposal, changesFor(id));
 }
 
 // 提案修订历史（评审 §6）：按 revision 升序返回快照，用于回溯编辑前的 changes。
@@ -343,6 +648,11 @@ function computeContentHash(proposal) {
     importance: proposal.importance,
     supersedes_event_id: proposal.supersedes_event_id || null,
     source_quote: proposal.source_quote || '',
+    evidence_anchor: proposal.evidence_anchor || '',
+    witnesses: Array.isArray(proposal.witnesses) ? proposal.witnesses : [],
+    suggested_scene: proposal.suggested_scene || null,
+    belief_changes: Array.isArray(proposal.belief_changes) ? proposal.belief_changes : [],
+    causal_edges: Array.isArray(proposal.causal_edges) ? proposal.causal_edges : [],
     changes: (proposal.changes || []).map(change => ({
       change_kind: change.change_kind,
       subject_ref: change.subject_ref,
@@ -411,6 +721,63 @@ function createProposal(bookId, input = {}) {
   return db.transaction(() => createProposalInTransaction(bookId, input));
 }
 
+function semanticChangeSignature(changes) {
+  return JSON.stringify(stable((changes || []).map(change => ({
+    change_kind: change.change_kind,
+    subject_ref: String(change.subject_ref),
+    field_key: String(change.field_key),
+    new_value: change.new_value === undefined ? null : change.new_value,
+  })).sort((a, b) => (
+    a.change_kind.localeCompare(b.change_kind)
+    || a.subject_ref.localeCompare(b.subject_ref)
+    || a.field_key.localeCompare(b.field_key)
+  ))));
+}
+
+function findSemanticDuplicateProposal(proposal) {
+  if (!proposal.chapter_id || !proposal.source_revision_hash) return null;
+  if (proposal.source_type === 'manual' || proposal.supersedes_event_id) return null;
+  if (!proposal.changes || !proposal.changes.length) return null;
+  const targetSig = semanticChangeSignature(proposal.changes);
+  const candidates = db.all(
+    `SELECT id FROM event_proposals
+     WHERE book_id = ? AND chapter_id = ? AND source_revision_hash = ?
+       AND status IN ('pending', 'accepted')
+     ORDER BY id`,
+    [proposal.book_id, proposal.chapter_id, proposal.source_revision_hash]
+  );
+  for (const row of candidates) {
+    const existing = getProposal(proposal.book_id, row.id);
+    if (semanticChangeSignature(existing.changes) === targetSig) {
+      return existing;
+    }
+  }
+  return null;
+}
+
+// 暂存期前置校验（Zero-Auto-Canon：不阻断落库、不改正典，仅返回可操作告警，例如未配对的唯一物品转移）
+function evaluatePreCommitWarnings(bookId, proposal) {
+  if (!proposal || !Array.isArray(proposal.changes) || !proposal.changes.length) return [];
+  const warnings = [];
+  try {
+    const { checkProposalInvariants } = require('./consistencyInvariants');
+    const tier1 = checkProposalInvariants(bookId, proposal);
+    for (const finding of (tier1.findings || [])) {
+      warnings.push({
+        rule: finding.rule,
+        severity: finding.severity || 'high',
+        blocking_at_accept: Boolean(finding.blocking),
+        message: finding.message,
+        source_anchor: finding.source_anchor || '',
+        ledger_ref: finding.ledger_ref || null,
+      });
+    }
+  } catch (_) {
+    // 预检异常不影响暂存主流程
+  }
+  return warnings;
+}
+
 // 单条创建内核（**不自行开事务**）：供 createProposal（自开事务）与抽取端
 // 「核验与整批写入同一同步事务」共用——db 不支持嵌套事务，抽取端必须在自己的事务里
 // 逐条创建（A-1：来源核验与写入之间不得有 await，否则守卫形同虚设）。
@@ -420,17 +787,27 @@ function createProposalInTransaction(bookId, input = {}) {
     'SELECT id FROM event_proposals WHERE book_id = ? AND dedupe_key = ?',
     [proposal.book_id, proposal.dedupe_key]
   );
-  if (existing) return getProposal(proposal.book_id, existing.id);
+  if (existing) {
+    const found = getProposal(proposal.book_id, existing.id);
+    found.pre_commit_warnings = evaluatePreCommitWarnings(proposal.book_id, found);
+    return found;
+  }
+  const semanticDup = findSemanticDuplicateProposal(proposal);
+  if (semanticDup) {
+    semanticDup.pre_commit_warnings = evaluatePreCommitWarnings(proposal.book_id, semanticDup);
+    return semanticDup;
+  }
 
   const createdAt = new Date().toISOString();
   const result = db.run(
     `INSERT INTO event_proposals
      (book_id, title, summary, chapter_id, scene_id, story_time_order, story_time_label,
       source_branch_id, source_branch_event_id, paragraph_index, narrative_sequence,
-      importance, source_type, source_revision_hash, source_quote, confidence,
+      importance, source_type, source_revision_hash, source_quote, evidence_anchor, confidence,
       extraction_model, status, dedupe_key, supersedes_event_id,
-      created_by, created_via, created_session_id, created_model, job_id, witnesses_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      created_by, created_via, created_session_id, created_model, job_id,
+      witnesses_json, suggested_scene_json, belief_changes_json, causal_edges_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       proposal.book_id,
       proposal.title,
@@ -447,6 +824,7 @@ function createProposalInTransaction(bookId, input = {}) {
       proposal.source_type,
       proposal.source_revision_hash,
       proposal.source_quote,
+      proposal.evidence_anchor,
       proposal.confidence,
       proposal.extraction_model,
       proposal.dedupe_key,
@@ -457,6 +835,9 @@ function createProposalInTransaction(bookId, input = {}) {
       proposal.created_model,
       proposal.job_id,
       JSON.stringify(proposal.witnesses || []),
+      proposal.suggested_scene ? JSON.stringify(proposal.suggested_scene) : null,
+      JSON.stringify(proposal.belief_changes || []),
+      JSON.stringify(proposal.causal_edges || []),
       createdAt,
     ]
   );
@@ -468,6 +849,7 @@ function createProposalInTransaction(bookId, input = {}) {
     [contentHash, created.id, created.book_id]);
   created.content_hash = contentHash;
   snapshotRevision(created, created.created_by || 'author', '');
+  created.pre_commit_warnings = evaluatePreCommitWarnings(proposal.book_id, created);
   return created;
 }
 
@@ -488,6 +870,15 @@ function proposalClauses(bid, filters) {
   if (filters.source_type) {
     clauses.push('p.source_type = ?');
     params.push(text(filters.source_type));
+  }
+  if (filters.change_kind) {
+    const kinds = String(filters.change_kind).split(',').map(text).filter(value => CHANGE_KINDS.has(value));
+    if (kinds.length) {
+      clauses.push(
+        `EXISTS (SELECT 1 FROM event_proposal_changes epc WHERE epc.proposal_id = p.id AND epc.change_kind IN (${kinds.map(() => '?').join(',')}))`
+      );
+      params.push(...kinds);
+    }
   }
   return { clauses, params };
 }
@@ -515,14 +906,7 @@ function attachChangesToProposals(rows) {
       metadata: parseJson(row.metadata_json) || {},
     });
   }
-  return rows.map(row => {
-    const witnesses = parseJson(row.witnesses_json);
-    return {
-      ...row,
-      witnesses: Array.isArray(witnesses) ? witnesses : [],
-      changes: changesByProposalId.get(row.id) || [],
-    };
-  });
+  return rows.map(row => hydrateProposalRow(row, changesByProposalId.get(row.id) || []));
 }
 
 function queryProposalRows(clauses, params, limit, offset) {
@@ -597,16 +981,87 @@ function updateProposal(bookId, proposalId, patch = {}, options = {}) {
     fields.push('importance = ?');
     params.push(value);
   }
+  if (patch.evidence_anchor !== undefined || patch.source_anchor !== undefined) {
+    fields.push('evidence_anchor = ?');
+    params.push(text(patch.evidence_anchor !== undefined ? patch.evidence_anchor : patch.source_anchor));
+  }
+  let nextChapterId = proposal.chapter_id;
   if (patch.chapter_id !== undefined) {
+    nextChapterId = validateChapter(proposal.book_id, patch.chapter_id);
     fields.push('chapter_id = ?');
-    params.push(validateChapter(proposal.book_id, patch.chapter_id));
+    params.push(nextChapterId);
+  }
+  let nextSceneId = proposal.scene_id;
+  let nextSceneRow = null;
+  if (patch.scene_id !== undefined) {
+    nextSceneRow = validateScene(proposal.book_id, patch.scene_id);
+    nextSceneId = nextSceneRow ? nextSceneRow.id : null;
+    fields.push('scene_id = ?');
+    params.push(nextSceneId);
+  } else if (nextSceneId !== null) {
+    nextSceneRow = db.get('SELECT id, chapter_id FROM scenes WHERE id = ? AND book_id = ?', [nextSceneId, proposal.book_id]);
+  }
+  let nextSuggestedScene = proposal.suggested_scene;
+  if (patch.suggested_scene !== undefined) {
+    nextSuggestedScene = normalizeSuggestedScene(proposal.book_id, patch.suggested_scene, nextChapterId);
+    fields.push('suggested_scene_json = ?');
+    params.push(nextSuggestedScene ? JSON.stringify(nextSuggestedScene) : null);
+  }
+  if (nextSceneId !== null && nextSuggestedScene !== null) {
+    throw new DomainError('VALIDATION_ERROR', 'scene_id 与 suggested_scene 不能同时提供', 400, {
+      field: 'suggested_scene',
+    });
+  }
+  if (nextSceneRow && nextChapterId !== null && Number(nextSceneRow.chapter_id) !== Number(nextChapterId)) {
+    throw new DomainError('VALIDATION_ERROR', '提案场景不属于指定的章节', 400, { field: 'scene_id' });
+  }
+  if (nextSceneRow && nextChapterId === null && patch.chapter_id === undefined) {
+    nextChapterId = nextSceneRow.chapter_id;
+    fields.push('chapter_id = ?');
+    params.push(nextChapterId);
+  }
+  if (nextSuggestedScene && nextChapterId !== null && Number(nextSuggestedScene.chapter_id) !== Number(nextChapterId)) {
+    throw new DomainError('VALIDATION_ERROR', '建议场景所属章节与提案章节不一致', 400, {
+      field: 'suggested_scene.chapter_id',
+    });
+  }
+  if (nextSuggestedScene && nextChapterId === null && patch.chapter_id === undefined) {
+    nextChapterId = nextSuggestedScene.chapter_id;
+    fields.push('chapter_id = ?');
+    params.push(nextChapterId);
+  }
+  if (patch.story_time_order !== undefined) {
+    fields.push('story_time_order = ?');
+    params.push(optionalFiniteNumber(patch.story_time_order, 'story_time_order'));
+  }
+  if (patch.story_time_label !== undefined) {
+    fields.push('story_time_label = ?');
+    params.push(text(patch.story_time_label));
   }
   if (patch.witnesses !== undefined) {
     fields.push('witnesses_json = ?');
-    params.push(JSON.stringify(normalizeWitnesses(patch.witnesses)));
+    params.push(JSON.stringify(normalizeWitnesses(proposal.book_id, patch.witnesses)));
+  }
+  let nextBeliefChanges = proposal.belief_changes;
+  if (patch.belief_changes !== undefined) {
+    nextBeliefChanges = normalizeBeliefChanges(proposal.book_id, patch.belief_changes);
+    fields.push('belief_changes_json = ?');
+    params.push(JSON.stringify(nextBeliefChanges));
+  }
+  let nextCausalEdges = proposal.causal_edges;
+  if (patch.causal_edges !== undefined) {
+    nextCausalEdges = normalizeCausalEdges(proposal.book_id, patch.causal_edges);
+    fields.push('causal_edges_json = ?');
+    params.push(JSON.stringify(nextCausalEdges));
   }
   const changes = patch.changes === undefined ? null : patch.changes.map(change => normalizeChange(proposal.book_id, change));
-  if (changes && !changes.length) throw new DomainError('VALIDATION_ERROR', '提案至少需要一项变化', 400);
+  const allowsEmptyChanges = nextSceneId !== null
+    || nextSuggestedScene !== null
+    || nextBeliefChanges.length > 0
+    || nextCausalEdges.length > 0;
+  if (changes && !changes.length && !allowsEmptyChanges) {
+    throw new DomainError('VALIDATION_ERROR', '提案至少需要一项变化', 400);
+  }
 
   return db.transaction(() => {
     if (fields.length) {
@@ -669,14 +1124,60 @@ function acceptProposal(bookId, proposalId, options = {}) {
     }
     // 采纳即写正典：修正提案（带 supersedes_event_id）走修正事务生成替代事件并重建投影；
     // 普通提案走增量提交。历史回填按章节顺序重放，LLM 填的 old_value 与当前投影不一致是常态，不阻断采纳。
+    let resolvedSceneId = proposal.scene_id;
+    let createdScene = null;
+    if (resolvedSceneId === null && proposal.suggested_scene) {
+      const scenes = require('./scenes');
+      createdScene = scenes.createScene(bid, {
+        ...proposal.suggested_scene,
+        chapter_id: proposal.suggested_scene.chapter_id || proposal.chapter_id,
+      });
+      resolvedSceneId = createdScene.id;
+    }
+
+    const resolvedCausalEdges = [];
+    for (const edge of (Array.isArray(proposal.causal_edges) ? proposal.causal_edges : [])) {
+      const resolveEndpoint = (val, field) => {
+        if (val === 'self' || val === null || val === undefined || val === '') return 'self';
+        const match = PROPOSAL_REF_RE.exec(String(val));
+        if (!match) return Number(val);
+        const refId = Number(match[1]);
+        const refRow = db.get(
+          'SELECT id, status, accepted_event_id FROM event_proposals WHERE id = ? AND book_id = ?',
+          [refId, bid]
+        );
+        if (!refRow) {
+          throw new DomainError('PROPOSAL_NOT_FOUND', `因果边 ${field} 引用的提案 #${refId} 不存在`, 404, {
+            field,
+            proposal_id: refId,
+          });
+        }
+        if (refRow.status !== 'accepted' || !refRow.accepted_event_id) {
+          throw new DomainError(
+            'UNRESOLVED_CAUSAL_DEPENDENCY',
+            `因果边依赖的前置提案 #${refId} 尚未采纳，请先采纳前置提案或使用批量采纳`,
+            409,
+            { field, dependency_proposal_id: refId }
+          );
+        }
+        return Number(refRow.accepted_event_id);
+      };
+      resolvedCausalEdges.push({
+        source_event_id: resolveEndpoint(edge.source_event_id, 'source_event_id'),
+        target_event_id: resolveEndpoint(edge.target_event_id, 'target_event_id'),
+        edge_type: edge.edge_type,
+        note: edge.note || '',
+      });
+    }
+
     const witnesses = Array.isArray(options.witnesses) && options.witnesses.length
-      ? normalizeWitnesses(options.witnesses)
+      ? normalizeWitnesses(bid, options.witnesses)
       : (Array.isArray(proposal.witnesses) ? proposal.witnesses : []);
     const payload = {
       title: proposal.title,
       summary: proposal.summary,
-      chapter_id: proposal.chapter_id,
-      scene_id: proposal.scene_id,
+      chapter_id: proposal.chapter_id || (createdScene ? createdScene.chapter_id : null),
+      scene_id: resolvedSceneId,
       story_time_order: proposal.story_time_order,
       story_time_label: proposal.story_time_label,
       paragraph_index: proposal.paragraph_index,
@@ -687,6 +1188,7 @@ function acceptProposal(bookId, proposalId, options = {}) {
       source_quote: proposal.source_quote,
       changes: proposal.changes,
       witnesses,
+      causal_edges: resolvedCausalEdges,
     };
     const commitOptions = {
       ...((proposal.source_type === 'history_backfill' || proposal.source_branch_id != null) ? { checkOld: false } : {}),
@@ -695,12 +1197,31 @@ function acceptProposal(bookId, proposalId, options = {}) {
     const result = proposal.supersedes_event_id
       ? ledger.correctEventInTransaction(bid, proposal.supersedes_event_id, payload, options.actor || 'author')
       : ledger.commitEventInTransaction(bid, payload, options.actor || 'author', commitOptions);
+
+    const materializedBeliefs = [];
+    if (Array.isArray(proposal.belief_changes) && proposal.belief_changes.length > 0) {
+      const epistemic = require('./epistemic');
+      for (const bc of proposal.belief_changes) {
+        materializedBeliefs.push(epistemic.upsertBelief(bid, {
+          ...bc,
+          source_event_id: result.event.id,
+          effective_chapter_id: bc.effective_chapter_id !== undefined && bc.effective_chapter_id !== null
+            ? bc.effective_chapter_id
+            : payload.chapter_id,
+          story_time_order: bc.story_time_order !== undefined && bc.story_time_order !== null
+            ? bc.story_time_order
+            : payload.story_time_order,
+        }));
+      }
+    }
+
     db.run(
       `UPDATE event_proposals
-       SET status = 'accepted', accepted_event_id = ?, review_note = ?, reviewed_by = ?, reviewed_at = ?
+       SET status = 'accepted', accepted_event_id = ?, scene_id = ?, review_note = ?, reviewed_by = ?, reviewed_at = ?
        WHERE id = ? AND book_id = ?`,
       [
         result.event.id,
+        resolvedSceneId,
         text(options.review_note),
         text(options.actor) || 'author',
         new Date().toISOString(),
@@ -712,6 +1233,8 @@ function acceptProposal(bookId, proposalId, options = {}) {
       proposal: getProposal(bid, proposal.id),
       event: result.event,
       event_id: result.event.id,
+      ...(createdScene ? { scene: createdScene } : {}),
+      ...(materializedBeliefs.length ? { beliefs: materializedBeliefs } : {}),
       idempotent: false,
       verification: {
         tier1,
@@ -802,6 +1325,141 @@ function mergeProposal(bookId, proposalId, targetProposalId, mergedInput = {}, o
   });
 }
 
+function sortBatchForAccept(bookId, ids) {
+  const bid = ensureBook(bookId);
+  const idSet = new Set(ids);
+  const inputOrder = new Map(ids.map((id, idx) => [id, idx]));
+  const proposalsById = new Map();
+  for (const id of ids) {
+    try {
+      proposalsById.set(id, getProposal(bid, id));
+    } catch (_) {
+      // 不存在的提案保留原位，交由 acceptProposal 统一返回 404 错误项
+    }
+  }
+  // 章节阅读序，用于无显式依赖时的时间线排序
+  const chapterRank = new Map();
+  const chapterRows = db.all(
+    `SELECT c.id FROM chapters c LEFT JOIN volumes v ON v.id = c.volume_id
+     WHERE c.book_id = ?
+     ORDER BY COALESCE(v.sort_order, 2147483647), c.sort_order, c.id`,
+    [bid]
+  );
+  chapterRows.forEach((row, idx) => chapterRank.set(Number(row.id), idx));
+
+  const adj = new Map();
+  const inDegree = new Map();
+  for (const id of ids) {
+    adj.set(id, new Set());
+    inDegree.set(id, 0);
+  }
+  const addEdge = (from, to) => {
+    if (from === to || !idSet.has(from) || !idSet.has(to)) return;
+    if (!adj.get(from).has(to)) {
+      adj.get(from).add(to);
+      inDegree.set(to, inDegree.get(to) + 1);
+    }
+  };
+
+  // 1) 显式 proposal:<id> 因果依赖边
+  for (const [id, p] of proposalsById) {
+    for (const edge of (p.causal_edges || [])) {
+      for (const endpoint of [edge.source_event_id, edge.target_event_id]) {
+        const match = PROPOSAL_REF_RE.exec(String(endpoint || ''));
+        if (match) {
+          const depId = Number(match[1]);
+          if (depId === id) {
+            throw new DomainError('CAUSAL_CYCLE_DETECTED', '提案不能将自身作为因果依赖', 409, {
+              cycle_proposal_ids: [id],
+            });
+          }
+          if (idSet.has(depId)) addEdge(depId, id);
+        }
+      }
+    }
+  }
+
+  // 2) 唯一物品转移依赖：若 A 移除某唯一物品（possession 移出 / holder 置空）而 B 将其赋予新持有者，则 A -> B
+  const uniqueItems = db.all(
+    "SELECT id, name FROM world_entities WHERE book_id = ? AND entity_type = 'item' AND is_unique = 1 AND archived_at IS NULL",
+    [bid]
+  );
+  if (uniqueItems.length) {
+    const matchesItem = (item, entry) => {
+      if (entry == null) return false;
+      const s = String(entry).trim();
+      return s === item.name || s === `world_entity:${item.id}` || s === `item:${item.id}` || s === String(item.id);
+    };
+    for (const item of uniqueItems) {
+      const removers = [];
+      const assigners = [];
+      for (const [id, p] of proposalsById) {
+        let removes = false;
+        let assigns = false;
+        for (const c of (p.changes || [])) {
+          if (c.change_kind === 'character_state' && c.field_key === 'possession') {
+            const oldHas = Array.isArray(c.old_value) && c.old_value.some(e => matchesItem(item, e));
+            const newHas = Array.isArray(c.new_value) && c.new_value.some(e => matchesItem(item, e));
+            if (oldHas && !newHas) removes = true;
+            if (!oldHas && newHas) assigns = true;
+          } else if (c.change_kind === 'world_entity_state' && Number(c.subject_ref) === Number(item.id) && c.field_key === 'holder') {
+            if (c.old_value != null && c.new_value == null) removes = true;
+            if (c.new_value != null) assigns = true;
+          }
+        }
+        if (removes && !assigns) removers.push(id);
+        if (assigns && !removes) assigners.push(id);
+      }
+      for (const rem of removers) {
+        for (const asg of assigners) addEdge(rem, asg);
+      }
+    }
+  }
+
+  // Kahn 拓扑排序：同层就绪节点按 章节序 → 故事时序 → 叙事序 → 原输入序 确定性排布
+  const compareReady = (a, b) => {
+    const pa = proposalsById.get(a);
+    const pb = proposalsById.get(b);
+    if (!pa || !pb) return inputOrder.get(a) - inputOrder.get(b);
+    const ca = pa.chapter_id != null && chapterRank.has(Number(pa.chapter_id))
+      ? chapterRank.get(Number(pa.chapter_id)) : Number.MAX_SAFE_INTEGER;
+    const cb = pb.chapter_id != null && chapterRank.has(Number(pb.chapter_id))
+      ? chapterRank.get(Number(pb.chapter_id)) : Number.MAX_SAFE_INTEGER;
+    if (ca !== cb) return ca - cb;
+    const ta = pa.story_time_order != null ? Number(pa.story_time_order) : Number.MAX_SAFE_INTEGER;
+    const tb = pb.story_time_order != null ? Number(pb.story_time_order) : Number.MAX_SAFE_INTEGER;
+    if (ta !== tb) return ta - tb;
+    const na = Number(pa.narrative_sequence || 0);
+    const nb = Number(pb.narrative_sequence || 0);
+    if (na !== nb) return na - nb;
+    return inputOrder.get(a) - inputOrder.get(b);
+  };
+
+  const ready = ids.filter(id => inDegree.get(id) === 0).sort(compareReady);
+  const sorted = [];
+  while (ready.length > 0) {
+    const cur = ready.shift();
+    sorted.push(cur);
+    for (const next of adj.get(cur)) {
+      const deg = inDegree.get(next) - 1;
+      inDegree.set(next, deg);
+      if (deg === 0) {
+        ready.push(next);
+        ready.sort(compareReady);
+      }
+    }
+  }
+
+  if (sorted.length < ids.length) {
+    const sortedSet = new Set(sorted);
+    const cycleIds = ids.filter(id => !sortedSet.has(id));
+    throw new DomainError('CAUSAL_CYCLE_DETECTED', '批量采纳的提案之间存在循环依赖，无法按拓扑序提交', 409, {
+      cycle_proposal_ids: cycleIds,
+    });
+  }
+  return sorted;
+}
+
 function batchReview(bookId, input = {}) {
   const action = text(input.action);
   if (!['accept', 'reject'].includes(action)) {
@@ -816,17 +1474,20 @@ function batchReview(bookId, input = {}) {
     ? [...new Set(input.proposal_ids.map(value => positiveId(value, 'proposal_id')))]
     : [];
   if (!ids.length) throw new DomainError('VALIDATION_ERROR', '请选择至少一个提案', 400);
+  const orderedIds = action === 'accept' ? sortBatchForAccept(bookId, ids) : ids;
   // 乐观锁透传（D1-04）：批量评审此前完全绕过 expected_revision，「确认所见即所纳」在这条路径失效。
   // 支持可选的 expected_revisions 映射 { proposalId: revision }，逐项透传给 accept/reject；
   // 未提供某项则该提案不校验（向后兼容 ensureRevisionMatch 的空值跳过语义）。
   const revisions = (input.expected_revisions && typeof input.expected_revisions === 'object')
     ? input.expected_revisions : {};
-  return ids.map(id => {
+  return orderedIds.map(id => {
     try {
       const expected_revision = revisions[id];
       const result = action === 'accept'
         ? acceptProposal(bookId, id, {
           allow_stale: input.allow_stale === true,
+          allow_retcon: input.allow_retcon === true,
+          retcon_reason: input.retcon_reason,
           review_note: input.review_note,
           actor: input.actor,
           expected_revision,
@@ -882,4 +1543,5 @@ module.exports = {
   mergeProposal,
   batchReview,
   rejectProposalsByJob,
+  evaluatePreCommitWarnings,
 };

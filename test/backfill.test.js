@@ -285,3 +285,71 @@ test('resumeInterrupted 对已续跑过一次的中断任务不再自动续跑�
   const row = db.get('SELECT phase FROM backfill_jobs WHERE job_id = ?', [jobId]);
   assert.equal(row.phase, 'interrupted');
 });
+
+test('isChangeCanonized 覆盖全部 5 类 change_kind，且与定稿抽取共用去重不产生重复待审提案', async t => {
+  const location = createTempLocation();
+  t.after(() => cleanup(location));
+  await db.init({ filePath: location.filePath });
+  const relations = require('../server/domain/relations');
+  const worldEntities = require('../server/domain/worldEntities');
+  const threads = require('../server/domain/threads');
+  const { extractChapterProposals } = require('../server/domain/chapterSummaryProposals');
+
+  const bookId = createBook('五类去重');
+  const lin = characters.createCharacter(bookId, { name: '林岚' }).character.id;
+  const su = characters.createCharacter(bookId, { name: '苏晚' }).character.id;
+  const ally = relations.listRelationTypes(bookId).find(r => r.type_key === 'ally');
+  const sword = worldEntities.createEntity(bookId, { entity_type: 'item', name: '青霜剑' });
+  const thread = threads.createThread(bookId, { type: 'mystery', title: '失踪案', status: 'open' });
+  const v1 = addVolume(bookId, '第一卷', 1);
+  const c1 = addChapter(bookId, { title: '第一章', content: '林岚与苏晚结盟，青霜剑归林岚，失踪案推进。', locked: true, sort_order: 1, volume_id: v1 });
+
+  const relRes = relations.recordRelationChange(bookId, {
+    event: { title: '结盟正典', chapter_id: c1 },
+    relation: { character_a_id: lin, character_b_id: su, relation_type_id: ally.id, strength: 3 },
+  });
+  const relId = relRes.event.changes[0].subject_ref;
+
+  ledger.commitEvent(bookId, {
+    title: '实体与线索与情节正典',
+    chapter_id: c1,
+    changes: [
+      { change_kind: 'world_entity_state', subject_ref: sword.id, field_key: 'holder', old_value: null, new_value: `character:${lin}` },
+      { change_kind: 'thread_transition', subject_ref: thread.id, field_key: 'status', old_value: 'open', new_value: 'progressing' },
+      { change_kind: 'plot_event', subject_ref: String(bookId), field_key: 'plot', old_value: null, new_value: '港口伏击' },
+    ],
+  });
+
+  assert.equal(backfill.isChangeCanonized(bookId, c1, { change_kind: 'relation', subject_ref: relId, field_key: 'snapshot' }), true);
+  assert.equal(backfill.isChangeCanonized(bookId, c1, { change_kind: 'world_entity_state', subject_ref: sword.id, field_key: 'holder' }), true);
+  assert.equal(backfill.isChangeCanonized(bookId, c1, { change_kind: 'thread_transition', subject_ref: thread.id, field_key: 'status' }), true);
+  assert.equal(backfill.isChangeCanonized(bookId, c1, { change_kind: 'plot_event', subject_ref: String(bookId), field_key: 'plot', new_value: '港口伏击' }), true);
+  assert.equal(backfill.isChangeCanonized(bookId, c1, { change_kind: 'plot_event', subject_ref: String(bookId), field_key: 'plot', new_value: '其他情节' }), false);
+
+  // 定稿抽取与历史回填对同一章节同修订即使标题不同，也只产出 1 条 pending 提案
+  const book = db.get('SELECT * FROM books WHERE id = ?', [bookId]);
+  const chapter = db.get('SELECT * FROM chapters WHERE id = ?', [c1]);
+  const res1 = await extractChapterProposals(book, chapter, '摘要', async () => ({
+    content: JSON.stringify({
+      proposals: [{
+        title: '定稿标题A',
+        source_quote: '林岚与苏晚结盟',
+        changes: [{ change_kind: 'character_state', subject_ref: String(lin), field_key: 'location', old_value: null, new_value: '港口' }],
+      }],
+    }),
+  }), { sourceType: 'chapter_summary' });
+  const res2 = await extractChapterProposals(book, chapter, '摘要', async () => ({
+    content: JSON.stringify({
+      proposals: [{
+        title: '回填标题B（完全不同）',
+        source_quote: '林岚与苏晚结盟',
+        changes: [{ change_kind: 'character_state', subject_ref: String(lin), field_key: 'location', old_value: null, new_value: '港口' }],
+      }],
+    }),
+  }), { sourceType: 'history_backfill' });
+  assert.equal(res1.proposals.length, 1);
+  assert.equal(res2.proposals.length, 1);
+  assert.equal(res2.proposals[0].id, res1.proposals[0].id);
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM event_proposals WHERE book_id = ? AND status = 'pending'", [bookId]).n, 1);
+});
+

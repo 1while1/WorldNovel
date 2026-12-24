@@ -173,6 +173,20 @@ router.post('/:bookId/ledger/proposals/batch-review', (req, res, next) => {
   }));
 });
 
+router.post('/:bookId/ledger/proposals/jobs/:jobId/reject', (req, res, next) => {
+  handle(res, next, () => proposals.rejectProposalsByJob(
+    req.params.bookId,
+    req.params.jobId,
+    req.body || {}
+  ));
+});
+
+router.get('/:bookId/ledger/proposals/:proposalId/revisions', (req, res, next) => {
+  handle(res, next, () => ({
+    items: proposals.listProposalRevisions(req.params.bookId, req.params.proposalId),
+  }));
+});
+
 router.get('/:bookId/ledger/proposals/:proposalId', (req, res, next) => {
   handle(res, next, () => ({
     proposal: proposals.getProposal(req.params.bookId, req.params.proposalId),
@@ -234,7 +248,91 @@ router.post('/:bookId/ledger/backfill', (req, res, next) => {
 });
 
 router.get('/:bookId/ledger/backfill', (req, res, next) => {
-  handle(res, next, () => ({ status: backfill.getStatus(req.params.bookId) }));
+  handle(res, next, () => ({ status: backfill.getStatus(req.params.bookId, req.query && req.query.job_id) }));
+});
+
+router.post('/:bookId/ledger/backfill/:jobId/cancel', (req, res, next) => {
+  handle(res, next, () => {
+    const bookId = ensureBookExists(req.params.bookId);
+    const requestedJobId = String(req.params.jobId || '').trim();
+    const current = backfill.getStatus(bookId);
+    if (!current || !current.running) {
+      return { cancelled: false, reason: 'not_running', job_id: requestedJobId };
+    }
+    if (String(current.job_id || '') !== requestedJobId) {
+      return {
+        cancelled: false,
+        reason: 'job_mismatch',
+        job_id: requestedJobId,
+        active_job_id: current.job_id,
+      };
+    }
+    return backfill.cancelBackfill(bookId);
+  });
+});
+
+router.get('/:bookId/ledger/proposal-discards', (req, res, next) => {
+  handle(res, next, () => {
+    const bookId = ensureBookExists(req.params.bookId);
+    const clauses = ['book_id = ?'];
+    const params = [bookId];
+    if (req.query && req.query.chapter_id !== undefined && req.query.chapter_id !== '') {
+      const cid = Number(req.query.chapter_id);
+      if (!Number.isInteger(cid) || cid <= 0) {
+        throw new DomainError('VALIDATION_ERROR', 'chapter_id 必须是正整数', 400, { field: 'chapter_id' });
+      }
+      clauses.push('chapter_id = ?');
+      params.push(cid);
+    }
+    if (req.query && req.query.job_id !== undefined && String(req.query.job_id).trim() !== '') {
+      clauses.push('job_id = ?');
+      params.push(String(req.query.job_id).trim());
+    }
+    const limit = Math.max(1, Math.min(200, Number(req.query && req.query.limit) || 50));
+    const items = db.all(
+      `SELECT * FROM proposal_discards
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY id DESC LIMIT ?`,
+      [...params, limit]
+    );
+    return { items };
+  });
+});
+
+router.get('/:bookId/ledger/extraction-runs', (req, res, next) => {
+  handle(res, next, () => {
+    const bookId = ensureBookExists(req.params.bookId);
+    const clauses = ['book_id = ?'];
+    const params = [bookId];
+    if (req.query && req.query.chapter_id !== undefined && req.query.chapter_id !== '') {
+      const cid = Number(req.query.chapter_id);
+      if (!Number.isInteger(cid) || cid <= 0) {
+        throw new DomainError('VALIDATION_ERROR', 'chapter_id 必须是正整数', 400, { field: 'chapter_id' });
+      }
+      clauses.push('chapter_id = ?');
+      params.push(cid);
+    }
+    if (req.query && req.query.job_id !== undefined && String(req.query.job_id).trim() !== '') {
+      clauses.push('job_id = ?');
+      params.push(String(req.query.job_id).trim());
+    }
+    if (req.query && req.query.source_type !== undefined && String(req.query.source_type).trim() !== '') {
+      clauses.push('source_type = ?');
+      params.push(String(req.query.source_type).trim());
+    }
+    if (req.query && req.query.status !== undefined && String(req.query.status).trim() !== '') {
+      clauses.push('status = ?');
+      params.push(String(req.query.status).trim());
+    }
+    const limit = Math.max(1, Math.min(200, Number(req.query && req.query.limit) || 50));
+    const items = db.all(
+      `SELECT * FROM chapter_extraction_runs
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY updated_at DESC, id DESC LIMIT ?`,
+      [...params, limit]
+    );
+    return { items };
+  });
 });
 
 router.get('/:bookId/ledger/threads', (req, res, next) => {
