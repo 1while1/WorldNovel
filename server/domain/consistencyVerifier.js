@@ -75,7 +75,7 @@ function chunkFullText(text) {
   return chunks;
 }
 
-function collectCanonicalLedgerEntries(bookId) {
+function collectCanonicalLedgerEntries(bookId, opts = {}) {
   const entries = [];
   const states = db.all(
     `SELECT c.id AS character_id, c.name, v.field_key, v.value_json, v.last_event_id, d.label
@@ -83,7 +83,7 @@ function collectCanonicalLedgerEntries(bookId) {
      JOIN characters c ON c.id = v.character_id AND c.book_id = v.book_id
      LEFT JOIN state_field_definitions d ON d.book_id = v.book_id AND d.field_key = v.field_key
      WHERE v.book_id = ?
-     ORDER BY v.updated_at DESC, c.id LIMIT 80`,
+     ORDER BY v.updated_at DESC, c.id LIMIT 30`,
     [bookId]
   );
   for (const row of states) {
@@ -173,6 +173,89 @@ function collectCanonicalLedgerEntries(bookId) {
     });
   }
 
+  // 加载活跃一阶/二阶角色认知（character_beliefs）与事件见证（event_witnesses）供 Tier 2 认知一致性核验
+  const hasBeliefsTable = db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'character_beliefs'");
+  if (hasBeliefsTable) {
+    try {
+      const epistemic = require('./epistemic');
+      const STATUS_LABELS = {
+        known: '已知',
+        suspected: '怀疑',
+        false_belief: '误信',
+        unknown: '未知',
+      };
+      const activeBeliefs = epistemic.listBeliefs(bookId, {
+        latest_only: true,
+        ...(opts.branchId != null ? { branch_id: opts.branchId } : {}),
+        ...(opts.chapterId != null ? { as_of_chapter_id: opts.chapterId } : {}),
+        ...(opts.storyTimeOrder != null ? { story_time_order: opts.storyTimeOrder } : {}),
+      }).slice(0, 25);
+      for (const b of activeBeliefs) {
+        const charName = b.character_name || `角色#${b.character_id}`;
+        if (Number(b.belief_order || 1) === 2) {
+          const aboutName = b.about_character_name || `角色#${b.about_character_id}`;
+          const attrLabel = STATUS_LABELS[b.attributed_status] || b.attributed_status || '未知';
+          const claim = b.belief_claim ? `：${b.belief_claim}` : '';
+          entries.push({
+            anchor: anchors.belief(b.id),
+            title: `二阶认知·${charName}→${aboutName}·${b.fact_key}`,
+            quote: `${charName}认为${aboutName}对「${b.fact_key}」处于${attrLabel}状态${claim}`,
+            trustClass: 'canonical_ledger',
+          });
+        } else {
+          const stLabel = STATUS_LABELS[b.status] || b.status;
+          const claim = b.belief_claim ? `：${b.belief_claim}` : '';
+          entries.push({
+            anchor: anchors.belief(b.id),
+            title: `角色认知·${charName}·${b.fact_key}`,
+            quote: `${charName}对「${b.fact_key}」的认知状态为${stLabel}${claim}`,
+            trustClass: 'canonical_ledger',
+          });
+        }
+      }
+    } catch (_) {
+      // 认知表加载降级不阻断主核验
+    }
+  }
+
+  const hasWitnessesTable = db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'event_witnesses'");
+  if (hasWitnessesTable) {
+    try {
+      const witnessRows = db.all(
+        `SELECT ew.event_id, ew.character_id, ew.witness_role, ew.visibility,
+                c.name AS character_name, e.title AS event_title
+         FROM event_witnesses ew
+         JOIN characters c ON c.id = ew.character_id
+         JOIN story_events e ON e.id = ew.event_id
+         WHERE ew.book_id = ? AND ew.branch_id IS NULL AND e.branch_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL)
+         ORDER BY ew.event_id DESC, ew.id ASC LIMIT 60`,
+        [bookId]
+      );
+      const byEvent = new Map();
+      for (const w of witnessRows) {
+        const eid = Number(w.event_id);
+        if (!byEvent.has(eid)) {
+          byEvent.set(eid, { title: w.event_title || `事件#${eid}`, list: [] });
+        }
+        byEvent.get(eid).list.push(`${w.character_name}(${w.witness_role || 'direct'})`);
+      }
+      let witnessEntryCount = 0;
+      for (const [eid, info] of byEvent) {
+        if (witnessEntryCount >= 15) break;
+        entries.push({
+          anchor: anchors.event(eid),
+          title: `事件见证·${info.title}`,
+          quote: `事件「${info.title}」的见证人物：${info.list.join('、')}`,
+          trustClass: 'canonical_ledger',
+        });
+        witnessEntryCount += 1;
+      }
+    } catch (_) {
+      // 见证表加载降级不阻断主核验
+    }
+  }
+
   return entries;
 }
 
@@ -187,8 +270,8 @@ async function decomposeAtomicClaims(bookId, { title = '', content = '', maxClai
       {
         role: 'system',
         content: `你是小说一致性分析器（步骤1：原子声明拆解）。
-请从完整章节正文中提取最多 ${perChunkLimit} 条最关键的原子事实或时序声明（重点覆盖：人物生死/伤势/位置/持有物、人物关系、唯一物品归属、时间先后、世界观硬规则）。
-只输出严格 JSON：{"claims":[{"id":"c1","category":"character_state|relation|item|location|temporal|world_rule|plot","subject":"主体名称","claim":"简洁原子事实","quote":"正文中的精确原句摘录"}]}。不要输出多余解释。`,
+请从完整章节正文中提取最多 ${perChunkLimit} 条最关键的原子事实或时序声明（重点覆盖：人物生死/伤势/位置/持有物、人物关系、唯一物品归属、时间先后、世界观硬规则、人物认知边界——包括角色是否知晓某秘密、是否误信、以及角色认为他人知情/不知情的二阶认知）。
+只输出严格 JSON：{"claims":[{"id":"c1","category":"character_state|relation|item|location|temporal|world_rule|epistemic|plot","subject":"主体名称","claim":"简洁原子事实","quote":"正文中的精确原句摘录"}]}。不要输出多余解释。`,
       },
       {
         role: 'user',
@@ -244,7 +327,11 @@ async function runTier2Verification(bookId, opts = {}) {
   }
 
   // Step 2: 收集正典台账 + 按声明检索前文证据（去重）
-  const ledgerEntries = collectCanonicalLedgerEntries(bid);
+  const ledgerEntries = collectCanonicalLedgerEntries(bid, {
+    chapterId,
+    branchId: opts.branchId ?? opts.branch_id ?? opts.narrativeScope?.branchId ?? null,
+    storyTimeOrder: opts.storyTimeOrder ?? opts.story_time_order ?? opts.narrativeScope?.storyTimeOrder ?? null,
+  });
   const evidenceByAnchor = new Map();
   for (const entry of ledgerEntries) {
     evidenceByAnchor.set(entry.anchor, entry);
@@ -300,9 +387,9 @@ async function runTier2Verification(bookId, opts = {}) {
     {
       role: 'system',
       content: `你是小说证据锚定一致性校验员（步骤2：冲突判定）。
-请逐条比对「草稿原子声明」与「正典台账及前文检索证据」，只报告**有明确证据支撑**的事实或时序冲突；没有冲突或证据不足的不要编造。
+请逐条比对「草稿原子声明」与「正典台账及前文检索证据」，只报告**有明确证据支撑**的事实、时序或认知边界冲突（包括角色知晓其未见证/未知的秘密、违背一阶误信或违背二阶认知判断，须以 epistemic 类别标出并引用对应 belief:<id> 或 event:<id> 锚点）；没有冲突或证据不足的不要编造。
 每条冲突必须引用上方列表中的精确 source_anchor。
-只输出严格 JSON：{"findings":[{"claim_id":"c1","severity":"high|medium|low","category":"factual|temporal|character_state|relation|item|location|world_rule","message":"冲突说明","conflicting_quote":"草稿冲突原句","evidence_quote":"正典或前文证据原文","source_anchor":"精确锚点","suggestion":"修正建议"}]}。若无冲突返回 {"findings":[]}。`,
+只输出严格 JSON：{"findings":[{"claim_id":"c1","severity":"high|medium|low","category":"factual|temporal|character_state|relation|item|location|world_rule|epistemic","message":"冲突说明","conflicting_quote":"草稿冲突原句","evidence_quote":"正典或前文证据原文","source_anchor":"精确锚点","suggestion":"修正建议"}]}。若无冲突返回 {"findings":[]}。`,
     },
     {
       role: 'user',
@@ -379,6 +466,8 @@ async function verifyChapterConsistency(bookId, opts = {}) {
       sceneId: opts.sceneId ?? opts.scene_id ?? null,
       storyTimeOrder: opts.storyTimeOrder ?? opts.story_time_order ?? null,
       branchId: opts.branchId ?? opts.branch_id ?? null,
+      povCharacterId: opts.povCharacterId ?? opts.pov_character_id ?? opts.viewerCharacterId ?? opts.viewer_character_id ?? null,
+      strictEpistemic: opts.strictEpistemic,
       content: resolvedContent,
       strictProjection: opts.strictProjection,
     });

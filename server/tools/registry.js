@@ -15,7 +15,8 @@ const {
   hasScopeOptions,
 } = require('../domain/narrativeScope');
 const { listChapterPositions } = require('../domain/chapterNavigation');
-const { isEventVisibleToViewer, isRelationVisibleToViewer } = require('../domain/epistemic');
+const epistemic = require('../domain/epistemic');
+const { isEventVisibleToViewer, isRelationVisibleToViewer } = epistemic;
 const disclosureGate = require('../domain/disclosureGate');
 const llm = require('../llm');
 const versions = require('../versions');
@@ -44,7 +45,7 @@ const importanceEnum = { type: 'string', enum: ['low', 'normal', 'high', 'critic
 const changeSchema = () => objectSchema({
   change_kind: {
     type: 'string',
-    enum: ['character_state', 'relation', 'world_entity', 'world_entity_state', 'thread_transition', 'plot_event'],
+    enum: ['character_state', 'relation', 'world_entity', 'world_entity_state', 'thread_transition', 'plot_event', 'belief_update'],
   },
   subject_ref: string,
   field_key: string,
@@ -1155,6 +1156,234 @@ writeNative({
     created_by: 'agent', created_via: 'propose_story_event',
     created_session_id: context.sessionId, created_model: context.model,
   }),
+});
+
+const BELIEF_STATUS_ENUM = { type: 'string', enum: ['known', 'suspected', 'false_belief', 'unknown'] };
+const BELIEF_UPDATE_ITEM_SCHEMA = objectSchema({
+  op: { type: 'string', enum: ['upsert', 'delete', 'reveal'] },
+  character_id: integer,
+  subject_kind: { type: 'string', enum: ['event', 'relation', 'character_state', 'fact'] },
+  subject_ref: string,
+  fact_key: string,
+  status: BELIEF_STATUS_ENUM,
+  belief_order: { type: 'integer', enum: [1, 2] },
+  about_character_id: integer,
+  attributed_status: BELIEF_STATUS_ENUM,
+  belief_claim: string,
+  secret_keywords: { type: 'array', items: string },
+  source_event_id: integer,
+  effective_chapter_id: integer,
+  story_time_order: { type: 'number' },
+  confidence: { type: 'number' },
+  note: string,
+  revision_reason: string,
+  source_character_id: integer,
+}, ['character_id', 'fact_key']);
+
+const WITNESS_ITEM_SCHEMA = objectSchema({
+  character_id: integer,
+  witness_role: { type: 'string', enum: ['direct', 'overheard', 'reported', 'inferred'] },
+  visibility: { type: 'string', enum: ['public', 'covert', 'private'] },
+  chapter_id: integer,
+  note: string,
+}, ['character_id']);
+
+function sanitizePovBelief(b) {
+  return {
+    id: b.id,
+    anchor: `belief:${b.id}`,
+    character_id: b.character_id,
+    character_name: b.character_name || '',
+    belief_order: Number(b.belief_order || 1),
+    about_character_id: b.about_character_id ?? null,
+    about_character_name: b.about_character_name || null,
+    attributed_status: b.attributed_status || null,
+    subject_kind: b.subject_kind,
+    subject_ref: b.subject_ref,
+    fact_key: b.fact_key,
+    status: b.status,
+    belief_claim: b.belief_claim || '',
+    effective_chapter_id: b.effective_chapter_id ?? null,
+    story_time_order: b.story_time_order ?? null,
+    confidence: b.confidence,
+    note: b.note || '',
+  };
+}
+
+native({
+  name: 'get_character_beliefs',
+  title: '读取角色认知（一阶与二阶）',
+  description: '只读查询角色的一阶认知（已知/怀疑/误信）与二阶心智理论认知（角色认为他人知晓/误信/不知情的内容）。在 character profile 或 POV 视角隔离模式下，严格执行 viewerCharacterId 脱敏，仅返回视角人物自身可见的认知，绝不泄露未知秘密或他人私密认知。',
+  capability: 'epistemic.read',
+  inputSchema: objectSchema({
+    character_id: integer,
+    belief_order: { type: 'integer', enum: [1, 2] },
+    about_character_id: integer,
+    fact_key: string,
+    as_of_chapter_id: integer,
+    story_time_order: { type: 'number' },
+  }),
+  execute: context => {
+    const scope = resolveToolScope(context, context.args.as_of_chapter_id ?? undefined);
+    const isCharacterProfile = context.profile === 'character';
+    const isPov = isCharacterProfile || (scope && scope.epistemicMode === 'pov');
+    const viewerId = scope?.viewerCharacterId ?? context.viewerCharacterId ?? null;
+
+    if (isPov) {
+      if (!viewerId) {
+        throw new DomainError('VALIDATION_ERROR', 'POV / character 模式查询角色认知必须绑定 viewerCharacterId', 400);
+      }
+      const requestedCharId = context.args.character_id != null ? Number(context.args.character_id) : Number(viewerId);
+      const viewerState = scope?.epistemic || epistemic.getViewerEpistemicState(context.bookId, viewerId, {
+        chapterId: context.args.as_of_chapter_id ?? scope?.chapterId ?? undefined,
+        storyTimeOrder: context.args.story_time_order ?? scope?.storyTimeOrder ?? undefined,
+        branchId: scope?.branchId ?? undefined,
+      });
+      const filterOrder = context.args.belief_order != null ? Number(context.args.belief_order) : null;
+      const filterAbout = context.args.about_character_id != null ? Number(context.args.about_character_id) : null;
+      const filterFactKey = context.args.fact_key ? String(context.args.fact_key).trim() : null;
+
+      // Cross-character request in POV/character mode: NEVER leak target's private beliefs;
+      // return ONLY viewer's own 2nd-order attributions about that character.
+      if (requestedCharId !== Number(viewerId)) {
+        const attributed = (viewerState.secondOrderBeliefs || [])
+          .filter(b => Number(b.about_character_id) === requestedCharId)
+          .filter(b => !filterFactKey || b.fact_key === filterFactKey)
+          .map(sanitizePovBelief);
+        return {
+          epistemic_mode: 'pov',
+          redacted: true,
+          viewer_character_id: Number(viewerId),
+          requested_character_id: requestedCharId,
+          first_order_beliefs: [],
+          second_order_beliefs: filterOrder === 1 ? [] : attributed,
+        };
+      }
+
+      const firstOrder = filterOrder === 2
+        ? []
+        : [
+          ...(viewerState.knownBeliefs || []),
+          ...(viewerState.suspectedBeliefs || []),
+          ...(viewerState.falseBeliefs || []),
+        ]
+          .filter(b => !filterFactKey || b.fact_key === filterFactKey)
+          .map(sanitizePovBelief);
+
+      const secondOrder = filterOrder === 1
+        ? []
+        : (viewerState.secondOrderBeliefs || [])
+          .filter(b => filterAbout == null || Number(b.about_character_id) === filterAbout)
+          .filter(b => !filterFactKey || b.fact_key === filterFactKey)
+          .map(sanitizePovBelief);
+
+      return {
+        epistemic_mode: 'pov',
+        redacted: false,
+        viewer_character_id: Number(viewerId),
+        character_id: Number(viewerId),
+        first_order_beliefs: firstOrder,
+        second_order_beliefs: secondOrder,
+      };
+    }
+
+    const beliefs = epistemic.listBeliefs(context.bookId, {
+      latest_only: true,
+      ...(context.args.character_id != null ? { character_id: context.args.character_id } : {}),
+      ...(context.args.belief_order != null ? { belief_order: context.args.belief_order } : {}),
+      ...(context.args.about_character_id != null ? { about_character_id: context.args.about_character_id } : {}),
+      ...(context.args.fact_key ? { fact_key: context.args.fact_key } : {}),
+      ...(context.args.as_of_chapter_id != null ? { as_of_chapter_id: context.args.as_of_chapter_id } : {}),
+      ...(context.args.story_time_order != null ? { story_time_order: context.args.story_time_order } : {}),
+      ...(scope?.branchId != null ? { branch_id: scope.branchId } : {}),
+    });
+    return {
+      epistemic_mode: 'omniscient',
+      redacted: false,
+      first_order_beliefs: beliefs.filter(b => Number(b.belief_order || 1) === 1),
+      second_order_beliefs: beliefs.filter(b => Number(b.belief_order || 1) === 2),
+      total: beliefs.length,
+    };
+  },
+});
+
+agentRead({
+  name: 'get_epistemic_matrix',
+  title: '读取全书认知矩阵与戏剧反讽',
+  description: '只读获取全书角色×事实的认知矩阵，可选包含二阶心智理论认知（include_second_order）、认知偏差与戏剧反讽（include_gaps）以及章节/故事时间/分支截断。仅 agent 助手可用，不向角色扮演 profile 开放。',
+  capability: 'epistemic.read',
+  inputSchema: objectSchema({
+    character_id: integer,
+    chapter_id: integer,
+    story_time_order: { type: 'number' },
+    branch_id: integer,
+    include_second_order: { type: 'boolean' },
+    include_gaps: { type: 'boolean' },
+    event_limit: { type: 'integer', minimum: 1, maximum: 200 },
+  }),
+  execute: context => {
+    const scope = resolveToolScope(context, context.args.chapter_id ?? undefined);
+    return epistemic.getKnowledgeMatrix(context.bookId, {
+      ...(context.args.character_id != null ? { character_id: context.args.character_id } : {}),
+      ...(context.args.chapter_id != null ? { chapter_id: context.args.chapter_id } : (scope?.chapterId != null ? { chapter_id: scope.chapterId } : {})),
+      ...(context.args.story_time_order != null ? { story_time_order: context.args.story_time_order } : (scope?.storyTimeOrder != null ? { story_time_order: scope.storyTimeOrder } : {})),
+      ...(context.args.branch_id != null ? { branch_id: context.args.branch_id } : (scope?.branchId != null ? { branch_id: scope.branchId } : {})),
+      include_second_order: Boolean(context.args.include_second_order),
+      include_gaps: Boolean(context.args.include_gaps),
+      ...(context.args.event_limit != null ? { event_limit: context.args.event_limit } : {}),
+    });
+  },
+});
+
+agentWrite({
+  name: 'propose_belief_update',
+  title: '提出角色认知更新提案',
+  description: '将角色的一阶或二阶认知变化（揭示秘密、形成误信、欺骗导致的认知偏差）暂存为待确认的 event_proposal（change_kind=belief_update），绝不直接修改 character_beliefs 或 event_witnesses 正典表。',
+  capability: 'proposals.write',
+  inputSchema: objectSchema({
+    title: string,
+    summary: string,
+    chapter_id: integer,
+    story_time_order: { type: 'number' },
+    importance: importanceEnum,
+    source_quote: string,
+    belief_updates: { type: 'array', items: BELIEF_UPDATE_ITEM_SCHEMA },
+    witnesses: { type: 'array', items: WITNESS_ITEM_SCHEMA },
+  }, ['title', 'belief_updates']),
+  validate: context => {
+    if (!Array.isArray(context.args.belief_updates) || !context.args.belief_updates.length) {
+      throw new DomainError('VALIDATION_ERROR', 'propose_belief_update 至少需要一项 belief_updates', 400, { field: 'belief_updates' });
+    }
+  },
+  confirmationPreview: context => ({
+    action: 'propose_belief_update',
+    title: String(context.args.title || ''),
+    belief_update_count: Array.isArray(context.args.belief_updates) ? context.args.belief_updates.length : 0,
+    witness_count: Array.isArray(context.args.witnesses) ? context.args.witnesses.length : 0,
+  }),
+  execute: context => {
+    const changes = (context.args.belief_updates || []).map(item => ({
+      change_kind: 'belief_update',
+      subject_ref: String(item.character_id),
+      field_key: String(item.fact_key),
+      new_value: { ...item },
+    }));
+    return proposals.createProposal(context.bookId, {
+      title: context.args.title,
+      summary: context.args.summary || '',
+      chapter_id: context.args.chapter_id,
+      story_time_order: context.args.story_time_order,
+      importance: context.args.importance || 'normal',
+      source_quote: context.args.source_quote || '',
+      changes,
+      witnesses: Array.isArray(context.args.witnesses) ? context.args.witnesses : [],
+      source_type: 'manual',
+      created_by: 'agent',
+      created_via: 'propose_belief_update',
+      created_session_id: context.sessionId,
+      created_model: context.model,
+    });
+  },
 });
 
 writeNative({

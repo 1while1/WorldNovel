@@ -355,6 +355,7 @@ function narrativeScope(bookId, chapterId, positions, options = {}) {
     epistemicMode,
     viewerCharacterId,
     epistemic,
+    secondOrderBeliefs: epistemic ? (epistemic.secondOrderBeliefs || []) : [],
   };
 }
 
@@ -541,6 +542,12 @@ function historicalStateText(bookId, scope) {
   const scopeSummary = scopeTags.length ? scopeTags.join('、') : `chapterId=${scope?.chapterId}`;
 
   if (isPov) {
+    const ATTRIBUTED_STATUS_LABELS = {
+      known: '已知晓',
+      suspected: '怀疑',
+      false_belief: '误信',
+      unknown: '不知情',
+    };
     for (const belief of scope.epistemic.falseBeliefs) {
       if (belief.belief_claim) {
         lines.push(`【${scope.epistemic.viewerName}当前坚信】${belief.belief_claim}`);
@@ -549,6 +556,17 @@ function historicalStateText(bookId, scope) {
     for (const belief of scope.epistemic.suspectedBeliefs) {
       if (belief.belief_claim) {
         lines.push(`【${scope.epistemic.viewerName}怀疑】${belief.belief_claim}`);
+      }
+    }
+    const secondOrder = Array.isArray(scope.epistemic.secondOrderBeliefs)
+      ? scope.epistemic.secondOrderBeliefs.slice(0, 12)
+      : [];
+    for (const belief of secondOrder) {
+      const aboutName = belief.about_character_name || `角色#${belief.about_character_id}`;
+      const attrLabel = ATTRIBUTED_STATUS_LABELS[belief.attributed_status] || belief.attributed_status || '认知';
+      const claim = belief.belief_claim || belief.fact_key;
+      if (claim) {
+        lines.push(`【${scope.epistemic.viewerName}认为${aboutName}${attrLabel}】${claim}`);
       }
     }
     return `【视角历史认知】截至${scopeSummary}、仅限视角人物「${scope.epistemic.viewerName}」亲历与已知的记录；未见证事件与保密关系已隔离。\n`

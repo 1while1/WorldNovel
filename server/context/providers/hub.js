@@ -8,7 +8,7 @@ module.exports = {
   budget: 2400,
   build({ book, db, query, chapterId, narrativeScope }) {
     const { historicalStateText, containsSecretKeyword } = require('../../domain/narrativeScope');
-    const { isRelationVisibleToViewer } = require('../../domain/epistemic');
+    const { isRelationVisibleToViewer, computeDramaticIrony } = require('../../domain/epistemic');
     if (narrativeScope?.historical || narrativeScope?.branchId != null || narrativeScope?.isFlashback) {
       return historicalStateText(book.id, narrativeScope);
     }
@@ -60,7 +60,25 @@ module.exports = {
     const falseBeliefs = isPov ? (narrativeScope.epistemic?.falseBeliefs || []) : [];
     const suspectedBeliefs = isPov ? (narrativeScope.epistemic?.suspectedBeliefs || []) : [];
     const knownBeliefs = isPov ? (narrativeScope.epistemic?.knownBeliefs || []) : [];
-    if (!states.length && !rels.length && !falseBeliefs.length && !suspectedBeliefs.length && !knownBeliefs.length) return null;
+    const secondOrderBeliefs = isPov ? (narrativeScope.epistemic?.secondOrderBeliefs || []) : [];
+    let omniscientIronyItems = [];
+    if (!isPov) {
+      try {
+        const irony = computeDramaticIrony(book.id, {
+          ...(chapterId != null ? { chapter_id: chapterId } : {}),
+          ...(narrativeScope?.branchId != null ? { branch_id: narrativeScope.branchId } : {}),
+          ...(narrativeScope?.storyTimeOrder != null ? { story_time_order: narrativeScope.storyTimeOrder } : {}),
+        });
+        omniscientIronyItems = (irony?.items || [])
+          .filter(item => item.irony_type === 'false_second_order_attribution'
+            || item.irony_type === 'first_order_false_belief'
+            || item.irony_type === 'asymmetric_secret')
+          .slice(0, 5);
+      } catch (_) {
+        omniscientIronyItems = [];
+      }
+    }
+    if (!states.length && !rels.length && !falseBeliefs.length && !suspectedBeliefs.length && !knownBeliefs.length && !secondOrderBeliefs.length && !omniscientIronyItems.length) return null;
 
     // 多信号场景相关性打分（与 characters.js 一致：query 点名/别名 > 当前章保尾登场 > 视角本人）
     const q = String(query || '');
@@ -125,8 +143,28 @@ module.exports = {
       const note = r.note ? `，${r.note}` : '';
       lines.push(`${r.an} 与 ${r.bn}：${label}（强度${r.strength}，${POLARITY[r.polarity] || r.polarity}${secret}${note}）`);
     }
+    const ATTRIBUTED_STATUS_LABELS = {
+      known: '已知晓',
+      suspected: '怀疑',
+      false_belief: '误信',
+      unknown: '不知情',
+    };
+    const BUDGET = 2400;
+    const appendWithinBudget = (header, baseLines, extraLines) => {
+      const out = [...baseLines];
+      let used = header.length + out.join('\n').length;
+      for (const line of extraLines) {
+        const cost = (out.length ? 1 : 0) + line.length;
+        if (used + cost > BUDGET) break;
+        out.push(line);
+        used += cost;
+      }
+      return header + out.join('\n');
+    };
+
     if (isPov) {
       const viewerName = narrativeScope.epistemic?.viewerName || `角色#${viewerId}`;
+      const povHeader = `【视角认知（${viewerName}）】以下仅包含视角人物「${viewerName}」可见的状态、关系与主观认知，未见证事件与保密关系已由数据库隔离。\n`;
       for (const b of falseBeliefs) {
         if (b.belief_claim) lines.push(`${viewerName}当前确信：${b.belief_claim}`);
       }
@@ -136,8 +174,38 @@ module.exports = {
       for (const b of knownBeliefs) {
         if (b.belief_claim && b.subject_kind === 'fact') lines.push(`${viewerName}已知：${b.belief_claim}`);
       }
-      return `【视角认知（${viewerName}）】以下仅包含视角人物「${viewerName}」可见的状态、关系与主观认知，未见证事件与保密关系已由数据库隔离。\n` + lines.join('\n');
+      const rankedSecondOrder = [...secondOrderBeliefs]
+        .sort((a, b) => (
+          charScore(b.about_character_id, b.about_character_name || '')
+          - charScore(a.about_character_id, a.about_character_name || '')
+        ))
+        .slice(0, 8);
+      const secondOrderLines = [];
+      for (const b of rankedSecondOrder) {
+        const aboutName = b.about_character_name || `角色#${b.about_character_id}`;
+        const attrLabel = ATTRIBUTED_STATUS_LABELS[b.attributed_status] || b.attributed_status || '认知';
+        const claim = b.belief_claim || b.fact_key;
+        if (claim) {
+          secondOrderLines.push(`${viewerName}认为${aboutName}${attrLabel}：${claim}`);
+        }
+      }
+      return appendWithinBudget(povHeader, lines, secondOrderLines);
     }
-    return '【正典】以下由正式故事事件投影生成，是人物当前状态与关系的唯一权威来源。\n' + lines.join('\n');
+    const canonHeader = '【正典】以下由正式故事事件投影生成，是人物当前状态与关系的唯一权威来源。\n';
+    const ironyLines = [];
+    for (const item of omniscientIronyItems) {
+      if (item.irony_type === 'false_second_order_attribution') {
+        const attrLabel = ATTRIBUTED_STATUS_LABELS[item.attributed_status] || item.attributed_status;
+        const actualLabel = ATTRIBUTED_STATUS_LABELS[item.actual_status] || item.actual_status;
+        ironyLines.push(`【认知偏差】${item.holder_name || `#${item.holder_character_id}`}以为${item.about_character_name || `#${item.about_character_id}`}${attrLabel}（${item.fact_key}），实际为${actualLabel}`);
+      } else if (item.irony_type === 'first_order_false_belief') {
+        ironyLines.push(`【戏剧反讽】${item.character_name || `#${item.character_id}`}误信：${item.belief_claim || item.fact_key}`);
+      } else if (item.irony_type === 'asymmetric_secret') {
+        const knowNames = (item.knowers || []).slice(0, 3).map(k => k.name).join('、');
+        const ignNames = (item.ignorant || []).slice(0, 3).map(k => k.name).join('、');
+        ironyLines.push(`【信息差】${item.fact_key}：知情(${knowNames || '无'}) / 不知情(${ignNames || '无'})`);
+      }
+    }
+    return appendWithinBudget(canonHeader, lines, ironyLines);
   },
 };

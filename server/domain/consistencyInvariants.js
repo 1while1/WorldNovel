@@ -589,6 +589,81 @@ function checkChapterInvariants(bookId, opts = {}) {
     });
   }
 
+  // 6) POV 视角认知隔离检查（Tier 1 零 LLM 确定性核查：未见证秘密关键词与保密关系泄露）
+  if (content) {
+    const povIds = new Set();
+    const explicitPov = opts.povCharacterId ?? opts.pov_character_id ?? opts.viewerCharacterId ?? opts.viewer_character_id;
+    if (explicitPov != null && explicitPov !== '' && Number.isInteger(Number(explicitPov)) && Number(explicitPov) > 0) {
+      povIds.add(Number(explicitPov));
+    } else {
+      const hasScenesTable = db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'scenes'");
+      if (hasScenesTable) {
+        const sceneId = opts.sceneId ?? opts.scene_id ?? null;
+        if (sceneId != null && sceneId !== '') {
+          const sc = db.get('SELECT pov_character_id FROM scenes WHERE id = ? AND book_id = ?', [Number(sceneId), bid]);
+          if (sc && sc.pov_character_id != null) povIds.add(Number(sc.pov_character_id));
+        } else if (chapterId != null) {
+          const scRows = db.all(
+            'SELECT DISTINCT pov_character_id FROM scenes WHERE book_id = ? AND chapter_id = ? AND pov_character_id IS NOT NULL',
+            [bid, chapterId]
+          );
+          for (const sc of scRows) {
+            if (sc.pov_character_id != null) povIds.add(Number(sc.pov_character_id));
+          }
+        }
+      }
+    }
+
+    if (povIds.size > 0) {
+      const disclosureGate = require('./disclosureGate');
+      const strictEpistemic = Boolean(opts.strictEpistemic);
+      const storyTimeOrder = opts.storyTimeOrder ?? opts.story_time_order ?? null;
+      const sentences = splitSentences(content);
+      for (const povId of povIds) {
+        if (!charDir.has(povId)) continue;
+        const povInfo = charDir.get(povId);
+        let gatedSecrets = [];
+        try {
+          gatedSecrets = disclosureGate.collectGatedSecrets(bid, povId, {
+            chapterId,
+            storyTimeOrder,
+            branchId,
+            includeUnwitnessedEvents: opts.includeUnwitnessedEvents === true,
+          });
+        } catch (_) {
+          continue;
+        }
+        if (!gatedSecrets.length) continue;
+        const det = disclosureGate.checkDeterministic(content, gatedSecrets);
+        for (const v of (det.violations || [])) {
+          const firstTerm = (v.matchedTerms || [])[0] || '';
+          const matchedSentence = firstTerm
+            ? (sentences.find(s => s.includes(firstTerm)) || content.slice(0, 180))
+            : content.slice(0, 180);
+          findings.push({
+            tier: 1,
+            rule: 'epistemic_leak',
+            severity: strictEpistemic ? 'high' : 'medium',
+            blocking: strictEpistemic,
+            character_id: povId,
+            character_name: povInfo.name,
+            message: `视角人物「${povInfo.name}」场景疑似泄露未见证秘密（${v.factId}）：${(v.matchedTerms || []).join('、')}`,
+            conflicting_quote: matchedSentence.slice(0, 180),
+            source_anchor: v.factId,
+            ledger_ref: {
+              table: v.sourceKind === 'relation' ? 'character_relations' : 'character_beliefs',
+              character_id: povId,
+              fact_id: v.factId,
+              fact_key: v.factKey,
+              violation_type: v.violationType,
+              matched_terms: v.matchedTerms || [],
+            },
+          });
+        }
+      }
+    }
+  }
+
   return buildSummary(findings);
 }
 
@@ -820,6 +895,168 @@ function checkProposalInvariants(bookId, proposal = {}) {
           details: issue.details,
         },
       });
+    }
+  }
+
+  // 4) 认知变化（belief_update）不变量检查：结构合法性、同提案冲突状态、无理由认知回退
+  const beliefChangesList = [
+    ...changes.filter(c => c && c.change_kind === 'belief_update'),
+    ...(Array.isArray(proposal.belief_changes)
+      ? proposal.belief_changes.map(bc => ({ change_kind: 'belief_update', subject_ref: String(bc.character_id || ''), field_key: String(bc.fact_key || ''), new_value: bc }))
+      : []),
+  ];
+  if (beliefChangesList.length > 0) {
+    const VALID_BELIEF_STATUSES = new Set(['known', 'suspected', 'false_belief', 'unknown']);
+    const seenByCompositeKey = new Map();
+    const hasBeliefTable = Boolean(
+      db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'character_beliefs'")
+    );
+
+    for (const bc of beliefChangesList) {
+      const payload = bc.new_value && typeof bc.new_value === 'object' ? bc.new_value : {};
+      const op = String(payload.op || 'upsert').trim();
+      const cid = Number(payload.character_id ?? bc.subject_ref);
+      const factKey = String(payload.fact_key ?? bc.field_key ?? '').trim();
+      const order = payload.belief_order !== undefined && payload.belief_order !== null && payload.belief_order !== ''
+        ? Number(payload.belief_order)
+        : (payload.about_character_id != null && payload.about_character_id !== '' ? 2 : 1);
+      const aboutCid = payload.about_character_id !== undefined && payload.about_character_id !== null && payload.about_character_id !== ''
+        ? Number(payload.about_character_id)
+        : null;
+      const status = String(payload.status || '').trim();
+      const attributedStatus = String(payload.attributed_status || '').trim();
+      const info = charDir.get(cid);
+      const charName = info ? info.name : `#${cid}`;
+
+      if (order !== 1 && order !== 2) {
+        findings.push({
+          tier: 1,
+          rule: 'epistemic_belief_invalid',
+          severity: 'high',
+          blocking: true,
+          character_id: Number.isInteger(cid) ? cid : null,
+          character_name: charName,
+          field_key: factKey,
+          message: `人物「${charName}」的认知变更（${factKey}）存在非法 belief_order=${order}（仅支持 1 或 2）`,
+          conflicting_quote: proposal.source_quote || '',
+          source_anchor: `character_state:${cid}:belief`,
+          ledger_ref: { table: 'event_proposal_changes', character_id: cid, fact_key: factKey, belief_order: order },
+        });
+        continue;
+      }
+      if (order === 1 && aboutCid != null) {
+        findings.push({
+          tier: 1,
+          rule: 'epistemic_belief_invalid',
+          severity: 'high',
+          blocking: true,
+          character_id: Number.isInteger(cid) ? cid : null,
+          character_name: charName,
+          field_key: factKey,
+          message: `人物「${charName}」的一阶认知（${factKey}）不能设置 about_character_id=${aboutCid}`,
+          conflicting_quote: proposal.source_quote || '',
+          source_anchor: `character_state:${cid}:belief`,
+          ledger_ref: { table: 'event_proposal_changes', character_id: cid, fact_key: factKey, about_character_id: aboutCid },
+        });
+        continue;
+      }
+      if (order === 2 && (!Number.isInteger(aboutCid) || aboutCid <= 0 || !charDir.has(aboutCid))) {
+        findings.push({
+          tier: 1,
+          rule: 'epistemic_belief_invalid',
+          severity: 'high',
+          blocking: true,
+          character_id: Number.isInteger(cid) ? cid : null,
+          character_name: charName,
+          field_key: factKey,
+          message: `人物「${charName}」的二阶认知（${factKey}）缺少有效的 about_character_id`,
+          conflicting_quote: proposal.source_quote || '',
+          source_anchor: `character_state:${cid}:belief`,
+          ledger_ref: { table: 'event_proposal_changes', character_id: cid, fact_key: factKey, about_character_id: aboutCid },
+        });
+        continue;
+      }
+      if (op !== 'delete' && order === 2 && !VALID_BELIEF_STATUSES.has(attributedStatus)) {
+        findings.push({
+          tier: 1,
+          rule: 'epistemic_belief_invalid',
+          severity: 'high',
+          blocking: true,
+          character_id: Number.isInteger(cid) ? cid : null,
+          character_name: charName,
+          field_key: factKey,
+          message: `人物「${charName}」的二阶认知（${factKey}）缺少合法的 attributed_status（received: ${attributedStatus || '空'}）`,
+          conflicting_quote: proposal.source_quote || '',
+          source_anchor: `character_state:${cid}:belief`,
+          ledger_ref: { table: 'event_proposal_changes', character_id: cid, fact_key: factKey, attributed_status: attributedStatus },
+        });
+        continue;
+      }
+      if (op !== 'delete' && status && !VALID_BELIEF_STATUSES.has(status)) {
+        findings.push({
+          tier: 1,
+          rule: 'epistemic_belief_invalid',
+          severity: 'high',
+          blocking: true,
+          character_id: Number.isInteger(cid) ? cid : null,
+          character_name: charName,
+          field_key: factKey,
+          message: `人物「${charName}」的认知变更（${factKey}）状态无效：${status}`,
+          conflicting_quote: proposal.source_quote || '',
+          source_anchor: `character_state:${cid}:belief`,
+          ledger_ref: { table: 'event_proposal_changes', character_id: cid, fact_key: factKey, status },
+        });
+        continue;
+      }
+
+      const compKey = `${cid}:${order}:${aboutCid ?? ''}:${factKey}`;
+      const effectiveState = op === 'delete'
+        ? 'delete'
+        : (order === 2 ? `${status || 'known'}:${attributedStatus}` : (status || 'known'));
+      const prev = seenByCompositeKey.get(compKey);
+      if (prev && prev !== effectiveState) {
+        findings.push({
+          tier: 1,
+          rule: 'epistemic_belief_conflict',
+          severity: 'high',
+          blocking: true,
+          character_id: Number.isInteger(cid) ? cid : null,
+          character_name: charName,
+          field_key: factKey,
+          message: `同一提案对人物「${charName}」的认知键「${factKey}」同时给出了冲突状态：${prev} vs ${effectiveState}`,
+          conflicting_quote: proposal.source_quote || '',
+          source_anchor: `character_state:${cid}:belief`,
+          ledger_ref: { table: 'event_proposal_changes', character_id: cid, fact_key: factKey, statuses: [prev, effectiveState] },
+        });
+      } else {
+        seenByCompositeKey.set(compKey, effectiveState);
+      }
+
+      // 软告警：将已明确 known 的一阶认知无理由回退为 unknown
+      if (hasBeliefTable && op !== 'delete' && order === 1 && status === 'unknown' && !String(payload.revision_reason || '').trim()) {
+        const existing = db.get(
+          `SELECT id, status FROM character_beliefs
+           WHERE book_id = ? AND character_id = ? AND belief_order = 1
+             AND about_character_id IS NULL AND fact_key = ? AND branch_id IS NULL
+           ORDER BY version DESC, id DESC LIMIT 1`,
+          [bid, cid, factKey]
+        );
+        if (existing && existing.status === 'known') {
+          findings.push({
+            tier: 1,
+            rule: 'epistemic_belief_regression',
+            severity: 'medium',
+            blocking: Boolean(proposal.strictEpistemic),
+            character_id: Number.isInteger(cid) ? cid : null,
+            character_name: charName,
+            field_key: factKey,
+            message: `人物「${charName}」对「${factKey}」在正典中已为 known，提案在未说明 revision_reason 的情况下将其回退为 unknown`,
+            conflicting_quote: proposal.source_quote || '',
+            source_anchor: `belief:${existing.id}`,
+            ledger_ref: { table: 'character_beliefs', belief_id: existing.id, character_id: cid, fact_key: factKey },
+          });
+        }
+      }
     }
   }
 

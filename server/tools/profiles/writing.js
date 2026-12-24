@@ -2,7 +2,7 @@ module.exports = new Set([
   'search_evidence', 'search_story', 'grep_chapters', 'read_chapter',
   'read_chapter_range', 'list_chapters', 'resolve_chapter', 'get_story_ledger', 'get_story_state', 'list_state_fields',
   'find_characters', 'list_characters', 'get_character_context',
-  'get_character_relations', 'get_character_timeline', 'get_story_event',
+  'get_character_relations', 'get_character_timeline', 'get_character_beliefs', 'get_story_event',
   'get_story_threads', 'get_event_proposals', 'list_worldview', 'get_book_info',
   'verify_chapter_consistency',
   'web_search', 'web_extract', 'batch_search', 'skill_search', 'create_chapter', 'append_chapter',
