@@ -181,6 +181,54 @@ describe("T2 agent-actions（确认卡纯逻辑）", () => {
 		expect(empty.changes.map((c) => c.text)).toEqual(["（无变化项）"]);
 		expect(empty.quote).toBe(null);
 		expect(empty.warn).toBe(null);
+
+		// 全本体 5 类 change_kind + witnesses / belief_changes / causal_edges / confidence
+		const fullOnto = proposalPreviewModel({
+			proposal_id: 88,
+			revision: 1,
+			status: "pending",
+			title: "全本体提案",
+			confidence: 0.87,
+			witnesses: [{ character_name: "沈砚" }, { character_id: 3 }],
+			belief_changes: [
+				{ character_name: "沈砚", fact_key: "key_owner", status: "known" },
+			],
+			causal_edges: [
+				{ from_event_id: 87, to_event_id: 88, relation: "causes" },
+			],
+			changes: [
+				{
+					change_kind: "world_entity_state",
+					subject_ref: "青铜古钥",
+					field_key: "holder",
+					old_value: "无人",
+					new_value: "林晚",
+				},
+				{
+					change_kind: "thread_transition",
+					subject_ref: "北城失踪案",
+					field_key: "status",
+					old_value: "open",
+					new_value: "advanced",
+				},
+				{
+					change_kind: "plot_event",
+					subject_ref: "渡口夜会",
+					field_key: "outcome",
+					old_value: "",
+					new_value: "结盟",
+				},
+			],
+		});
+		expect(fullOnto.meta).toContain("置信度 87%");
+		expect(fullOnto.changes.map((c) => c.text)).toEqual([
+			"世界实体 青铜古钥·holder：无人 → 林晚",
+			"故事线 北城失踪案·status：open → advanced",
+			"剧情事件 outcome： → 结盟",
+		]);
+		expect(fullOnto.witnesses).toEqual(["沈砚", "人物#3"]);
+		expect(fullOnto.beliefChanges).toEqual(["沈砚 · key_owner → known"]);
+		expect(fullOnto.causalEdges).toEqual(["causes 88"]);
 	});
 
 	// :1659／:1674-1675 —— head 与 args pre 文本

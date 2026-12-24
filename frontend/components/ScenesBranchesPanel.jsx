@@ -63,6 +63,7 @@ export default function ScenesBranchesPanel({ bookId }) {
 	const [asOfState, setAsOfState] = useState(null);
 	const [asOfLoading, setAsOfLoading] = useState(false);
 	const [branchDiff, setBranchDiff] = useState(null);
+	const [selectedDiffEventIds, setSelectedDiffEventIds] = useState([]);
 
 	function selectSharedBranch(nextVal) {
 		const str = nextVal ? String(nextVal) : "";
@@ -274,7 +275,14 @@ export default function ScenesBranchesPanel({ bookId }) {
 		setError(null);
 		try {
 			const res = await getBranchDiff(bookId, branchId);
-			setBranchDiff({ branchId, diff: res?.diff || res });
+			const diff = res?.diff || res;
+			setBranchDiff({ branchId, diff });
+			const deltaList = diff?.delta_events || diff?.events || [];
+			setSelectedDiffEventIds(
+				Array.isArray(deltaList)
+					? deltaList.filter((ev) => ev?.id != null).map((ev) => ev.id)
+					: [],
+			);
 		} catch (err) {
 			setError(err?.message || "获取分支差异失败");
 		} finally {
@@ -282,12 +290,20 @@ export default function ScenesBranchesPanel({ bookId }) {
 		}
 	}
 
-	async function handlePromoteBranch(branchId) {
+	async function handlePromoteBranch(branchId, explicitEventIds = null) {
 		setBusy(true);
 		setError(null);
 		try {
-			await promoteBranchEvents(bookId, branchId, {});
-			setNotice(`分支 #${branchId} 的增量事件已晋升为待审提案。`);
+			const payload =
+				Array.isArray(explicitEventIds) && explicitEventIds.length > 0
+					? { event_ids: explicitEventIds }
+					: {};
+			await promoteBranchEvents(bookId, branchId, payload);
+			setNotice(
+				payload.event_ids
+					? `分支 #${branchId} 的 ${payload.event_ids.length} 条选定事件已晋升为待审提案。`
+					: `分支 #${branchId} 的增量事件已晋升为待审提案。`,
+			);
 			await loadAll();
 		} catch (err) {
 			setError(err?.message || "晋升分支事件失败");
@@ -295,6 +311,15 @@ export default function ScenesBranchesPanel({ bookId }) {
 			setBusy(false);
 		}
 	}
+
+	const diffDeltaEvents = Array.isArray(branchDiff?.diff?.delta_events)
+		? branchDiff.diff.delta_events
+		: Array.isArray(branchDiff?.diff?.events)
+			? branchDiff.diff.events
+			: [];
+	const proposalReviewHref = bookId
+		? `#/book/${encodeURIComponent(bookId)}/workbench/proposals?source_type=branch_promotion`
+		: "#/workbench/proposals";
 
 	return (
 		<section className="studio-panel" aria-label="场景、分支与双时态台账">
@@ -306,6 +331,13 @@ export default function ScenesBranchesPanel({ bookId }) {
 					<h2>场景编排、时间线分支与历史状态回放</h2>
 				</div>
 				<div className="studio-row-actions">
+					<a
+						href={proposalReviewHref}
+						className="btn btn-outline btn-small"
+						data-open-proposal-review="1"
+					>
+						前往提案评审台
+					</a>
 					<button
 						type="button"
 						className={`world-cat-pill${orderBy === "narrative" ? " active" : ""}`}
@@ -593,7 +625,56 @@ export default function ScenesBranchesPanel({ bookId }) {
 
 							{branchDiff ? (
 								<div className="studio-detail-box" data-branch-diff-box="1">
-									<h4>分支 #{branchDiff.branchId} 与正典差异</h4>
+									<div className="studio-detail-head">
+										<h4>分支 #{branchDiff.branchId} 与正典差异</h4>
+										{diffDeltaEvents.length > 0 ? (
+											<button
+												type="button"
+												className="btn btn-primary btn-small"
+												data-branch-promote-selected="1"
+												disabled={busy || selectedDiffEventIds.length === 0}
+												onClick={() =>
+													handlePromoteBranch(
+														branchDiff.branchId,
+														selectedDiffEventIds,
+													)
+												}
+											>
+												晋升所选事件（{selectedDiffEventIds.length}）
+											</button>
+										) : null}
+									</div>
+									{diffDeltaEvents.length > 0 ? (
+										<ul className="studio-kv-list">
+											{diffDeltaEvents.map((ev, idx) => (
+												<li key={ev.id ?? idx}>
+													{ev.id != null ? (
+														<label>
+															<input
+																type="checkbox"
+																data-diff-event-select={ev.id}
+																checked={selectedDiffEventIds.includes(ev.id)}
+																onChange={() =>
+																	setSelectedDiffEventIds((prev) =>
+																		prev.includes(ev.id)
+																			? prev.filter((id) => id !== ev.id)
+																			: [...prev, ev.id],
+																	)
+																}
+															/>{" "}
+															<strong>
+																{ev.title || ev.summary || `事件 #${ev.id}`}
+															</strong>
+														</label>
+													) : (
+														<strong>
+															{ev.title || ev.summary || `事件 #${idx + 1}`}
+														</strong>
+													)}
+												</li>
+											))}
+										</ul>
+									) : null}
 									<pre className="studio-json-preview">
 										{JSON.stringify(branchDiff.diff, null, 2)}
 									</pre>

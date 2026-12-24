@@ -26,10 +26,12 @@ import { createRoot } from "react-dom/client";
 import { CharacterWorkbenchPanel } from "../components/CharacterWorkbenchPanel.jsx";
 import { LedgerWorkbenchPanel } from "../components/LedgerWorkbenchPanel.jsx";
 import { OutlineWorkbenchPanel } from "../components/OutlineWorkbenchPanel.jsx";
+import ProposalReviewWorkspace from "../components/ProposalReviewWorkspace.jsx";
 import WorldWorkbenchPanel from "../components/WorldWorkbenchPanel.jsx";
 import { getApp } from "../lib/app-runtime.js";
 import { runStatus } from "../lib/run-status.js";
 import {
+	EXTRA_WORKBENCH_LABELS,
 	getWorkspaceState,
 	parseWorkbenchRoute,
 	WORKBENCH_LABELS,
@@ -96,6 +98,10 @@ function WorkbenchPanel({ route }) {
 		return <CharacterWorkbenchPanel key={key} route={route} />;
 	if (route.module === "ledger")
 		return <LedgerWorkbenchPanel key={key} route={route} />;
+	if (route.module === "proposals")
+		return (
+			<ProposalReviewWorkspace key={key} bookId={route.bookId} route={route} />
+		);
 	if (route.module === "outline")
 		return <OutlineWorkbenchPanel key={key} route={route} />;
 	if (route.module === "world")
@@ -277,7 +283,11 @@ export default function WorkbenchPage({ hash }) {
 							{book ? book.title : ""}
 						</span>
 						<h1 id="workbench-title" className="book-title">
-							{route ? WORKBENCH_LABELS[route.module] : "创作工作台"}
+							{route
+								? WORKBENCH_LABELS[route.module] ||
+									EXTRA_WORKBENCH_LABELS[route.module] ||
+									"创作工作台"
+								: "创作工作台"}
 						</h1>
 					</div>
 				</div>
