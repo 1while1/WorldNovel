@@ -715,6 +715,41 @@
 	color: var(--mz-accent);
 }
 
+#page-book .ai-scope-bar {
+	display: flex;
+	flex-shrink: 0;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	margin: 0;
+	padding: 5px 10px 6px 12px;
+	border: 0;
+	border-bottom: 1px solid var(--mz-line);
+	background: var(--mz-surface);
+}
+#page-book .ai-scope-field {
+	display: inline-flex;
+	flex: 1 1 88px;
+	align-items: center;
+	min-width: 0;
+}
+#page-book .ai-scope-field select {
+	width: 100%;
+	min-width: 0;
+	height: 26px;
+	padding: 0 6px;
+	border: 1px solid var(--mz-line);
+	border-radius: 6px;
+	background: var(--mz-bg, transparent);
+	color: var(--mz-text);
+	font: 500 12px var(--mz-ui-font);
+	text-overflow: ellipsis;
+	cursor: pointer;
+}
+#page-book .ai-scope-field select:hover {
+	background: var(--mz-hover);
+}
+
 #page-book .panel-chat .chat-messages,
 #page-book .panel-chat .consult-messages {
 	gap: 14px;

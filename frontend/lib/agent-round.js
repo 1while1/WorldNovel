@@ -254,6 +254,34 @@ export function createRoundAccumulator() {
 	};
 }
 
+function attachNarrativeScope(payload, narrativeScope) {
+	if (!narrativeScope || typeof narrativeScope !== "object") return payload;
+	if (narrativeScope.branchId != null && narrativeScope.branchId !== "") {
+		payload.branchId = Number(narrativeScope.branchId);
+	}
+	if (narrativeScope.sceneId != null && narrativeScope.sceneId !== "") {
+		payload.sceneId = Number(narrativeScope.sceneId);
+	}
+	const rawViewer =
+		narrativeScope.viewerCharacterId != null &&
+		narrativeScope.viewerCharacterId !== ""
+			? Number(narrativeScope.viewerCharacterId)
+			: narrativeScope.povCharacterId != null &&
+					narrativeScope.povCharacterId !== ""
+				? Number(narrativeScope.povCharacterId)
+				: null;
+	if (
+		narrativeScope.epistemicMode === "pov" &&
+		rawViewer != null &&
+		Number.isFinite(rawViewer)
+	) {
+		payload.viewerCharacterId = rawViewer;
+		payload.povCharacterId = rawViewer;
+		payload.epistemicMode = "pov";
+	}
+	return payload;
+}
+
 // :1924-1933
 export function buildSendPayload(input) {
 	const i = input || {};
@@ -269,6 +297,9 @@ export function buildSendPayload(input) {
 	}
 	if (scope.kind === "book" && i.boundaryChapterId)
 		payload.chapterId = i.boundaryChapterId;
+	if (scope.kind === "book" && i.narrativeScope) {
+		attachNarrativeScope(payload, i.narrativeScope);
+	}
 	return payload;
 }
 
@@ -278,6 +309,9 @@ export function buildResumePayload(input) {
 	const payload = {};
 	if (i.conversationId) payload.conversation_id = i.conversationId;
 	payload.request_id = i.requestId;
+	if (i.narrativeScope) {
+		attachNarrativeScope(payload, i.narrativeScope);
+	}
 	return payload;
 }
 

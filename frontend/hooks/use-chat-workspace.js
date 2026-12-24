@@ -80,7 +80,13 @@ import {
 } from "../lib/continue-preview.js";
 import { getFocusState, setFocusChatOpen } from "../lib/focus-state.js";
 import { runStatus } from "../lib/run-status.js";
-import { getWritingPrefs } from "../lib/writing-prefs.js";
+import {
+	buildNarrativeScopeQuery,
+	getNarrativeScope,
+	getWritingPrefs,
+	setNarrativeScope,
+	validateSceneForChapter,
+} from "../lib/writing-prefs.js";
 // P6-2 §2.5-D5：返回锚写入改为 BookShell 导出直取（原 `window.BookPage.saveWritingReturn`，
 // legacy book-chat.js:177/:243-244 两点）。hooks→pages 的反向 import 仅**调用期**使用
 // （saveWritingReturn 在函数体内调用），无顶层求值＝无 TDZ；该环与 BookShell→ChatWorkspace→hooks 同源。
@@ -159,6 +165,9 @@ export function createChatWorkspaceController(deps) {
 		meter: null,
 		world: [],
 		characters: [],
+		branches: [],
+		scenes: [],
+		scopeCharacters: [],
 		lastLoadedMessageId: null,
 		consultLog: [],
 		chapterContext: { status: "idle", chapterId: null, data: null },
@@ -291,15 +300,111 @@ export function createChatWorkspaceController(deps) {
 		}
 	}
 
+	// ---------- 叙事范围（分支 / 场景 / POV 视角）----------
+	function currentNarrativeScope() {
+		const bid = getBookId();
+		return getNarrativeScope(bid);
+	}
+	function syncRuntimeScope(scope) {
+		const app = legacyApp();
+		if (!app) return;
+		if (typeof app.setNarrativeScope === "function") {
+			app.setNarrativeScope(scope);
+		} else if (app.state) {
+			app.state.narrativeScope = scope;
+		}
+	}
+	function updateNarrativeScope(patch) {
+		const bid = getBookId();
+		if (bid == null) return currentNarrativeScope();
+		const next = setNarrativeScope(bid, patch);
+		syncRuntimeScope(next);
+		return next;
+	}
+	function selectNarrativeScene(sceneId) {
+		const bid = getBookId();
+		if (bid == null) return currentNarrativeScope();
+		if (sceneId == null || sceneId === "") {
+			return updateNarrativeScope({ sceneId: null });
+		}
+		const match = (state.scenes || []).find(
+			(s) => s && Number(s.id) === Number(sceneId),
+		);
+		if (match?.pov_character_id) {
+			return updateNarrativeScope({
+				sceneId: Number(sceneId),
+				viewerCharacterId: Number(match.pov_character_id),
+				povCharacterId: Number(match.pov_character_id),
+				epistemicMode: "pov",
+			});
+		}
+		return updateNarrativeScope({ sceneId: Number(sceneId) });
+	}
+	let scopeMetaSeq = 0;
+	async function loadNarrativeScopeOptions() {
+		const bid = getBookId();
+		if (bid == null) {
+			setState({ branches: [], scopeCharacters: [] });
+			return;
+		}
+		const seq = ++scopeMetaSeq;
+		syncRuntimeScope(getNarrativeScope(bid));
+		const [brRes, chRes] = await Promise.all([
+			bookApi("GET", "/branches").catch(() => ({ items: [] })),
+			state.characters.length
+				? Promise.resolve({ characters: state.characters })
+				: bookApi("GET", "/characters").catch(() => ({ characters: [] })),
+		]);
+		if (seq !== scopeMetaSeq || getBookId() !== bid) return;
+		const branches = Array.isArray(brRes?.items)
+			? brRes.items.filter((b) => b && b.status !== "archived")
+			: [];
+		const chars = Array.isArray(chRes?.characters)
+			? chRes.characters
+			: Array.isArray(chRes?.items)
+				? chRes.items
+				: [];
+		setState({ branches, scopeCharacters: chars });
+	}
+	let sceneSeq = 0;
+	async function loadChapterScenes(chapterId) {
+		const bid = getBookId();
+		const cid = chapterId !== undefined ? chapterId : getChapterId();
+		if (bid == null || !cid) {
+			setState({ scenes: [] });
+			if (bid != null) {
+				const next = validateSceneForChapter(bid, null, []);
+				syncRuntimeScope(next);
+			}
+			return;
+		}
+		const seq = ++sceneSeq;
+		const res = await bookApi(
+			"GET",
+			`/scenes?chapter_id=${encodeURIComponent(cid)}`,
+		).catch(() => ({ items: [] }));
+		if (seq !== sceneSeq || getBookId() !== bid) return;
+		const scenes = Array.isArray(res?.items) ? res.items : [];
+		setState({ scenes });
+		const next = validateSceneForChapter(bid, cid, scenes);
+		syncRuntimeScope(next);
+	}
+	function appendScopeQuery(baseQuery) {
+		const scopeQ = buildNarrativeScopeQuery(currentNarrativeScope());
+		if (!scopeQ) return baseQuery;
+		return baseQuery ? `${baseQuery}&${scopeQ}` : `?${scopeQ}`;
+	}
+
 	// :706-794 明细弹窗
 	async function openCtxBreakdown() {
 		if (!getBookId()) return;
 		try {
 			const cidQ = conversationQuery(currentConversationId());
 			const cid = getChapterId();
-			const q =
+			const baseQ =
 				(cid ? `?chapterId=${cid}` : cidQ) +
 				(cid && cidQ ? cidQ.replace("?", "&") : "");
+			const q = appendScopeQuery(baseQ);
 			const data = await bookApi("GET", `/context-breakdown${q}`);
 			const built = breakdownHTML(data);
 			openModal({
@@ -572,10 +677,8 @@ export function createChatWorkspaceController(deps) {
 		});
 		try {
 			const conv = conversationQuery(currentConversationId()).replace("?", "&");
-			const data = await bookApi(
-				"GET",
-				`/context-breakdown?chapterId=${cid}${conv}`,
-			);
+			const q = appendScopeQuery(`?chapterId=${cid}${conv}`);
+			const data = await bookApi("GET", `/context-breakdown${q}`);
 			if (seq !== contextSeq) return;
 			setState({ chapterContext: { status: "ready", chapterId: cid, data } });
 		} catch (e) {
@@ -872,6 +975,12 @@ export function createChatWorkspaceController(deps) {
 		characterModal,
 		deleteWorldEntry,
 		deleteCharacter,
+		// ---- 叙事范围 ----
+		getNarrativeScope: currentNarrativeScope,
+		updateNarrativeScope,
+		selectNarrativeScene,
+		loadNarrativeScopeOptions,
+		loadChapterScenes,
 		// ---- 其余读面 ----
 		getBookId,
 		getChapterId,
@@ -903,6 +1012,7 @@ export function useChatWorkspace(controller) {
 		getBookId: () => controller.getBookId(),
 		getChapterId: () => controller.getChapterId(),
 		getConversationId: () => controller.currentConversationId(),
+		getNarrativeScope: () => controller.getNarrativeScope(),
 		onAppendMessage: (msg) =>
 			controller.appendMessage(msg, { consult: consultNowRef.current }),
 		onRefreshRunStatus: (payload) => controller.refreshRunStatus(payload),

@@ -34,12 +34,41 @@ export function setAppForTests(instance) {
 	return appSingleton;
 }
 
+export function createDefaultNarrativeScope() {
+	return {
+		branchId: null,
+		sceneId: null,
+		viewerCharacterId: null,
+		povCharacterId: null,
+		epistemicMode: "omniscient",
+	};
+}
+
 export function createAppRuntime({ state } = {}) {
 	const appState = state || {
 		currentBook: null,
 		currentChapterId: null,
 		currentVolumeId: null,
 	};
+	let narrativeScopeState =
+		appState.narrativeScope && typeof appState.narrativeScope === "object"
+			? appState.narrativeScope
+			: createDefaultNarrativeScope();
+	if (!Object.hasOwn(appState, "narrativeScope")) {
+		Object.defineProperty(appState, "narrativeScope", {
+			enumerable: false,
+			configurable: true,
+			get() {
+				return narrativeScopeState;
+			},
+			set(next) {
+				narrativeScopeState =
+					next && typeof next === "object"
+						? next
+						: createDefaultNarrativeScope();
+			},
+		});
+	}
 	let toastTimer = null;
 
 	async function api(method, url, body) {
@@ -167,5 +196,36 @@ export function createAppRuntime({ state } = {}) {
 		if (mask) mask.classList.add("hidden");
 	}
 
-	return { state: appState, api, toast, escapeHtml, openModal, closeModal };
+	function setNarrativeScope(scope) {
+		if (!scope || typeof scope !== "object") {
+			appState.narrativeScope = createDefaultNarrativeScope();
+			return appState.narrativeScope;
+		}
+		const rawViewer =
+			scope.viewerCharacterId != null
+				? Number(scope.viewerCharacterId)
+				: scope.povCharacterId != null
+					? Number(scope.povCharacterId)
+					: null;
+		const epistemicMode =
+			scope.epistemicMode === "pov" && rawViewer != null ? "pov" : "omniscient";
+		appState.narrativeScope = {
+			branchId: scope.branchId != null ? Number(scope.branchId) : null,
+			sceneId: scope.sceneId != null ? Number(scope.sceneId) : null,
+			viewerCharacterId: epistemicMode === "pov" ? rawViewer : null,
+			povCharacterId: epistemicMode === "pov" ? rawViewer : null,
+			epistemicMode,
+		};
+		return appState.narrativeScope;
+	}
+
+	return {
+		state: appState,
+		api,
+		toast,
+		escapeHtml,
+		openModal,
+		closeModal,
+		setNarrativeScope,
+	};
 }

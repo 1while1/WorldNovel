@@ -13,6 +13,63 @@ export const CONTINUE_STYLES = [
 
 const MAX_TARGET = 100000;
 
+export const EPISTEMIC_MODES = ["omniscient", "pov"];
+
+export const DEFAULT_NARRATIVE_SCOPE = Object.freeze({
+	branchId: null,
+	sceneId: null,
+	viewerCharacterId: null,
+	povCharacterId: null,
+	epistemicMode: "omniscient",
+});
+
+function normalizePositiveId(value) {
+	if (value === null || value === undefined || value === "") return null;
+	const n = Number(value);
+	return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+export function normalizeNarrativeScope(raw) {
+	const src = raw && typeof raw === "object" ? raw : {};
+	const branchId = normalizePositiveId(src.branchId);
+	const sceneId = normalizePositiveId(src.sceneId);
+	const rawViewer = normalizePositiveId(
+		src.viewerCharacterId !== undefined
+			? src.viewerCharacterId
+			: src.povCharacterId,
+	);
+	let epistemicMode = "omniscient";
+	let viewerCharacterId = null;
+	if (src.epistemicMode === "omniscient") {
+		epistemicMode = "omniscient";
+		viewerCharacterId = null;
+	} else if (src.epistemicMode === "pov") {
+		if (rawViewer != null) {
+			epistemicMode = "pov";
+			viewerCharacterId = rawViewer;
+		}
+	} else if (rawViewer != null) {
+		epistemicMode = "pov";
+		viewerCharacterId = rawViewer;
+	}
+	return {
+		branchId,
+		sceneId,
+		viewerCharacterId,
+		povCharacterId: viewerCharacterId,
+		epistemicMode,
+	};
+}
+
+function isDefaultNarrativeScope(scope) {
+	return (
+		scope.branchId == null &&
+		scope.sceneId == null &&
+		scope.viewerCharacterId == null &&
+		scope.epistemicMode === "omniscient"
+	);
+}
+
 function normalizeTarget(value) {
 	const n = Math.round(Number(value));
 	return Number.isFinite(n) && n > 0 && n <= MAX_TARGET ? n : null;
@@ -27,10 +84,19 @@ export function normalizeWritingPrefs(raw) {
 			if (n) targets[bookId] = n;
 		}
 	}
+	const narrativeScopes = {};
+	if (src.narrativeScopes && typeof src.narrativeScopes === "object") {
+		for (const [bookId, value] of Object.entries(src.narrativeScopes)) {
+			const norm = normalizeNarrativeScope(value);
+			if (!isDefaultNarrativeScope(norm)) {
+				narrativeScopes[bookId] = norm;
+			}
+		}
+	}
 	const continueStyle = CONTINUE_STYLES.some((o) => o.id === src.continueStyle)
 		? src.continueStyle
 		: "card";
-	return { targets, continueStyle };
+	return { targets, continueStyle, narrativeScopes };
 }
 
 function storage() {
@@ -91,6 +157,103 @@ export function setChapterTarget(bookId, value) {
 
 export function setContinueStyle(style) {
 	return commit({ ...getWritingPrefs(), continueStyle: style });
+}
+
+export function getNarrativeScope(bookId, prefs = getWritingPrefs()) {
+	if (bookId == null || bookId === "") return { ...DEFAULT_NARRATIVE_SCOPE };
+	const saved = prefs?.narrativeScopes?.[String(bookId)];
+	return saved
+		? normalizeNarrativeScope(saved)
+		: { ...DEFAULT_NARRATIVE_SCOPE };
+}
+
+export function setNarrativeScope(bookId, patch) {
+	if (bookId == null || bookId === "") return { ...DEFAULT_NARRATIVE_SCOPE };
+	const prefs = getWritingPrefs();
+	const prev = getNarrativeScope(bookId, prefs);
+	const p = patch && typeof patch === "object" ? patch : {};
+	const merged = { ...prev, ...p };
+	// Keep povCharacterId and viewerCharacterId cleanly aliased when only one is provided
+	if ("viewerCharacterId" in p && !("povCharacterId" in p)) {
+		merged.povCharacterId = p.viewerCharacterId;
+	} else if ("povCharacterId" in p && !("viewerCharacterId" in p)) {
+		merged.viewerCharacterId = p.povCharacterId;
+	}
+	// If switching viewer to a valid character without explicitly forcing omniscient, activate pov mode
+	if (
+		!("epistemicMode" in p) &&
+		("viewerCharacterId" in p || "povCharacterId" in p)
+	) {
+		const vid = normalizePositiveId(
+			merged.viewerCharacterId ?? merged.povCharacterId,
+		);
+		merged.epistemicMode = vid != null ? "pov" : "omniscient";
+	}
+	const next = normalizeNarrativeScope(merged);
+	const nextScopes = { ...(prefs.narrativeScopes || {}) };
+	if (isDefaultNarrativeScope(next)) {
+		delete nextScopes[String(bookId)];
+	} else {
+		nextScopes[String(bookId)] = next;
+	}
+	commit({ ...prefs, narrativeScopes: nextScopes });
+	return next;
+}
+
+export function resetNarrativeScope(bookId) {
+	if (bookId == null || bookId === "") return { ...DEFAULT_NARRATIVE_SCOPE };
+	const prefs = getWritingPrefs();
+	const nextScopes = { ...(prefs.narrativeScopes || {}) };
+	delete nextScopes[String(bookId)];
+	commit({ ...prefs, narrativeScopes: nextScopes });
+	return { ...DEFAULT_NARRATIVE_SCOPE };
+}
+
+export function validateSceneForChapter(bookId, chapterId, scenes) {
+	const currentScope = getNarrativeScope(bookId);
+	if (currentScope.sceneId == null) return currentScope;
+	if (chapterId == null || chapterId === "") {
+		return setNarrativeScope(bookId, { sceneId: null });
+	}
+	if (Array.isArray(scenes)) {
+		const match = scenes.find(
+			(s) => s && Number(s.id) === Number(currentScope.sceneId),
+		);
+		if (
+			!match ||
+			(match.chapter_id != null &&
+				Number(match.chapter_id) !== Number(chapterId))
+		) {
+			return setNarrativeScope(bookId, { sceneId: null });
+		}
+	}
+	return currentScope;
+}
+
+export function buildNarrativeScopePayload(scope) {
+	const norm = normalizeNarrativeScope(scope);
+	const out = {};
+	if (norm.branchId != null) out.branchId = norm.branchId;
+	if (norm.sceneId != null) out.sceneId = norm.sceneId;
+	if (norm.epistemicMode === "pov" && norm.viewerCharacterId != null) {
+		out.viewerCharacterId = norm.viewerCharacterId;
+		out.povCharacterId = norm.viewerCharacterId;
+		out.epistemicMode = "pov";
+	}
+	return out;
+}
+
+export function buildNarrativeScopeQuery(scope) {
+	const payload = buildNarrativeScopePayload(scope);
+	const params = new URLSearchParams();
+	for (const [k, v] of Object.entries(payload)) {
+		if (v != null && v !== "") params.set(k, String(v));
+	}
+	return params.toString();
+}
+
+export function subscribeNarrativeScope(fn) {
+	return subscribeWritingPrefs(fn);
 }
 
 export function resetWritingPrefsForTest() {
