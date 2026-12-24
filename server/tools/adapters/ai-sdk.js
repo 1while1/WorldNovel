@@ -124,8 +124,15 @@ function schemaToZod(schema, z) {
 
 async function toAISDKTools(profile = 'agent', baseContext = {}) {
   const { tool, z } = await loadSDK();
+  const rawAllowed = baseContext && baseContext.allowedTools;
+  const allowedSet = rawAllowed instanceof Set
+    ? rawAllowed
+    : (Array.isArray(rawAllowed) ? new Set(rawAllowed) : null);
+  const descriptors = allowedSet
+    ? listTools(profile).filter(descriptor => allowedSet.has(descriptor.name))
+    : listTools(profile);
   const result = {};
-  for (const descriptor of listTools(profile)) {
+  for (const descriptor of descriptors) {
     const schema = withBookScope(descriptor.inputSchema, profile, descriptor.scope);
     result[descriptor.name] = tool({
       // M6 三层化：LLM 常驻工具面只放 snippet/首句短描述，完整说明留在 descriptor.description

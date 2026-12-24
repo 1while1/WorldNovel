@@ -200,17 +200,22 @@ async function assembleAgentModelMessages(ctx, newContent, options = {}) {
   const summaries = extractHistorySummaries(ctx.messages);
 
   const readBookId = snapshotBookId || parsePositiveInt(bookId);
+  const { resolveContextWindow, llmConfig } = require('../llm');
+  const effectiveWindow = Number.isFinite(Number(contextWindow)) && Number(contextWindow) > 0
+    ? Math.floor(Number(contextWindow))
+    : resolveContextWindow(model || llmConfig().model);
   const requiredReadsReserve = estimateRequiredReadsReserve({
     bookId: readBookId,
     chapterId,
     userText: newContent,
     isResumeEvent,
+    contextWindow: effectiveWindow,
   });
 
   const budget = allocateAgentTokenBudget({
     mode,
     model,
-    contextWindow,
+    contextWindow: effectiveWindow,
     hasBookSnapshot: snapshotBookId > 0,
     historyFactsText: factText,
     summaries,
@@ -338,7 +343,7 @@ function rejectClientHistory(body) {
 // agent_run_events（运行行+终态已可追溯；事件表先服务写作入口，见台账口径说明）。
 // S3-02：conversationId 落 agent_runs.conversation_id；onRunStart 在占位成功后回调
 // （幂等/忙时不回调——用户消息与系统事件只在真实新运行时落会话，重放不重复写入）。
-async function runAgentCoordinated(messages, res, { conversationId, sessionKey, mode, bookId, resumeActionId, requestId, settledAction, verifiedWrite, onRunStart, readBookId, readChapterId, systemBlocks, historyBudget, narrativeScope: activeNarrativeScope, scopeOptions }) {
+async function runAgentCoordinated(messages, res, { conversationId, sessionKey, mode, bookId, resumeActionId, requestId, settledAction, verifiedWrite, onRunStart, readBookId, readChapterId, systemBlocks, historyBudget, budget, narrativeScope: activeNarrativeScope, scopeOptions }) {
   const existing = runSvc.findRunByRequest(sessionKey, requestId);
   if (existing) {
     return res.status(runSvc.ACTIVE_STATUSES.includes(existing.status) ? 202 : 200)
@@ -437,6 +442,11 @@ async function runAgentCoordinated(messages, res, { conversationId, sessionKey, 
       epistemicMode: activeNarrativeScope?.epistemicMode ?? scopeOptions?.epistemicMode ?? null,
       storyTimeOrder: activeNarrativeScope?.storyTimeOrder ?? scopeOptions?.storyTimeOrder ?? null,
       systemBlocks,
+      allowedTools: budget ? budget.allowedTools : null,
+      toolSchemaTokens: budget ? budget.toolSchemaTokens : undefined,
+      maxOutputTokens: budget ? budget.maxOutputTokens : undefined,
+      requiredReadMaxChars: budget ? budget.requiredReadMaxChars : undefined,
+      contextWindow: budget ? budget.contextWindow : undefined,
       // 控制态裁决（watchdog 到期/截断/失败）即刻落 run 行——不依赖 pipe 返回（abort 后
       // SDK 的 pipe 可能整体悬挂，HTTP 实测）也不依赖连接关闭（G2 审查 P2-2）；
       // finished/awaiting_confirmation 留给收尾路径统一白名单落行。
@@ -525,6 +535,7 @@ router.post('/chat', async (req, res, next) => {
       bookId,
       systemBlocks,
       historyBudget: budget.effectiveHistoryBudget,
+      budget,
       narrativeScope: resolvedScope,
       scopeOptions,
       // S5-02 / R01：重读要求的解析范围＝会话书归属（book 会话）或本轮执行绑定书 + 时序边界章
@@ -766,6 +777,7 @@ router.post('/actions/:confirmationId/resume', async (req, res, next) => {
       bookId: resumeActionBookId,
       systemBlocks,
       historyBudget: budget.effectiveHistoryBudget,
+      budget,
       narrativeScope: resolvedScope,
       scopeOptions,
       // S5-02 / R01：续跑同口径提供解析范围（续跑输入是系统事件信封，不会生成重读要求）

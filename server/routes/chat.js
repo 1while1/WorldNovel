@@ -12,7 +12,10 @@ const { executeTool, auditRejection } = require('../tools/executor');
 const { toOpenAITools } = require('../tools/adapters/openai');
 const toolRegistry = require('../tools/registry');
 const { toolFact, serializeHistory } = require('../chat/tool-history');
-const { HISTORY_MESSAGE_LIMIT } = require('../context/history-budget');
+const { HISTORY_MESSAGE_LIMIT, resolveHistoryBudget, trimHistoryTextToTokens } = require('../context/history-budget');
+const { estimateTokens, estimateMessagesTokens } = require('../contextBudget');
+const { allocateInteractiveTokenBudget } = require('../agent/token-budget');
+const { evaluateStepBudget } = require('../agent/step-budget-guard');
 const { classifyReplyIntent } = require('../chat/reply-intent');
 const runPolicy = require('../chat/run-policy');
 const { truncateToolResult, toolResultMessage, serializeToolError, toolErrorContent, looksLikeDanglingPromise, looksLikeWriteOutcomeClaim, looksLikeUnfulfilledWriteIntent, looksLikePendingActionAnnouncement, looksLikeSelfTruncationMarker, stripSelfTruncationMarker } = require('../tools/loop-helpers');
@@ -99,6 +102,11 @@ router.get('/:bookId/context-status', async (req, res, next) => {
          SUM(CASE WHEN COALESCE(compressed,0) = 1 THEN 1 ELSE 0 END) AS archived,
          SUM(CASE WHEN COALESCE(compressed,0) != 1 THEN LENGTH(content) ELSE 0 END) AS activeChars
        FROM messages WHERE conversation_id = ?`, [conv.id]);
+    const activeRows = db.all(
+      'SELECT role, content, tools_json FROM messages WHERE conversation_id = ? AND COALESCE(compressed, 0) != 1 ORDER BY id ASC',
+      [conv.id]
+    );
+    const estimatedPromptTokens = estimateMessagesTokens(activeRows);
     const { llmConfig, contextWindowInfo } = require('../llm');
     const cwi = contextWindowInfo(llmConfig().model);
     const contextWindow = cwi.effective;
@@ -122,8 +130,8 @@ router.get('/:bookId/context-status', async (req, res, next) => {
         archived: (stats && stats.archived) || 0,
         activeChars: (stats && stats.activeChars) || 0,
       },
-      // 无真实 usage 时的兜底估算（chars/4，对齐 contextBudget；中文场景偏低，以 API usage 为准）
-      estimatedPromptTokens: Math.ceil(((stats && stats.activeChars) || 0) / 4) + 2000,
+      // Wave 2A：统一使用 CJK 感知 estimateMessagesTokens，消除 chars/4 对中文的 2.65x 低估
+      estimatedPromptTokens,
     });
   } catch (err) {
     next(err);
@@ -146,10 +154,10 @@ router.get('/:bookId/context-breakdown', async (req, res, next) => {
     const cfg = llmConfig();
     const cwi = contextWindowInfo(cfg.model);
 
-    // 系统提示：跑一遍与真实写作相同的组装管道（不调 LLM），取各节占用
+    // 系统提示：跑一遍与真实写作相同的统一预检组装管道（不调 LLM），取各节占用
     const lastUser = db.get('SELECT content FROM messages WHERE conversation_id = ? AND role = ? ORDER BY id DESC LIMIT 1', [conv.id, 'user']);
-    const assembled = await buildChatMessages(book, (lastUser && lastUser.content) || '', chapterId, HISTORY_MESSAGE_LIMIT, conv.id, scopeOptions);
-    const messages = withToolGuide([...assembled.messages]);
+    const assembled = await assembleWritingChatMessages(book, (lastUser && lastUser.content) || '', chapterId, HISTORY_MESSAGE_LIMIT, conv.id, scopeOptions);
+    const messages = assembled.messages;
 
     // 对话历史：必须与真实发送口径一致（A-13）。窗口与最近全文条数来自共享预算；
     // breakdown 若取全部活跃消息不截断，会严重高估 history。
@@ -161,8 +169,8 @@ router.get('/:bookId/context-breakdown', async (req, res, next) => {
       if (m.role === 'tool') toolTokens += t; else chatTokens += t;
     });
 
-    const outputReserve = chatModelOptions(cfg.model).maxOutputTokens;
-    const schemaEst = schemaTokens();
+    const outputReserve = assembled.budget ? assembled.budget.maxOutputTokens : chatModelOptions(cfg.model).maxOutputTokens;
+    const schemaEst = assembled.budget ? assembled.budget.toolSchemaTokens : schemaTokens();
     const systemTotal = estimateTokens(messages[0]?.content || '');
     const providerTotal = assembled.parts.reduce((s, p) => s + p.tokens, 0);
     const estimatedPrompt = systemTotal + chatTokens + toolTokens + schemaEst;
@@ -369,24 +377,40 @@ async function readStreamGuarded(res, onEvent, opts) {
 //   后扣零进展预算继续，不再炸穿调用方；__userAbort/signal aborted 必须重抛；
 // ③零进展预算：异常轮不计入 maxCont，只扣 CONTINUATION_ZERO_PROGRESS_MAX（连续超 MAX 才
 //   退出）；200 但内容为空照旧 break（那是模型行为不是网络，不占预算）。
-async function continueNonStream(bookId, convo, cfg, partial, signal = null, maxCont = CONTINUATION_MAX, conversationId = null) {
+async function continueNonStream(bookId, convo, cfg, partial, signal = null, maxCont = CONTINUATION_MAX, conversationId = null, budgetOpts = {}) {
   let content = partial || '';
   let reasoning = '';
   let usage = null;
-  const maxOut = chatModelOptions(cfg.model).maxOutputTokens;
+  let stillTruncated = true;
+  let pauseReason = null;
+  const { resolveContextWindow } = require('../llm');
+  const activeWindow = budgetOpts.contextWindow || resolveContextWindow(cfg.model);
+  const desiredMaxOut = budgetOpts.maxOutputTokens || chatModelOptions(cfg.model).maxOutputTokens;
   let zeroUsed = 0; // 已消耗的零进展轮数（异常轮；连续超 CONTINUATION_ZERO_PROGRESS_MAX 才退出）
   for (let i = 0; i < maxCont;) {
     const contConvo = [...convo, { role: 'assistant', content }, { role: 'user', content: CONTINUE_NUDGE }];
+    const stepVerdict = evaluateStepBudget({
+      contextWindow: activeWindow,
+      desiredMaxOutputTokens: desiredMaxOut,
+      toolSchemaTokens: 0,
+      messages: contConvo,
+    });
+    if (stepVerdict.action === 'pause') {
+      pauseReason = 'context_budget';
+      stillTruncated = true;
+      break;
+    }
+    const stepMaxOut = stepVerdict.maxOutputTokens;
     const t0 = Date.now();
     let data;
     try {
       data = await postChatJson({
         baseUrl: cfg.baseUrl, apiKey: cfg.apiKey, signal,
-        body: { model: cfg.model, messages: contConvo, max_tokens: maxOut, temperature: 0.7 },
+        body: { model: cfg.model, messages: stepVerdict.messages, max_tokens: stepMaxOut, temperature: 0.7 },
       });
     } catch (e) {
       if ((e && e.__userAbort) || (signal && signal.aborted)) throw e; // 用户取消：原样重抛，不得吞掉
-      llmCallLog.record({ bookId, conversationId, scope: 'chat-continue', model: cfg.model, baseUrl: cfg.baseUrl, outputReserve: maxOut, status: 'error', error: String((e && e.message) || e).slice(0, 300), durationMs: Date.now() - t0 });
+      llmCallLog.record({ bookId, conversationId, scope: 'chat-continue', model: cfg.model, baseUrl: cfg.baseUrl, outputReserve: stepMaxOut, status: 'error', error: String((e && e.message) || e).slice(0, 300), durationMs: Date.now() - t0 });
       zeroUsed++; // 异常轮不计入 maxCont，只扣零进展预算
       if (zeroUsed > CONTINUATION_ZERO_PROGRESS_MAX) break;
       continue;
@@ -395,29 +419,26 @@ async function continueNonStream(bookId, convo, cfg, partial, signal = null, max
     if (data.usage) usage = data.usage;
     const msg = data.choices?.[0]?.message || {};
     const finishReason = data.choices?.[0]?.finish_reason || '';
-    llmCallLog.record({ bookId, conversationId, scope: 'chat-continue', model: cfg.model, baseUrl: cfg.baseUrl, ...usageFields(data.usage), outputReserve: maxOut, finishReason, status: 'ok', durationMs: Date.now() - t0 });
+    llmCallLog.record({ bookId, conversationId, scope: 'chat-continue', model: cfg.model, baseUrl: cfg.baseUrl, ...usageFields(data.usage), outputReserve: stepMaxOut, finishReason, status: 'ok', durationMs: Date.now() - t0 });
     const added = msg.content || '';
     if (added) content += added;
     if (msg.reasoning_content) reasoning += (reasoning ? '\n' : '') + msg.reasoning_content;
+    stillTruncated = finishReason === 'length';
     if (finishReason !== 'length' || !added.trim()) break; // 完成，或续写没吐出东西（防空转）
   }
-  return { content, reasoning, usage };
+  return { content, reasoning, usage, stillTruncated, pauseReason };
 }
 
 // 流式续写：从半截正文无缝续写，新正文继续以 content 事件推送（前端天然追加）
-// 返回 { content, usage, stillTruncated }：usage 取最后一轮用量（prompt 最大、最贴近当前上下文），
+// 返回 { content, usage, stillTruncated, pauseReason }：usage 取最后一轮用量（prompt 最大、最贴近当前上下文），
 // 供调用方计入上下文仪表；stillTruncated 供调用方归一 finishReason（S2-04）。
-// M3：signal 贯穿（断连即拆续写轮；aborted 时 postChat 起飞前即抛，catch 记台账后终止循环）。
-// 2026-09-30 抗短连加固：循环重构为「有进展轮计入 maxCont + 零进展轮扣独立预算」——
-// 零进展轮（本轮 catch 且零新增，或正常结束但零新增且仍截断）不再立刻放弃续写，只扣
-// CONTINUATION_ZERO_PROGRESS_MAX 预算；**连续零进展超过 MAX**、非截断或 signal abort 才退出。
-// 每轮仍先推 recovering 事件；abort 前置检查保证断连后零调用。
-async function streamContinue(bookId, baseUrl, apiKey, model, convo, partial, send, signal = null, maxCont = CONTINUATION_MAX, conversationId = null) {
+async function streamContinue(bookId, baseUrl, apiKey, model, convo, partial, send, signal = null, maxCont = CONTINUATION_MAX, conversationId = null, budgetOpts = {}) {
   let content = partial || '';
   let lastUsage = null;
-  const maxOut = chatModelOptions(model).maxOutputTokens;
-  // S2-04：最后一轮是否仍截断（premature/length）——调用方据此归一 finishReason，
-  // 供 normalizeFinish 区分「已补齐（stop）」与「补不齐（仍 length，半句=部分结果）」。
+  let pauseReason = null;
+  const { resolveContextWindow } = require('../llm');
+  const activeWindow = budgetOpts.contextWindow || resolveContextWindow(model);
+  const desiredMaxOut = budgetOpts.maxOutputTokens || chatModelOptions(model).maxOutputTokens;
   let stillTruncated = true;
   let progressRounds = 0;   // 有进展轮计数（≤ maxCont）
   let zeroUsed = 0;         // 已消耗的零进展轮数（连续计；> CONTINUATION_ZERO_PROGRESS_MAX 才退出）
@@ -425,9 +446,21 @@ async function streamContinue(bookId, baseUrl, apiKey, model, convo, partial, se
   for (;;) {
     if (progressRounds >= maxCont || zeroUsed > CONTINUATION_ZERO_PROGRESS_MAX) break;
     if (signal && signal.aborted) break; // M3：断连即拆——不再发起任何续写调用
+    const contConvo = [...convo, { role: 'assistant', content }, { role: 'user', content: CONTINUE_NUDGE }];
+    const stepVerdict = evaluateStepBudget({
+      contextWindow: activeWindow,
+      desiredMaxOutputTokens: desiredMaxOut,
+      toolSchemaTokens: 0,
+      messages: contConvo,
+    });
+    if (stepVerdict.action === 'pause') {
+      pauseReason = 'context_budget';
+      stillTruncated = true;
+      break;
+    }
+    const stepMaxOut = stepVerdict.maxOutputTokens;
     round++;
     send({ type: 'recovering', reason: 'continue', round });
-    const contConvo = [...convo, { role: 'assistant', content }, { role: 'user', content: CONTINUE_NUDGE }];
     let finishReason = '';
     let premature = true;
     let added = '';
@@ -435,7 +468,7 @@ async function streamContinue(bookId, baseUrl, apiKey, model, convo, partial, se
     let roundUsage = null;
     try {
       const res = await postChat(baseUrl, apiKey, {
-        model, messages: contConvo, max_tokens: maxOut, temperature: 0.7, stream: true,
+        model, messages: stepVerdict.messages, max_tokens: stepMaxOut, temperature: 0.7, stream: true,
         stream_options: { include_usage: true },
       }, { signal, timeoutMs: REQUEST_TIMEOUT_MS });
       const r = await readStreamGuarded(res, (json, choice) => {
@@ -446,10 +479,10 @@ async function streamContinue(bookId, baseUrl, apiKey, model, convo, partial, se
       finishReason = r.finishReason;
       premature = r.premature;
       if (r.usage) { lastUsage = r.usage; roundUsage = r.usage; }
-      llmCallLog.record({ bookId, conversationId, scope: 'chat-stream-continue', model, baseUrl, ...usageFields(roundUsage), outputReserve: maxOut, finishReason: finishReason || (premature ? 'premature' : ''), status: 'ok', durationMs: Date.now() - t0 });
+      llmCallLog.record({ bookId, conversationId, scope: 'chat-stream-continue', model, baseUrl, ...usageFields(roundUsage), outputReserve: stepMaxOut, finishReason: finishReason || (premature ? 'premature' : ''), status: 'ok', durationMs: Date.now() - t0 });
     } catch (e) {
       premature = true;
-      llmCallLog.record({ bookId, conversationId, scope: 'chat-stream-continue', model, baseUrl, outputReserve: maxOut, status: 'error', error: String((e && e.message) || e).slice(0, 300), durationMs: Date.now() - t0 });
+      llmCallLog.record({ bookId, conversationId, scope: 'chat-stream-continue', model, baseUrl, outputReserve: stepMaxOut, status: 'error', error: String((e && e.message) || e).slice(0, 300), durationMs: Date.now() - t0 });
     }
     stillTruncated = premature || finishReason === 'length';
     if (added.trim()) {
@@ -461,7 +494,7 @@ async function streamContinue(bookId, baseUrl, apiKey, model, convo, partial, se
       zeroUsed++;               // 零进展轮：不计入 maxCont，扣零进展预算（连续超 MAX 才退出）
     }
   }
-  return { content, usage: lastUsage, stillTruncated };
+  return { content, usage: lastUsage, stillTruncated, pauseReason };
 }
 
 // 首轮流「零外发」传输类失败重试判据（纯函数；2026-09-30 抗短连加固 C，导出供表驱动单测）：
@@ -669,22 +702,40 @@ async function enforceFreshRead(bookId, convo, cfg, hooks, signal, requiredReads
     hooks._readCorrectionDone = true;
     hooks._runBudget ||= runPolicy.createBudget();
     const budgetReason = runPolicy.stopReason(hooks._runBudget, { aborted: signal?.aborted, resultChars: hooks._toolCharsUsed });
-    const maxOut = chatModelOptions(cfg.model).maxOutputTokens;
+    const activeSchemas = hooks._activeSchemas || WRITING_SCHEMAS;
+    const activeSchemaT = hooks._activeSchemaTokens ?? schemaTokens();
+    const { resolveContextWindow } = require('../llm');
+    const activeWin = hooks._contextWindow || resolveContextWindow(cfg.model);
+    const desiredMaxOut = hooks._maxOutputTokens || chatModelOptions(cfg.model).maxOutputTokens;
     if (!budgetReason && !signal?.aborted) {
+      const retryMsgs = [...convo, { role: 'user', content: runPolicy.freshReadNudge(requiredReads) }];
+      const stepVerdict = evaluateStepBudget({
+        contextWindow: activeWin,
+        desiredMaxOutputTokens: desiredMaxOut,
+        toolSchemaTokens: activeSchemaT,
+        messages: retryMsgs,
+        lastUsage: hooks._lastUsage || null,
+      });
+      if (stepVerdict.action === 'pause') {
+        hooks._runState = runPolicy.pausedState('context_budget', hooks._runBudget);
+        return { ok: false, text: '', code: 'context_budget', verdict };
+      }
+      const maxOut = stepVerdict.maxOutputTokens;
       const t0 = Date.now();
       try {
         hooks._runBudget.steps++;
         const response = await postChat(cfg.baseUrl, cfg.apiKey, {
           model: cfg.model,
-          messages: [...convo, { role: 'user', content: runPolicy.freshReadNudge(requiredReads) }],
-          max_tokens: maxOut, temperature: 0.7, tools: WRITING_SCHEMAS,
+          messages: stepVerdict.messages,
+          max_tokens: maxOut, temperature: 0.7, tools: activeSchemas,
         }, { signal });
         const data = await response.json();
+        if (data.usage) hooks._lastUsage = data.usage;
         const msg = data.choices?.[0]?.message || {};
         const finishReason = data.choices?.[0]?.finish_reason || '';
         llmCallLog.record({
           bookId, conversationId: hooks._conversationId, scope: 'chat-readverify-retry', model: cfg.model, baseUrl: cfg.baseUrl,
-          ...usageFields(data.usage), outputReserve: maxOut, schemaTokens: schemaTokens(),
+          ...usageFields(data.usage), outputReserve: maxOut, schemaTokens: activeSchemaT,
           finishReason, status: 'ok', durationMs: Date.now() - t0,
         });
         const calls = (msg.tool_calls || []).filter(tc => tc && tc.function && tc.function.name);
@@ -729,8 +780,12 @@ async function followUpRounds(bookId, convo, cfg, hooks, maxRounds = FOLLOWUP_MA
   } catch (error) {
     if (error.code !== 'RUN_PAUSED') throw error;
   }
-  if (hooks._runState?.status === 'paused' || hooks._runState?.status === 'awaiting_confirmation') {
+  if (hooks._runState?.status === 'awaiting_confirmation') {
     result.content = runPolicy.stateText(hooks._runState);
+  } else if (hooks._runState?.status === 'paused') {
+    if (hooks._runState.reason !== 'context_budget' || !String(result.content || '').trim()) {
+      result.content = runPolicy.stateText(hooks._runState);
+    }
   } else if (hooks._runState?.status !== 'cancelled') {
     hooks._runState = { status: 'finished', steps: hooks._runBudget.steps };
   }
@@ -738,17 +793,42 @@ async function followUpRounds(bookId, convo, cfg, hooks, maxRounds = FOLLOWUP_MA
 }
 
 async function runFollowUpRounds(bookId, convo, cfg, hooks, maxRounds, signal) {
-  const requestStep = async (...args) => {
+  const { resolveContextWindow } = require('../llm');
+  const activeSchemas = hooks._activeSchemas || WRITING_SCHEMAS;
+  const activeSchemaT = hooks._activeSchemaTokens ?? schemaTokens();
+  const activeWin = hooks._contextWindow || resolveContextWindow(cfg.model);
+  const desiredMaxOut = hooks._maxOutputTokens || chatModelOptions(cfg.model).maxOutputTokens;
+
+  const requestStep = async (baseUrl, apiKey, body, opts) => {
     const reason = runPolicy.stopReason(hooks._runBudget, { aborted: signal?.aborted, resultChars: hooks._toolCharsUsed });
     if (reason) {
       hooks._runState = runPolicy.pausedState(reason, hooks._runBudget);
       throw Object.assign(new Error(reason), { code: 'RUN_PAUSED' });
     }
+    const stepSchemaT = body && Array.isArray(body.tools) && body.tools.length ? activeSchemaT : 0;
+    const stepVerdict = evaluateStepBudget({
+      contextWindow: activeWin,
+      desiredMaxOutputTokens: body.max_tokens || desiredMaxOut,
+      toolSchemaTokens: stepSchemaT,
+      messages: body.messages,
+      lastUsage: hooks._lastUsage || null,
+    });
+    if (stepVerdict.action === 'pause') {
+      hooks._runState = runPolicy.pausedState('context_budget', hooks._runBudget);
+      throw Object.assign(new Error('context_budget'), { code: 'RUN_PAUSED' });
+    }
+    if (stepVerdict.foldedCount > 0 && body.messages === convo) {
+      convo.splice(0, convo.length, ...stepVerdict.messages);
+    }
     hooks._runBudget.steps++;
-    return postChat(...args);
+    return postChat(baseUrl, apiKey, {
+      ...body,
+      messages: stepVerdict.messages,
+      max_tokens: stepVerdict.maxOutputTokens,
+    }, opts);
   };
   const out = { content: '', reasoning: '', usage: null };
-  const maxOut = chatModelOptions(cfg.model).maxOutputTokens;
+  const maxOut = desiredMaxOut;
   for (let round = 0; round < maxRounds; round++) {
     // M3：断连即停——signal 已 abort 时返回已累积产出，不再发起本轮及后续任何 LLM 调用
     const reason = runPolicy.stopReason(hooks._runBudget, { aborted: signal?.aborted, resultChars: hooks._toolCharsUsed });
@@ -757,9 +837,7 @@ async function runFollowUpRounds(bookId, convo, cfg, hooks, maxRounds, signal) {
       return out;
     }
     const allowTools = true;
-    // 后续轮是非流式：整轮期间后端一句都不推给前端。2026-09-13 实测一轮写作最多 4 次调用、
-    // 后续 3 轮合计静默 30~60 秒（书#18：首轮 25s 后还有 7s+18.6s+8.4s 完全无事件），
-    // 作者观感就是「卡死」。每轮起飞前推一条阶段事件，前端据此显示「已等待 N 秒」。
+    // 后续轮是非流式：整轮期间后端一句都不推给前端。每轮起飞前推一条阶段事件。
     if (hooks.onPhase) {
       try { hooks.onPhase('followup-round', { round: round + 1, total: maxRounds }); } catch { /* 提示失败不影响生成 */ }
     }
@@ -769,14 +847,17 @@ async function runFollowUpRounds(bookId, convo, cfg, hooks, maxRounds, signal) {
       messages: convo,
       max_tokens: maxOut,
       temperature: 0.7,
-      ...(allowTools ? { tools: WRITING_SCHEMAS } : {}),
+      ...(allowTools ? { tools: activeSchemas } : {}),
     }, { signal });
     const data = await res.json();
-    if (data.usage) out.usage = data.usage;
+    if (data.usage) {
+      out.usage = data.usage;
+      hooks._lastUsage = data.usage;
+    }
     const msg = data.choices?.[0]?.message || {};
     const toolCalls = msg.tool_calls || [];
     const finishReason = data.choices?.[0]?.finish_reason || '';
-    llmCallLog.record({ bookId, conversationId: hooks._conversationId, scope: 'chat-followup', model: cfg.model, baseUrl: cfg.baseUrl, ...usageFields(data.usage), outputReserve: maxOut, schemaTokens: allowTools ? schemaTokens() : 0, finishReason, status: 'ok', durationMs: Date.now() - t0 });
+    llmCallLog.record({ bookId, conversationId: hooks._conversationId, scope: 'chat-followup', model: cfg.model, baseUrl: cfg.baseUrl, ...usageFields(data.usage), outputReserve: maxOut, schemaTokens: allowTools ? activeSchemaT : 0, finishReason, status: 'ok', durationMs: Date.now() - t0 });
     if (msg.content) out.content += (out.content ? '\n' : '') + msg.content;
     if (msg.reasoning_content) out.reasoning += (out.reasoning ? '\n' : '') + msg.reasoning_content;
     // pi 防护：截断轮的 tool_calls 不执行；无工具轮必须直接产出正文
@@ -787,10 +868,27 @@ async function runFollowUpRounds(bookId, convo, cfg, hooks, maxRounds, signal) {
     if (!toolCalls.length || finishReason === 'length') {
       // 写正文轮被 length 截断且已有正文 → 回灌半截无工具续写补齐（最多 CONTINUATION_MAX 次）
       if (finishReason === 'length' && out.content && out.content.trim()) {
-        const cont = await continueNonStream(bookId, convo, cfg, out.content, signal, CONTINUATION_MAX, hooks._conversationId);
+        const cont = await continueNonStream(bookId, convo, cfg, out.content, signal, CONTINUATION_MAX, hooks._conversationId, {
+          contextWindow: activeWin,
+          maxOutputTokens: maxOut,
+        });
         out.content = cont.content;
         if (cont.reasoning) out.reasoning += (out.reasoning ? '\n' : '') + cont.reasoning;
-        if (cont.usage) out.usage = cont.usage;
+        if (cont.usage) {
+          out.usage = cont.usage;
+          hooks._lastUsage = cont.usage;
+        }
+        if (cont.pauseReason === 'context_budget') {
+          hooks._runState = runPolicy.pausedState('context_budget', hooks._runBudget);
+          return out;
+        }
+        if (cont.stillTruncated) {
+          hooks._runState = runPolicy.pausedState('output_truncated', hooks._runBudget);
+          return out;
+        }
+      } else if (finishReason === 'length' && !out.content.trim()) {
+        hooks._runState = runPolicy.pausedState('output_truncated', hooks._runBudget);
+        return out;
       }
       // 无工具收尾轮的两类「假收尾」（2026-09-10 两次用户反馈，同一病根的两个变体）：
       //   a) GLM 系以 <tool_call> 文本标记表达调用意图 → C6 清洗后正文为空；
@@ -846,15 +944,18 @@ async function runFollowUpRounds(bookId, convo, cfg, hooks, maxRounds, signal) {
             max_tokens: maxOut,
             temperature: 0.7,
             // 需要工具才能完成的意图必须带工具重试，否则模型只能再吐一句过渡语
-            ...(retryWithTools ? { tools: WRITING_SCHEMAS } : {}),
+            ...(retryWithTools ? { tools: activeSchemas } : {}),
           }, { signal });
           const retryData = await retryRes.json();
-          if (retryData.usage) out.usage = retryData.usage;
+          if (retryData.usage) {
+            out.usage = retryData.usage;
+            hooks._lastUsage = retryData.usage;
+          }
           const retryMsg = retryData.choices?.[0]?.message || {};
           llmCallLog.record({
             bookId, conversationId: hooks._conversationId, scope: 'chat-followup-retry', model: cfg.model, baseUrl: cfg.baseUrl,
             ...usageFields(retryData.usage), outputReserve: maxOut,
-            schemaTokens: retryWithTools ? schemaTokens() : 0,
+            schemaTokens: retryWithTools ? activeSchemaT : 0,
             finishReason: retryData.choices?.[0]?.finish_reason || '', status: 'ok',
             durationMs: Date.now() - t1,
           });
@@ -923,15 +1024,18 @@ async function runFollowUpRounds(bookId, convo, cfg, hooks, maxRounds, signal) {
             ],
             max_tokens: maxOut,
             temperature: 0.7,
-            tools: WRITING_SCHEMAS,
+            tools: activeSchemas,
           }, { signal });
           const fixData = await fixRes.json();
-          if (fixData.usage) out.usage = fixData.usage;
+          if (fixData.usage) {
+            out.usage = fixData.usage;
+            hooks._lastUsage = fixData.usage;
+          }
           const fixMsg = fixData.choices?.[0]?.message || {};
           const fixFinish = fixData.choices?.[0]?.finish_reason || '';
           llmCallLog.record({
             bookId, scope: 'chat-writeclaim-retry', model: cfg.model, baseUrl: cfg.baseUrl,
-            ...usageFields(fixData.usage), outputReserve: maxOut, schemaTokens: schemaTokens(),
+            ...usageFields(fixData.usage), outputReserve: maxOut, schemaTokens: activeSchemaT,
             finishReason: fixFinish, status: 'ok', durationMs: Date.now() - t2,
           });
           const fixCalls = (fixMsg.tool_calls || []).filter(tc => tc && tc.function && tc.function.name);
@@ -1010,11 +1114,140 @@ async function runFollowUpRounds(bookId, convo, cfg, hooks, maxRounds, signal) {
 }
 
 // 给系统提示词追加工具使用说明（拼在 messages[0] 的 system 上）
-function withToolGuide(messages) {
+function withToolGuide(messages, guideText = TOOL_GUIDE) {
   if (messages.length && messages[0].role === 'system') {
-    messages[0] = { ...messages[0], content: messages[0].content + TOOL_GUIDE };
+    messages[0] = { ...messages[0], content: messages[0].content + guideText };
   }
   return messages;
+}
+
+// Wave 2A: Unified pre-flight token allocator for Writing Chat.
+// Deducts active (tiered or full) tool schemas, TOOL_GUIDE, toolHistory, active summary
+// blocks, current user input, adaptive maxOutputTokens, and framing BEFORE calling
+// context.assembleDetailed, then passes unused system headroom to conversation history.
+async function assembleWritingChatMessages(book, userContent, chapterId, historyLimit = undefined, conversationId = null, options = {}) {
+  const { llmConfig, resolveContextWindow } = require('../llm');
+  const context = require('../context');
+  const { extractScopeOptions, narrativeScope: resolveScope } = require('../domain/narrativeScope');
+  const scopeOpts = extractScopeOptions(options);
+  const cfg = llmConfig();
+  const activeWindow = resolveContextWindow(cfg.model);
+
+  const historyHint = resolveHistoryBudget(activeWindow, 0);
+  const effectiveLimit = Number.isInteger(historyLimit) && historyLimit > 0
+    ? historyLimit
+    : historyHint.messageLimit;
+  const history = require('../conversations/history-selection').selectHistory({
+    conversationId,
+    bookId: book.id,
+    limit: effectiveLimit,
+  });
+  const factRows = conversationId
+    ? db.all('SELECT tools_json FROM messages WHERE conversation_id = ? AND tools_json IS NOT NULL ORDER BY id DESC LIMIT ?', [conversationId, effectiveLimit]).reverse()
+    : db.all('SELECT tools_json FROM messages WHERE book_id = ? AND tools_json IS NOT NULL ORDER BY id DESC LIMIT ?', [book.id, effectiveLimit]).reverse();
+
+  let preScope = null;
+  try {
+    if (chapterId || Object.keys(scopeOpts).length) {
+      preScope = resolveScope(book.id, chapterId, null, scopeOpts);
+    }
+  } catch { preScope = null; }
+  const toolHistory = require('../chat/tool-history').historyFacts(factRows, book.id, preScope);
+
+  const summaryBlocks = [];
+  const conversationalHistory = [];
+  for (const m of history) {
+    if (m && m.role === 'system') {
+      if (typeof m.content === 'string' && m.content.trim()) summaryBlocks.push(m.content);
+    } else if (m) {
+      conversationalHistory.push(m);
+    }
+  }
+
+  const reminder = '\n\n（创作提醒：严格遵守最上方系统提示的全部准则——遵循世界观与人物卡设定、与前情记忆保持连贯、文风统一；'
+    + (book.mode === 'direct'
+      ? '作者要求续写时直接输出正文，不要附加解释。）'
+      : '拿不准的地方必须按【需要确认】格式停下询问；作者要求续写时直接输出正文，不要附加解释。）');
+
+  const budget = allocateInteractiveTokenBudget({
+    surface: 'writing',
+    mode: 'writing',
+    model: cfg.model,
+    contextWindow: activeWindow,
+    hasBookSnapshot: true,
+    toolHistoryText: toolHistory,
+    summaries: summaryBlocks,
+    currentMessage: userContent + reminder,
+  });
+
+  const ctx = {
+    book,
+    chapterId,
+    db,
+    query: userContent,
+    systemTokenBudget: Math.max(1, budget.snapshotBudget),
+    ...scopeOpts,
+  };
+  const assembled = await context.assembleDetailed(ctx);
+  let assembledText = assembled.text || '';
+  const hardSystemCap = Math.max(1, budget.remainingBudget);
+  if (estimateTokens(assembledText) > hardSystemCap) {
+    assembledText = context.truncateToTokens(assembledText, hardSystemCap);
+  }
+  const actualSystemTokens = estimateTokens(assembledText);
+  // Unused system/snapshot headroom flows directly to conversation history
+  const effectiveHistoryBudget = Math.max(0, budget.remainingBudget - actualSystemTokens);
+
+  const finalHistoryBudget = resolveHistoryBudget(activeWindow, Math.max(0, budget.snapshotBudget - actualSystemTokens));
+  const recentStart = conversationalHistory.length - finalHistoryBudget.recentFullCount;
+  const trimmedAll = conversationalHistory.map((m, i) => {
+    const isRecent = i >= recentStart;
+    const content = (m.summary || isRecent)
+      ? m.content
+      : trimHistoryTextToTokens(m.content, finalHistoryBudget.oldMaxTokens);
+    return { role: m.role, content };
+  });
+
+  // Enforce effectiveHistoryBudget by keeping the newest turns that fit
+  const boundedHistory = [];
+  let usedHistoryTokens = 0;
+  for (let i = trimmedAll.length - 1; i >= 0; i--) {
+    const t = estimateTokens(trimmedAll[i].content || '') + 4;
+    if (boundedHistory.length > 0 && usedHistoryTokens + t > effectiveHistoryBudget) break;
+    if (usedHistoryTokens + t <= effectiveHistoryBudget) {
+      boundedHistory.unshift(trimmedAll[i]);
+      usedHistoryTokens += t;
+    } else if (effectiveHistoryBudget >= 64) {
+      boundedHistory.unshift({
+        role: trimmedAll[i].role,
+        content: trimHistoryTextToTokens(trimmedAll[i].content, Math.max(32, effectiveHistoryBudget - 8)),
+      });
+      break;
+    }
+  }
+
+  const system = [
+    assembledText,
+    toolHistory ? '<tool_history>\n' + context.escapeXml(toolHistory) + '\n</tool_history>' : '',
+    ...summaryBlocks,
+  ].filter(Boolean).join('\n') + (budget.toolGuideText || '');
+
+  return {
+    messages: [
+      { role: 'system', content: system },
+      ...boundedHistory,
+      { role: 'user', content: userContent + reminder },
+    ],
+    retrieval: ctx.retrievalHits || [],
+    parts: assembled.parts || [],
+    budget: {
+      ...budget,
+      actualSystemTokens,
+      effectiveHistoryBudget,
+    },
+    writingTarget: ctx.writingTarget,
+    narrativeScope: ctx.narrativeScope || null,
+  };
 }
 
 // ---------------- 上下文压缩 ----------------
@@ -1117,8 +1350,8 @@ router.post('/:bookId/chat', async (req, res, next) => {
 
     const userContent = content.trim();
 
-    // 先组装消息（此时新消息还未入库，buildChatMessages 会把它拼在末尾）——S3-03 起按会话取历史
-    const { messages, retrieval, parts, writingTarget, narrativeScope } = await buildChatMessages(
+    // 先组装消息（统一预检预算分配 + 分层工具面 + 系统余量让渡历史）——S3-03 起按会话取历史
+    const { messages, retrieval, parts, writingTarget, narrativeScope, budget: writingBudget } = await assembleWritingChatMessages(
       book, userContent, effectiveChapterId, HISTORY_MESSAGE_LIMIT, conv.id, scopeOptions
     );
 
@@ -1131,8 +1364,10 @@ router.post('/:bookId/chat', async (req, res, next) => {
 
     const { llmConfig } = require('../llm');
     const cfg = llmConfig();
-    const maxOut = chatModelOptions(cfg.model).maxOutputTokens;
-    const convo = withToolGuide([...messages]);
+    const activeSchemas = writingBudget.activeSchemas || WRITING_SCHEMAS;
+    const activeSchemaT = writingBudget.toolSchemaTokens ?? schemaTokens();
+    const maxOut = writingBudget.maxOutputTokens || chatModelOptions(cfg.model).maxOutputTokens;
+    const convo = [...messages];
     const comp = convoComposition(convo);
     const toolEvents = [];
     const actions = [];
@@ -1143,6 +1378,10 @@ router.post('/:bookId/chat', async (req, res, next) => {
       _chapterId: (writingTarget && (writingTarget.targetChapterId || writingTarget.anchorChapterId)) || effectiveChapterId,
       _narrativeScope: narrativeScope || null,
       _scopeOptions: scopeOptions,
+      _activeSchemas: activeSchemas,
+      _activeSchemaTokens: activeSchemaT,
+      _contextWindow: writingBudget.contextWindow,
+      _maxOutputTokens: maxOut,
       // S5-02 / R01：本运行的真实读取凭据/失败尝试（共享执行器写入）
       _readReceipts: [],
       _readAttempts: [],
@@ -1161,23 +1400,31 @@ router.post('/:bookId/chat', async (req, res, next) => {
         messages: convo,
         max_tokens: maxOut,
         temperature: 0.7,
-        tools: WRITING_SCHEMAS,
+        tools: activeSchemas,
       }, { signal: runAbort.signal });
       const data = await res.json();
       if (runAbort.signal.aborted) return;
+      if (data.usage) hooks._lastUsage = data.usage;
       const msg = data.choices?.[0]?.message || {};
       const toolCalls = msg.tool_calls || [];
       const finishReason = data.choices?.[0]?.finish_reason || '';
       lastFinishReason = finishReason;
-      llmCallLog.record({ bookId, conversationId: conv.id, scope: 'chat', model: cfg.model, baseUrl: cfg.baseUrl, ...usageFields(data.usage), systemTokens: comp.sysT, historyTokens: comp.histT, toolTokens: comp.toolT, schemaTokens: schemaTokens(), outputReserve: maxOut, finishReason, status: 'ok', durationMs: Date.now() - t0, partsJson: partsJsonOf(parts) });
+      llmCallLog.record({ bookId, conversationId: conv.id, scope: 'chat', model: cfg.model, baseUrl: cfg.baseUrl, ...usageFields(data.usage), systemTokens: comp.sysT, historyTokens: comp.histT, toolTokens: comp.toolT, schemaTokens: activeSchemaT, outputReserve: maxOut, finishReason, status: 'ok', durationMs: Date.now() - t0, partsJson: partsJsonOf(parts) });
 
       // pi 防护：输出被截断（length）时 tool_calls 参数可能残缺，一律不执行
       if (finishReason === 'length') {
         if ((msg.content || '').trim()) {
           // 已有半截正文 → 回灌续写补齐
-          const cont = await continueNonStream(bookId, convo, cfg, msg.content, runAbort.signal, CONTINUATION_MAX, conv.id);
+          const cont = await continueNonStream(bookId, convo, cfg, msg.content, runAbort.signal, CONTINUATION_MAX, conv.id, {
+            contextWindow: writingBudget.contextWindow,
+            maxOutputTokens: maxOut,
+          });
           result = { content: cont.content, reasoning: cont.reasoning || (msg.reasoning_content || '') };
-          if (cont.content && cont.content.length > (msg.content || '').length) lastFinishReason = 'stop';
+          if (cont.pauseReason === 'context_budget') {
+            hooks._runState = runPolicy.pausedState('context_budget', hooks._runBudget);
+          } else if (!cont.stillTruncated && cont.content && cont.content.length > (msg.content || '').length) {
+            lastFinishReason = 'stop';
+          }
         } else {
           result = { content: '', reasoning: msg.reasoning_content || '' }; // 全被思考吃掉 → 交下方兜底重生成
         }
@@ -1557,9 +1804,12 @@ router.post('/:bookId/chat/stream', async (req, res) => {
       }
       actionStore.markExpiredNotified(unnotified.map(a => a.id));
     }
-    const { messages, retrieval, parts, writingTarget, narrativeScope } = await buildChatMessages(
+    const { messages, retrieval, parts, writingTarget, narrativeScope, budget: writingBudget } = await assembleWritingChatMessages(
       book, userContent, effectiveStreamChapterId, HISTORY_MESSAGE_LIMIT, conv.id, scopeOptions
     );
+    const activeSchemas = writingBudget.activeSchemas || WRITING_SCHEMAS;
+    const activeSchemaT = writingBudget.toolSchemaTokens ?? schemaTokens();
+    const effectiveMaxOut = writingBudget.maxOutputTokens || maxOut;
     userMsgId = db.run(
       // 契约 5：用户消息写来源页 source（续跑信封写来源页 source，无则 'system'）
       'INSERT INTO messages (book_id, conversation_id, role, content, source, created_at) VALUES (?, ?, ?, ?, ?, datetime(\'now\',\'localtime\'))',
@@ -1573,7 +1823,7 @@ router.post('/:bookId/chat/stream', async (req, res) => {
     // 先把本次召回的旧文片段推给前端展示
     if (retrieval.length) send({ type: 'retrieval', hits: retrieval });
 
-    const convo = withToolGuide([...messages]);
+    const convo = [...messages];
     const comp = convoComposition(convo);
     let actionCount = 0; // 待确认写动作数：>0 时本轮产出即确认卡，空正文不重生成
     const toolEvents = []; // 本轮工具事件：随助手消息落库（刷新后工具卡可回看）
@@ -1585,6 +1835,10 @@ router.post('/:bookId/chat/stream', async (req, res) => {
       _chapterId: (writingTarget && (writingTarget.targetChapterId || writingTarget.anchorChapterId)) || effectiveStreamChapterId,
       _narrativeScope: narrativeScope || null,
       _scopeOptions: scopeOptions,
+      _activeSchemas: activeSchemas,
+      _activeSchemaTokens: activeSchemaT,
+      _contextWindow: writingBudget.contextWindow,
+      _maxOutputTokens: effectiveMaxOut,
       // S5-02 / R01：本运行的真实读取凭据/失败尝试（共享执行器写入，模型自报不产生凭据）
       _readReceipts: [],
       _readAttempts: [],
@@ -1622,9 +1876,9 @@ router.post('/:bookId/chat/stream', async (req, res) => {
       toolCalls = []; // 重试前清空累积器：上次尝试的 tool_call 残片不得混入本次
       try {
         const upstream = await postChat(baseUrl, apiKey, {
-          model, messages: convo, max_tokens: maxOut, temperature: 0.7, stream: true,
+          model, messages: convo, max_tokens: effectiveMaxOut, temperature: 0.7, stream: true,
           stream_options: { include_usage: true },
-          tools: WRITING_SCHEMAS,
+          tools: activeSchemas,
         }, { signal: runAbort.signal, timeoutMs: STREAM_FIRST_BYTE_TIMEOUT_MS }); // A16：流式首字节超时（已放宽至 6 分钟，照顾推理模型思考期）；M3：断连即拆
         upstreamOk = true;
 
@@ -1650,7 +1904,10 @@ router.post('/:bookId/chat/stream', async (req, res) => {
         }, { stallMs: STREAM_STALL_TIMEOUT_MS, signal: runAbort.signal });
         finishReason = r.finishReason;
         firstPremature = r.premature;
-        if (r.usage) streamUsage = r.usage;
+        if (r.usage) {
+          streamUsage = r.usage;
+          hooks._lastUsage = r.usage;
+        }
       } catch (err) {
         // 首轮建连/流中断：不盲目追加（避免重复）；据半截是否为空决定“续传”或“fresh 无工具兜底”
         firstErr = err;
@@ -1661,7 +1918,7 @@ router.post('/:bookId/chat/stream', async (req, res) => {
       llmCallLog.record({
         bookId, conversationId: conv.id, scope: 'chat-stream', model, baseUrl,
         ...usageFields(streamUsage),
-        systemTokens: comp.sysT, historyTokens: comp.histT, toolTokens: comp.toolT, schemaTokens: schemaTokens(), outputReserve: maxOut,
+        systemTokens: comp.sysT, historyTokens: comp.histT, toolTokens: comp.toolT, schemaTokens: activeSchemaT, outputReserve: effectiveMaxOut,
         finishReason: finishReason || (firstPremature ? 'premature' : ''),
         status: upstreamOk ? 'ok' : 'error',
         error: upstreamOk ? '' : '首轮建连或流中断',
@@ -1715,8 +1972,14 @@ router.post('/:bookId/chat/stream', async (req, res) => {
       const truncated = (finishReason === 'length') || firstPremature;
       if (truncated && hasPartial) {
         // 已有半截正文 → 无工具流式续写（前端继续追加 content 事件，无缝）
-        const contRes = await streamContinue(bookId, baseUrl, apiKey, model, convo, fullContent, send, runAbort.signal, CONTINUATION_MAX, conv.id);
+        const contRes = await streamContinue(bookId, baseUrl, apiKey, model, convo, fullContent, send, runAbort.signal, CONTINUATION_MAX, conv.id, {
+          contextWindow: writingBudget.contextWindow,
+          maxOutputTokens: effectiveMaxOut,
+        });
         fullContent = contRes.content;
+        if (contRes.pauseReason === 'context_budget') {
+          hooks._runState = runPolicy.pausedState('context_budget', hooks._runBudget);
+        }
         // S2-04：续写补齐 → 按 stop 收尾；补不齐 → 保留 length（normalizeFinish 落 paused/output_truncated）
         finishReason = contRes.stillTruncated ? 'length' : 'stop';
         if (contRes.usage) streamUsage = contRes.usage; // 续写轮 usage 计入仪表（取最后一轮）
@@ -1838,22 +2101,29 @@ router.post('/:bookId/chat/stream', async (req, res) => {
       // 确认续跑完成（回复已入库）→ 标记一次性，防重复续跑（3.1 落库版走显式更新）
       if (resumeAction) actionStore.markResumeDone(resumeAction.id);
     }
-    // ---- 自动压缩：真实占用达到 窗口×压缩率 时触发（压缩到阈值以下，事件先于 done 推送） ----
-    // 组成估算与 usage 已随调用落库（llm_calls），此处直接读库
-    const usageNow = lastUsageView(bookId, conv.id);
-    if (!clientGone && usageNow && usageNow.prompt_tokens > 0) {
-      const { resolveContextWindow } = require('../llm');
-      const win = resolveContextWindow(model);
+    // ---- 自动压缩：与 Agent Chat 同口径按 history-only 预算触发，避免总 prompt_tokens 与历史 targetTokens 口径错配 ----
+    if (!clientGone) {
       const ratio = getCompressionRatio();
-      if (usageNow.prompt_tokens >= win * ratio) {
-        try {
-          // S3-04：统一压缩实现；发起压缩的运行就是当前运行自身（消息不再变），豁免活跃检查
-          const compacted = await require('../conversations/compression').compressConversation({
-            conversationId: conv.id, targetTokens: Math.floor(win * ratio * 0.8), signal: runAbort.signal, excludeRunId: runId,
-          });
-          if (compacted.coveredMessageIds.length) send({ type: 'auto_compact', archived: compacted.coveredMessageIds.length });
-        } catch (e) {
-          console.error('[auto_compact] 失败:', e.message);
+      const historyBudget = writingBudget && Number.isFinite(Number(writingBudget.effectiveHistoryBudget))
+        ? Math.floor(Number(writingBudget.effectiveHistoryBudget))
+        : 0;
+      if (historyBudget > 0) {
+        const activeRows = db.all(
+          'SELECT id, role, content FROM messages WHERE conversation_id = ? AND COALESCE(compressed, 0) = 0 ORDER BY id ASC',
+          [conv.id]
+        );
+        const activeHistoryTokens = estimateMessagesTokens(activeRows);
+        const threshold = Math.floor(historyBudget * ratio);
+        if (activeRows.length >= 3 && activeHistoryTokens >= threshold) {
+          try {
+            const targetTokens = Math.max(1, Math.floor(historyBudget * ratio * 0.8));
+            const compacted = await require('../conversations/compression').compressConversation({
+              conversationId: conv.id, targetTokens, signal: runAbort.signal, excludeRunId: runId,
+            });
+            if (compacted.coveredMessageIds.length) send({ type: 'auto_compact', archived: compacted.coveredMessageIds.length });
+          } catch (e) {
+            console.error('[auto_compact] 失败:', e.message);
+          }
         }
       }
     }
@@ -2057,6 +2327,7 @@ router.delete('/:bookId/chat', async (req, res, next) => {
 //（2026-09-30，直接调用+fetch 剧本 mock，compactBook 同款导出先例）
 router.compactBook = compactBook;
 router.buildCompressTranscript = buildCompressTranscript;
+router.assembleWritingChatMessages = assembleWritingChatMessages;
 router.followUpRounds = followUpRounds;
 router.streamContinue = streamContinue;
 router.continueNonStream = continueNonStream;
