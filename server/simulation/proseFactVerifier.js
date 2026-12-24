@@ -7,13 +7,14 @@
 // every run to simulation_render_verifications with Zero-Auto-Canon guarantees.
 const crypto = require('crypto');
 const db = require('../db');
+const llm = require('../llm');
+const contextBudget = require('../contextBudget');
 const runSvc = require('../runtime/run-service');
 const { DomainError } = require('../domain/errors');
 const { snapQuoteToParagraph } = require('../domain/chapterSummaryProposals');
 const { paragraphs } = require('../evidence/draftLexical');
-const { getModel } = require('../agent/model');
-const { loadSDK } = require('../agent/sdk');
 const orchestrator = require('./orchestrator');
+const budgetedAiRunner = require('./budgetedAiRunner');
 
 const VALID_MODALITIES = new Set([
   'objective_fact',
@@ -870,6 +871,162 @@ function loadRenderRow(bookId, simId, renderId) {
   return row;
 }
 
+function compactText(value, maxTokens) {
+  const s = String(value == null ? '' : value).trim();
+  if (!s) return '';
+  if (contextBudget.estimateTokens(s) <= maxTokens) return s;
+  return llm.fitTextToTokenBudget(s, maxTokens, { mode: 'head', suffix: '…' });
+}
+
+function projectVerificationPayload({
+  proseContent,
+  selectedTurns = [],
+  stateRows = [],
+  scratchpadProposals = [],
+  povCharacterId = null,
+  turnStart = 1,
+  turnEnd = 1,
+  tokenBudget = 8000,
+} = {}) {
+  const limit = Math.max(600, Math.floor(Number(tokenBudget) || 8000));
+  const proseBudget = Math.max(240, Math.floor(limit * 0.44));
+  const turnsBudget = Math.max(180, Math.floor(limit * 0.34));
+  const statesBudget = Math.max(80, Math.floor(limit * 0.14));
+  const proposalsBudget = Math.max(60, Math.floor(limit * 0.08));
+
+  let inputTruncated = false;
+  const rawProse = String(proseContent || '').trim();
+  let projectedProse = rawProse;
+  if (contextBudget.estimateTokens(rawProse) > proseBudget) {
+    projectedProse = llm.fitTextToTokenBudget(rawProse, proseBudget, {
+      mode: 'head',
+      suffix: '\n……（正文后段已按校验上下文预算裁剪）',
+    });
+    inputTruncated = true;
+  }
+
+  const turns = [];
+  let turnsUsed = 0;
+  for (const t of (Array.isArray(selectedTurns) ? selectedTurns : [])) {
+    if (!t || typeof t !== 'object') continue;
+    const obs = compactText(t.publicObservation || t.public_observation || '', 80);
+    const actions = (Array.isArray(t.actions) ? t.actions : [])
+      .map(a => {
+        if (!a || typeof a !== 'object') return null;
+        const action = compactText(a.action || a.publicAction || a.public_action || '', 90);
+        if (!action) return null;
+        return {
+          actor: String(a.characterName || a.character_name || `char:${a.characterId || '?'}`),
+          action,
+        };
+      })
+      .filter(Boolean);
+    const resolution = compactText(t.resolution || '', 110);
+    const entry = {
+      turn: Number(t.turn),
+      ...(obs ? { obs } : {}),
+      ...(actions.length ? { actions } : {}),
+      ...(resolution ? { resolution } : {}),
+    };
+    const cost = contextBudget.estimateTokens(JSON.stringify(entry));
+    if (turnsUsed + cost > turnsBudget && turns.length > 0) {
+      inputTruncated = true;
+      break;
+    }
+    turns.push(entry);
+    turnsUsed += cost;
+  }
+
+  const stateDeltas = [];
+  let statesUsed = 0;
+  for (const st of (Array.isArray(stateRows) ? stateRows : [])) {
+    if (!st || typeof st !== 'object') continue;
+    const item = {
+      turn: Number(st.turn),
+      characterId: Number(st.characterId ?? st.character_id),
+    };
+    const emo = compactText(st.emotionalState ?? st.emotional_state ?? '', 24);
+    const pub = compactText(st.publicAction ?? st.public_action ?? '', 60);
+    const desires = Array.isArray(st.desires) ? st.desires.slice(0, 3).map(d => compactText(d, 24)).filter(Boolean) : [];
+    const intentions = Array.isArray(st.intentions) ? st.intentions.slice(0, 3).map(i => compactText(i, 24)).filter(Boolean) : [];
+    if (emo) item.emotionalState = emo;
+    if (pub) item.publicAction = pub;
+    if (desires.length) item.desires = desires;
+    if (intentions.length) item.intentions = intentions;
+    if (povCharacterId && item.characterId === Number(povCharacterId)) {
+      const mono = compactText(st.innerMonologue ?? st.inner_monologue ?? '', 60);
+      if (mono) item.innerMonologue = mono;
+    }
+    if (Object.keys(item).length <= 2) continue;
+    const cost = contextBudget.estimateTokens(JSON.stringify(item));
+    if (statesUsed + cost > statesBudget && stateDeltas.length > 0) {
+      inputTruncated = true;
+      break;
+    }
+    stateDeltas.push(item);
+    statesUsed += cost;
+  }
+
+  const proposals = [];
+  let proposalsUsed = 0;
+  for (const p of (Array.isArray(scratchpadProposals) ? scratchpadProposals : [])) {
+    if (!p || typeof p !== 'object') continue;
+    const summary = compactText(p.summary || p.title || p.description || '', 50);
+    if (!summary) continue;
+    const item = {
+      id: p.id ?? undefined,
+      turn: parsePositiveInt(p.turn) || Number(turnStart),
+      summary,
+    };
+    const cost = contextBudget.estimateTokens(JSON.stringify(item));
+    if (proposalsUsed + cost > proposalsBudget && proposals.length > 0) {
+      inputTruncated = true;
+      break;
+    }
+    proposals.push(item);
+    proposalsUsed += cost;
+  }
+
+  const payload = {
+    turnRange: [Number(turnStart), Number(turnEnd)],
+    povCharacterId: povCharacterId != null ? Number(povCharacterId) : null,
+    proseContent: projectedProse,
+    turns,
+    stateDeltas,
+    scratchpadProposals: proposals,
+  };
+
+  let serialized = JSON.stringify(payload);
+  while (contextBudget.estimateTokens(serialized) > limit) {
+    inputTruncated = true;
+    if (payload.scratchpadProposals.length > 0) {
+      payload.scratchpadProposals.pop();
+    } else if (payload.stateDeltas.length > 0) {
+      payload.stateDeltas.pop();
+    } else if (payload.turns.length > 1) {
+      payload.turns.pop();
+    } else {
+      const overhead = contextBudget.estimateTokens(JSON.stringify({ ...payload, proseContent: '' }));
+      const nextProseBudget = Math.max(80, limit - overhead - 32);
+      if (contextBudget.estimateTokens(payload.proseContent) <= nextProseBudget) break;
+      payload.proseContent = llm.fitTextToTokenBudget(payload.proseContent, nextProseBudget, {
+        mode: 'head',
+        suffix: '…',
+      });
+      serialized = JSON.stringify(payload);
+      break;
+    }
+    serialized = JSON.stringify(payload);
+  }
+
+  return {
+    payload,
+    serialized,
+    estimatedTokens: contextBudget.estimateTokens(serialized),
+    inputTruncated,
+  };
+}
+
 async function verifySimulationRenderProse(bookId, simId, renderId, options = {}) {
   const bid = parsePositiveInt(bookId);
   if (!bid) throw new DomainError('VALIDATION_ERROR', 'bookId 必须是正整数', 400, { field: 'bookId' });
@@ -910,8 +1067,17 @@ async function verifySimulationRenderProse(bookId, simId, renderId, options = {}
 
     const modelOverride = options.modelOverride ?? options.model_override;
     let verified = null;
+    const diagnostics = {
+      mode: 'heuristic',
+      truncated: false,
+      heuristicFallback: false,
+      fallbackReason: null,
+      inputTruncated: false,
+      finishReason: null,
+    };
 
     if (typeof options.verifyRunner === 'function') {
+      diagnostics.mode = 'runner';
       const runnerOut = await options.verifyRunner({
         bookId: bid,
         simId: simKey,
@@ -929,12 +1095,13 @@ async function verifySimulationRenderProse(bookId, simId, renderId, options = {}
         modelOverride,
       });
       verified = normalizeRunnerVerificationOutput(runnerOut, proseContent, sim, selectedTurns);
+      if (!verified) {
+        diagnostics.heuristicFallback = true;
+        diagnostics.fallbackReason = 'runner_invalid_output';
+      }
     } else if (options.useLlm === true) {
+      diagnostics.mode = 'llm';
       try {
-        const [{ model, modelName }, { generateText }] = await Promise.all([
-          getModel({ role: 'fact_verifier', modelOverride }),
-          loadSDK(),
-        ]);
         const systemPrompt = [
           '你是小说导出前双向事实校验器（FActScore 正向原子核查 + 关键事件逆向覆盖率核查）。',
           '1. 将正文拆分为原子陈述，并标注模态：objective_fact / metaphor / rumor / false_belief / character_monologue。',
@@ -943,18 +1110,60 @@ async function verifySimulationRenderProse(bookId, simId, renderId, options = {}
           '4. 逆向核查推演关键事件是否被正文覆盖，遗漏项填入 omissions。',
           '严格输出 JSON：{"claims":[...],"omissions":[...],"totalKeyEvents":0,"coveredKeyEvents":0}',
         ].join('\n');
-        const userPrompt = JSON.stringify({
-          turnRange: [turnStart, turnEnd],
-          povCharacterId: render.pov_character_id ?? null,
+        const activeModelHint = typeof modelOverride === 'string' && modelOverride.trim()
+          ? modelOverride.trim()
+          : (modelOverride && typeof modelOverride === 'object' && modelOverride.model
+            ? String(modelOverride.model)
+            : llm.llmConfig().model);
+        const inputTokenBudget = options.inputTokenBudget || budgetedAiRunner.resolveInputTokenBudget(
+          activeModelHint,
+          4096,
+          { systemTokens: contextBudget.estimateTokens(systemPrompt), minTokens: 600 }
+        );
+        const projected = projectVerificationPayload({
           proseContent,
-          turns: selectedTurns,
-          characterStates: stateRows,
+          selectedTurns,
+          stateRows,
           scratchpadProposals: sim.scratchpad?.proposals || [],
+          povCharacterId: render.pov_character_id != null ? Number(render.pov_character_id) : null,
+          turnStart,
+          turnEnd,
+          tokenBudget: inputTokenBudget,
         });
-        const result = await generateText({ model, system: systemPrompt, prompt: userPrompt });
-        verified = normalizeRunnerVerificationOutput({ text: result?.text || '', modelName }, proseContent, sim, selectedTurns);
-      } catch (_) {
-        // Fall back to deterministic heuristic verifier
+        diagnostics.inputTruncated = projected.inputTruncated;
+
+        const runResult = await budgetedAiRunner.runBudgetedGenerateText({
+          role: 'verification',
+          modelRole: 'fact_verifier',
+          modelOverride,
+          operation: 'chat',
+          system: systemPrompt,
+          prompt: projected.serialized,
+          abortSignal: options.abortSignal || options.signal,
+          bookId: bid,
+          simulationId: simKey,
+          scope: 'prose_fact_verify',
+          generateTextImpl: options.generateTextImpl,
+          getModelImpl: options.getModelImpl,
+        });
+        diagnostics.finishReason = runResult.finishReason || null;
+        diagnostics.truncated = Boolean(runResult.truncated);
+
+        verified = normalizeRunnerVerificationOutput(
+          { text: runResult.text, modelName: runResult.modelName },
+          proseContent,
+          sim,
+          selectedTurns
+        );
+        if (!verified) {
+          diagnostics.heuristicFallback = true;
+          diagnostics.fallbackReason = runResult.truncated ? 'llm_output_truncated' : 'llm_invalid_json';
+        }
+      } catch (err) {
+        diagnostics.heuristicFallback = true;
+        diagnostics.fallbackReason = (err && (err.code || err.message))
+          ? String(err.code || err.message).slice(0, 160)
+          : 'llm_error';
       }
     }
 
@@ -991,7 +1200,12 @@ async function verifySimulationRenderProse(bookId, simId, renderId, options = {}
     );
 
     const row = db.get('SELECT * FROM simulation_render_verifications WHERE id = ?', [verificationId]);
-    return formatVerificationRow(row);
+    const formatted = formatVerificationRow(row);
+    formatted.truncated = diagnostics.truncated;
+    formatted.heuristicFallback = diagnostics.heuristicFallback;
+    formatted.fallbackReason = diagnostics.fallbackReason;
+    formatted.diagnostics = diagnostics;
+    return formatted;
   } finally {
     runSvc.releaseScopes(scopes, ownerId);
   }
@@ -1028,6 +1242,7 @@ module.exports = {
   verifySimulationRenderProse,
   listRenderVerifications,
   getLatestRenderVerification,
+  projectVerificationPayload,
   VALID_MODALITIES,
   EXEMPT_MODALITIES,
 };

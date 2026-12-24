@@ -1,4 +1,5 @@
-const { callLLMFull, llmConfig } = require('../llm');
+const { callLLMFull, llmConfig, resolveContextWindow, DEFAULT_CONTEXT_WINDOW } = require('../llm');
+const { estimateTokens } = require('../contextBudget');
 const proposals = require('./proposals');
 const relations = require('./relations');
 const { revision, paragraphs } = require('../evidence/draftLexical');
@@ -15,13 +16,15 @@ const STAGE1_FALLBACK_MAX_TOKENS = 16000;
 
 function isEmptyOrTruncatedJsonError(err) {
   if (!err) return false;
-  if (err.code === 'LLM_EMPTY_OUTPUT') return true;
+  if (err.code === 'LLM_EMPTY_OUTPUT' || err.code === 'LLM_TRUNCATED_OUTPUT') return true;
+  if (err.truncated === true || err.finishReason === 'length') return true;
   if (err instanceof SyntaxError || err.name === 'SyntaxError') return true;
   const msg = String(err.message || '').toLowerCase();
   return msg.includes('unexpected end of json')
     || msg.includes('unterminated string')
     || (msg.includes('expected') && msg.includes('json'))
-    || msg.includes('llm_empty_output');
+    || msg.includes('llm_empty_output')
+    || msg.includes('llm_truncated_output');
 }
 
 function buildCompactStage1Messages(stage1Messages) {
@@ -164,7 +167,179 @@ function formatNumberedChapterContent(content, maxChars = 12000) {
   return lines.join('\n');
 }
 
-function loadBookExtractionContext(database, bookId, chapterId) {
+function resolveSafeContextWindow(model) {
+  try {
+    const win = resolveContextWindow(model);
+    if (Number.isFinite(win) && win > 0) return Math.floor(win);
+  } catch (_) {
+    // fallback when DB is unavailable
+  }
+  return DEFAULT_CONTEXT_WINDOW || 64000;
+}
+
+function resolveChapterChunkTokenBudget(model, explicitMaxTokens = null) {
+  if (Number(explicitMaxTokens) > 0) {
+    return Math.max(256, Math.floor(Number(explicitMaxTokens)));
+  }
+  const win = resolveSafeContextWindow(model);
+  // Keep each extraction chunk comfortably bounded so Stage 1 prompt (chunk + ontology catalogs) stays well inside context window
+  return Math.max(1200, Math.min(6000, Math.floor(win * 0.22)));
+}
+
+function splitLongParagraphLine(paragraphIndex, paraText, tokenLimit) {
+  const prefix = `[p${paragraphIndex}] `;
+  const fullLine = `${prefix}${paraText}`;
+  if (estimateTokens(fullLine) <= tokenLimit) return [fullLine];
+  const prefixTokens = estimateTokens(prefix);
+  const segBudget = Math.max(64, tokenLimit - prefixTokens - 4);
+  const chars = Array.from(paraText);
+  const parts = [];
+  let start = 0;
+  while (start < chars.length) {
+    let lo = 1;
+    let hi = chars.length - start;
+    let best = 1;
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const slice = chars.slice(start, start + mid).join('');
+      if (estimateTokens(slice) <= segBudget) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    parts.push(`${prefix}${chars.slice(start, start + best).join('')}`);
+    start += best;
+  }
+  return parts;
+}
+
+function chunkNumberedChapterContent(content, opts = {}) {
+  const { maxTokens = null, overlapParagraphs = 1, model = null } = opts || {};
+  const tokenLimit = resolveChapterChunkTokenBudget(model, maxTokens);
+  const paras = paragraphs(content);
+  if (!paras.length) {
+    const raw = text(content);
+    if (!raw) return [{ index: 0, startParagraph: 0, endParagraph: 0, paragraphIndices: [0], text: '' }];
+    const segs = splitLongParagraphLine(0, raw, tokenLimit);
+    return segs.map((seg, idx) => ({
+      index: idx,
+      startParagraph: 0,
+      endParagraph: 0,
+      paragraphIndices: [0],
+      text: seg,
+    }));
+  }
+
+  const units = [];
+  for (const p of paras) {
+    const segs = splitLongParagraphLine(p.index, p.text, tokenLimit);
+    for (const seg of segs) {
+      units.push({
+        paragraphIndex: p.index,
+        line: seg,
+        tokens: estimateTokens(seg) + 1,
+      });
+    }
+  }
+
+  const chunks = [];
+  let cursor = 0;
+  const overlapCount = Math.max(0, Math.min(3, Math.floor(Number(overlapParagraphs) || 0)));
+
+  while (cursor < units.length) {
+    const selected = [];
+    let usedTokens = 0;
+    let i = cursor;
+    while (i < units.length) {
+      const u = units[i];
+      if (selected.length > 0 && usedTokens + u.tokens > tokenLimit) break;
+      selected.push(u);
+      usedTokens += u.tokens;
+      i += 1;
+    }
+
+    const paraSet = [...new Set(selected.map(u => u.paragraphIndex))];
+    chunks.push({
+      index: chunks.length,
+      startParagraph: paraSet[0],
+      endParagraph: paraSet[paraSet.length - 1],
+      paragraphIndices: paraSet,
+      text: selected.map(u => u.line).join('\n'),
+    });
+
+    if (i >= units.length) break;
+
+    if (overlapCount > 0 && selected.length > 1) {
+      const maxOverlapTokens = Math.floor(tokenLimit * 0.3);
+      let backSteps = 0;
+      let overlapTok = 0;
+      while (backSteps < overlapCount && backSteps < selected.length - 1) {
+        const cand = selected[selected.length - 1 - backSteps];
+        if (overlapTok + cand.tokens > maxOverlapTokens) break;
+        overlapTok += cand.tokens;
+        backSteps += 1;
+      }
+      cursor = i - backSteps;
+    } else {
+      cursor = i;
+    }
+  }
+
+  return chunks;
+}
+
+function buildChapterSearchHaystack(chapterContent) {
+  return String(chapterContent || '').toLocaleLowerCase('zh-CN');
+}
+
+function countTermMentionScore(haystack, terms) {
+  if (!haystack) return 0;
+  let score = 0;
+  const seen = new Set();
+  for (const raw of (Array.isArray(terms) ? terms : [terms])) {
+    const term = text(raw).toLocaleLowerCase('zh-CN');
+    if (!term || seen.has(term)) continue;
+    // Skip single ASCII letters/digits to avoid noisy matches
+    if (/^[a-z0-9]$/i.test(term)) continue;
+    seen.add(term);
+    if (haystack.includes(term)) {
+      score += term.length >= 2 ? 100 : 40;
+    }
+  }
+  return score;
+}
+
+function selectWithinTokenBudget(items, tokenBudget, { minItems = 1 } = {}) {
+  const limit = Math.max(128, Math.floor(Number(tokenBudget) || 1000));
+  const selected = [];
+  let used = 0;
+  for (const item of items) {
+    const cost = estimateTokens(JSON.stringify(item)) + 2;
+    if (selected.length >= minItems && used + cost > limit) continue;
+    selected.push(item);
+    used += cost;
+    if (used >= limit && selected.length >= minItems) break;
+  }
+  return selected;
+}
+
+function loadBookExtractionContext(database, bookId, chapterId, chapterContent = '', opts = {}) {
+  const haystack = buildChapterSearchHaystack(chapterContent);
+  const model = opts.model || llmConfig().model;
+  const win = resolveSafeContextWindow(model);
+  const scale = Math.max(0.5, Math.min(2, win / 64000));
+  const budgets = {
+    roster: Math.floor(1800 * scale),
+    worldEntities: Math.floor(1600 * scale),
+    relations: Math.floor(1200 * scale),
+    openThreads: Math.floor(1200 * scale),
+    recentEvents: Math.floor(800 * scale),
+    activeBeliefs: Math.floor(800 * scale),
+    ...(opts.catalogBudgets || {}),
+  };
+
   const stateFields = database.all(
     `SELECT field_key, label, value_type, options_json, ref_target_type
      FROM state_field_definitions
@@ -197,8 +372,8 @@ function loadBookExtractionContext(database, bookId, chapterId) {
     if (text(row.alias) && !list.includes(text(row.alias))) list.push(text(row.alias));
   }
 
-  const roster = database.all(
-    'SELECT id, name, role FROM characters WHERE book_id = ? AND archived_at IS NULL ORDER BY id',
+  const allRoster = database.all(
+    'SELECT id, name, role FROM characters WHERE book_id = ? AND archived_at IS NULL ORDER BY id DESC',
     [bookId]
   ).map(row => ({
     id: row.id,
@@ -206,21 +381,46 @@ function loadBookExtractionContext(database, bookId, chapterId) {
     role: row.role || '',
     aliases: aliasesByCharId.get(row.id) || [],
   }));
+  const charById = new Map(allRoster.map(c => [c.id, c]));
+  const mentionedCharIds = new Set();
+  const scoredRoster = allRoster
+    .map(c => {
+      const score = countTermMentionScore(haystack, [c.name, ...c.aliases]);
+      if (score > 0) mentionedCharIds.add(c.id);
+      return { item: c, score };
+    })
+    .sort((a, b) => (b.score - a.score) || (b.item.id - a.item.id));
+  const roster = selectWithinTokenBudget(scoredRoster.map(x => x.item), budgets.roster, { minItems: Math.min(5, allRoster.length) });
 
   const relationTypes = database.all(
     `SELECT id, type_key, forward_label, reverse_label, default_direction, default_polarity
      FROM relation_type_definitions WHERE book_id = ? ORDER BY sort_order, id`,
     [bookId]
   );
-  const existingRelationRows = database.all(
+  const allRelationRows = database.all(
     `SELECT public_id, endpoint_a, endpoint_b, relation_type_id, direction, strength, polarity, lifecycle, secrecy
-     FROM character_relations WHERE book_id = ? ORDER BY public_id LIMIT 100`,
+     FROM character_relations WHERE book_id = ? ORDER BY updated_at DESC, public_id DESC`,
     [bookId]
   );
+  const scoredRelations = allRelationRows
+    .map((r, idx) => {
+      let score = 0;
+      if (mentionedCharIds.has(r.endpoint_a)) score += 100;
+      if (mentionedCharIds.has(r.endpoint_b)) score += 100;
+      if (r.lifecycle === 'active') score += 10;
+      score += Math.min(10, Number(r.strength) || 0) * 0.5;
+      return { item: r, score, idx };
+    })
+    .sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
+  const existingRelationRows = selectWithinTokenBudget(
+    scoredRelations.map(x => x.item),
+    budgets.relations,
+    { minItems: Math.min(5, allRelationRows.length) }
+  );
 
-  const worldEntities = database.all(
+  const allWorldEntities = database.all(
     `SELECT id, entity_type, name, summary, parent_entity_id, is_unique
-     FROM world_entities WHERE book_id = ? AND archived_at IS NULL ORDER BY id LIMIT 100`,
+     FROM world_entities WHERE book_id = ? AND archived_at IS NULL ORDER BY id DESC`,
     [bookId]
   ).map(row => ({
     id: row.id,
@@ -230,6 +430,17 @@ function loadBookExtractionContext(database, bookId, chapterId) {
     parent_entity_id: row.parent_entity_id,
     is_unique: Boolean(row.is_unique),
   }));
+  const scoredEntities = allWorldEntities
+    .map(e => ({
+      item: e,
+      score: countTermMentionScore(haystack, [e.name]) + (e.is_unique ? 5 : 0),
+    }))
+    .sort((a, b) => (b.score - a.score) || (b.item.id - a.item.id));
+  const worldEntities = selectWithinTokenBudget(
+    scoredEntities.map(x => x.item),
+    budgets.worldEntities,
+    { minItems: Math.min(5, allWorldEntities.length) }
+  );
 
   const entityFields = database.all(
     `SELECT entity_type, field_key, label, value_type, options_json, ref_target_type
@@ -245,11 +456,12 @@ function loadBookExtractionContext(database, bookId, chapterId) {
     ref_target_type: row.ref_target_type || '',
   }));
 
-  const openThreads = database.all(
+  const IMPORTANCE_BONUS = { critical: 20, high: 12, normal: 5, low: 1 };
+  const allOpenThreads = database.all(
     `SELECT id, type, title, summary, status, importance
      FROM story_threads
      WHERE book_id = ? AND status IN ('open', 'progressing')
-     ORDER BY id LIMIT 50`,
+     ORDER BY id DESC`,
     [bookId]
   ).map(row => ({
     id: row.id,
@@ -259,6 +471,29 @@ function loadBookExtractionContext(database, bookId, chapterId) {
     status: row.status,
     importance: row.importance,
   }));
+  const scoredThreads = allOpenThreads
+    .map(th => {
+      let score = countTermMentionScore(haystack, [th.title]);
+      if (score === 0 && haystack && th.title) {
+        const titleNorm = normalizeForMatch(th.title);
+        if (titleNorm.length >= 2) {
+          const bgs = bigrams(titleNorm);
+          let hits = 0;
+          for (const bg of bgs) {
+            if (haystack.includes(bg)) hits += 1;
+          }
+          if (bgs.size > 0 && hits / bgs.size >= 0.4) score += 60;
+        }
+      }
+      score += IMPORTANCE_BONUS[String(th.importance || '').toLowerCase()] || 0;
+      return { item: th, score };
+    })
+    .sort((a, b) => (b.score - a.score) || (b.item.id - a.item.id));
+  const openThreads = selectWithinTokenBudget(
+    scoredThreads.map(x => x.item),
+    budgets.openThreads,
+    { minItems: Math.min(5, allOpenThreads.length) }
+  );
 
   const chapterScenes = database.all(
     `SELECT id, scene_order, title, pov_character_id, location_entity_id, location_label,
@@ -267,12 +502,12 @@ function loadBookExtractionContext(database, bookId, chapterId) {
     [bookId, Number(chapterId)]
   );
 
-  const recentEvents = database.all(
+  const allRecentEvents = database.all(
     `SELECT id, title, summary, chapter_id, scene_id, story_time_order, story_time_label
      FROM story_events
      WHERE book_id = ? AND branch_id IS NULL
        AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = story_events.id)
-     ORDER BY id DESC LIMIT 30`,
+     ORDER BY id DESC LIMIT 120`,
     [bookId]
   ).map(row => ({
     id: row.id,
@@ -283,11 +518,22 @@ function loadBookExtractionContext(database, bookId, chapterId) {
     story_time_order: row.story_time_order,
     story_time_label: row.story_time_label || '',
   }));
+  const scoredEvents = allRecentEvents
+    .map(ev => ({
+      item: ev,
+      score: countTermMentionScore(haystack, [ev.title]),
+    }))
+    .sort((a, b) => (b.score - a.score) || (b.item.id - a.item.id));
+  const recentEvents = selectWithinTokenBudget(
+    scoredEvents.map(x => x.item),
+    budgets.recentEvents,
+    { minItems: Math.min(5, allRecentEvents.length) }
+  );
 
-  const activeBeliefs = database.all(
+  const allActiveBeliefs = database.all(
     `SELECT id, character_id, subject_kind, subject_ref, fact_key, status, belief_claim,
        effective_chapter_id, story_time_order
-     FROM character_beliefs WHERE book_id = ? ORDER BY id DESC LIMIT 50`,
+     FROM character_beliefs WHERE book_id = ? ORDER BY id DESC LIMIT 200`,
     [bookId]
   ).map(row => ({
     id: row.id,
@@ -300,6 +546,20 @@ function loadBookExtractionContext(database, bookId, chapterId) {
     effective_chapter_id: row.effective_chapter_id,
     story_time_order: row.story_time_order,
   }));
+  const scoredBeliefs = allActiveBeliefs
+    .map(b => {
+      let score = mentionedCharIds.has(b.character_id) ? 80 : 0;
+      const charInfo = charById.get(b.character_id);
+      if (charInfo) score += countTermMentionScore(haystack, [charInfo.name, ...charInfo.aliases]) > 0 ? 20 : 0;
+      score += countTermMentionScore(haystack, [b.fact_key]);
+      return { item: b, score };
+    })
+    .sort((a, b) => (b.score - a.score) || (b.item.id - a.item.id));
+  const activeBeliefs = selectWithinTokenBudget(
+    scoredBeliefs.map(x => x.item),
+    budgets.activeBeliefs,
+    { minItems: Math.min(5, allActiveBeliefs.length) }
+  );
 
   return {
     stateFields,
@@ -312,6 +572,12 @@ function loadBookExtractionContext(database, bookId, chapterId) {
     chapterScenes,
     recentEvents,
     activeBeliefs,
+    // Full lookup collections for validation so valid IDs are never rejected even when prompt catalogs are budgeted
+    allRoster,
+    allRelationRows,
+    allWorldEntities,
+    allOpenThreads,
+    allRecentEvents,
   };
 }
 
@@ -493,12 +759,15 @@ async function extractChapterProposals(book, chapter, summary, modelClient, opts
     }
   }
 
-  const ctx = loadBookExtractionContext(database, book.id, chapter.id);
-  const rosterIds = new Set(ctx.roster.map(row => row.id));
+  const ctx = loadBookExtractionContext(database, book.id, chapter.id, chapter.content, {
+    model: llmConfig().model,
+    catalogBudgets: opts.catalogBudgets,
+  });
+  const rosterIds = new Set((ctx.allRoster || ctx.roster).map(row => row.id));
   const stateFieldKeys = new Set(ctx.stateFields.map(row => row.field_key));
   const relationTypeIds = new Set(ctx.relationTypes.map(row => row.id));
-  const existingRelations = new Map(ctx.existingRelationRows.map(row => [row.public_id, row]));
-  const worldEntitiesMap = new Map(ctx.worldEntities.map(row => [row.id, row]));
+  const existingRelations = new Map((ctx.allRelationRows || ctx.existingRelationRows).map(row => [row.public_id, row]));
+  const worldEntitiesMap = new Map((ctx.allWorldEntities || ctx.worldEntities).map(row => [row.id, row]));
   const entityFieldKeysByType = new Map();
   for (const f of ctx.entityFields) {
     let set = entityFieldKeysByType.get(f.entity_type);
@@ -508,213 +777,296 @@ async function extractChapterProposals(book, chapter, summary, modelClient, opts
     }
     set.add(f.field_key);
   }
-  const threadsMap = new Map(ctx.openThreads.map(row => [row.id, row]));
+  const threadsMap = new Map((ctx.allOpenThreads || ctx.openThreads).map(row => [row.id, row]));
   const chapterSceneIds = new Set(ctx.chapterScenes.map(row => row.id));
-  const validEventIds = new Set(ctx.recentEvents.map(row => row.id));
+  const validEventIds = new Set((ctx.allRecentEvents || ctx.recentEvents).map(row => row.id));
   const threadsDomain = require('./threads');
 
-  const numberedContent = formatNumberedChapterContent(chapter.content, 12000);
-
-  // Stage 1: 核心事件、场景、双时态标记与 5 类结构化变化
-  const stage1Messages = [
-    {
-      role: 'system',
-      content: '你是小说全本体事实抽取器（第一阶段：核心事件、场景、时态与状态变化）。只识别本章明确发生的事实，不推测、不直接写正典。正文已按 [p0],[p1]... 标出 0-based 段落号。输出严格 JSON：{"proposals":[{"title":"","summary":"","event_kind":"state_change|plot_event","paragraph_index":0,"importance":"normal","source_quote":"原文短句","confidence":0.85,"scene_id":null,"suggested_scene":null,"story_time_order":null,"story_time_label":"","changes":[{"change_kind":"character_state|relation|world_entity_state|thread_transition|plot_event","subject_ref":"对象id或rel_公开id","field_key":"允许字段","old_value":null,"new_value":"新值","metadata":{}}]}]}。规则：1) character_state 的 subject_ref 必须填【人物表】真实数字 id（可结合 aliases 识别简称/别名），field_key 只能选【状态字段】，枚举字段的 new_value 必须严格取自对应 options；2) relation 更新已有关系时 subject_ref 填【已有关系】的 rel_* public_id，新建关系时 field_key="snapshot" 且 relation_type_id 取自【关系类型】；3) world_entity_state 的 subject_ref 填【世界实体】数字 id，field_key 取自对应 entity_type 的【实体状态字段】；若某唯一物品（is_unique=true）易主，必须在同一条提案内同时配对输出 world_entity_state(holder) 与相关人物的 character_state(possession) 变化（满足 unique_item_owner 规则）；4) thread_transition 的 subject_ref 填【故事线索】数字 id；5) 纯情节/场景节点可设 event_kind="plot_event" 或附带 scene_id / suggested_scene（两者不可同时提供），此时允许 changes 为空数组。',
-    },
-    {
-      role: 'user',
-      content: JSON.stringify({
-        book: { id: book.id, title: book.title },
-        chapter: { id: chapter.id, title: chapter.title, content: numberedContent },
-        summary,
-        人物表: ctx.roster,
-        状态字段: ctx.stateFields,
-        已有关系: ctx.existingRelationRows,
-        关系类型: ctx.relationTypes,
-        世界实体: ctx.worldEntities,
-        实体状态字段: ctx.entityFields,
-        故事线索: ctx.openThreads,
-        本章场景: ctx.chapterScenes,
-        近期事件: ctx.recentEvents,
-        人物认知: ctx.activeBeliefs,
-      }),
-    },
-  ];
-
-  const callStage1 = async (maxTokens, temperature, { messages = stage1Messages, attempt = 1, compact = false } = {}) => {
-    const result = modelClient
-      ? await modelClient(messages, { maxTokens, temperature, attempt, compact })
-      : await callLLMFull(messages, {
-          maxTokens,
-          temperature,
-          ...(opts.disableThinking === true ? { disableThinking: true } : {}),
-          meta: { bookId: book.id, scope: 'chapter-extract-stage1' },
-        });
-    return parse(typeof result === 'string' ? result : result.content);
-  };
-
-  let rawCandidates;
-  try {
-    rawCandidates = await callStage1(STAGE1_INITIAL_MAX_TOKENS, 0.15, { attempt: 1, compact: false });
-  } catch (_) {
-    try {
-      rawCandidates = await callStage1(STAGE1_RETRY_MAX_TOKENS, 0.25, { attempt: 2, compact: false });
-    } catch (secondErr) {
-      if (isEmptyOrTruncatedJsonError(secondErr)) {
-        try {
-          rawCandidates = await callStage1(STAGE1_FALLBACK_MAX_TOKENS, 0.1, {
-            messages: buildCompactStage1Messages(stage1Messages),
-            attempt: 3,
-            compact: true,
-          });
-        } catch (thirdErr) {
-          return { proposals: [], warning: `状态变化提取失败：${thirdErr.message}`, skippedChanges: 0, discarded: [] };
-        }
-      } else {
-        return { proposals: [], warning: `状态变化提取失败：${secondErr.message}`, skippedChanges: 0, discarded: [] };
-      }
-    }
-  }
+  const chunks = chunkNumberedChapterContent(chapter.content, {
+    maxTokens: opts.chunkMaxTokens,
+    overlapParagraphs: opts.overlapParagraphs !== undefined ? opts.overlapParagraphs : 1,
+    model: llmConfig().model,
+  });
 
   const warnings = [];
   let skippedChanges = 0;
   const stage1Items = [];
+  const seenProposalKeys = new Set();
+  const chunkGlobalIndices = new Map();
+  let stage1FailedChunks = 0;
+  let lastStage1Error = null;
 
-  for (const candidate of rawCandidates) {
-    if (!candidate || typeof candidate !== 'object') continue;
-    const imp = String(candidate.importance || '').toLowerCase();
-    const importance = VALID_IMPORTANCE.has(imp) ? imp : 'normal';
-    const eventKind = text(candidate.event_kind);
-    const topChangeKind = text(candidate.change_kind);
+  const buildProposalDedupKey = (item) => {
+    const quoteKey = normalizeForMatch(item.source_quote || item.title || '').slice(0, 40);
+    const changesKey = (Array.isArray(item.changes) ? item.changes : [])
+      .map(c => `${text(c.change_kind)}:${text(c.subject_ref)}:${text(c.field_key)}:${JSON.stringify(c.new_value ?? null)}`)
+      .sort()
+      .join('|');
+    return `${item.paragraph_index}::${quoteKey}::${changesKey}`;
+  };
 
-    // 校验 scene_id 与 suggested_scene（互斥）
-    let sceneId = null;
-    if (candidate.scene_id !== undefined && candidate.scene_id !== null && candidate.scene_id !== '') {
-      const sid = Number(candidate.scene_id);
-      if (Number.isInteger(sid) && chapterSceneIds.has(sid)) sceneId = sid;
-    }
-    const suggestedScene = sceneId === null
-      ? filterSuggestedScene(candidate.suggested_scene, chapter.id, rosterIds, worldEntitiesMap)
-      : null;
+  for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx += 1) {
+    const chunk = chunks[chunkIdx];
+    const chunkNote = chunks.length > 1
+      ? `（第 ${chunkIdx + 1}/${chunks.length} 段，覆盖段落 p${chunk.startParagraph}-p${chunk.endParagraph}）`
+      : '';
 
-    const stoRaw = candidate.story_time_order !== undefined && candidate.story_time_order !== null && candidate.story_time_order !== ''
-      ? Number(candidate.story_time_order) : null;
-    const storyTimeOrder = stoRaw !== null && Number.isFinite(stoRaw) ? stoRaw : null;
-    const storyTimeLabel = text(candidate.story_time_label);
+    // Stage 1: 核心事件、场景、双时态标记与 5 类结构化变化
+    const stage1Messages = [
+      {
+        role: 'system',
+        content: '你是小说全本体事实抽取器（第一阶段：核心事件、场景、时态与状态变化）。只识别本章明确发生的事实，不推测、不直接写正典。正文已按 [p0],[p1]... 标出 0-based 段落号。输出严格 JSON：{"proposals":[{"title":"","summary":"","event_kind":"state_change|plot_event","paragraph_index":0,"importance":"normal","source_quote":"原文短句","confidence":0.85,"scene_id":null,"suggested_scene":null,"story_time_order":null,"story_time_label":"","changes":[{"change_kind":"character_state|relation|world_entity_state|thread_transition|plot_event","subject_ref":"对象id或rel_公开id","field_key":"允许字段","old_value":null,"new_value":"新值","metadata":{}}]}]}。规则：1) character_state 的 subject_ref 必须填【人物表】真实数字 id（可结合 aliases 识别简称/别名），field_key 只能选【状态字段】，枚举字段的 new_value 必须严格取自对应 options；2) relation 更新已有关系时 subject_ref 填【已有关系】的 rel_* public_id，新建关系时 field_key="snapshot" 且 relation_type_id 取自【关系类型】；3) world_entity_state 的 subject_ref 填【世界实体】数字 id，field_key 取自对应 entity_type 的【实体状态字段】；若某唯一物品（is_unique=true）易主，必须在同一条提案内同时配对输出 world_entity_state(holder) 与相关人物的 character_state(possession) 变化（满足 unique_item_owner 规则）；4) thread_transition 的 subject_ref 填【故事线索】数字 id；5) 纯情节/场景节点可设 event_kind="plot_event" 或附带 scene_id / suggested_scene（两者不可同时提供），此时允许 changes 为空数组。',
+      },
+      {
+        role: 'user',
+        content: JSON.stringify({
+          book: { id: book.id, title: book.title },
+          chapter: {
+            id: chapter.id,
+            title: chapter.title,
+            content: chunk.text,
+            ...(chunks.length > 1 ? { chunk_index: chunkIdx + 1, total_chunks: chunks.length } : {}),
+          },
+          summary,
+          人物表: ctx.roster,
+          状态字段: ctx.stateFields,
+          已有关系: ctx.existingRelationRows,
+          关系类型: ctx.relationTypes,
+          世界实体: ctx.worldEntities,
+          实体状态字段: ctx.entityFields,
+          故事线索: ctx.openThreads,
+          本章场景: ctx.chapterScenes,
+          近期事件: ctx.recentEvents,
+          人物认知: ctx.activeBeliefs,
+        }),
+      },
+    ];
 
-    let changes = Array.isArray(candidate.changes) ? candidate.changes : [];
-    changes = changes.filter(change => {
-      if (!change || typeof change !== 'object') { skippedChanges++; return false; }
-      const kind = text(change.change_kind);
-      if (kind === 'character_state') {
-        const ref = Number(String(change.subject_ref == null ? '' : change.subject_ref));
-        const fieldKey = text(change.field_key);
-        const invalidRef = !Number.isInteger(ref) || !rosterIds.has(ref);
-        const invalidField = !fieldKey || (stateFieldKeys.size > 0 && !stateFieldKeys.has(fieldKey));
-        if (invalidRef || invalidField) { skippedChanges++; return false; }
-      } else if (kind === 'relation') {
-        const fieldKey = text(change.field_key);
-        const subjectRef = text(change.subject_ref);
-        if (!fieldKey || (subjectRef && !relations.PUBLIC_ID_RE.test(subjectRef))) {
-          skippedChanges++;
-          return false;
+    const callStage1 = async (maxTokens, temperature, { messages = stage1Messages, attempt = 1, compact = false } = {}) => {
+      const result = modelClient
+        ? await modelClient(messages, { maxTokens, temperature, attempt, compact, chunkIndex: chunkIdx, totalChunks: chunks.length })
+        : await callLLMFull(messages, {
+            maxTokens,
+            temperature,
+            ...(opts.disableThinking === true ? { disableThinking: true } : {}),
+            meta: { bookId: book.id, scope: 'chapter-extract-stage1' },
+          });
+      const rawContent = typeof result === 'string' ? result : result.content;
+      const finishReason = result && typeof result === 'object' ? (result.finishReason || '') : '';
+      const truncated = Boolean(result && typeof result === 'object' && (result.truncated === true || finishReason === 'length'));
+      try {
+        const items = parse(rawContent);
+        if (truncated && attempt === 1) {
+          const truncErr = new Error('一阶段输出在长度上限处被截断（finish_reason=length）');
+          truncErr.code = 'LLM_TRUNCATED_OUTPUT';
+          truncErr.finishReason = finishReason;
+          truncErr.truncated = true;
+          throw truncErr;
         }
-        if (fieldKey === 'snapshot') {
-          const val = change.new_value;
-          if (!val || typeof val !== 'object') { skippedChanges++; return false; }
-          const existing = subjectRef ? existingRelations.get(subjectRef) : null;
-          const rawA = val.endpoint_a !== undefined
-            ? val.endpoint_a
-            : (val.character_a_id !== undefined ? val.character_a_id : (existing ? existing.endpoint_a : undefined));
-          const rawB = val.endpoint_b !== undefined
-            ? val.endpoint_b
-            : (val.character_b_id !== undefined ? val.character_b_id : (existing ? existing.endpoint_b : undefined));
-          const strA = rawA == null ? '' : String(rawA).trim();
-          const strB = rawB == null ? '' : String(rawB).trim();
-          const idA = strA ? Number(strA) : NaN;
-          const idB = strB ? Number(strB) : NaN;
-          if (!Number.isInteger(idA) || !Number.isInteger(idB) || !rosterIds.has(idA) || !rosterIds.has(idB) || idA === idB) {
+        return { items, finishReason, truncated };
+      } catch (parseErr) {
+        if (truncated && parseErr && typeof parseErr === 'object') {
+          parseErr.finishReason = finishReason;
+          parseErr.truncated = true;
+        }
+        throw parseErr;
+      }
+    };
+
+    let stage1ChunkOutcome = null;
+    try {
+      stage1ChunkOutcome = await callStage1(STAGE1_INITIAL_MAX_TOKENS, 0.15, { attempt: 1, compact: false });
+    } catch (_) {
+      try {
+        stage1ChunkOutcome = await callStage1(STAGE1_RETRY_MAX_TOKENS, 0.25, { attempt: 2, compact: false });
+      } catch (secondErr) {
+        if (isEmptyOrTruncatedJsonError(secondErr)) {
+          try {
+            stage1ChunkOutcome = await callStage1(STAGE1_FALLBACK_MAX_TOKENS, 0.1, {
+              messages: buildCompactStage1Messages(stage1Messages),
+              attempt: 3,
+              compact: true,
+            });
+          } catch (thirdErr) {
+            stage1FailedChunks += 1;
+            lastStage1Error = thirdErr;
+            if (chunks.length === 1) {
+              return { proposals: [], warning: `状态变化提取失败：${thirdErr.message}`, skippedChanges: 0, discarded: [] };
+            }
+            warnings.push(`一阶段分段${chunkNote}提取失败：${thirdErr.message}`);
+            continue;
+          }
+        } else {
+          stage1FailedChunks += 1;
+          lastStage1Error = secondErr;
+          if (chunks.length === 1) {
+            return { proposals: [], warning: `状态变化提取失败：${secondErr.message}`, skippedChanges: 0, discarded: [] };
+          }
+          warnings.push(`一阶段分段${chunkNote}提取失败：${secondErr.message}`);
+          continue;
+        }
+      }
+    }
+
+    if (stage1ChunkOutcome.truncated) {
+      warnings.push(`一阶段输出在长度上限处截断（finish_reason=length）${chunkNote}，已保留已解析提案`);
+    }
+
+    const rawCandidates = stage1ChunkOutcome.items;
+    const localToGlobal = [];
+
+    for (const candidate of rawCandidates) {
+      if (!candidate || typeof candidate !== 'object') continue;
+      const imp = String(candidate.importance || '').toLowerCase();
+      const importance = VALID_IMPORTANCE.has(imp) ? imp : 'normal';
+      const eventKind = text(candidate.event_kind);
+      const topChangeKind = text(candidate.change_kind);
+
+      // 校验 scene_id 与 suggested_scene（互斥）
+      let sceneId = null;
+      if (candidate.scene_id !== undefined && candidate.scene_id !== null && candidate.scene_id !== '') {
+        const sid = Number(candidate.scene_id);
+        if (Number.isInteger(sid) && chapterSceneIds.has(sid)) sceneId = sid;
+      }
+      const suggestedScene = sceneId === null
+        ? filterSuggestedScene(candidate.suggested_scene, chapter.id, rosterIds, worldEntitiesMap)
+        : null;
+
+      const stoRaw = candidate.story_time_order !== undefined && candidate.story_time_order !== null && candidate.story_time_order !== ''
+        ? Number(candidate.story_time_order) : null;
+      const storyTimeOrder = stoRaw !== null && Number.isFinite(stoRaw) ? stoRaw : null;
+      const storyTimeLabel = text(candidate.story_time_label);
+
+      let changes = Array.isArray(candidate.changes) ? candidate.changes : [];
+      changes = changes.filter(change => {
+        if (!change || typeof change !== 'object') { skippedChanges++; return false; }
+        const kind = text(change.change_kind);
+        if (kind === 'character_state') {
+          const ref = Number(String(change.subject_ref == null ? '' : change.subject_ref));
+          const fieldKey = text(change.field_key);
+          const invalidRef = !Number.isInteger(ref) || !rosterIds.has(ref);
+          const invalidField = !fieldKey || (stateFieldKeys.size > 0 && !stateFieldKeys.has(fieldKey));
+          if (invalidRef || invalidField) { skippedChanges++; return false; }
+        } else if (kind === 'relation') {
+          const fieldKey = text(change.field_key);
+          const subjectRef = text(change.subject_ref);
+          if (!fieldKey || (subjectRef && !relations.PUBLIC_ID_RE.test(subjectRef))) {
             skippedChanges++;
             return false;
           }
-          if (val.relation_type_id !== undefined && val.relation_type_id !== null && relationTypeIds.size > 0) {
-            const rtId = Number(val.relation_type_id);
-            if (!Number.isInteger(rtId) || !relationTypeIds.has(rtId)) {
+          if (fieldKey === 'snapshot') {
+            const val = change.new_value;
+            if (!val || typeof val !== 'object') { skippedChanges++; return false; }
+            const existing = subjectRef ? existingRelations.get(subjectRef) : null;
+            const rawA = val.endpoint_a !== undefined
+              ? val.endpoint_a
+              : (val.character_a_id !== undefined ? val.character_a_id : (existing ? existing.endpoint_a : undefined));
+            const rawB = val.endpoint_b !== undefined
+              ? val.endpoint_b
+              : (val.character_b_id !== undefined ? val.character_b_id : (existing ? existing.endpoint_b : undefined));
+            const strA = rawA == null ? '' : String(rawA).trim();
+            const strB = rawB == null ? '' : String(rawB).trim();
+            const idA = strA ? Number(strA) : NaN;
+            const idB = strB ? Number(strB) : NaN;
+            if (!Number.isInteger(idA) || !Number.isInteger(idB) || !rosterIds.has(idA) || !rosterIds.has(idB) || idA === idB) {
               skippedChanges++;
               return false;
             }
+            if (val.relation_type_id !== undefined && val.relation_type_id !== null && relationTypeIds.size > 0) {
+              const rtId = Number(val.relation_type_id);
+              if (!Number.isInteger(rtId) || !relationTypeIds.has(rtId)) {
+                skippedChanges++;
+                return false;
+              }
+            }
+          } else if (!relations.MUTABLE_FIELDS.has(fieldKey) || !subjectRef || !existingRelations.has(subjectRef)) {
+            skippedChanges++;
+            return false;
           }
-        } else if (!relations.MUTABLE_FIELDS.has(fieldKey) || !subjectRef || !existingRelations.has(subjectRef)) {
+        } else if (kind === 'world_entity_state') {
+          const entityId = Number(String(change.subject_ref == null ? '' : change.subject_ref));
+          const fieldKey = text(change.field_key);
+          const entity = Number.isInteger(entityId) ? worldEntitiesMap.get(entityId) : null;
+          const allowedFields = entity ? entityFieldKeysByType.get(entity.entity_type) : null;
+          if (!entity || !fieldKey || !allowedFields || !allowedFields.has(fieldKey)) {
+            skippedChanges++;
+            return false;
+          }
+        } else if (kind === 'thread_transition') {
+          const threadId = Number(String(change.subject_ref == null ? '' : change.subject_ref));
+          const fieldKey = text(change.field_key) || 'status';
+          if (!Number.isInteger(threadId) || !threadsMap.has(threadId) || !threadsDomain.MUTABLE_FIELDS.has(fieldKey)) {
+            skippedChanges++;
+            return false;
+          }
+        } else if (kind === 'plot_event') {
+          // 允许 plot_event 变化
+        } else {
           skippedChanges++;
           return false;
         }
-      } else if (kind === 'world_entity_state') {
-        const entityId = Number(String(change.subject_ref == null ? '' : change.subject_ref));
-        const fieldKey = text(change.field_key);
-        const entity = Number.isInteger(entityId) ? worldEntitiesMap.get(entityId) : null;
-        const allowedFields = entity ? entityFieldKeysByType.get(entity.entity_type) : null;
-        if (!entity || !fieldKey || !allowedFields || !allowedFields.has(fieldKey)) {
-          skippedChanges++;
-          return false;
-        }
-      } else if (kind === 'thread_transition') {
-        const threadId = Number(String(change.subject_ref == null ? '' : change.subject_ref));
-        const fieldKey = text(change.field_key) || 'status';
-        if (!Number.isInteger(threadId) || !threadsMap.has(threadId) || !threadsDomain.MUTABLE_FIELDS.has(fieldKey)) {
-          skippedChanges++;
-          return false;
-        }
-      } else if (kind === 'plot_event') {
-        // 允许 plot_event 变化
-      } else {
-        skippedChanges++;
-        return false;
-      }
-      if (skipChange && skipChange(change)) { skippedChanges++; return false; }
-      return true;
-    });
+        if (skipChange && skipChange(change)) { skippedChanges++; return false; }
+        return true;
+      });
 
-    const inlineWitnesses = filterWitnesses(candidate.witnesses, rosterIds, chapter.id);
-    const inlineBeliefs = filterBeliefChanges(candidate.belief_changes, rosterIds, chapter.id);
-    const inlineCausal = filterCausalEdges(candidate.causal_edges, validEventIds, rawCandidates.length, stage1Items.length);
+      const inlineWitnesses = filterWitnesses(candidate.witnesses, rosterIds, chapter.id);
+      const inlineBeliefs = filterBeliefChanges(candidate.belief_changes, rosterIds, chapter.id);
+      const inlineCausal = filterCausalEdges(candidate.causal_edges, validEventIds, rawCandidates.length, stage1Items.length);
 
-    const hasOntologyPayload = changes.length > 0
-      || eventKind === 'plot_event'
-      || topChangeKind === 'plot_event'
-      || sceneId !== null
-      || suggestedScene !== null
-      || inlineBeliefs.length > 0
-      || inlineCausal.length > 0;
-    if (!hasOntologyPayload) continue;
+      const hasOntologyPayload = changes.length > 0
+        || eventKind === 'plot_event'
+        || topChangeKind === 'plot_event'
+        || sceneId !== null
+        || suggestedScene !== null
+        || inlineBeliefs.length > 0
+        || inlineCausal.length > 0;
+      if (!hasOntologyPayload) continue;
 
-    // 引用吸附与规范 ch: 锚点绑定
-    const snapped = snapQuoteToParagraph(chapter.content, candidate.source_quote, candidate.paragraph_index);
-    const evidenceAnchor = chapterAnchor(chapter.id, snapped.paragraphIndex, sourceHashAtCapture);
+      // 引用吸附与规范 ch: 锚点绑定
+      const snapped = snapQuoteToParagraph(chapter.content, candidate.source_quote, candidate.paragraph_index);
+      const evidenceAnchor = chapterAnchor(chapter.id, snapped.paragraphIndex, sourceHashAtCapture);
 
-    stage1Items.push({
-      ...candidate,
-      importance,
-      event_kind: eventKind || undefined,
-      change_kind: topChangeKind || undefined,
-      scene_id: sceneId,
-      suggested_scene: suggestedScene,
-      story_time_order: storyTimeOrder,
-      story_time_label: storyTimeLabel,
-      paragraph_index: snapped.paragraphIndex,
-      evidence_anchor: evidenceAnchor,
-      witnesses: inlineWitnesses,
-      belief_changes: inlineBeliefs,
-      causal_edges: inlineCausal,
-      changes,
-      source_type: sourceType,
-      chapter_id: chapter.id,
-      source_revision_hash: sourceHashAtCapture,
-      extraction_model: llmConfig().model,
-      created_by: 'extractor',
-      created_via: 'chapter_extraction',
-      created_model: llmConfig().model,
-      job_id: text(opts.jobId),
-    });
+      const item = {
+        ...candidate,
+        importance,
+        event_kind: eventKind || undefined,
+        change_kind: topChangeKind || undefined,
+        scene_id: sceneId,
+        suggested_scene: suggestedScene,
+        story_time_order: storyTimeOrder,
+        story_time_label: storyTimeLabel,
+        paragraph_index: snapped.paragraphIndex,
+        evidence_anchor: evidenceAnchor,
+        witnesses: inlineWitnesses,
+        belief_changes: inlineBeliefs,
+        causal_edges: inlineCausal,
+        changes,
+        source_type: sourceType,
+        chapter_id: chapter.id,
+        source_revision_hash: sourceHashAtCapture,
+        extraction_model: llmConfig().model,
+        created_by: 'extractor',
+        created_via: 'chapter_extraction',
+        created_model: llmConfig().model,
+        job_id: text(opts.jobId),
+      };
+
+      const dedupKey = buildProposalDedupKey(item);
+      if (seenProposalKeys.has(dedupKey)) continue;
+      seenProposalKeys.add(dedupKey);
+
+      const globalIdx = stage1Items.length;
+      stage1Items.push(item);
+      localToGlobal.push(globalIdx);
+    }
+
+    if (localToGlobal.length > 0) {
+      chunkGlobalIndices.set(chunkIdx, localToGlobal);
+    }
+  }
+
+  if (stage1FailedChunks === chunks.length && lastStage1Error) {
+    return { proposals: [], warning: `状态变化提取失败：${lastStage1Error.message}`, skippedChanges: 0, discarded: [] };
   }
 
   // Stage 2: 认知见证（witnesses）、主观信念更新（belief_changes）与因果边（causal_edges）补充
@@ -725,66 +1077,105 @@ async function extractChapterProposals(book, chapter, summary, modelClient, opts
   );
   const sourceStillCurrent = Boolean(liveBeforeStage2 && revision(liveBeforeStage2.content) === sourceHashAtCapture);
   if (stage1Items.length > 0 && opts.enableStage2 !== false && sourceStillCurrent) {
-    const stage2Messages = [
-      {
-        role: 'system',
-        content: '你是小说认知与因果抽取器（第二阶段）。基于第一阶段候选事件与本章正文，补充每个事件的见证者（witnesses）、人物认知更新（belief_changes）与因果边（causal_edges）。只识别本章明确体现的见证、认知变化或因果关联，不推测。输出严格 JSON：{"enrichments":[{"proposal_index":0,"witnesses":[{"character_id":1,"witness_role":"direct|overheard|reported|inferred","note":""}],"belief_changes":[{"character_id":1,"subject_kind":"fact|event|relation|character_state","subject_ref":"","fact_key":"事实键","status":"known|suspected|false_belief|unknown","belief_claim":"人物以为的内容","secret_keywords":[],"confidence":0.9}],"causal_edges":[{"source_event_id":"近期事件id或proposal_index:0","target_event_id":"self","edge_type":"caused_by|enables|prevents|resolves","note":""}]}]}。若无补充可返回 {"enrichments":[]}。',
-      },
-      {
-        role: 'user',
-        content: JSON.stringify({
-          book: { id: book.id, title: book.title },
-          chapter: { id: chapter.id, title: chapter.title, content: numberedContent },
-          人物表: ctx.roster,
-          近期事件: ctx.recentEvents,
-          人物认知: ctx.activeBeliefs,
-          候选事件: stage1Items.map((item, idx) => ({
-            proposal_index: idx,
-            title: item.title,
-            summary: item.summary || '',
-            paragraph_index: item.paragraph_index,
-            source_quote: item.source_quote || '',
-            changes: item.changes,
-          })),
-        }),
-      },
-    ];
-    const callStage2 = async (maxTokens, temperature) => {
-      const result = modelClient
-        ? await modelClient(stage2Messages)
-        : await callLLMFull(stage2Messages, { maxTokens, temperature, meta: { bookId: book.id, scope: 'chapter-extract-stage2' } });
-      return parseStage2(typeof result === 'string' ? result : result.content);
-    };
-    let stage2Result = null;
-    try {
-      stage2Result = await callStage2(4096, 0.15);
-    } catch (_) {
+    for (const [chunkIdx, globalIndices] of chunkGlobalIndices.entries()) {
+      const chunk = chunks[chunkIdx];
+      const chunkNote = chunks.length > 1 ? `（第 ${chunkIdx + 1}/${chunks.length} 段）` : '';
+      const stage2Messages = [
+        {
+          role: 'system',
+          content: '你是小说认知与因果抽取器（第二阶段）。基于第一阶段候选事件与本章正文，补充每个事件的见证者（witnesses）、人物认知更新（belief_changes）与因果边（causal_edges）。只识别本章明确体现的见证、认知变化或因果关联，不推测。输出严格 JSON：{"enrichments":[{"proposal_index":0,"witnesses":[{"character_id":1,"witness_role":"direct|overheard|reported|inferred","note":""}],"belief_changes":[{"character_id":1,"subject_kind":"fact|event|relation|character_state","subject_ref":"","fact_key":"事实键","status":"known|suspected|false_belief|unknown","belief_claim":"人物以为的内容","secret_keywords":[],"confidence":0.9}],"causal_edges":[{"source_event_id":"近期事件id或proposal_index:0","target_event_id":"self","edge_type":"caused_by|enables|prevents|resolves","note":""}]}]}。若无补充可返回 {"enrichments":[]}。',
+        },
+        {
+          role: 'user',
+          content: JSON.stringify({
+            book: { id: book.id, title: book.title },
+            chapter: { id: chapter.id, title: chapter.title, content: chunk.text },
+            人物表: ctx.roster,
+            近期事件: ctx.recentEvents,
+            人物认知: ctx.activeBeliefs,
+            候选事件: globalIndices.map((globalIdx, localIdx) => {
+              const item = stage1Items[globalIdx];
+              return {
+                proposal_index: localIdx,
+                title: item.title,
+                summary: item.summary || '',
+                paragraph_index: item.paragraph_index,
+                source_quote: item.source_quote || '',
+                changes: item.changes,
+              };
+            }),
+          }),
+        },
+      ];
+      const callStage2 = async (maxTokens, temperature, attempt = 1) => {
+        const result = modelClient
+          ? await modelClient(stage2Messages, { maxTokens, temperature, attempt, stage: 2, chunkIndex: chunkIdx })
+          : await callLLMFull(stage2Messages, { maxTokens, temperature, meta: { bookId: book.id, scope: 'chapter-extract-stage2' } });
+        const rawContent = typeof result === 'string' ? result : result.content;
+        const finishReason = result && typeof result === 'object' ? (result.finishReason || '') : '';
+        const truncated = Boolean(result && typeof result === 'object' && (result.truncated === true || finishReason === 'length'));
+        const parsed = parseStage2(rawContent);
+        if (truncated && attempt === 1) {
+          const truncErr = new Error('二阶段输出在长度上限处被截断（finish_reason=length）');
+          truncErr.code = 'LLM_TRUNCATED_OUTPUT';
+          truncErr.finishReason = finishReason;
+          truncErr.truncated = true;
+          throw truncErr;
+        }
+        return { ...parsed, finishReason, truncated };
+      };
+      let stage2Result = null;
       try {
-        stage2Result = await callStage2(7000, 0.3);
-      } catch (secondErr) {
-        warnings.push(`认知与因果二阶段提取失败，已保留一阶段提案：${secondErr.message}`);
+        stage2Result = await callStage2(4096, 0.15, 1);
+      } catch (_) {
+        try {
+          stage2Result = await callStage2(8192, 0.3, 2);
+        } catch (secondErr) {
+          warnings.push(`认知与因果二阶段提取失败${chunkNote}，已保留一阶段提案：${secondErr.message}`);
+        }
       }
-    }
-    if (stage2Result && stage2Result.kind === 'enrichments') {
-      for (const enrich of stage2Result.items) {
-        if (!enrich || typeof enrich !== 'object') continue;
-        const idx = Number(enrich.proposal_index !== undefined ? enrich.proposal_index : enrich.index);
-        if (!Number.isInteger(idx) || idx < 0 || idx >= stage1Items.length) continue;
-        const target = stage1Items[idx];
-        const addW = filterWitnesses(enrich.witnesses, rosterIds, chapter.id);
-        if (addW.length) {
-          const seen = new Set(target.witnesses.map(w => w.character_id));
-          for (const w of addW) {
-            if (!seen.has(w.character_id)) {
-              seen.add(w.character_id);
-              target.witnesses.push(w);
+      if (stage2Result && stage2Result.truncated) {
+        warnings.push(`认知与因果二阶段输出在长度上限处截断（finish_reason=length）${chunkNote}，已保留已解析补充`);
+      }
+      if (stage2Result && stage2Result.kind === 'enrichments') {
+        for (const enrich of stage2Result.items) {
+          if (!enrich || typeof enrich !== 'object') continue;
+          const localIdx = Number(enrich.proposal_index !== undefined ? enrich.proposal_index : enrich.index);
+          if (!Number.isInteger(localIdx) || localIdx < 0 || localIdx >= globalIndices.length) continue;
+          const globalIdx = globalIndices[localIdx];
+          const target = stage1Items[globalIdx];
+          const addW = filterWitnesses(enrich.witnesses, rosterIds, chapter.id);
+          if (addW.length) {
+            const seen = new Set(target.witnesses.map(w => w.character_id));
+            for (const w of addW) {
+              if (!seen.has(w.character_id)) {
+                seen.add(w.character_id);
+                target.witnesses.push(w);
+              }
             }
           }
+          const addB = filterBeliefChanges(enrich.belief_changes, rosterIds, chapter.id);
+          if (addB.length) target.belief_changes.push(...addB);
+          const remappedCausal = (Array.isArray(enrich.causal_edges) ? enrich.causal_edges : []).map(edge => {
+            if (!edge || typeof edge !== 'object') return edge;
+            const remapEndpoint = (val) => {
+              const m = PROPOSAL_INDEX_REF_RE.exec(text(val));
+              if (!m) return val;
+              const refLocal = Number(m[1]);
+              if (Number.isInteger(refLocal) && refLocal >= 0 && refLocal < globalIndices.length) {
+                return `proposal_index:${globalIndices[refLocal]}`;
+              }
+              return val;
+            };
+            return {
+              ...edge,
+              source_event_id: remapEndpoint(edge.source_event_id),
+              target_event_id: remapEndpoint(edge.target_event_id),
+            };
+          });
+          const addC = filterCausalEdges(remappedCausal, validEventIds, stage1Items.length, globalIdx);
+          if (addC.length) target.causal_edges.push(...addC);
         }
-        const addB = filterBeliefChanges(enrich.belief_changes, rosterIds, chapter.id);
-        if (addB.length) target.belief_changes.push(...addB);
-        const addC = filterCausalEdges(enrich.causal_edges, validEventIds, stage1Items.length, idx);
-        if (addC.length) target.causal_edges.push(...addC);
       }
     }
   }
@@ -1001,6 +1392,8 @@ module.exports = {
   discardNote,
   snapQuoteToParagraph,
   formatNumberedChapterContent,
+  chunkNumberedChapterContent,
+  loadBookExtractionContext,
   STAGE1_INITIAL_MAX_TOKENS,
   STAGE1_RETRY_MAX_TOKENS,
   STAGE1_FALLBACK_MAX_TOKENS,
