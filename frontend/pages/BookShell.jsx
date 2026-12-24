@@ -62,6 +62,7 @@ import {
 	toggleLeftPanel,
 	updateAgentReturnLink,
 } from "../lib/shell-events.js";
+import { getNarrativeScope } from "../lib/writing-prefs.js";
 import {
 	bindWritingStatusRenderer,
 	isEditorDirty,
@@ -219,6 +220,11 @@ async function runShow(bookId) {
 	try {
 		App.state.currentChapterId = null;
 		App.state.currentVolumeId = null;
+		if (typeof App.setNarrativeScope === "function") {
+			App.setNarrativeScope(getNarrativeScope(bookId));
+		} else {
+			App.state.narrativeScope = getNarrativeScope(bookId);
+		}
 		document.getElementById("editor-body").classList.add("hidden");
 		document.getElementById("editor-empty").classList.remove("hidden");
 
@@ -242,6 +248,7 @@ async function runShow(bookId) {
 			chatApi().loadWorld(),
 			chatApi().loadCharacters(),
 			chatApi().loadChat(),
+			chatApi().loadNarrativeScopeOptions?.(),
 			loadSidebarConfig(),
 		]);
 		bindShellEvents();

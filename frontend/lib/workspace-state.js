@@ -234,6 +234,35 @@ export function createWorkspaceState() {
 		return readStore(localStore(), "agent_conversation_v1") || null;
 	}
 
+	function copyNarrativeScope(raw) {
+		if (!raw || typeof raw !== "object") {
+			return {
+				branchId: null,
+				sceneId: null,
+				viewerCharacterId: null,
+				povCharacterId: null,
+				epistemicMode: "omniscient",
+			};
+		}
+		const viewerCharacterId =
+			raw.viewerCharacterId != null
+				? Number(raw.viewerCharacterId)
+				: raw.povCharacterId != null
+					? Number(raw.povCharacterId)
+					: null;
+		const epistemicMode =
+			raw.epistemicMode === "pov" && viewerCharacterId != null
+				? "pov"
+				: "omniscient";
+		return {
+			branchId: raw.branchId != null ? Number(raw.branchId) : null,
+			sceneId: raw.sceneId != null ? Number(raw.sceneId) : null,
+			viewerCharacterId: epistemicMode === "pov" ? viewerCharacterId : null,
+			povCharacterId: epistemicMode === "pov" ? viewerCharacterId : null,
+			epistemicMode,
+		};
+	}
+
 	// ---------- 导航对象 ----------
 	WS.capture = (rawHash) => {
 		const parsed = parseHash(rawHash === undefined ? currentHash() : rawHash);
@@ -253,6 +282,9 @@ export function createWorkspaceState() {
 			nav.chapterId =
 				state.currentChapterId != null ? Number(state.currentChapterId) : null;
 			chapterOwnerBookId = nav.chapterId != null ? String(parsed.bookId) : null;
+			if (state.narrativeScope) {
+				nav.narrativeScope = copyNarrativeScope(state.narrativeScope);
+			}
 			return nav;
 		}
 		if (parsed.workspace === "workbench") {
@@ -264,6 +296,13 @@ export function createWorkspaceState() {
 				state.currentChapterId != null
 			) {
 				nav.chapterId = Number(state.currentChapterId);
+			}
+			if (
+				state.currentBook &&
+				String(state.currentBook.id) === String(parsed.bookId) &&
+				state.narrativeScope
+			) {
+				nav.narrativeScope = copyNarrativeScope(state.narrativeScope);
 			}
 			const record = WS.readReturn(parsed.bookId);
 			nav.returnTo = record ? WS.href(record) : null;

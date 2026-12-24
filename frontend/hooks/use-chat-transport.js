@@ -143,6 +143,10 @@ export function useChatTransport(opts) {
 				const f = optsRef.current.getConversationId;
 				return typeof f === "function" ? f() : null;
 			},
+			getNarrativeScope: () => {
+				const f = optsRef.current.getNarrativeScope;
+				return typeof f === "function" ? f() : null;
+			},
 			getConsult: () => consultRef.current,
 		};
 		transportRef.current = createChatTransport({

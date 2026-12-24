@@ -75,6 +75,12 @@ import {
 	newRequestId,
 	waitRunEvents,
 } from "../lib/chat-event-hub.js";
+import {
+	getNarrativeScope,
+	setNarrativeScope,
+	subscribeNarrativeScope,
+	validateSceneForChapter,
+} from "../lib/writing-prefs.js";
 import { useAgentHandoff } from "./use-agent-handoff.js";
 
 const LEGACY_IMPORTED_KEY = "agent_legacy_imported_v1"; // :1235／:1248／:1265
@@ -166,15 +172,23 @@ function createAgentController(depsRef, handoffRef) {
 		now: Date.now,
 	});
 
+	const initialScope = readSavedScope(storage());
 	// :17-21 legacy 本地历史（只读待导入）；:1235 已导入标记
 	let state = {
-		scope: readSavedScope(storage()), // :79
+		scope: initialScope, // :79
 		books: [], // :78
 		conversations: [], // :38
 		currentConversation: null, // :39
 		mode: "discuss", // :534
 		boundaryChapterId: null, // :80
 		boundaryChapters: [], // :81
+		branches: [],
+		scenes: [],
+		characters: [],
+		narrativeScope:
+			initialScope.kind === "book"
+				? getNarrativeScope(initialScope.bookId)
+				: getNarrativeScope(null),
 		sideTab: "conversations", // :82
 		resType: "", // :83
 		resCursor: null, // :84
@@ -238,8 +252,18 @@ function createAgentController(depsRef, handoffRef) {
 		renderAgentRunCard();
 	}
 
+	const unsubscribeNarrativeScope = subscribeNarrativeScope(() => {
+		if (disposed) return;
+		const next =
+			state.scope.kind === "book"
+				? getNarrativeScope(state.scope.bookId)
+				: getNarrativeScope(null);
+		setState({ narrativeScope: next });
+	});
+
 	function dispose() {
 		disposed = true;
+		unsubscribeNarrativeScope();
 		sessionGen += 1;
 		resourceReqSeq += 1;
 		previewReqSeq += 1;
@@ -420,6 +444,60 @@ function createAgentController(depsRef, handoffRef) {
 				items,
 				state.boundaryChapterId,
 			),
+		});
+	}
+
+	async function loadNarrativeScopeOptions(chapterOverride) {
+		if (state.scope.kind !== "book") {
+			setState({
+				branches: [],
+				scenes: [],
+				characters: [],
+				narrativeScope: getNarrativeScope(null),
+			});
+			return;
+		}
+		const reqGen = sessionGen;
+		const reqBookId = state.scope.bookId;
+		const cid =
+			chapterOverride !== undefined ? chapterOverride : state.boundaryChapterId;
+		const scenePath = cid
+			? `/api/books/${encodeURIComponent(reqBookId)}/scenes?chapter_id=${encodeURIComponent(cid)}`
+			: `/api/books/${encodeURIComponent(reqBookId)}/scenes`;
+		const [brRes, scRes, chRes] = await Promise.all([
+			api("GET", `/api/books/${encodeURIComponent(reqBookId)}/branches`).catch(
+				() => ({ items: [] }),
+			),
+			api("GET", scenePath).catch(() => ({ items: [] })),
+			api(
+				"GET",
+				`/api/books/${encodeURIComponent(reqBookId)}/characters?limit=100`,
+			).catch(() => ({ characters: [] })),
+		]);
+		if (
+			disposed ||
+			reqGen !== sessionGen ||
+			state.scope.kind !== "book" ||
+			state.scope.bookId !== reqBookId
+		)
+			return;
+		const branches = Array.isArray(brRes?.items)
+			? brRes.items.filter((b) => b && b.status !== "archived")
+			: [];
+		const scenes = Array.isArray(scRes?.items) ? scRes.items : [];
+		const characters = Array.isArray(chRes?.characters)
+			? chRes.characters
+			: Array.isArray(chRes?.items)
+				? chRes.items
+				: [];
+		const nextScope = cid
+			? validateSceneForChapter(reqBookId, cid, scenes)
+			: getNarrativeScope(reqBookId);
+		setState({
+			branches,
+			scenes,
+			characters,
+			narrativeScope: nextScope,
 		});
 	}
 
@@ -616,6 +694,13 @@ function createAgentController(depsRef, handoffRef) {
 			scope: next,
 			boundaryChapterId: null,
 			boundaryChapters: [],
+			branches: [],
+			scenes: [],
+			characters: [],
+			narrativeScope:
+				next.kind === "book"
+					? getNarrativeScope(next.bookId)
+					: getNarrativeScope(null),
 		});
 		saveScope(storage(), next); // :264
 		rememberConversation(firstConversationInScope(next, state.conversations)); // :265-266
@@ -624,6 +709,9 @@ function createAgentController(depsRef, handoffRef) {
 		await loadBoundaryChapters(); // :272
 		if (disposed || myGen !== sessionGen || scopeKey(state.scope) !== token)
 			return; // :273 又切走：丢弃本次范围结果
+		await loadNarrativeScopeOptions(null);
+		if (disposed || myGen !== sessionGen || scopeKey(state.scope) !== token)
+			return;
 		if (state.sideTab === "resources") await loadResources({ reset: true }); // :274
 		if (disposed || myGen !== sessionGen || scopeKey(state.scope) !== token)
 			return; // :275
@@ -693,6 +781,60 @@ function createAgentController(depsRef, handoffRef) {
 	function setBoundary(value) {
 		// :2062-2065（状态行由 scopeStatusText 推导）
 		setState({ boundaryChapterId: value });
+		if (state.scope.kind === "book") {
+			loadNarrativeScopeOptions(value);
+		}
+	}
+
+	function setBranch(value) {
+		if (state.scope.kind !== "book") return;
+		const next = setNarrativeScope(state.scope.bookId, {
+			branchId: value ? Number(value) : null,
+		});
+		setState({ narrativeScope: next });
+	}
+
+	function setScene(value) {
+		if (state.scope.kind !== "book") return;
+		if (!value) {
+			const next = setNarrativeScope(state.scope.bookId, { sceneId: null });
+			setState({ narrativeScope: next });
+			return;
+		}
+		const sid = Number(value);
+		const match = (state.scenes || []).find(
+			(s) => s && Number(s.id) === Number(sid),
+		);
+		const patch = match?.pov_character_id
+			? {
+					sceneId: sid,
+					viewerCharacterId: Number(match.pov_character_id),
+					povCharacterId: Number(match.pov_character_id),
+					epistemicMode: "pov",
+				}
+			: { sceneId: sid };
+		const next = setNarrativeScope(state.scope.bookId, patch);
+		setState({ narrativeScope: next });
+	}
+
+	function setPov(value) {
+		if (state.scope.kind !== "book") return;
+		const vid = value ? Number(value) : null;
+		const next = setNarrativeScope(
+			state.scope.bookId,
+			vid != null
+				? {
+						viewerCharacterId: vid,
+						povCharacterId: vid,
+						epistemicMode: "pov",
+					}
+				: {
+						viewerCharacterId: null,
+						povCharacterId: null,
+						epistemicMode: "omniscient",
+					},
+		);
+		setState({ narrativeScope: next });
 	}
 
 	function setResType(value) {
@@ -964,6 +1106,8 @@ function createAgentController(depsRef, handoffRef) {
 					buildResumePayload({
 						conversationId: originConversationId || undefined, // :1824
 						requestId: newRequestId("agent-resume"),
+						narrativeScope:
+							state.scope.kind === "book" ? state.narrativeScope : null,
 					}),
 				),
 				signal: runAbort.signal,
@@ -1090,6 +1234,8 @@ function createAgentController(depsRef, handoffRef) {
 				content: content,
 				requestId: newRequestId("agent"),
 				boundaryChapterId: state.boundaryChapterId,
+				narrativeScope:
+					state.scope.kind === "book" ? state.narrativeScope : null,
 			}); // :1924-1933
 			const resp = await fetchImpl("/api/agent/chat", {
 				method: "POST",
@@ -1197,6 +1343,8 @@ function createAgentController(depsRef, handoffRef) {
 		normalizeResView(); // :2122 renderResourceTypes
 		await loadBoundaryChapters(); // :2123
 		if (disposed || myGen !== sessionGen) return;
+		await loadNarrativeScopeOptions();
+		if (disposed || myGen !== sessionGen) return;
 		await renderServerHistory(); // :2124
 		if (disposed || myGen !== sessionGen) return;
 		rebuildPendingCards(); // :2127
@@ -1261,6 +1409,9 @@ function createAgentController(depsRef, handoffRef) {
 		newConversation: newConversationFromButton,
 		toggleMode,
 		setBoundary,
+		setBranch,
+		setScene,
+		setPov,
 		setResType,
 		setText: (text) => setState({ text: text }),
 		loadResources,
@@ -1360,6 +1511,44 @@ export function useAgentWorkspace(deps) {
 			boundaryDisabled: boundary.disabled,
 			onBoundaryChange: (value) =>
 				ctrl.setBoundary(value ? Number(value) : null), // :2062-2065
+			showNarrativeScope: state.scope.kind === "book",
+			branchOptions: [
+				{ value: "", label: "主干" },
+				...(state.branches || []).map((b) => ({
+					value: String(b.id),
+					label: b.name || `分支 #${b.id}`,
+				})),
+			],
+			branchValue:
+				state.narrativeScope?.branchId != null
+					? String(state.narrativeScope.branchId)
+					: "",
+			onBranchChange: (value) => ctrl.setBranch(value),
+			sceneOptions: [
+				{ value: "", label: "整章" },
+				...(state.scenes || []).map((s) => ({
+					value: String(s.id),
+					label: s.title || `场景 #${s.id}`,
+				})),
+			],
+			sceneValue:
+				state.narrativeScope?.sceneId != null
+					? String(state.narrativeScope.sceneId)
+					: "",
+			onSceneChange: (value) => ctrl.setScene(value),
+			povOptions: [
+				{ value: "", label: "全知视角" },
+				...(state.characters || []).map((c) => ({
+					value: String(c.id),
+					label: `POV: ${c.name || `角色 #${c.id}`}`,
+				})),
+			],
+			povValue:
+				state.narrativeScope?.epistemicMode === "pov" &&
+				state.narrativeScope?.viewerCharacterId != null
+					? String(state.narrativeScope.viewerCharacterId)
+					: "",
+			onPovChange: (value) => ctrl.setPov(value),
 			mode: modeButton(state.scope, state.mode),
 			onToggleMode: () => ctrl.toggleMode(),
 			statusText: scopeStatusText({

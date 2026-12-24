@@ -14,6 +14,11 @@ import {
 	listScenes,
 	promoteBranchEvents,
 } from "../lib/world-model-api.js";
+import {
+	getNarrativeScope,
+	setNarrativeScope,
+	subscribeNarrativeScope,
+} from "../lib/writing-prefs.js";
 
 function fmtStateValue(val) {
 	if (val === null || val === undefined || val === "") return "（空）";
@@ -45,14 +50,57 @@ export default function ScenesBranchesPanel({ bookId }) {
 	const [branchDesc, setBranchDesc] = useState("");
 	const [forkChapterId, setForkChapterId] = useState("");
 
-	// 活跃游标与 As-Of 快照
-	const [activeBranchId, setActiveBranchId] = useState("");
+	// 活跃游标与 As-Of 快照（与共享写作叙事范围双向同步）
+	const initialScope = getNarrativeScope(bookId);
+	const [activeBranchId, setActiveBranchId] = useState(
+		initialScope.branchId != null ? String(initialScope.branchId) : "",
+	);
 	const [asOfChapterId, setAsOfChapterId] = useState("");
-	const [asOfSceneId, setAsOfSceneId] = useState("");
+	const [asOfSceneId, setAsOfSceneId] = useState(
+		initialScope.sceneId != null ? String(initialScope.sceneId) : "",
+	);
 	const [asOfStoryTime, setAsOfStoryTime] = useState("");
 	const [asOfState, setAsOfState] = useState(null);
 	const [asOfLoading, setAsOfLoading] = useState(false);
 	const [branchDiff, setBranchDiff] = useState(null);
+
+	function selectSharedBranch(nextVal) {
+		const str = nextVal ? String(nextVal) : "";
+		setActiveBranchId(str);
+		if (bookId != null) {
+			setNarrativeScope(bookId, { branchId: str ? Number(str) : null });
+		}
+	}
+
+	function selectSharedScene(nextVal, sceneObj) {
+		const str = nextVal ? String(nextVal) : "";
+		setAsOfSceneId(str);
+		if (bookId != null) {
+			const match =
+				sceneObj ||
+				(str ? scenes.find((s) => String(s.id) === String(str)) : null);
+			const patch =
+				str && match?.pov_character_id
+					? {
+							sceneId: Number(str),
+							viewerCharacterId: Number(match.pov_character_id),
+							povCharacterId: Number(match.pov_character_id),
+							epistemicMode: "pov",
+						}
+					: { sceneId: str ? Number(str) : null };
+			setNarrativeScope(bookId, patch);
+		}
+	}
+
+	useEffect(() => {
+		const syncFromShared = () => {
+			const sc = getNarrativeScope(bookId);
+			setActiveBranchId(sc.branchId != null ? String(sc.branchId) : "");
+			setAsOfSceneId(sc.sceneId != null ? String(sc.sceneId) : "");
+		};
+		syncFromShared();
+		return subscribeNarrativeScope(syncFromShared);
+	}, [bookId]);
 
 	async function loadAll(aliveRef) {
 		if (!bookId) return;
@@ -174,6 +222,7 @@ export default function ScenesBranchesPanel({ bookId }) {
 		try {
 			await deleteScene(bookId, sceneId);
 			setScenes((prev) => prev.filter((s) => s.id !== sceneId));
+			if (String(asOfSceneId) === String(sceneId)) selectSharedScene("");
 			setNotice(`已删除场景 #${sceneId}。`);
 		} catch (err) {
 			setError(err?.message || "删除场景失败");
@@ -197,7 +246,7 @@ export default function ScenesBranchesPanel({ bookId }) {
 			setBranchDesc("");
 			setNotice(`已创建 What-if 分支「${res?.branch?.name || branchName}」。`);
 			await loadAll();
-			if (res?.branch?.id) setActiveBranchId(String(res.branch.id));
+			if (res?.branch?.id) selectSharedBranch(String(res.branch.id));
 		} catch (err) {
 			setError(err?.message || "创建时间线分支失败");
 		} finally {
@@ -210,7 +259,7 @@ export default function ScenesBranchesPanel({ bookId }) {
 		setError(null);
 		try {
 			await archiveBranch(bookId, branchId);
-			if (String(activeBranchId) === String(branchId)) setActiveBranchId("");
+			if (String(activeBranchId) === String(branchId)) selectSharedBranch("");
 			setNotice(`已归档分支 #${branchId}。`);
 			await loadAll();
 		} catch (err) {
@@ -397,7 +446,7 @@ export default function ScenesBranchesPanel({ bookId }) {
 													className="btn btn-outline btn-small"
 													data-scene-inspect={sc.id}
 													onClick={() => {
-														setAsOfSceneId(String(sc.id));
+														selectSharedScene(String(sc.id), sc);
 														loadAsOfSnapshot({ as_of_scene: String(sc.id) });
 													}}
 												>
@@ -466,7 +515,7 @@ export default function ScenesBranchesPanel({ bookId }) {
 									type="button"
 									data-branch-select="canon"
 									className={`world-cat-pill${activeBranchId === "" ? " active" : ""}`}
-									onClick={() => setActiveBranchId("")}
+									onClick={() => selectSharedBranch("")}
 								>
 									正典主线
 								</button>
@@ -476,7 +525,7 @@ export default function ScenesBranchesPanel({ bookId }) {
 										type="button"
 										data-branch-select={br.id}
 										className={`world-cat-pill${String(activeBranchId) === String(br.id) ? " active" : ""}`}
-										onClick={() => setActiveBranchId(String(br.id))}
+										onClick={() => selectSharedBranch(String(br.id))}
 									>
 										{br.name} ({br.status})
 									</button>
@@ -593,7 +642,7 @@ export default function ScenesBranchesPanel({ bookId }) {
 								aria-label="回放截止场景"
 								data-asof-scene="1"
 								value={asOfSceneId}
-								onChange={(e) => setAsOfSceneId(e.target.value)}
+								onChange={(e) => selectSharedScene(e.target.value)}
 							>
 								<option value="">不按场景截断</option>
 								{scenes.map((sc) => (
