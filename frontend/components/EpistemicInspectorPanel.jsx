@@ -29,6 +29,7 @@ import {
 	setNarrativeScope,
 	subscribeNarrativeScope,
 } from "../lib/writing-prefs.js";
+import EpistemicPropagationSection from "./EpistemicPropagationSection.jsx";
 import {
 	Dialog,
 	DialogContent,
@@ -868,6 +869,9 @@ export default function EpistemicInspectorPanel({ bookId }) {
 					</TabsTrigger>
 					<TabsTrigger value="disclosure" data-epistemic-tab="disclosure">
 						保密门禁
+					</TabsTrigger>
+					<TabsTrigger value="propagation" data-epistemic-tab="propagation">
+						传播与信任/记忆衰减
 					</TabsTrigger>
 				</TabsList>
 
@@ -1853,6 +1857,15 @@ export default function EpistemicInspectorPanel({ bookId }) {
 						) : null}
 					</form>
 				</TabsContent>
+
+				<TabsContent value="propagation">
+					<EpistemicPropagationSection
+						bookId={bookId}
+						characters={allCharacters}
+						branchId={branchFilter}
+						onDataChanged={loadMatrix}
+					/>
+				</TabsContent>
 			</Tabs>
 
 			<Dialog open={provenanceOpen} onOpenChange={setProvenanceOpen}>
@@ -1932,6 +1945,23 @@ export default function EpistemicInspectorPanel({ bookId }) {
 											) : null}
 											{item.supersedes_belief_id != null ? (
 												<span>替代版本：#{item.supersedes_belief_id}</span>
+											) : null}
+											{item.contradicted_by_event_id != null ? (
+												<span>反证事件：#{item.contradicted_by_event_id}</span>
+											) : null}
+											{item.adoption_outcome ? (
+												<span>采信结果：{item.adoption_outcome}</span>
+											) : null}
+											{item.trust_score_at_adoption != null ? (
+												<span>
+													采信信任度：
+													{Number(item.trust_score_at_adoption).toFixed(2)}
+												</span>
+											) : null}
+											{item.salience != null ? (
+												<span>
+													记忆显著性：{formatConfidence(item.salience)}
+												</span>
 											) : null}
 										</div>
 									</li>

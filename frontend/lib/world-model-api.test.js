@@ -5,28 +5,38 @@ import {
 	acceptProposal,
 	advanceWorldClock,
 	batchReviewProposals,
+	branchSimulationFromCheckpoint,
 	cancelBackfill,
 	cancelCausalPropagationRun,
 	cancelScheduledEvent,
 	checkDisclosure,
+	compareOffscreenEvolution,
+	compareTransmissionAblation,
+	correctBelief,
 	createScheduledEvent,
 	createWorldEntityLink,
+	decayBeliefSalience,
 	deleteBelief,
 	deleteWitness,
 	deleteWorldEntityLink,
 	diffSimulationInputs,
+	discoverOffscreenClues,
 	exportSimulationRender,
 	extractChapterProposals,
 	getBackfillStatus,
+	getBeliefSalience,
 	getCausalPropagationRun,
 	getCharacterMentalState,
 	getCharacterWorldbuildingSetup,
+	getDirectionalTrust,
 	getDramaticIrony,
 	getEpistemicGaps,
 	getEpistemicMatrix,
 	getProposal,
 	getSimulationCharacterStates,
 	getSimulationDecisionInputs,
+	getSimulationDiff,
+	getTransmissionChain,
 	getWorldClock,
 	interveneSimulation,
 	listBeliefHistory,
@@ -34,12 +44,18 @@ import {
 	listBranchCausalInvalidations,
 	listCausalPropagationRuns,
 	listExtractionRuns,
+	listOffscreenClues,
+	listOffscreenEvents,
+	listOffscreenProfiles,
+	listOffscreenWatermarks,
 	listProposalDiscards,
 	listProposalRevisions,
 	listProposals,
 	listScheduledEvents,
 	listSecondOrderBeliefs,
+	listSimulationCheckpoints,
 	listSimulationRenders,
+	listTransmissions,
 	listWitnesses,
 	listWorldEntityLinks,
 	mergeProposal,
@@ -49,10 +65,13 @@ import {
 	previewBranchTimeSkip,
 	previewSimulationInput,
 	previewWorldClockSkip,
+	recordTransmission,
 	recordWitness,
 	rejectProposal,
 	rejectProposalsByJob,
+	rejectSimulationDelta,
 	renderSimulationProse,
+	replaySimulation,
 	rescheduleScheduledEvent,
 	resolveBranchCausalInvalidation,
 	resumeCausalPropagationRun,
@@ -60,13 +79,16 @@ import {
 	resumeWorldClock,
 	revealFact,
 	runCounterfactualDiff,
+	runOffscreenEvolution,
 	saveCharacterWorldbuildingSetup,
+	setDirectionalTrust,
 	setWorldClock,
 	startBackfill,
 	testWorldRule,
 	updateProposal,
 	updateWorldEntityLink,
 	upsertBelief,
+	upsertOffscreenProfile,
 	upsertSecondOrderBelief,
 	validateSimulationSetup,
 	verifyProposal,
@@ -775,6 +797,198 @@ describe("world-model-api proposal & backfill wrappers", () => {
 			"POST",
 			`/api/books/${enc}/simulations/sim-42/pause`,
 			{},
+		);
+	});
+
+	it("wires #74 directional trust, transmissions, belief correction, and memory salience wrappers", async () => {
+		const bid = "book 74";
+		const enc = encodeURIComponent(bid);
+
+		await getDirectionalTrust(bid, {
+			from_character_id: 2,
+			to_character_id: 1,
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/relations/trust?from_character_id=2&to_character_id=1`,
+			undefined,
+		);
+
+		await setDirectionalTrust(bid, {
+			from_character_id: 2,
+			to_character_id: 1,
+			trust_score: 0.85,
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"PUT",
+			`/api/books/${enc}/relations/trust`,
+			{ from_character_id: 2, to_character_id: 1, trust_score: 0.85 },
+		);
+
+		await recordTransmission(bid, {
+			speaker_id: 1,
+			listener_id: 2,
+			fact_key: "fact:fire",
+			distortion_type: "lie",
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/epistemic/transmissions`,
+			{
+				speaker_id: 1,
+				listener_id: 2,
+				fact_key: "fact:fire",
+				distortion_type: "lie",
+			},
+		);
+
+		await listTransmissions(bid, { fact_key: "fact:fire" });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/epistemic/transmissions?fact_key=fact%3Afire`,
+			undefined,
+		);
+
+		await getTransmissionChain(bid, 9);
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/epistemic/transmissions/9/chain`,
+			undefined,
+		);
+
+		await compareTransmissionAblation(bid, { remove_transmission_ids: [9] });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/epistemic/transmissions/ablation`,
+			{ remove_transmission_ids: [9] },
+		);
+
+		await correctBelief(bid, {
+			character_id: 2,
+			fact_key: "fact:fire",
+			new_status: "known",
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/epistemic/beliefs/correct`,
+			{ character_id: 2, fact_key: "fact:fire", new_status: "known" },
+		);
+
+		await getBeliefSalience(bid, { elapsed_days: 15, min_salience: 0.25 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/epistemic/beliefs/salience?elapsed_days=15&min_salience=0.25`,
+			undefined,
+		);
+
+		await decayBeliefSalience(bid, { elapsed_days: 15, persist: true });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/epistemic/beliefs/decay`,
+			{ elapsed_days: 15, persist: true },
+		);
+	});
+
+	it("wires #71 offscreen evolution and #78 simulation control wrappers", async () => {
+		const bid = "book 71";
+		const enc = encodeURIComponent(bid);
+
+		await listOffscreenProfiles(bid, { branch_id: 3 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/offscreen/profiles?branch_id=3`,
+			undefined,
+		);
+
+		await upsertOffscreenProfile(bid, {
+			actor_type: "faction",
+			actor_id: 10,
+			importance_tier: "primary",
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"PUT",
+			`/api/books/${enc}/offscreen/profiles`,
+			{ actor_type: "faction", actor_id: 10, importance_tier: "primary" },
+		);
+
+		await runOffscreenEvolution(bid, { fromDay: 1, toDay: 30 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/offscreen/run`,
+			{ fromDay: 1, toDay: 30 },
+		);
+
+		await discoverOffscreenClues(bid, { characterId: 1, locationId: 5 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/offscreen/discover`,
+			{ characterId: 1, locationId: 5 },
+		);
+
+		await listOffscreenWatermarks(bid);
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/offscreen/watermarks`,
+			undefined,
+		);
+
+		await listOffscreenEvents(bid);
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/offscreen/events`,
+			undefined,
+		);
+
+		await listOffscreenClues(bid);
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/offscreen/clues`,
+			undefined,
+		);
+
+		await compareOffscreenEvolution(bid, { fromDay: 1, toDay: 30 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/offscreen/compare`,
+			{ fromDay: 1, toDay: 30 },
+		);
+
+		await listSimulationCheckpoints(bid, "sim-78");
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/simulations/sim-78/checkpoints`,
+			undefined,
+		);
+
+		await getSimulationDiff(bid, "sim-78", { checkpoint_id: 4 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/simulations/sim-78/diff?checkpoint_id=4`,
+			undefined,
+		);
+
+		await rejectSimulationDelta(bid, "sim-78", { delta_id: "d1" });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/simulations/sim-78/reject`,
+			{ delta_id: "d1" },
+		);
+
+		await branchSimulationFromCheckpoint(bid, "sim-78", {
+			checkpoint_id: 4,
+			name: "分支A",
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/simulations/sim-78/branch`,
+			{ checkpoint_id: 4, name: "分支A" },
+		);
+
+		await replaySimulation(bid, "sim-78", { checkpoint_id: 4 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/simulations/sim-78/replay`,
+			{ checkpoint_id: 4 },
 		);
 	});
 });
