@@ -12,6 +12,9 @@ const { DomainError } = require('../domain/errors');
 const disclosureGate = require('../domain/disclosureGate');
 const epistemic = require('../domain/epistemic');
 const scenes = require('../domain/scenes');
+const worldClock = require('../domain/worldClock');
+const actionAdjudicator = require('../domain/actionAdjudicator');
+const storyLedger = require('../domain/storyLedger');
 const { narrativeScope } = require('../domain/narrativeScope');
 const { validateWorldbuildingSetup } = require('../domain/worldbuildingValidator');
 const { createScratchpad } = require('./scratchpad');
@@ -172,6 +175,272 @@ function parseBranchId(value) {
 function parseNumericBranchId(value) {
   const parsed = parseBranchId(value);
   return typeof parsed === 'number' ? parsed : null;
+}
+
+function defaultStoryTimeLabel(storyTime, unit = 'day') {
+  if (storyTime === null || storyTime === undefined || !Number.isFinite(Number(storyTime))) return '';
+  if (unit === 'day') return `第${Number(storyTime)}日`;
+  if (unit === 'hour') return `第${Number(storyTime)}时`;
+  return `${unit}:${Number(storyTime)}`;
+}
+
+function deepFreeze(value) {
+  if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const key of Object.keys(value)) {
+    deepFreeze(value[key]);
+  }
+  return value;
+}
+
+function resolveSimulationClock(bookId, numericBranchId, {
+  explicitStoryTimeOrder = null,
+  explicitStoryTimeLabel = '',
+  scopeStoryTimeOrder = null,
+} = {}) {
+  let clock = null;
+  try {
+    clock = worldClock.getWorldClock(db, bookId, numericBranchId);
+  } catch (_) {
+    clock = null;
+  }
+  const calendarUnit = clock?.calendar_unit || 'day';
+  const clockPersisted = Boolean(clock && clock.persisted);
+  let storyTimeOrder = explicitStoryTimeOrder;
+  let scopeTimeForQuery = explicitStoryTimeOrder;
+
+  if (storyTimeOrder === null || storyTimeOrder === undefined) {
+    if (clockPersisted && clock && Number.isFinite(Number(clock.current_story_time))) {
+      storyTimeOrder = Number(clock.current_story_time);
+      scopeTimeForQuery = storyTimeOrder;
+    } else if (scopeStoryTimeOrder !== null && scopeStoryTimeOrder !== undefined) {
+      storyTimeOrder = Number(scopeStoryTimeOrder);
+      scopeTimeForQuery = storyTimeOrder;
+    } else if (clock && Number.isFinite(Number(clock.current_story_time))) {
+      storyTimeOrder = Number(clock.current_story_time);
+    }
+  }
+
+  let storyTimeLabel = String(explicitStoryTimeLabel || '').trim();
+  if (!storyTimeLabel && storyTimeOrder !== null && storyTimeOrder !== undefined) {
+    if (clock && Number(clock.current_story_time) === Number(storyTimeOrder) && clock.story_time_label) {
+      storyTimeLabel = String(clock.story_time_label).trim();
+    } else {
+      storyTimeLabel = defaultStoryTimeLabel(storyTimeOrder, calendarUnit);
+    }
+  }
+
+  return {
+    storyTimeOrder: storyTimeOrder !== undefined ? storyTimeOrder : null,
+    storyTimeLabel,
+    scopeTimeForQuery: scopeTimeForQuery !== undefined ? scopeTimeForQuery : null,
+    clockPersisted,
+    calendarUnit,
+    clock,
+  };
+}
+
+function buildPinnedTickSnapshot(bookId, {
+  turn,
+  branchId = null,
+  numericBranchId = null,
+  chapterId = null,
+  sceneId = null,
+  storyTimeOrder = null,
+  storyTimeLabel = '',
+} = {}) {
+  let worldState = null;
+  try {
+    worldState = actionAdjudicator.buildStateSnapshotData(db, bookId, numericBranchId);
+  } catch (_) {
+    worldState = null;
+  }
+  return deepFreeze({
+    turn: Number(turn),
+    bookId: Number(bookId),
+    branchId: branchId ?? null,
+    numericBranchId: numericBranchId ?? null,
+    chapterId: chapterId ?? null,
+    sceneId: sceneId ?? null,
+    storyTimeOrder: storyTimeOrder ?? null,
+    storyTimeLabel: String(storyTimeLabel || '').trim(),
+    baseEventId: worldState?.base_event_id ?? 0,
+    worldClock: worldState?.world_clock ?? null,
+    characterStates: worldState?.character_states ?? {},
+    entityStates: worldState?.entity_states ?? {},
+  });
+}
+
+function extractRawActionIntent(parsed) {
+  if (!parsed || typeof parsed !== 'object') return null;
+  const nested = parsed.action_intent && typeof parsed.action_intent === 'object' && !Array.isArray(parsed.action_intent)
+    ? parsed.action_intent
+    : (parsed.actionIntent && typeof parsed.actionIntent === 'object' && !Array.isArray(parsed.actionIntent)
+      ? parsed.actionIntent
+      : null);
+  const resourceClaims = Array.isArray(nested?.resource_claims)
+    ? nested.resource_claims
+    : (Array.isArray(nested?.resourceClaims)
+      ? nested.resourceClaims
+      : (Array.isArray(parsed.resource_claims) ? parsed.resource_claims : []));
+  const changes = Array.isArray(nested?.changes)
+    ? nested.changes
+    : (Array.isArray(parsed.changes) ? parsed.changes : []);
+  const travel = nested?.travel && typeof nested.travel === 'object'
+    ? nested.travel
+    : (parsed.travel && typeof parsed.travel === 'object' ? parsed.travel : null);
+  const preconditions = nested?.preconditions ?? parsed.preconditions ?? null;
+  if (!nested && !resourceClaims.length && !changes.length && !travel) {
+    return null;
+  }
+  return {
+    title: String(nested?.title || '').trim(),
+    summary: String(nested?.summary || '').trim(),
+    priority: nested?.priority ?? parsed.priority ?? undefined,
+    initiative: nested?.initiative ?? parsed.initiative ?? undefined,
+    resource_claims: resourceClaims,
+    changes,
+    travel,
+    preconditions,
+  };
+}
+
+function buildCanonicalActionIntent(actionRecord, {
+  chapterId = null,
+  sceneId = null,
+  storyTimeOrder = null,
+  storyTimeLabel = '',
+} = {}) {
+  const raw = actionRecord.rawActionIntent || null;
+  const resourceClaims = Array.isArray(raw?.resource_claims) ? raw.resource_claims : [];
+  const changes = Array.isArray(raw?.changes) ? raw.changes : [];
+  const travel = raw?.travel && typeof raw.travel === 'object' ? raw.travel : null;
+  const hasExecutableEffects = resourceClaims.length > 0 || changes.length > 0 || Boolean(travel);
+  return {
+    action_id: actionRecord.action_id,
+    character_id: Number(actionRecord.characterId),
+    character_name: actionRecord.characterName,
+    action_type: actionRecord.actionType || 'act',
+    title: raw?.title || `${actionRecord.characterName}的回合行动`,
+    summary: raw?.summary || String(actionRecord.action || '').slice(0, 240),
+    ...(raw?.priority !== undefined ? { priority: raw.priority } : {}),
+    ...(raw?.initiative !== undefined ? { initiative: raw.initiative } : {}),
+    chapter_id: chapterId,
+    scene_id: sceneId,
+    story_time_order: storyTimeOrder,
+    story_time_label: storyTimeLabel || '',
+    resource_claims: resourceClaims,
+    changes,
+    travel,
+    preconditions: raw?.preconditions ?? null,
+    hasExecutableEffects,
+  };
+}
+
+function runSandboxAdjudication(bookId, numericBranchId, {
+  intents = [],
+  priorSandboxDeltas = [],
+  chapterId = null,
+  sceneId = null,
+  storyTimeOrder = null,
+  storyTimeLabel = '',
+} = {}) {
+  const executableIntents = intents.filter(i => i && i.hasExecutableEffects);
+  if (!executableIntents.length) {
+    return {
+      action_intents: intents.map(({ hasExecutableEffects, ...rest }) => rest),
+      adjudication_verdicts: [],
+      state_deltas: [],
+      approved_count: 0,
+      rejected_count: 0,
+    };
+  }
+
+  let adjResult = null;
+  const SANDBOX_ROLLBACK = Symbol('SIM_ADJUDICATION_SANDBOX_ROLLBACK');
+  const exec = () => {
+    try {
+      db.savepoint('sim_turn_adjudicate_sandbox', () => {
+        if (Array.isArray(priorSandboxDeltas) && priorSandboxDeltas.length > 0) {
+          storyLedger.commitEventInTransaction(
+            bookId,
+            {
+              title: '模拟沙盒前序回合状态差量',
+              summary: 'sandbox replay prior deltas',
+              chapter_id: chapterId,
+              scene_id: sceneId,
+              story_time_order: storyTimeOrder,
+              story_time_label: storyTimeLabel || '',
+              branch_id: numericBranchId,
+              origin: 'manual',
+              changes: priorSandboxDeltas.map(d => ({
+                change_kind: d.change_kind,
+                subject_ref: String(d.subject_ref ?? ''),
+                field_key: String(d.field_key ?? ''),
+                old_value: d.old_value ?? null,
+                new_value: d.new_value ?? null,
+              })),
+            },
+            'sim:sandbox_replay',
+            {
+              branchId: numericBranchId,
+              checkOld: false,
+              validateWorldRules: false,
+              skipWorldRules: true,
+              triggerPropagation: false,
+            }
+          );
+        }
+        adjResult = actionAdjudicator.adjudicateTurnActions(db, bookId, {
+          branch_id: numericBranchId,
+          chapter_id: chapterId,
+          scene_id: sceneId,
+          story_time_order: storyTimeOrder,
+          intents: executableIntents.map(({ hasExecutableEffects, character_name, action_type, ...rest }) => rest),
+          actor: 'sim:adjudicator',
+          dry_run: false,
+          capture_snapshot: false,
+          trigger_propagation: false,
+        });
+        throw SANDBOX_ROLLBACK;
+      });
+    } catch (err) {
+      if (err !== SANDBOX_ROLLBACK) throw err;
+    }
+  };
+
+  if (typeof db.inTransaction === 'function' && db.inTransaction()) {
+    exec();
+  } else {
+    db.transaction(exec);
+  }
+
+  return {
+    action_intents: intents.map(({ hasExecutableEffects, ...rest }) => rest),
+    adjudication_verdicts: Array.isArray(adjResult?.adjudication_verdicts) ? adjResult.adjudication_verdicts : [],
+    state_deltas: Array.isArray(adjResult?.state_deltas) ? adjResult.state_deltas : [],
+    approved_count: Number(adjResult?.approved_count || 0),
+    rejected_count: Number(adjResult?.rejected_count || 0),
+  };
+}
+
+function formatAdjudicationPromptBlock(verdicts = [], stateDeltas = []) {
+  if (!verdicts.length && !stateDeltas.length) return '';
+  const lines = ['【前置确定性行动裁决结果（权威事实，叙述必须严格遵守，严禁违背裁决结果或重复扣减已裁决资源）】'];
+  for (const v of verdicts) {
+    const statusLabel = v.status === 'approved' ? '通过(approved)' : '拒绝(rejected)';
+    const extra = v.status === 'rejected'
+      ? `；reason_code=${v.reason_code || 'REJECTED'}${v.rule_key ? `；rule_key=${v.rule_key}` : ''}${v.conflict_with ? `；conflict_with=${v.conflict_with}` : ''}；原因=${v.message || '规则拒绝'}`
+      : '';
+    lines.push(`- action_id=${v.action_id} (character_id=${v.character_id})：${statusLabel}${extra}`);
+  }
+  if (stateDeltas.length) {
+    lines.push('【已通过校验的权威状态差量（state_deltas，禁止主持人在工具中重复扣减以下字段）】');
+    for (const d of stateDeltas) {
+      lines.push(`- ${d.change_kind}:${d.subject_ref}.${d.field_key}: ${JSON.stringify(d.old_value)} -> ${JSON.stringify(d.new_value)} (action_id=${d.action_id})`);
+    }
+  }
+  return lines.join('\n');
 }
 
 function buildSimulationScope(bookId, {
@@ -572,6 +841,7 @@ function parseCharacterDualChannelOutput(rawText, prevBdi = null) {
     const mentalStateUpdates = Array.isArray(parsed.mental_state_updates)
       ? parsed.mental_state_updates
       : (Array.isArray(upd.mental_state_updates) ? upd.mental_state_updates : []);
+    const actionIntent = extractRawActionIntent(parsed);
     const nextBdi = {
       beliefs: Array.isArray(upd.beliefs) ? normalizeStringList(upd.beliefs) : baseBdi.beliefs,
       desires: Array.isArray(upd.desires) ? normalizeStringList(upd.desires) : baseBdi.desires,
@@ -585,6 +855,7 @@ function parseCharacterDualChannelOutput(rawText, prevBdi = null) {
       publicAction,
       innerMonologue,
       actionType,
+      actionIntent,
       provenance,
       planRevisions,
       mentalStateUpdates,
@@ -596,6 +867,7 @@ function parseCharacterDualChannelOutput(rawText, prevBdi = null) {
     publicAction: String(rawText || ''),
     innerMonologue: '',
     actionType: 'act',
+    actionIntent: null,
     provenance: normalizeProvenance(null),
     planRevisions: [],
     mentalStateUpdates: [],
@@ -870,6 +1142,22 @@ function hasWave1StateColumns() {
   }
 }
 
+function hasWave2ClockSessionColumns() {
+  try {
+    return db.all('PRAGMA table_info(simulation_sessions)').some(col => col.name === 'story_time_label');
+  } catch (_) {
+    return false;
+  }
+}
+
+function hasWave2TurnColumns() {
+  try {
+    return db.all('PRAGMA table_info(simulation_turns)').some(col => col.name === 'action_intents_json');
+  } catch (_) {
+    return false;
+  }
+}
+
 function formatCharacterStateRow(row) {
   if (!row) return null;
   return {
@@ -1045,7 +1333,7 @@ function getLatestCharacterPendingFeedback(session, characterId) {
 function seedInitialCharacterBdi(session, characters, { chapterScope = null, chapterId = null, branchId = null } = {}) {
   const numericBranchId = branchId != null && /^\d+$/.test(String(branchId)) ? Number(branchId) : null;
   const effectiveChapterId = chapterScope ? chapterScope.chapterId : chapterId;
-  const effectiveStoryTimeOrder = chapterScope?.storyTimeOrder ?? session.storyTimeOrder ?? null;
+  const effectiveStoryTimeOrder = chapterScope?.storyTimeOrder ?? null;
   syncAdoptedSimulationSessions(db, session.bookId);
 
   for (const char of characters) {
@@ -1149,6 +1437,72 @@ function persistSession(session) {
   try {
     const now = new Date().toISOString();
     if (hasExtendedSessionColumns() && hasWave1SessionColumns()) {
+      const hasClockLabel = hasWave2ClockSessionColumns();
+      if (hasClockLabel) {
+        db.run(
+          `INSERT INTO simulation_sessions (
+             id, book_id, book_title, premise, characters_json, turns, current_turn,
+             chapter_id, branch_id, scene_id, story_time_order, story_time_label, adoption_status, proactive_mode, max_blocked_retries,
+             beat_sheet_json, beat_state_json, steering_queue_json,
+             model_overrides_json, budgets_json, include_critic,
+             status, reason, error, critic_notes, scratchpad_json, events_json,
+             created_at, updated_at, finished_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             turns = excluded.turns,
+             current_turn = excluded.current_turn,
+             scene_id = excluded.scene_id,
+             story_time_order = excluded.story_time_order,
+             story_time_label = excluded.story_time_label,
+             adoption_status = CASE WHEN simulation_sessions.adoption_status = 'adopted' THEN 'adopted' ELSE excluded.adoption_status END,
+             proactive_mode = excluded.proactive_mode,
+             max_blocked_retries = excluded.max_blocked_retries,
+             beat_sheet_json = excluded.beat_sheet_json,
+             beat_state_json = excluded.beat_state_json,
+             steering_queue_json = excluded.steering_queue_json,
+             status = excluded.status,
+             reason = excluded.reason,
+             error = excluded.error,
+             critic_notes = excluded.critic_notes,
+             scratchpad_json = excluded.scratchpad_json,
+             events_json = excluded.events_json,
+             updated_at = excluded.updated_at,
+             finished_at = excluded.finished_at`,
+          [
+            session.id,
+            session.bookId,
+            session.bookTitle || '',
+            session.premise || '',
+            JSON.stringify(session.characters || []),
+            session.turns,
+            session.currentTurn,
+            session.chapterId ?? null,
+            session.branchId ?? null,
+            session.sceneId ?? null,
+            session.storyTimeOrder ?? null,
+            String(session.storyTimeLabel || '').trim(),
+            session.adoptionStatus || 'draft',
+            session.proactiveMode ? 1 : 0,
+            Number.isInteger(session.maxBlockedRetries) ? session.maxBlockedRetries : DEFAULT_MAX_BLOCKED_RETRIES,
+            JSON.stringify(session.beatSheet || []),
+            JSON.stringify(session.beatState || {}),
+            JSON.stringify(session.steeringQueue || []),
+            JSON.stringify(session.modelOverrides || {}),
+            JSON.stringify(session.budgets || {}),
+            session.includeCritic ? 1 : 0,
+            session.status,
+            session.reason ?? null,
+            session.error ?? null,
+            session.criticNotes ?? null,
+            JSON.stringify(session.scratchpad.snapshot()),
+            JSON.stringify(session.events || []),
+            session.createdAt,
+            now,
+            session.finishedAt ?? null,
+          ]
+        );
+        return;
+      }
       db.run(
         `INSERT INTO simulation_sessions (
            id, book_id, book_title, premise, characters_json, turns, current_turn,
@@ -1315,6 +1669,60 @@ function persistSession(session) {
 function persistTurn(simId, turnEntry) {
   if (!simId || !turnEntry || !hasSimulationTables()) return;
   try {
+    if (hasWave2TurnColumns()) {
+      const storyOrder = parseOptionalFiniteNumber(turnEntry.storyTimeOrder ?? turnEntry.story_time_order);
+      const storyLabel = String(turnEntry.storyTimeLabel ?? turnEntry.story_time_label ?? '').trim();
+      const actionIntents = Array.isArray(turnEntry.action_intents)
+        ? turnEntry.action_intents
+        : (Array.isArray(turnEntry.actionIntents) ? turnEntry.actionIntents : []);
+      const adjudicationVerdicts = Array.isArray(turnEntry.adjudication_verdicts)
+        ? turnEntry.adjudication_verdicts
+        : (Array.isArray(turnEntry.adjudicationVerdicts) ? turnEntry.adjudicationVerdicts : []);
+      const stateDeltas = Array.isArray(turnEntry.state_deltas)
+        ? turnEntry.state_deltas
+        : (Array.isArray(turnEntry.stateDeltas) ? turnEntry.stateDeltas : []);
+      const observations = Array.isArray(turnEntry.observations) ? turnEntry.observations : [];
+
+      db.run(
+        `INSERT INTO simulation_turns (
+           sim_id, turn, observation, actions_json, resolution,
+           gm_model_name, gm_tool_events_json, outcome_json,
+           story_time_order, story_time_label, action_intents_json,
+           adjudication_verdicts_json, state_deltas_json, observations_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(sim_id, turn) DO UPDATE SET
+           observation = excluded.observation,
+           actions_json = excluded.actions_json,
+           resolution = excluded.resolution,
+           gm_model_name = excluded.gm_model_name,
+           gm_tool_events_json = excluded.gm_tool_events_json,
+           outcome_json = excluded.outcome_json,
+           story_time_order = excluded.story_time_order,
+           story_time_label = excluded.story_time_label,
+           action_intents_json = excluded.action_intents_json,
+           adjudication_verdicts_json = excluded.adjudication_verdicts_json,
+           state_deltas_json = excluded.state_deltas_json,
+           observations_json = excluded.observations_json`,
+        [
+          simId,
+          turnEntry.turn,
+          turnEntry.observation || '',
+          JSON.stringify(turnEntry.actions || []),
+          turnEntry.resolution || '',
+          turnEntry.gmModelName ?? null,
+          JSON.stringify(turnEntry.gmToolEvents || []),
+          turnEntry.outcome !== undefined ? JSON.stringify(turnEntry.outcome) : null,
+          storyOrder,
+          storyLabel,
+          JSON.stringify(actionIntents),
+          JSON.stringify(adjudicationVerdicts),
+          JSON.stringify(stateDeltas),
+          JSON.stringify(observations),
+          new Date().toISOString(),
+        ]
+      );
+      return;
+    }
     db.run(
       `INSERT INTO simulation_turns (
          sim_id, turn, observation, actions_json, resolution,
@@ -1356,12 +1764,28 @@ function loadTurnsFromDb(simId, events = null) {
       : new Map();
     return rows.map(row => {
       const turnNum = Number(row.turn);
+      const persistedObs = parseJsonSafe(row.observations_json, null);
       const reconstructedObs = obsByTurn.get(turnNum);
+      const observations = Array.isArray(persistedObs) && persistedObs.length
+        ? persistedObs
+        : (reconstructedObs && reconstructedObs.length ? reconstructedObs : null);
+      const storyTimeOrder = parseOptionalFiniteNumber(row.story_time_order);
+      const storyTimeLabel = String(row.story_time_label || '').trim();
+      const actionIntents = parseJsonSafe(row.action_intents_json, []);
+      const adjudicationVerdicts = parseJsonSafe(row.adjudication_verdicts_json, []);
+      const stateDeltas = parseJsonSafe(row.state_deltas_json, []);
       return {
         turn: turnNum,
+        storyTimeOrder,
+        story_time_order: storyTimeOrder,
+        storyTimeLabel,
+        story_time_label: storyTimeLabel,
         observation: row.observation || '',
-        ...(reconstructedObs && reconstructedObs.length ? { observations: reconstructedObs } : {}),
+        ...(observations ? { observations } : {}),
         actions: parseJsonSafe(row.actions_json, []),
+        action_intents: Array.isArray(actionIntents) ? actionIntents : [],
+        adjudication_verdicts: Array.isArray(adjudicationVerdicts) ? adjudicationVerdicts : [],
+        state_deltas: Array.isArray(stateDeltas) ? stateDeltas : [],
         resolution: row.resolution || '',
         gmModelName: row.gm_model_name ?? undefined,
         gmToolEvents: parseJsonSafe(row.gm_tool_events_json, []),
@@ -1404,6 +1828,7 @@ function hydrateSessionFromDb(simId) {
     branchId: parseBranchId(row.branch_id),
     sceneId: row.scene_id != null ? Number(row.scene_id) : parsePositiveInt(scratchpadState?.sceneId),
     storyTimeOrder: row.story_time_order != null ? parseOptionalFiniteNumber(row.story_time_order) : parseOptionalFiniteNumber(scratchpadState?.storyTimeOrder),
+    storyTimeLabel: String(row.story_time_label || scratchpadState?.storyTimeLabel || '').trim(),
     adoptionStatus: row.adoption_status || 'draft',
     proactiveMode: Boolean(row.proactive_mode),
     maxBlockedRetries: row.max_blocked_retries != null ? Number(row.max_blocked_retries) : DEFAULT_MAX_BLOCKED_RETRIES,
@@ -1424,6 +1849,11 @@ function hydrateSessionFromDb(simId) {
   session.createdAt = row.created_at;
   session.finishedAt = row.finished_at ?? null;
   session.transcript.push(...transcript);
+  for (const t of transcript) {
+    if (Array.isArray(t.state_deltas) && t.state_deltas.length) {
+      session.sandboxDeltas.push(...t.state_deltas);
+    }
+  }
   session.events.push(...events);
   session.lastAccessedAt = Date.now();
   sessions.set(session.id, session);
@@ -1461,6 +1891,7 @@ function sessionRowToJSON(row) {
     branchId: parseBranchId(row.branch_id),
     sceneId: row.scene_id != null ? Number(row.scene_id) : parsePositiveInt(scratchpad?.sceneId),
     storyTimeOrder: row.story_time_order != null ? parseOptionalFiniteNumber(row.story_time_order) : parseOptionalFiniteNumber(scratchpad?.storyTimeOrder),
+    storyTimeLabel: String(row.story_time_label || scratchpad?.storyTimeLabel || '').trim(),
     adoptionStatus: row.adoption_status || 'draft',
     proactiveMode: Boolean(row.proactive_mode),
     maxBlockedRetries: row.max_blocked_retries != null ? Number(row.max_blocked_retries) : DEFAULT_MAX_BLOCKED_RETRIES,
@@ -1529,7 +1960,7 @@ function hasInMemorySession(simId) {
 
 function createSessionObject({
   simId, book, characters, premise, turns, chapterId, branchId,
-  sceneId = null, storyTimeOrder = null, adoptionStatus = 'draft',
+  sceneId = null, storyTimeOrder = null, storyTimeLabel = '', adoptionStatus = 'draft',
   proactiveMode = false, maxBlockedRetries = DEFAULT_MAX_BLOCKED_RETRIES,
   beatSheet = [], beatState = null, steeringQueue = [], characterStates = {},
   modelOverrides, budgets, includeCritic, maxTurnRetries = DEFAULT_MAX_TURN_RETRIES, initialScratchpad = null,
@@ -1537,6 +1968,7 @@ function createSessionObject({
   const controller = new AbortController();
   const normalizedBranchId = parseBranchId(branchId);
   const normalizedStoryTimeOrder = parseOptionalFiniteNumber(storyTimeOrder);
+  const normalizedStoryTimeLabel = String(storyTimeLabel || '').trim();
   const scratchpad = createScratchpad({
     simId,
     bookId: book.id,
@@ -1544,6 +1976,7 @@ function createSessionObject({
     chapterId,
     sceneId,
     storyTimeOrder: normalizedStoryTimeOrder,
+    storyTimeLabel: normalizedStoryTimeLabel,
     initialState: initialScratchpad,
   });
   const events = [];
@@ -1562,6 +1995,7 @@ function createSessionObject({
     branchId: normalizedBranchId,
     sceneId: sceneId ?? null,
     storyTimeOrder: normalizedStoryTimeOrder,
+    storyTimeLabel: normalizedStoryTimeLabel,
     adoptionStatus: adoptionStatus || 'draft',
     proactiveMode: Boolean(proactiveMode),
     maxBlockedRetries: Number.isInteger(Number(maxBlockedRetries)) && Number(maxBlockedRetries) >= 1
@@ -1579,6 +2013,9 @@ function createSessionObject({
     reason: null,
     error: null,
     criticNotes: null,
+    pauseRequested: false,
+    pauseReason: null,
+    sandboxDeltas: [],
     createdAt: new Date().toISOString(),
     finishedAt: null,
     lastAccessedAt: Date.now(),
@@ -1622,6 +2059,7 @@ function createSessionObject({
     branchId: session.branchId,
     sceneId: session.sceneId,
     storyTimeOrder: session.storyTimeOrder ?? null,
+    storyTimeLabel: session.storyTimeLabel || '',
     adoptionStatus: session.adoptionStatus || 'draft',
     proactiveMode: Boolean(session.proactiveMode),
     maxBlockedRetries: session.maxBlockedRetries ?? DEFAULT_MAX_BLOCKED_RETRIES,
@@ -1721,7 +2159,9 @@ function executeSimulationLoop(session, {
   const branchId = session.branchId ?? null;
   const numericBranchId = chapterScope?.branchId ?? parseNumericBranchId(branchId);
   const sceneId = chapterScope?.sceneId ?? session.sceneId ?? null;
-  const storyTimeOrder = chapterScope?.storyTimeOrder ?? session.storyTimeOrder ?? null;
+  const storyTimeOrder = session.storyTimeOrder ?? chapterScope?.storyTimeOrder ?? null;
+  const scopeStoryTimeOrder = chapterScope?.storyTimeOrder ?? null;
+  const storyTimeLabel = String(session.storyTimeLabel || '').trim();
   const modelOverrides = session.modelOverrides || {};
   const budgets = session.budgets || {
     maxSteps: runPolicy.DEFAULT_MAX_STEPS,
@@ -1735,6 +2175,25 @@ function executeSimulationLoop(session, {
   const sessionStartedAt = Date.now();
   const isTimedOut = () => (Date.now() - sessionStartedAt) >= budgets.maxDurationMs;
   const remainingMs = () => Math.max(1, budgets.maxDurationMs - (Date.now() - sessionStartedAt));
+
+  const checkPauseBoundary = (turn, { midTurn = false } = {}) => {
+    if (!session.pauseRequested) return false;
+    if (midTurn) {
+      session.scratchpad.rollbackTurn(turn);
+      session.currentTurn = Math.max(0, turn - 1);
+    }
+    session.status = 'paused';
+    session.reason = session.pauseReason || 'user_paused';
+    session.pauseRequested = false;
+    session.pauseReason = null;
+    session.emit('simulation_paused', {
+      turn: session.currentTurn,
+      ...(midTurn ? { pausedAtTurn: turn } : {}),
+      reason: session.reason,
+    });
+    persistSession(session);
+    return true;
+  };
 
   const handleRunnerOutcome = (result, turn) => {
     const outcome = result && result.outcome && typeof result.outcome === 'object' ? result.outcome : null;
@@ -1796,6 +2255,9 @@ function executeSimulationLoop(session, {
           session.emit('simulation_cancelled', { turn, reason: session.reason });
           return session.toJSON();
         }
+        if (checkPauseBoundary(turn, { midTurn: false })) {
+          return session.toJSON();
+        }
         if (isTimedOut()) {
           session.status = 'paused';
           session.reason = 'time_budget';
@@ -1804,7 +2266,11 @@ function executeSimulationLoop(session, {
         }
 
         session.currentTurn = turn;
-        session.emit('turn_started', { turn });
+        session.emit('turn_started', {
+          turn,
+          storyTimeOrder,
+          storyTimeLabel,
+        });
 
         // Activate current beat if beatSheet is present.
         let activeBeat = null;
@@ -1832,13 +2298,26 @@ function executeSimulationLoop(session, {
           persistSession(session);
         }
 
+        // Freeze a read-only pinned tick snapshot barrier before Step 1 and Step 2 (Concordia same-tick isolation).
+        const pinnedTickSnapshot = buildPinnedTickSnapshot(book.id, {
+          turn,
+          branchId,
+          numericBranchId,
+          chapterId,
+          sceneId,
+          storyTimeOrder,
+          storyTimeLabel,
+        });
+
         const turnContext = {
           bookId: book.id,
           chapterId,
           branchId: numericBranchId,
           sceneId,
           storyTimeOrder,
+          storyTimeLabel,
           narrativeScope: chapterScope,
+          tickSnapshot: pinnedTickSnapshot,
           sessionId: `sim:${simId}`,
           turn,
         };
@@ -1859,7 +2338,7 @@ function executeSimulationLoop(session, {
             chapterScope,
             chapterId,
             numericBranchId,
-            storyTimeOrder,
+            storyTimeOrder: scopeStoryTimeOrder,
           });
           const turnCharacters = scheduled.ordered;
           if (scheduled.schedule && turnRetry === 0) {
@@ -1875,11 +2354,18 @@ function executeSimulationLoop(session, {
           const observationsByCharId = new Map();
           const gatedSecretsByCharId = new Map();
           const gmObsToolEvents = [];
+          const canonicalParticipantLabel = [...turnCharacters]
+            .sort((a, b) => Number(a.id) - Number(b.id))
+            .map(c => `${c.name}(id=${c.id})`)
+            .join('、');
           for (const char of turnCharacters) {
             if (session.controller.signal.aborted) {
               session.status = 'cancelled';
               session.reason = 'user_cancelled';
               session.emit('simulation_cancelled', { turn, reason: session.reason });
+              return session.toJSON();
+            }
+            if (checkPauseBoundary(turn, { midTurn: true })) {
               return session.toJSON();
             }
             if (isTimedOut()) {
@@ -1892,7 +2378,7 @@ function executeSimulationLoop(session, {
             const gmObsEpistemicCues = buildGmEpistemicCues(book.id, turnCharacters, {
               chapterId,
               branchId: numericBranchId,
-              storyTimeOrder,
+              storyTimeOrder: scopeStoryTimeOrder,
               targetCharacterId: char.id,
             });
             const obsPrompt = [
@@ -1900,7 +2386,7 @@ function executeSimulationLoop(session, {
                 ? `【场景前提】${premise}`
                 : '【主动议程模式】当前无固定前提，请客观描述角色所处环境与公开线索，让角色基于自身目标主动决策。',
               `【目标视角角色】${char.name}(id=${char.id})`,
-              `【参与角色】${turnCharacters.map(c => `${c.name}(id=${c.id})`).join('、')}`,
+              `【参与角色】${canonicalParticipantLabel}`,
               beatPromptBlock,
               steeringBlock,
               gmObsEpistemicCues,
@@ -1921,7 +2407,9 @@ function executeSimulationLoop(session, {
                 branchId: numericBranchId,
                 sceneId,
                 storyTimeOrder,
+                storyTimeLabel,
                 narrativeScope: chapterScope,
+                tickSnapshot: pinnedTickSnapshot,
                 scratchpad: session.scratchpad,
                 maxSteps: budgets.maxSteps,
                 maxResultChars: budgets.maxResultChars,
@@ -1938,12 +2426,21 @@ function executeSimulationLoop(session, {
             }
 
             let charObsText = gmObsResult.finalContent || gmObsResult.text || '';
+            const prevCharFeedback = getLatestCharacterPendingFeedback(session, char.id);
+            const adjudicationFeedbackLines = prevCharFeedback
+              .filter(f => f && f.source === 'adjudication')
+              .map(f => `[系统裁决反馈] 上回合行动未通过规则校验（${f.reason_code || f.world_constraint || f.status}）：${f.blocker_reason || '行动被拒绝'}`);
+            if (adjudicationFeedbackLines.length > 0) {
+              charObsText = charObsText
+                ? `${charObsText}\n${adjudicationFeedbackLines.join('\n')}`
+                : adjudicationFeedbackLines.join('\n');
+            }
             let obsRedacted = false;
             let obsGatedSecrets = [];
             try {
               obsGatedSecrets = disclosureGate.collectGatedSecrets(book.id, char.id, {
                 chapterId,
-                storyTimeOrder: storyTimeOrder ?? undefined,
+                storyTimeOrder: scopeStoryTimeOrder ?? undefined,
                 branchId: numericBranchId,
                 allowedIdSet: chapterScope ? chapterScope.allowedIdSet : undefined,
               });
@@ -1996,22 +2493,27 @@ function executeSimulationLoop(session, {
             });
           }
 
-          const observationText = observations.length === 1
-            ? observations[0].text
-            : observations.map(o => `${o.characterName}：${o.text}`).join('\n');
+          const canonicalObservations = [...observations].sort((a, b) => Number(a.characterId || 0) - Number(b.characterId || 0));
+          const observationText = canonicalObservations.length === 1
+            ? canonicalObservations[0].text
+            : canonicalObservations.map(o => `${o.characterName}：${o.text}`).join('\n');
 
-          // Step 2: Each participating character queries canon via 'character' profile and proposes
-          // dual-channel output based ONLY on their compiled decision input, private GM observation,
-          // their own latest persisted BDI/plan state, and their own private pending feedback.
+          // Step 2: Each participating character queries canon via read-only 'character' profile (NO scratchpad access)
+          // against the pinned pre-tick snapshot and proposes dual-channel output based ONLY on their compiled
+          // decision input, private GM observation, own latest persisted BDI/plan state, and own private feedback.
           const actions = [];
           const pendingBdiRows = [];
           const stagedRepetitionGuards = [];
           const stagedPlanTransitions = [];
+          const stagedMentalMutations = [];
           for (const char of turnCharacters) {
             if (session.controller.signal.aborted) {
               session.status = 'cancelled';
               session.reason = 'user_cancelled';
               session.emit('simulation_cancelled', { turn, reason: session.reason });
+              return session.toJSON();
+            }
+            if (checkPauseBoundary(turn, { midTurn: true })) {
               return session.toJSON();
             }
             if (isTimedOut()) {
@@ -2029,7 +2531,7 @@ function executeSimulationLoop(session, {
               premise,
               branchId: numericBranchId,
               asOfChapter: chapterId,
-              storyTimeOrder,
+              storyTimeOrder: scopeStoryTimeOrder,
               allowedIdSet: chapterScope ? chapterScope.allowedIdSet : undefined,
               bdiState: prevBdi,
               planState: prevPlanState,
@@ -2063,6 +2565,7 @@ function executeSimulationLoop(session, {
             let candidateAction = '';
             let innerMonologue = '';
             let actionType = 'act';
+            let rawActionIntent = null;
             let rawProvenance = normalizeProvenance(null);
             let planRevisions = [];
             let mentalStateUpdates = [];
@@ -2074,12 +2577,13 @@ function executeSimulationLoop(session, {
             let replanPrompted = false;
             let repetitionGuardInfo = null;
             let actionSignature = '';
+            const deterministicActionId = `act_t${turn}_c${Number(char.id)}`;
 
             const charScopeInfo = buildSimulationScope(book.id, {
               chapterId,
               branchId: numericBranchId,
               sceneId,
-              storyTimeOrder,
+              storyTimeOrder: chapterScope?.storyTimeOrder ?? null,
               viewerCharacterId: char.id,
               epistemicMode: 'pov',
             });
@@ -2088,10 +2592,13 @@ function executeSimulationLoop(session, {
               chapterId: charScopeInfo.chapterId,
               branchId: charScopeInfo.numericBranchId,
               sceneId: charScopeInfo.sceneId,
-              storyTimeOrder: charScopeInfo.storyTimeOrder,
+              storyTimeOrder: storyTimeOrder ?? charScopeInfo.storyTimeOrder,
+              storyTimeLabel,
               viewerCharacterId: char.id,
               epistemicMode: 'pov',
               narrativeScope: charScopeInfo.scope,
+              tickSnapshot: pinnedTickSnapshot,
+              scratchpad: null,
             };
 
             const maxLoopAttempts = maxDisclosureRetries + 2; // room for bounded replanning without starving disclosure gate
@@ -2109,11 +2616,13 @@ function executeSimulationLoop(session, {
                   chapterId: charScopeInfo.chapterId,
                   branchId: charScopeInfo.numericBranchId,
                   sceneId: charScopeInfo.sceneId,
-                  storyTimeOrder: charScopeInfo.storyTimeOrder,
+                  storyTimeOrder: storyTimeOrder ?? charScopeInfo.storyTimeOrder,
+                  storyTimeLabel,
                   viewerCharacterId: char.id,
                   epistemicMode: 'pov',
                   narrativeScope: charScopeInfo.scope,
-                  scratchpad: session.scratchpad,
+                  tickSnapshot: pinnedTickSnapshot,
+                  scratchpad: null,
                   maxSteps: budgets.maxSteps,
                   maxResultChars: budgets.maxResultChars,
                   watchdogMs: Math.min(budgets.turnMaxDurationMs, remainingMs()),
@@ -2134,6 +2643,7 @@ function executeSimulationLoop(session, {
               candidateAction = parsedDual.publicAction;
               innerMonologue = parsedDual.innerMonologue;
               actionType = parsedDual.actionType || 'act';
+              rawActionIntent = parsedDual.actionIntent || null;
               rawProvenance = parsedDual.provenance;
               planRevisions = parsedDual.planRevisions || [];
               mentalStateUpdates = parsedDual.mentalStateUpdates || [];
@@ -2141,11 +2651,12 @@ function executeSimulationLoop(session, {
 
               const peerListenerIds = turnCharacters
                 .filter(c => Number(c.id) !== Number(char.id))
-                .map(c => Number(c.id));
+                .map(c => Number(c.id))
+                .sort((a, b) => a - b);
               // Strict epistemic isolation: blocking disclosure gate ALWAYS validates public_action (never bypassed).
               verification = await disclosureGate.verifyDisclosure(book.id, char.id, candidateAction, {
                 chapterId,
-                storyTimeOrder: storyTimeOrder ?? undefined,
+                storyTimeOrder: scopeStoryTimeOrder ?? undefined,
                 branchId: numericBranchId,
                 allowedIdSet: chapterScope ? chapterScope.allowedIdSet : undefined,
                 listenerCharacterIds: peerListenerIds,
@@ -2253,7 +2764,7 @@ function executeSimulationLoop(session, {
                 // Re-verify disclosure on forced action text as a defense-in-depth guarantee
                 verification = await disclosureGate.verifyDisclosure(book.id, char.id, candidateAction, {
                   chapterId,
-                  storyTimeOrder: storyTimeOrder ?? undefined,
+                  storyTimeOrder: scopeStoryTimeOrder ?? undefined,
                   branchId: numericBranchId,
                   allowedIdSet: chapterScope ? chapterScope.allowedIdSet : undefined,
                   listenerCharacterIds: peerListenerIds,
@@ -2370,17 +2881,21 @@ function executeSimulationLoop(session, {
               });
             }
             if (charMentalChanges.length > 0) {
-              session.scratchpad.recordMutation({
+              stagedMentalMutations.push({
+                actionId: deterministicActionId,
                 tool: 'propose_mental_state_update',
                 title: `第 ${turn} 回合「${char.name}」心智与计划修订`,
                 role: 'character',
                 actor: `character:${char.id}`,
                 turn,
+                storyTimeOrder,
+                storyTimeLabel,
                 args: {
                   title: `第 ${turn} 回合「${char.name}」心智与计划修订`,
                   summary: planRevisions.map(r => `${r.plan_id}:${r.decision}(${r.rationale})`).join('；') || '角色心智更新',
                   chapter_id: chapterId,
                   story_time_order: storyTimeOrder,
+                  story_time_label: storyTimeLabel,
                   mental_state_updates: charMentalChanges,
                 },
               });
@@ -2391,7 +2906,7 @@ function executeSimulationLoop(session, {
               try {
                 const audit = await disclosureGate.verifyDisclosure(book.id, char.id, innerMonologue, {
                   chapterId,
-                  storyTimeOrder: storyTimeOrder ?? undefined,
+                  storyTimeOrder: scopeStoryTimeOrder ?? undefined,
                   branchId: numericBranchId,
                   allowedIdSet: chapterScope ? chapterScope.allowedIdSet : undefined,
                   listenerCharacterIds: [],
@@ -2451,11 +2966,14 @@ function executeSimulationLoop(session, {
             pendingBdiRows.push(bdiRecord);
 
             const actionRecord = {
+              action_id: deterministicActionId,
+              actionId: deterministicActionId,
               characterId: char.id,
               characterName: char.name,
               action: candidateAction,
               actionType,
               action_type: actionType,
+              rawActionIntent,
               provenance: validatedProvenance,
               planRevisions,
               innerMonologue,
@@ -2480,6 +2998,8 @@ function executeSimulationLoop(session, {
             actions.push(actionRecord);
             session.emit('character_action', {
               turn,
+              actionId: deterministicActionId,
+              action_id: deterministicActionId,
               characterId: char.id,
               characterName: char.name,
               action: actionRecord.action,
@@ -2501,23 +3021,82 @@ function executeSimulationLoop(session, {
             session.emit('simulation_cancelled', { turn, reason: session.reason });
             return session.toJSON();
           }
+          if (checkPauseBoundary(turn, { midTurn: true })) {
+            return session.toJSON();
+          }
+
+          // Flush buffered Step 2 mental state mutations in canonical order AFTER all characters finish Step 2.
+          stagedMentalMutations
+            .sort((a, b) => String(a.actionId || '').localeCompare(String(b.actionId || '')))
+            .forEach(m => session.scratchpad.recordMutation(m));
+
+          // Canonicalize Step 2 actions by (character_id, action_id) before adjudication and Step 3 resolvePrompt
+          // to guarantee swap-order invariance regardless of input characterIds order (#69).
+          const canonicalActions = [...actions].sort((a, b) => {
+            const cidDiff = Number(a.characterId) - Number(b.characterId);
+            if (cidDiff !== 0) return cidDiff;
+            return String(a.action_id || '').localeCompare(String(b.action_id || ''));
+          });
+
+          // Pre-GM Deterministic Adjudication Stage (#72):
+          // Evaluates structured action_intents (resource claims, state changes, travel) inside a sandbox savepoint
+          // before Step 3 GM narration so rule-verified deltas and rejection verdicts are authoritative.
+          const canonicalActionIntents = canonicalActions.map(a => buildCanonicalActionIntent(a, {
+            chapterId,
+            sceneId,
+            storyTimeOrder,
+            storyTimeLabel,
+          }));
+          const adjudicationOutcome = runSandboxAdjudication(book.id, numericBranchId, {
+            intents: canonicalActionIntents,
+            priorSandboxDeltas: session.sandboxDeltas,
+            chapterId,
+            sceneId,
+            storyTimeOrder,
+            storyTimeLabel,
+          });
+          const actionIntents = adjudicationOutcome.action_intents;
+          const adjudicationVerdicts = adjudicationOutcome.adjudication_verdicts;
+          const stateDeltas = adjudicationOutcome.state_deltas;
+
+          if (stateDeltas.length > 0) {
+            session.scratchpad.registerAdjudicatedTurn(turn, stateDeltas, adjudicationVerdicts, {
+              chapterId,
+              storyTimeOrder,
+              storyTimeLabel,
+            });
+          }
+          if (adjudicationVerdicts.length > 0 || stateDeltas.length > 0) {
+            session.emit('turn_adjudicated', {
+              turn,
+              storyTimeOrder,
+              storyTimeLabel,
+              action_intents: actionIntents,
+              adjudication_verdicts: adjudicationVerdicts,
+              state_deltas: stateDeltas,
+              approvedCount: adjudicationOutcome.approved_count,
+              rejectedCount: adjudicationOutcome.rejected_count,
+            });
+          }
 
           // Step 3: Game Master resolves the turn outcome and emits any sandboxed state deltas.
-          // STRICT EPISTEMIC ISOLATION: resolvePrompt receives ONLY public action (a.action),
-          // NEVER any character's innerMonologue or private BDI.
+          // STRICT EPISTEMIC ISOLATION: resolvePrompt receives ONLY public action (a.action)
+          // and authoritative adjudication verdicts/deltas, NEVER any character's innerMonologue or private BDI.
           const gmResolveEpistemicCues = buildGmEpistemicCues(book.id, turnCharacters, {
             chapterId,
             branchId: numericBranchId,
-            storyTimeOrder,
+            storyTimeOrder: scopeStoryTimeOrder,
           });
+          const adjudicationPromptBlock = formatAdjudicationPromptBlock(adjudicationVerdicts, stateDeltas);
           const resolvePrompt = [
             `【第 ${turn} 回合·初始观察】\n${observationText}`,
-            `【角色行动提案】\n${actions.map(a => `- ${a.characterName}(id=${a.characterId}, type=${a.actionType})：${a.action}`).join('\n')}`,
+            `【角色行动提案】\n${canonicalActions.map(a => `- [${a.action_id}] ${a.characterName}(id=${a.characterId}, type=${a.actionType})：${a.action}`).join('\n')}`,
+            adjudicationPromptBlock,
             beatPromptBlock,
             gmResolveEpistemicCues,
             activeBeat
-              ? '请作为主持人（Game Master）裁决本回合的结果与局势变化（公开裁决仅描述公开可见结果，不要复述未公开的私人观察），并在回复末尾附带 JSON：{"beat_status":"completed"|"in_progress","reason":"简明原因","action_outcomes":[{"character_id":1,"status":"succeeded|partial|blocked|failed","blocker_reason":"","world_constraint":""}]}；如有需要沉淀的人物状态、关系或心智变化，请通过 propose_story_event / propose_relation_change / propose_belief_update 暂存到沙盒（严禁直接修改正典）。'
-              : '请作为主持人（Game Master）裁决本回合的结果与局势变化（公开裁决仅描述公开可见结果，不要复述未公开的私人观察），并在回复末尾附带结构化行动结果 JSON：{"action_outcomes":[{"character_id":1,"status":"succeeded|partial|blocked|failed","blocker_reason":"","world_constraint":""}]}；如有需要沉淀的人物状态或关系变化，请通过 propose_story_event / propose_relation_change 记录到沙盒暂存区；如本回合出现秘密揭示、误信形成或欺骗导致角色一阶/二阶认知变化，请调用 propose_belief_update 暂存认知更新提案（严禁直接修改正典）。',
+              ? '请作为主持人（Game Master）裁决本回合的结果与局势变化（公开裁决仅描述公开可见结果，不要复述未公开的私人观察；若存在前置确定性裁决结果，必须严格以裁决结果为准，不得宣称已被拒绝的行动成功），并在回复末尾附带 JSON：{"beat_status":"completed"|"in_progress","reason":"简明原因","action_outcomes":[{"character_id":1,"status":"succeeded|partial|blocked|failed","blocker_reason":"","world_constraint":""}]}；如有需要沉淀的人物状态、关系或心智变化，请通过 propose_story_event / propose_relation_change / propose_belief_update 暂存到沙盒（严禁直接修改正典）。'
+              : '请作为主持人（Game Master）裁决本回合的结果与局势变化（公开裁决仅描述公开可见结果，不要复述未公开的私人观察；若存在前置确定性裁决结果，必须严格以裁决结果为准，不得宣称已被拒绝的行动成功），并在回复末尾附带结构化行动结果 JSON：{"action_outcomes":[{"character_id":1,"status":"succeeded|partial|blocked|failed","blocker_reason":"","world_constraint":""}]}；如有需要沉淀的人物状态或关系变化，请通过 propose_story_event / propose_relation_change 记录到沙盒暂存区；如本回合出现秘密揭示、误信形成或欺骗导致角色一阶/二阶认知变化，请调用 propose_belief_update 暂存认知更新提案（严禁直接修改正典）。',
           ].filter(Boolean).join('\n\n');
 
           const gmResolveResult = await runner(
@@ -2532,7 +3111,9 @@ function executeSimulationLoop(session, {
               branchId: numericBranchId,
               sceneId,
               storyTimeOrder,
+              storyTimeLabel,
               narrativeScope: chapterScope,
+              tickSnapshot: pinnedTickSnapshot,
               scratchpad: session.scratchpad,
               maxSteps: budgets.maxSteps,
               maxResultChars: budgets.maxResultChars,
@@ -2552,9 +3133,29 @@ function executeSimulationLoop(session, {
           const actionOutcomes = parseGmActionOutcomes(resolutionText, turnCharacters);
           const outcomeByCharId = new Map(actionOutcomes.map(o => [Number(o.character_id), o]));
 
-          // Apply GM action_outcomes ONLY to staged pendingBdiRows (NOT committed until Critic approves!)
+          // Authoritative adjudication override: even if GM prose claims a rejected action succeeded,
+          // the rejected verdict strictly overrides action_outcomes and injects rejection feedback for next turn (#72).
+          const rejectedVerdictByCharId = new Map();
+          for (const v of adjudicationVerdicts) {
+            if (v && v.status === 'rejected' && v.character_id != null) {
+              rejectedVerdictByCharId.set(Number(v.character_id), v);
+              outcomeByCharId.set(Number(v.character_id), {
+                character_id: Number(v.character_id),
+                status: 'failed',
+                blocker_reason: v.message || `行动未通过规则校验 (${v.reason_code || 'REJECTED'})`,
+                world_constraint: v.rule_key || v.reason_code || 'adjudication_rejected',
+                reason_code: v.reason_code || 'ACTION_REJECTED',
+                conflict_with: v.conflict_with || null,
+                source: 'adjudication',
+              });
+            }
+          }
+
+          // Apply GM + authoritative adjudication action_outcomes ONLY to staged pendingBdiRows
+          // (NOT committed until Critic approves!)
           for (const bdiRow of pendingBdiRows) {
             const out = outcomeByCharId.get(Number(bdiRow.characterId));
+            const rejVerdict = rejectedVerdictByCharId.get(Number(bdiRow.characterId)) || null;
             if (out && (out.status === 'blocked' || out.status === 'failed')) {
               const prevStatus = bdiRow.planState.status;
               if (bdiRow.actionType !== 'wait' && bdiRow.actionType !== 'abandon') {
@@ -2571,6 +3172,13 @@ function executeSimulationLoop(session, {
                 blocker_reason: out.blocker_reason || '行动受阻',
                 world_constraint: out.world_constraint || '',
                 action_signature: sig,
+                ...(rejVerdict ? {
+                  source: 'adjudication',
+                  action_id: rejVerdict.action_id,
+                  reason_code: rejVerdict.reason_code,
+                  rule_key: rejVerdict.rule_key,
+                  conflict_with: rejVerdict.conflict_with,
+                } : {}),
               }];
               stagedPlanTransitions.push({
                 turn,
@@ -2768,28 +3376,46 @@ function executeSimulationLoop(session, {
 
           const turnEntry = {
             turn,
+            storyTimeOrder,
+            story_time_order: storyTimeOrder,
+            storyTimeLabel,
+            story_time_label: storyTimeLabel,
             observation: observationText,
-            observations,
-            actions,
-            actionOutcomes,
+            observations: canonicalObservations,
+            actions: canonicalActions.map(({ rawActionIntent: _raw, ...cleanAction }) => cleanAction),
+            action_intents: actionIntents,
+            adjudication_verdicts: adjudicationVerdicts,
+            state_deltas: stateDeltas,
+            actionOutcomes: [...outcomeByCharId.values()],
             resolution: resolutionText,
             gmModelName: gmResolveResult.modelName,
             gmToolEvents: [...gmObsToolEvents, ...(gmResolveResult.toolEvents || [])],
             outcome: gmResolveResult.outcome,
           };
+          if (stateDeltas.length > 0) {
+            session.sandboxDeltas.push(...stateDeltas);
+          }
           session.transcript.push(turnEntry);
           historySummary.push(`第 ${turn} 回合：${resolutionText.slice(0, 300)}`);
 
           session.emit('gm_resolution', {
             turn,
+            storyTimeOrder,
+            storyTimeLabel,
             text: resolutionText,
-            actionOutcomes,
+            actionOutcomes: turnEntry.actionOutcomes,
+            adjudicationVerdicts,
+            stateDeltas,
             modelName: gmResolveResult.modelName,
             proposalCount: session.scratchpad.snapshot().proposals.length,
           });
-          session.emit('turn_finished', { turn });
+          session.emit('turn_finished', { turn, storyTimeOrder, storyTimeLabel });
           persistTurn(simId, turnEntry);
           persistSession(session);
+
+          if (checkPauseBoundary(turn, { midTurn: false })) {
+            return session.toJSON();
+          }
 
           if (shouldPauseForAuthor) {
             session.status = 'paused';
@@ -2853,17 +3479,30 @@ function startSimulation(options = {}) {
   const rawBranchId = parseBranchId(options.branchId ?? options.branch_id);
   const rawSceneId = parsePositiveInt(options.sceneId ?? options.scene_id);
   const rawStoryTimeOrder = parseOptionalFiniteNumber(options.storyTimeOrder ?? options.story_time_order);
+  const rawStoryTimeLabel = String(options.storyTimeLabel ?? options.story_time_label ?? '').trim();
+  const numericBranchIdPre = parseNumericBranchId(rawBranchId);
+  const initialClockInfo = resolveSimulationClock(book.id, numericBranchIdPre, {
+    explicitStoryTimeOrder: rawStoryTimeOrder,
+    explicitStoryTimeLabel: rawStoryTimeLabel,
+  });
   const resolvedScopeInfo = buildSimulationScope(book.id, {
     chapterId: rawChapterId,
     branchId: rawBranchId,
     sceneId: rawSceneId,
-    storyTimeOrder: rawStoryTimeOrder,
+    storyTimeOrder: initialClockInfo.scopeTimeForQuery,
     epistemicMode: 'omniscient',
+  });
+  const finalClockInfo = resolveSimulationClock(book.id, resolvedScopeInfo.numericBranchId, {
+    explicitStoryTimeOrder: rawStoryTimeOrder ?? (resolvedScopeInfo.sceneRow?.story_time_order != null ? parseOptionalFiniteNumber(resolvedScopeInfo.sceneRow.story_time_order) : null),
+    explicitStoryTimeLabel: rawStoryTimeLabel || String(resolvedScopeInfo.sceneRow?.story_time_label || '').trim(),
+    scopeStoryTimeOrder: resolvedScopeInfo.storyTimeOrder,
   });
   const chapterId = resolvedScopeInfo.chapterId;
   const branchId = resolvedScopeInfo.branchId;
   const sceneId = resolvedScopeInfo.sceneId;
-  const storyTimeOrder = resolvedScopeInfo.storyTimeOrder;
+  const storyTimeOrder = finalClockInfo.storyTimeOrder;
+  const storyTimeLabel = finalClockInfo.storyTimeLabel;
+  const scopeStoryTimeOrder = resolvedScopeInfo.storyTimeOrder ?? finalClockInfo.scopeTimeForQuery;
   const numericBranchId = branchId != null && /^\d+$/.test(String(branchId)) ? Number(branchId) : null;
 
   // Pre-flight worldbuilding validation (#67 AC2) BEFORE lock acquisition or any LLM call.
@@ -2871,7 +3510,7 @@ function startSimulation(options = {}) {
     participantIds: characters.map(c => Number(c.id)),
     branchId: numericBranchId,
     asOfChapter: chapterId,
-    storyTimeOrder,
+    storyTimeOrder: scopeStoryTimeOrder,
   });
   if (!validation.valid) {
     throw new DomainError(
@@ -2891,7 +3530,7 @@ function startSimulation(options = {}) {
         premise: '',
         chapterId,
         branchId: numericBranchId,
-        storyTimeOrder,
+        storyTimeOrder: scopeStoryTimeOrder,
         proactiveMode: true,
       });
       return (Array.isArray(compiled.compiledInput.goals) && compiled.compiledInput.goals.length > 0)
@@ -2946,7 +3585,7 @@ function startSimulation(options = {}) {
   evictExpiredSessions();
   const session = createSessionObject({
     simId, book, characters, premise, turns, chapterId, branchId,
-    sceneId, storyTimeOrder, beatSheet, beatState,
+    sceneId, storyTimeOrder, storyTimeLabel, beatSheet, beatState,
     modelOverrides, budgets, includeCritic: options.includeCritic, maxTurnRetries,
     proactiveMode, maxBlockedRetries,
   });
@@ -3216,6 +3855,8 @@ function resumeSimulation(simId, options = {}) {
   session.status = 'running';
   session.reason = null;
   session.error = null;
+  session.pauseRequested = false;
+  session.pauseReason = null;
   session.finishedAt = null;
   session.lastAccessedAt = Date.now();
   persistSession(session);
@@ -3223,19 +3864,25 @@ function resumeSimulation(simId, options = {}) {
   const gateConfig = options.disclosureGate && typeof options.disclosureGate === 'object'
     ? options.disclosureGate
     : {};
-  const resumeStoryTimeOrder = parseOptionalFiniteNumber(
-    options.storyTimeOrder ?? options.story_time_order ?? session.storyTimeOrder
-  );
+  const explicitResumeOrder = parseOptionalFiniteNumber(options.storyTimeOrder ?? options.story_time_order);
+  const explicitResumeLabel = String(options.storyTimeLabel ?? options.story_time_label ?? '').trim();
+  const resumeNumericBranchId = parseNumericBranchId(session.branchId);
+  const resumeClockInfo = resolveSimulationClock(book.id, resumeNumericBranchId, {
+    explicitStoryTimeOrder: explicitResumeOrder ?? session.storyTimeOrder,
+    explicitStoryTimeLabel: explicitResumeLabel || session.storyTimeLabel,
+  });
   const resolvedScopeInfo = buildSimulationScope(book.id, {
     chapterId: session.chapterId,
     branchId: session.branchId,
     sceneId: session.sceneId,
-    storyTimeOrder: resumeStoryTimeOrder,
+    storyTimeOrder: resumeClockInfo.scopeTimeForQuery,
     epistemicMode: 'omniscient',
   });
   session.chapterId = resolvedScopeInfo.chapterId;
   session.sceneId = resolvedScopeInfo.sceneId;
-  session.storyTimeOrder = resolvedScopeInfo.storyTimeOrder;
+  session.storyTimeOrder = resumeClockInfo.storyTimeOrder;
+  session.storyTimeLabel = resumeClockInfo.storyTimeLabel;
+  persistSession(session);
   const chapterScope = resolvedScopeInfo.scope;
   const runner = typeof options.headlessRunner === 'function' ? options.headlessRunner : runAgentHeadless;
 
@@ -3342,6 +3989,36 @@ function subscribeSimulation(simId, listener) {
   };
 }
 
+function pauseSimulation(bookIdOrSimId, maybeSimId = undefined) {
+  const hasBookArg = maybeSimId !== undefined && maybeSimId !== null;
+  const simId = hasBookArg ? maybeSimId : bookIdOrSimId;
+  const expectedBookId = hasBookArg ? parsePositiveInt(bookIdOrSimId) : null;
+  const session = getSessionRecord(simId);
+  if (expectedBookId !== null && Number(session.bookId) !== expectedBookId) {
+    throw new DomainError('SIMULATION_NOT_FOUND', '推演会话不属于当前书籍', 404, {
+      bookId: expectedBookId,
+      simId: session.id,
+    });
+  }
+  if (session.status === 'paused') {
+    return session.toJSON();
+  }
+  if (session.status !== 'running') {
+    throw new DomainError(
+      'SIMULATION_NOT_ACTIVE',
+      `仅允许暂停 running 状态的推演会话（当前状态：${session.status}）`,
+      409,
+      { simId: session.id, status: session.status }
+    );
+  }
+  session.pauseRequested = true;
+  session.pauseReason = 'user_paused';
+  return {
+    ...session.toJSON(),
+    pauseRequested: true,
+  };
+}
+
 function cancelSimulation(simId) {
   const session = getSessionRecord(simId);
   if (session.status === 'running' && !session.controller.signal.aborted) {
@@ -3387,9 +4064,12 @@ module.exports = {
   listSimulations,
   listSimulationEvents,
   subscribeSimulation,
+  pauseSimulation,
   cancelSimulation,
   interveneSimulation,
   resumeSimulation,
+  saveTurnToDb: persistTurn,
+  loadTurnsFromDb,
   getSimulationCharacterStates,
   getSimulationDecisionInputs,
   previewSimulationInputs,

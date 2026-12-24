@@ -3,6 +3,7 @@
 // - GET    /:bookId/simulations                List simulations for a book
 // - GET    /:bookId/simulations/:simId         Poll simulation state, transcript, scratchpad, and events (?afterSeq=0)
 // - GET    /:bookId/simulations/:simId/stream  Optional SSE progress stream (client disconnect NEVER aborts simulation)
+// - POST   /:bookId/simulations/:simId/pause   Explicitly pause an active simulation at next safe boundary
 // - POST   /:bookId/simulations/:simId/cancel  Explicitly cancel an active simulation
 // - POST   /:bookId/simulations/:simId/promote Promote scratchpad deltas into pending event_proposals
 const express = require('express');
@@ -138,6 +139,7 @@ router.post('/:bookId/simulations', async (req, res, next) => {
       branchId: body.branchId ?? body.branch_id,
       sceneId: body.sceneId ?? body.scene_id,
       storyTimeOrder: body.storyTimeOrder ?? body.story_time_order,
+      storyTimeLabel: body.storyTimeLabel ?? body.story_time_label,
       beatSheet: body.beatSheet ?? body.beat_sheet ?? body.beats,
       maxTurnRetries: body.maxTurnRetries ?? body.max_turn_retries,
       maxBlockedRetries: body.maxBlockedRetries ?? body.max_blocked_retries,
@@ -254,6 +256,16 @@ router.get('/:bookId/simulations/:simId/stream', (req, res, next) => {
   }
 });
 
+router.post('/:bookId/simulations/:simId/pause', (req, res, next) => {
+  try {
+    assertSimulationBook(req.params.bookId, req.params.simId);
+    const simulation = sim.pauseSimulation(Number(req.params.bookId), req.params.simId);
+    return res.json({ simulation });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.post('/:bookId/simulations/:simId/cancel', (req, res, next) => {
   try {
     assertSimulationBook(req.params.bookId, req.params.simId);
@@ -316,6 +328,7 @@ router.post('/:bookId/simulations/:simId/resume', async (req, res, next) => {
       additionalTurns: body.additionalTurns ?? body.additional_turns,
       turns: body.turns,
       storyTimeOrder: body.storyTimeOrder ?? body.story_time_order,
+      storyTimeLabel: body.storyTimeLabel ?? body.story_time_label,
       maxTurnRetries: body.maxTurnRetries ?? body.max_turn_retries,
       modelOverrides: sanitizeModelOverrides(body.modelOverrides || body.model_overrides),
       budgets: body.budgets,
