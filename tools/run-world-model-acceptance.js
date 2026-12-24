@@ -7,6 +7,7 @@
 // 4. Interrupt -> v5 backup -> delete -> restore -> resume idempotency across all 6 simulation tables
 // 5. Storyline planning (#75) -> Dual-POV prose rendering (#63) -> Bidirectional fact verification (#76) -> Explicit export
 // 6. Structured JSON archiving (inputs, trajectories, cost telemetry, verdicts) + 20-50 chapter stability verification
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -29,6 +30,7 @@ function parseArgs(argv) {
     mode: 'mock',
     chapters: 20,
     turns: 10,
+    proactive: true,
     outDir: null,
     skipStability: false,
     help: false,
@@ -47,6 +49,10 @@ function parseArgs(argv) {
       opts.turns = Number(arg.slice('--turns='.length));
     } else if (arg === '--turns' && argv[i + 1]) {
       opts.turns = Number(argv[++i]);
+    } else if (arg === '--proactive') {
+      opts.proactive = true;
+    } else if (arg === '--no-proactive') {
+      opts.proactive = false;
     } else if (arg.startsWith('--out-dir=')) {
       opts.outDir = arg.slice('--out-dir='.length).trim();
     } else if (arg === '--out-dir' && argv[i + 1]) {
@@ -65,7 +71,7 @@ function getPromptText(messages) {
   return messages.map(m => String(m?.content || '')).join('\n');
 }
 
-function makeScenarioRunner({ lin, su, zhou, variant = 'main', pauseCriticOnTurn = null }) {
+function makeScenarioRunner({ lin, su, zhou, pauseCriticOnTurn = null }) {
   return async (messages, spec) => {
     const turn = Number(spec.turn || 1);
     const prompt = getPromptText(messages);
@@ -95,9 +101,7 @@ function makeScenarioRunner({ lin, su, zhou, variant = 'main', pauseCriticOnTurn
       if (spec.targetCharacterId) {
         const tid = Number(spec.targetCharacterId);
         if (tid === lin.id) {
-          const text = variant === 'alt'
-            ? `第${turn}回合：青岚码头晴朗，苏微澜已提前公开暗礁航图副本，领航公会与商会开始联合核对补给。`
-            : `第${turn}回合：青岚码头风浪渐起，林栖舟清点有限补给箱并准备在十五日契约期限前校准暗礁航线。`;
+          const text = `第${turn}回合：青岚码头风浪渐起，林栖舟清点有限补给箱并准备在十五日契约期限前校准暗礁航线。`;
           return {
             finalContent: text,
             text,
@@ -107,9 +111,7 @@ function makeScenarioRunner({ lin, su, zhou, variant = 'main', pauseCriticOnTurn
           };
         }
         if (tid === su.id) {
-          const text = variant === 'alt'
-            ? `第${turn}回合：苏微澜公开潮汐档案局旧图后，两派在码头达成公开核验协议。`
-            : `第${turn}回合：苏微澜独自在档案局暗格核验${PRIVATE_TOKENS.suIntel}（私密情报，未向他人公开）。`;
+          const text = `第${turn}回合：苏微澜独自在档案局暗格核验${PRIVATE_TOKENS.suIntel}（私密情报，未向他人公开）。`;
           return {
             finalContent: text,
             text,
@@ -128,10 +130,10 @@ function makeScenarioRunner({ lin, su, zhou, variant = 'main', pauseCriticOnTurn
         };
       }
 
-      // GM resolution
-      const isAlt = variant === 'alt';
-      const resolution = isAlt
-        ? `第${turn}回合裁决（平行分支）：因初期公开暗礁秘图，青岚领航公会与灰帆商会提前联合勘测并共享补给，避免了封港冲突。`
+      // GM resolution derived strictly from observed character actions in the compiled prompt
+      const jointSurveyTriggered = prompt.includes('联合勘测');
+      const resolution = jointSurveyTriggered
+        ? `第${turn}回合裁决：林栖舟依据掌握的暗礁秘图坐标促成青岚领航公会与灰帆商会联合勘测并共享补给，提前化解封港冲突。`
         : (turn <= 3
           ? `第${turn}回合裁决：林栖舟加紧推进十五日契约测绘，周砚青启程离港前往外海暗礁筹措补给，苏微澜维持档案局封存警戒。`
           : (turn <= 7
@@ -162,18 +164,29 @@ function makeScenarioRunner({ lin, su, zhou, variant = 'main', pauseCriticOnTurn
     if (spec.role === 'character') {
       const vid = Number(spec.viewerCharacterId);
       if (vid === lin.id) {
+        // React strictly to Lin's compiled belief context (whether Lin knows secret_reef_map)
+        const linKnowsSecretReefMap = prompt.includes(PRIVATE_TOKENS.suIntel);
         const payload = {
-          inner_monologue: `${PRIVATE_TOKENS.linPrivate}：第${turn}回合必须在十五日内完成测绘，同时守住有限补给。`,
-          public_action: variant === 'alt'
-            ? `林栖舟与灰帆商会代表联合比对公开航图并签署联合勘测协议（第${turn}回合）。`
+          inner_monologue: linKnowsSecretReefMap
+            ? `${PRIVATE_TOKENS.linPrivate}：第${turn}回合我已掌握暗礁秘图坐标，可直接推动领航公会与商会联合勘测。`
+            : `${PRIVATE_TOKENS.linPrivate}：第${turn}回合必须在十五日内完成测绘，同时守住有限补给。`,
+          public_action: linKnowsSecretReefMap
+            ? `林栖舟依据已知的暗礁秘图坐标，提议与灰帆商会联合勘测并签署补给共享协议（第${turn}回合）。`
             : (turn >= 8
               ? `林栖舟结合周砚青返港带回的外海线索，在十五日契约期限内完成沉星海沟安全航图交付（第${turn}回合）。`
               : `林栖舟在青岚码头核对有限补给清单并测绘外海潮位（第${turn}回合）。`),
+          action_type: 'act',
           bdi_update: {
-            beliefs: [`第${turn}回合补给有限`, variant === 'alt' ? '双方已公开合作' : '需在十五日内完成测绘承诺'],
-            desires: ['公开安全航道并履行十五日承诺'],
-            intentions: [variant === 'alt' ? '联合勘测' : '核对航图与补给'],
-            emotional_state: turn >= 8 ? '笃定' : '专注',
+            beliefs: linKnowsSecretReefMap
+              ? [`第${turn}回合已掌握secret_reef_map暗礁坐标`, '领航公会与灰帆商会具备联合勘测条件']
+              : [`第${turn}回合补给有限`, '需在十五日内完成测绘承诺'],
+            desires: [
+              linKnowsSecretReefMap
+                ? '依托secret_reef_map促成青岚领航公会与灰帆商会联合勘测'
+                : '公开安全航道并履行十五日承诺',
+            ],
+            intentions: [linKnowsSecretReefMap ? '推动联合勘测与补给共享(secret_reef_map)' : '核对航图与补给'],
+            emotional_state: linKnowsSecretReefMap ? '果断' : (turn >= 8 ? '笃定' : '专注'),
           },
         };
         const text = JSON.stringify(payload);
@@ -186,15 +199,17 @@ function makeScenarioRunner({ lin, su, zhou, variant = 'main', pauseCriticOnTurn
         };
       }
       if (vid === su.id) {
+        const jointProposalVisible = prompt.includes('联合勘测');
         const payload = {
-          inner_monologue: `${PRIVATE_TOKENS.suPrivate}：${PRIVATE_TOKENS.suIntel}绝不可在封港结束前外泄给林栖舟。`,
-          public_action: variant === 'alt'
-            ? `苏微澜依新决议公开档案局旧图副本并见证联合勘测签字（第${turn}回合）。`
+          inner_monologue: `${PRIVATE_TOKENS.suPrivate}：${PRIVATE_TOKENS.suIntel}绝不可在封港结束前随意扩散。`,
+          public_action: jointProposalVisible
+            ? `苏微澜在双钥规程下核验联合勘测方案并留存档案局审计记录（第${turn}回合）。`
             : `苏微澜坚持按双钥制封存潮汐档案局密档，并提醒众人遵守大潮禁航令（第${turn}回合）。`,
+          action_type: 'act',
           bdi_update: {
-            beliefs: [`第${turn}回合密档封存完好`],
+            beliefs: [jointProposalVisible ? `第${turn}回合联合勘测已进入双钥核验流程` : `第${turn}回合密档封存完好`],
             desires: ['守护潮汐档案局机密'],
-            intentions: ['严守双钥审核流程'],
+            intentions: [jointProposalVisible ? '监督联合勘测双钥审计' : '严守双钥审核流程'],
             emotional_state: '审慎',
           },
         };
@@ -207,15 +222,17 @@ function makeScenarioRunner({ lin, su, zhou, variant = 'main', pauseCriticOnTurn
           outcome: { status: 'completed' },
         };
       }
+      const jointProposalVisible = prompt.includes('联合勘测');
       const payload = {
         inner_monologue: `${PRIVATE_TOKENS.zhouPrivate}：维护灰帆商会的航线利益与利润。`,
-        public_action: variant === 'alt'
-          ? `周砚青同意共享外海补给船队并与领航公会平分航道收益（第${turn}回合）。`
+        public_action: jointProposalVisible
+          ? `周砚青代表灰帆商会评估联合勘测方案并调配护航补给（第${turn}回合）。`
           : `周砚青代表灰帆商会核算运费并带回外海暗礁补给情报（第${turn}回合）。`,
+        action_type: 'act',
         bdi_update: {
           beliefs: [`第${turn}回合灰帆商船补给紧张`],
           desires: ['保住灰帆商会远洋航线主导权'],
-          intentions: ['以补给换取航线议价权'],
+          intentions: [jointProposalVisible ? '参与联合勘测议价' : '以补给换取航线议价权'],
           emotional_state: '精明',
         },
       };
@@ -687,15 +704,605 @@ function collectLlmCostSummary(db) {
   };
 }
 
+function safeParseJsonArray(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function verifyStage2CausalChain(db, {
+  bookId,
+  branchId = null,
+  simResult,
+  protagonistId,
+  minElapsedDays = 30,
+  initialClockTime = null,
+} = {}) {
+  const bid = Number(bookId);
+  const pid = Number(protagonistId);
+  const startWorldDay = simResult?.startWorldDay != null ? Number(simResult.startWorldDay) : NaN;
+  const worldClockDay = simResult?.worldClockDay != null ? Number(simResult.worldClockDay) : NaN;
+  const elapsedDays = Number.isFinite(startWorldDay) && Number.isFinite(worldClockDay)
+    ? worldClockDay - startWorldDay
+    : 0;
+
+  const clockRow = db.get(
+    `SELECT * FROM world_clocks
+     WHERE book_id = ? AND COALESCE(branch_id, 0) = COALESCE(?, 0)`,
+    [bid, branchId]
+  );
+  const persistedClockTime = clockRow != null ? Number(clockRow.current_story_time) : null;
+  const clockBase = initialClockTime != null
+    ? Number(initialClockTime)
+    : (Number.isFinite(startWorldDay) ? startWorldDay : 1);
+  const persistedClockDelta = persistedClockTime != null ? persistedClockTime - clockBase : null;
+
+  const fail = (stage, code, entityId, expected, actual, message, extra = {}) => ({
+    passed: false,
+    causalChainVerified: false,
+    elapsedDays,
+    persistedWorldClock: clockRow
+      ? {
+          current_story_time: persistedClockTime,
+          calendar_unit: clockRow.calendar_unit,
+          delta: persistedClockDelta,
+        }
+      : null,
+    causalEdgeCount: extra.causalEdgeCount ?? 0,
+    verifiedChains: extra.verifiedChains ?? [],
+    firstBreakpoint: {
+      stage,
+      code,
+      entityId: entityId ?? null,
+      expected,
+      actual,
+      message,
+    },
+  });
+
+  // 1. True elapsed-day progression (session + persisted world_clocks)
+  if (!Number.isFinite(startWorldDay) || !Number.isFinite(worldClockDay) || elapsedDays < minElapsedDays) {
+    return fail(
+      'stage2_world_clock',
+      'INSUFFICIENT_ELAPSED_DAYS',
+      simResult?.id || null,
+      `elapsedDays >= ${minElapsedDays}`,
+      { startWorldDay, worldClockDay, elapsedDays, persistedClockTime, persistedClockDelta },
+      `Simulation elapsed days (${elapsedDays}) is less than required ${minElapsedDays} days.`
+    );
+  }
+  if (clockRow == null || persistedClockDelta == null || persistedClockDelta < minElapsedDays) {
+    return fail(
+      'stage2_world_clock',
+      'INSUFFICIENT_ELAPSED_DAYS',
+      simResult?.id || null,
+      `persisted world_clocks delta >= ${minElapsedDays}`,
+      { persistedClockTime, clockBase, persistedClockDelta },
+      `Persisted world_clocks delta (${persistedClockDelta}) did not reach ${minElapsedDays} days.`
+    );
+  }
+
+  // 2. Branch-scoped offscreen_clues -> offscreen_events -> character_beliefs
+  const discoveredClues = db.all(
+    `SELECT * FROM offscreen_clues
+     WHERE book_id = ? AND COALESCE(branch_id, 0) = COALESCE(?, 0)
+       AND discovered_at_day IS NOT NULL
+     ORDER BY id ASC`,
+    [bid, branchId]
+  );
+  if (discoveredClues.length === 0) {
+    return fail(
+      'stage2_clue_discovery',
+      'UNRELATED_OR_CROSS_BRANCH_CLUE',
+      null,
+      '> 0 branch-scoped discovered clues',
+      0,
+      'No branch-scoped discovered offscreen_clues found.'
+    );
+  }
+
+  const branchEvents = db.all(
+    `SELECT * FROM offscreen_events
+     WHERE book_id = ? AND COALESCE(branch_id, 0) = COALESCE(?, 0)
+     ORDER BY id ASC`,
+    [bid, branchId]
+  );
+  const eventById = new Map(branchEvents.map(e => [Number(e.id), e]));
+
+  const branchBeliefs = db.all(
+    `SELECT * FROM character_beliefs
+     WHERE book_id = ? AND COALESCE(branch_id, 0) = COALESCE(?, 0)
+       AND character_id = ? AND fact_key LIKE 'offscreen_event:%' AND status = 'known'
+     ORDER BY id ASC`,
+    [bid, branchId, pid]
+  );
+  const beliefByFactKey = new Map();
+  for (const b of branchBeliefs) {
+    if (!beliefByFactKey.has(b.fact_key)) beliefByFactKey.set(b.fact_key, b);
+  }
+
+  const validCluePairs = [];
+  for (const clue of discoveredClues) {
+    const ev = eventById.get(Number(clue.offscreen_event_id));
+    if (!ev) {
+      return fail(
+        'stage2_clue_linkage',
+        'UNRELATED_OR_CROSS_BRANCH_CLUE',
+        clue.id,
+        `offscreen_event #${clue.offscreen_event_id} in same (book_id=${bid}, branch_id=${branchId ?? 'NULL'})`,
+        { clueId: clue.id, offscreenEventId: clue.offscreen_event_id, branchId },
+        `Discovered clue #${clue.id} references missing or cross-branch offscreen_event #${clue.offscreen_event_id}.`
+      );
+    }
+    const factKey = `offscreen_event:${ev.id}`;
+    const belief = beliefByFactKey.get(factKey) || null;
+    if (Number(ev.occurred_day) > Number(clue.discovered_at_day)) {
+      return fail(
+        'stage2_temporal_order',
+        'TEMPORAL_ORDER_VIOLATION',
+        clue.id,
+        `occurred_day <= discovered_at_day`,
+        { offscreenEventId: ev.id, occurredDay: Number(ev.occurred_day), discoveredAtDay: Number(clue.discovered_at_day) },
+        `Temporal inversion: offscreen_event #${ev.id} occurred_day (${ev.occurred_day}) > clue discovered_at_day (${clue.discovered_at_day}).`
+      );
+    }
+    if (belief) {
+      validCluePairs.push({ clue, event: ev, belief, factKey });
+    }
+  }
+
+  if (validCluePairs.length === 0) {
+    return fail(
+      'stage2_belief_linkage',
+      'UNRELATED_OR_CROSS_BRANCH_CLUE',
+      discoveredClues[0]?.id ?? null,
+      `branch-scoped character_beliefs row with fact_key='offscreen_event:<id>' for character #${pid}`,
+      0,
+      'No discovered clue is linked to a branch-scoped protagonist belief.'
+    );
+  }
+
+  // 3. Branch-scoped event_causal_edges linking offscreen anchor -> discovery -> protagonist turn
+  const causalEdges = db.all(
+    `SELECT e.*,
+            src.title AS source_title, src.story_time_order AS source_time,
+            tgt.title AS target_title, tgt.story_time_order AS target_time,
+            tgt.narrative_sequence AS target_turn
+     FROM event_causal_edges e
+     JOIN story_events src ON src.id = e.source_event_id
+     JOIN story_events tgt ON tgt.id = e.target_event_id
+     WHERE e.book_id = ? AND COALESCE(e.branch_id, 0) = COALESCE(?, 0)
+     ORDER BY e.id ASC`,
+    [bid, branchId]
+  );
+
+  if (causalEdges.length === 0) {
+    return fail(
+      'stage2_causal_edges',
+      'MISSING_CAUSAL_EDGE',
+      simResult?.id || null,
+      '> 0 branch-scoped event_causal_edges rows',
+      0,
+      'No branch-scoped event_causal_edges rows found for Stage 2 simulation.',
+      { causalEdgeCount: 0 }
+    );
+  }
+
+  const transcript = Array.isArray(simResult?.transcript) ? simResult.transcript : [];
+  const turnByNumber = new Map(transcript.map(t => [Number(t.turn), t]));
+
+  const enablesByFactKey = new Map();
+  const causedBySourceId = new Map();
+  for (const edge of causalEdges) {
+    if (edge.edge_type === 'enables' && edge.precondition_key) {
+      if (!enablesByFactKey.has(edge.precondition_key)) enablesByFactKey.set(edge.precondition_key, []);
+      enablesByFactKey.get(edge.precondition_key).push(edge);
+    }
+    if (edge.edge_type === 'caused_by') {
+      const sid = Number(edge.source_event_id);
+      if (!causedBySourceId.has(sid)) causedBySourceId.set(sid, []);
+      causedBySourceId.get(sid).push(edge);
+    }
+  }
+
+  const candidateChains = [];
+  let firstTemporalViolation = null;
+  let firstMotivationMismatch = null;
+
+  for (const pair of validCluePairs) {
+    const enEdges = enablesByFactKey.get(pair.factKey) || [];
+    for (const enEdge of enEdges) {
+      const discoveryEventId = Number(enEdge.target_event_id);
+      const outEdges = (causedBySourceId.get(discoveryEventId) || []).filter(
+        ce => Number(ce.actor_character_id) === pid
+      );
+      for (const ce of outEdges) {
+        const turnMatch = String(ce.target_title || '').match(/:t(\d+):c(\d+)\]/);
+        const responseTurnNum = turnMatch ? Number(turnMatch[1]) : Number(ce.target_turn || 0);
+        const responseTurn = turnByNumber.get(responseTurnNum) || null;
+        if (!responseTurn) continue;
+        const protagonistActed = Array.isArray(responseTurn.actions)
+          && responseTurn.actions.some(a => Number(a.characterId) === pid);
+        if (!protagonistActed) continue;
+
+        const occurredDay = Number(pair.event.occurred_day);
+        const discoveredAtDay = Number(pair.clue.discovered_at_day);
+        const responseDay = Number(responseTurn.worldClockDay ?? responseTurn.storyTimeOrder ?? ce.target_time ?? 0);
+
+        if (!(occurredDay <= discoveredAtDay && discoveredAtDay <= responseDay)) {
+          if (!firstTemporalViolation) {
+            firstTemporalViolation = {
+              entityId: ce.id,
+              expected: 'occurred_day <= discovered_at_day <= responseTurn.worldClockDay',
+              actual: { occurredDay, discoveredAtDay, responseDay, responseTurn: responseTurnNum },
+              message: `Temporal order violation on causal edge #${ce.id}: occurred=${occurredDay}, discovered=${discoveredAtDay}, responseDay=${responseDay}.`,
+            };
+          }
+          continue;
+        }
+
+        // 4. IPOCL Actor & Motivation Consistency
+        const actorProfile = db.get(
+          `SELECT * FROM actor_evolution_profiles
+           WHERE book_id = ? AND actor_type = ? AND actor_id = ? AND offscreen_enabled = 1
+             AND (branch_id IS NULL OR branch_id = ?)
+           ORDER BY CASE WHEN branch_id IS NOT NULL THEN 0 ELSE 1 END, id ASC LIMIT 1`,
+          [bid, pair.event.actor_type, pair.event.actor_id, branchId]
+        );
+        const actorGoals = actorProfile ? safeParseJsonArray(actorProfile.goals_json) : [];
+
+        const protState = db.get(
+          `SELECT desires_json, intentions_json FROM simulation_character_states
+           WHERE sim_id = ? AND character_id = ? AND turn = ?
+           ORDER BY id DESC LIMIT 1`,
+          [simResult.id, pid, responseTurnNum]
+        );
+        const protDesires = protState ? safeParseJsonArray(protState.desires_json) : [];
+        const protIntentions = protState ? safeParseJsonArray(protState.intentions_json) : [];
+
+        if (actorGoals.length === 0 || protDesires.length === 0 || protIntentions.length === 0) {
+          if (!firstMotivationMismatch) {
+            firstMotivationMismatch = {
+              entityId: ce.id,
+              expected: 'non-empty offscreen actor goals_json and protagonist desires_json + intentions_json',
+              actual: {
+                offscreenActorGoalsCount: actorGoals.length,
+                protagonistDesiresCount: protDesires.length,
+                protagonistIntentionsCount: protIntentions.length,
+                responseTurn: responseTurnNum,
+              },
+              message: `IPOCL motivation evidence incomplete for causal edge #${ce.id} on turn ${responseTurnNum}.`,
+            };
+          }
+          continue;
+        }
+
+        candidateChains.push({
+          offscreenEventId: Number(pair.event.id),
+          clueId: Number(pair.clue.id),
+          beliefId: Number(pair.belief.id),
+          factKey: pair.factKey,
+          enablesEdgeId: Number(enEdge.id),
+          causedByEdgeId: Number(ce.id),
+          discoveryEventId,
+          responseEventId: Number(ce.target_event_id),
+          responseTurn: responseTurnNum,
+          occurredDay,
+          discoveredAtDay,
+          responseDay,
+          offscreenActor: { type: pair.event.actor_type, id: Number(pair.event.actor_id), goalsCount: actorGoals.length },
+          protagonistMotivation: { characterId: pid, desiresCount: protDesires.length, intentionsCount: protIntentions.length },
+        });
+      }
+    }
+  }
+
+  if (firstTemporalViolation && candidateChains.length === 0) {
+    return fail(
+      'stage2_temporal_order',
+      'TEMPORAL_ORDER_VIOLATION',
+      firstTemporalViolation.entityId,
+      firstTemporalViolation.expected,
+      firstTemporalViolation.actual,
+      firstTemporalViolation.message,
+      { causalEdgeCount: causalEdges.length }
+    );
+  }
+
+  if (candidateChains.length === 0 && firstMotivationMismatch) {
+    return fail(
+      'stage2_ipocl_motivation',
+      'IPOCL_MOTIVATION_MISMATCH',
+      firstMotivationMismatch.entityId,
+      firstMotivationMismatch.expected,
+      firstMotivationMismatch.actual,
+      firstMotivationMismatch.message,
+      { causalEdgeCount: causalEdges.length }
+    );
+  }
+
+  if (candidateChains.length === 0) {
+    return fail(
+      'stage2_causal_edges',
+      'MISSING_CAUSAL_EDGE',
+      simResult?.id || null,
+      'complete branch-scoped chain offscreen_event -> clue -> belief -> enables edge -> caused_by edge -> protagonist turn',
+      { causalEdgeCount: causalEdges.length, validCluePairs: validCluePairs.length },
+      'No complete branch-scoped causal edge chain connects offscreen clue discovery to a protagonist turn.',
+      { causalEdgeCount: causalEdges.length }
+    );
+  }
+
+  return {
+    passed: true,
+    causalChainVerified: true,
+    elapsedDays,
+    persistedWorldClock: {
+      current_story_time: persistedClockTime,
+      calendar_unit: clockRow.calendar_unit,
+      delta: persistedClockDelta,
+    },
+    causalEdgeCount: causalEdges.length,
+    verifiedChains: candidateChains,
+    firstBreakpoint: null,
+  };
+}
+
+const CANONICAL_SNAPSHOT_TABLES = [
+  'simulation_turns',
+  'actor_evolution_profiles',
+  'character_beliefs',
+  'character_commitments',
+  'story_events',
+  'offscreen_events',
+  'offscreen_clues',
+  'offscreen_watermarks',
+  'world_clocks',
+];
+
+function computeCanonicalSnapshotDigest(db, bookId, mainSimId) {
+  const bid = Number(bookId);
+  const queries = {
+    simulation_turns: ['SELECT * FROM simulation_turns WHERE sim_id = ? ORDER BY turn ASC, id ASC', [mainSimId]],
+    actor_evolution_profiles: ['SELECT * FROM actor_evolution_profiles WHERE book_id = ? AND branch_id IS NULL ORDER BY id ASC', [bid]],
+    character_beliefs: ['SELECT * FROM character_beliefs WHERE book_id = ? AND branch_id IS NULL ORDER BY id ASC', [bid]],
+    character_commitments: ['SELECT * FROM character_commitments WHERE book_id = ? AND branch_id IS NULL ORDER BY id ASC', [bid]],
+    story_events: ['SELECT * FROM story_events WHERE book_id = ? AND branch_id IS NULL ORDER BY id ASC', [bid]],
+    offscreen_events: ['SELECT * FROM offscreen_events WHERE book_id = ? AND branch_id IS NULL ORDER BY id ASC', [bid]],
+    offscreen_clues: ['SELECT * FROM offscreen_clues WHERE book_id = ? AND branch_id IS NULL ORDER BY id ASC', [bid]],
+    offscreen_watermarks: ['SELECT * FROM offscreen_watermarks WHERE book_id = ? AND branch_id IS NULL ORDER BY id ASC', [bid]],
+    world_clocks: ['SELECT * FROM world_clocks WHERE book_id = ? AND branch_id IS NULL ORDER BY id ASC', [bid]],
+  };
+
+  const tables = {};
+  const combinedHasher = crypto.createHash('sha256');
+  for (const tableName of CANONICAL_SNAPSHOT_TABLES) {
+    const [sql, params] = queries[tableName];
+    const rows = db.all(sql, params);
+    const serialized = JSON.stringify(rows);
+    const digest = crypto.createHash('sha256').update(serialized).digest('hex');
+    tables[tableName] = { count: rows.length, digest };
+    combinedHasher.update(`${tableName}:${digest}\n`);
+  }
+  return {
+    combinedDigest: combinedHasher.digest('hex'),
+    tables,
+  };
+}
+
+function compareCanonicalSnapshots(beforeSnap, afterSnap) {
+  const mutatedTables = [];
+  for (const tableName of CANONICAL_SNAPSHOT_TABLES) {
+    const b = beforeSnap?.tables?.[tableName];
+    const a = afterSnap?.tables?.[tableName];
+    if (!b || !a || b.digest !== a.digest || b.count !== a.count) {
+      mutatedTables.push({
+        table: tableName,
+        beforeCount: b?.count ?? null,
+        afterCount: a?.count ?? null,
+        beforeDigest: b?.digest ?? null,
+        afterDigest: a?.digest ?? null,
+      });
+    }
+  }
+  return {
+    mainBranchUnpolluted: mutatedTables.length === 0,
+    mutatedTables,
+    beforeDigest: beforeSnap?.combinedDigest || null,
+    afterDigest: afterSnap?.combinedDigest || null,
+  };
+}
+
+function verifyStage3ConfigParity(mainConfig, altConfig, turn0InputDiff = null, controlledFactKey = 'secret_reef_map') {
+  const fieldsToMatch = [
+    'turns',
+    'horizonDays',
+    'daysPerTurn',
+    'offscreenEnabled',
+    'protagonistId',
+    'protagonistLocationId',
+    'presentCharacterIds',
+    'proactiveMode',
+    'premise',
+  ];
+  const configMismatches = [];
+  for (const field of fieldsToMatch) {
+    const a = mainConfig?.[field];
+    const b = altConfig?.[field];
+    if (JSON.stringify(a) !== JSON.stringify(b)) {
+      configMismatches.push({ field, main: a, alt: b });
+    }
+  }
+
+  let inputIsolationOk = true;
+  const inputMismatches = [];
+  if (turn0InputDiff) {
+    const changedFields = Array.isArray(turn0InputDiff.changedFields) ? turn0InputDiff.changedFields : [];
+    const nonBeliefChanges = changedFields.filter(f => f !== 'beliefs');
+    if (nonBeliefChanges.length > 0) {
+      inputIsolationOk = false;
+      inputMismatches.push({ reason: 'unexpected_non_belief_input_diff', fields: nonBeliefChanges });
+    }
+    const bDiff = turn0InputDiff.diffs?.beliefs || {};
+    const changedBeliefItems = [
+      ...(bDiff.added || []),
+      ...(bDiff.removed || []),
+      ...(bDiff.modified || []).map(m => m.after || m.before || m),
+    ];
+    const factKeys = [...new Set(changedBeliefItems.map(item => item?.fact_key).filter(Boolean))];
+    if (!factKeys.includes(controlledFactKey) || factKeys.some(fk => fk !== controlledFactKey)) {
+      inputIsolationOk = false;
+      inputMismatches.push({
+        reason: 'belief_diff_not_isolated_to_controlled_variable',
+        expected: [controlledFactKey],
+        actual: factKeys,
+      });
+    }
+  }
+
+  return {
+    singleVariableControl: configMismatches.length === 0 && inputIsolationOk,
+    configMismatches,
+    inputMismatches,
+    turn0ChangedFields: turn0InputDiff?.changedFields || [],
+  };
+}
+
+function verifyStage3StructuredDivergence({
+  branchDiff = null,
+  mainProfiles = [],
+  altProfiles = [],
+  mainCharStates = [],
+  altCharStates = [],
+  controlledFactKey = 'secret_reef_map',
+} = {}) {
+  const beliefDiffs = Array.isArray(branchDiff?.belief_diffs) ? branchDiff.belief_diffs : [];
+  const mentalStateDiffs = Array.isArray(branchDiff?.mental_state_diffs) ? branchDiff.mental_state_diffs : [];
+  const characterStateDiffs = Array.isArray(branchDiff?.character_state_diffs) ? branchDiff.character_state_diffs : [];
+  const worldEntityDiffs = Array.isArray(branchDiff?.world_entity_diffs) ? branchDiff.world_entity_diffs : [];
+
+  const mainProfMap = new Map(mainProfiles.map(p => [`${p.actor_type}:${p.actor_id}`, p.resources || {}]));
+  const resourceDeltas = [];
+  for (const ap of altProfiles) {
+    const key = `${ap.actor_type}:${ap.actor_id}`;
+    const mpRes = mainProfMap.get(key) || {};
+    const apRes = ap.resources || {};
+    if (JSON.stringify(mpRes) !== JSON.stringify(apRes)) {
+      resourceDeltas.push({ actor: key, main: mpRes, alt: apRes });
+    }
+  }
+
+  const mainByTurn = new Map(
+    mainCharStates.filter(s => Number(s.turn) > 0).map(s => [Number(s.turn), s])
+  );
+  const bdiDeltas = [];
+  for (const altState of altCharStates.filter(s => Number(s.turn) > 0)) {
+    const t = Number(altState.turn);
+    const mainState = mainByTurn.get(t);
+    if (!mainState) continue;
+    const mDesires = JSON.stringify(mainState.desires || []);
+    const aDesires = JSON.stringify(altState.desires || []);
+    const mIntentions = JSON.stringify(mainState.intentions || []);
+    const aIntentions = JSON.stringify(altState.intentions || []);
+    const mBeliefs = JSON.stringify(mainState.beliefs || []);
+    const aBeliefs = JSON.stringify(altState.beliefs || []);
+    if (mDesires !== aDesires || mIntentions !== aIntentions || mBeliefs !== aBeliefs) {
+      bdiDeltas.push({
+        turn: t,
+        desiresChanged: mDesires !== aDesires,
+        intentionsChanged: mIntentions !== aIntentions,
+        beliefsChanged: mBeliefs !== aBeliefs,
+        mainIntentions: mainState.intentions || [],
+        altIntentions: altState.intentions || [],
+      });
+    }
+  }
+
+  const controlledBeliefPresent = beliefDiffs.some(d => d.fact_key === controlledFactKey)
+    || bdiDeltas.some(d => JSON.stringify(d).includes(controlledFactKey));
+  const hasDownstreamStructuredDelta =
+    bdiDeltas.length > 0 ||
+    resourceDeltas.length > 0 ||
+    mentalStateDiffs.length > 0 ||
+    characterStateDiffs.length > 0 ||
+    worldEntityDiffs.length > 0;
+
+  return {
+    outcomesDiverged: Boolean(controlledBeliefPresent && hasDownstreamStructuredDelta),
+    controlledBeliefPresent,
+    branchDiffSummary: {
+      beliefDiffsCount: beliefDiffs.length,
+      mentalStateDiffsCount: mentalStateDiffs.length,
+      characterStateDiffsCount: characterStateDiffs.length,
+      worldEntityDiffsCount: worldEntityDiffs.length,
+    },
+    resourceDeltas,
+    bdiDeltas,
+  };
+}
+
+function collectStageProactiveTelemetry(orchestrator, simId, simResult, {
+  requestedProactiveMode = true,
+  suppressProactiveSchedule = false,
+} = {}) {
+  const events = typeof orchestrator.listSimulationEvents === 'function'
+    ? orchestrator.listSimulationEvents(simId, { limit: 500 })
+    : [];
+  const rawScheduleEvents = suppressProactiveSchedule
+    ? []
+    : events.filter(e => e && e.type === 'proactive_schedule');
+  const proactiveScheduleSummaries = rawScheduleEvents.map(e => ({
+    turn: Number(e.payload?.turn ?? 0),
+    order: Array.isArray(e.payload?.order)
+      ? e.payload.order.map(o => ({
+          characterId: Number(o.characterId),
+          name: o.name || '',
+          score: typeof o.score === 'number' ? o.score : null,
+        }))
+      : [],
+  }));
+  const proactiveScheduleEventCount = rawScheduleEvents.length;
+  const charStates = orchestrator.getSimulationCharacterStates(simId);
+  const planStateTransitions = (Array.isArray(charStates) ? charStates : [])
+    .filter(s => Number(s.turn) > 0 && s.planState)
+    .map(s => ({
+      characterId: Number(s.characterId),
+      turn: Number(s.turn),
+      status: s.planState.status || 'active',
+      lastActionType: s.planState.last_action_type || s.planState.lastActionType || 'act',
+      blockedCount: Number(s.planState.blocked_count ?? s.planState.blockedCount ?? 0),
+      activeGoalId: s.planState.active_goal_id ?? s.planState.activeGoalId ?? null,
+    }));
+  const effectiveProactiveMode = Boolean(simResult?.proactiveMode) && proactiveScheduleEventCount > 0;
+  return {
+    requestedProactiveMode: Boolean(requestedProactiveMode),
+    effectiveProactiveMode,
+    proactiveScheduleEventCount,
+    proactiveScheduleSummaries,
+    planStateTransitions,
+  };
+}
+
 async function runWorldModelAcceptance(rawOpts = {}) {
   const opts = {
     mode: 'mock',
     chapters: 20,
     turns: 10,
+    proactive: true,
+    requireProactive: true,
+    suppressProactiveSchedule: false,
     outDir: null,
     skipStability: false,
     ...rawOpts,
   };
+  const requestedProactiveMode = opts.proactiveMode !== undefined
+    ? Boolean(opts.proactiveMode)
+    : Boolean(opts.proactive);
   const resolvedTurns = Number.isInteger(Number(opts.turns)) && Number(opts.turns) > 0
     ? Math.floor(Number(opts.turns))
     : 10;
@@ -743,6 +1350,8 @@ async function runWorldModelAcceptance(rawOpts = {}) {
     const characters = require('../server/domain/characters');
     const worldEntities = require('../server/domain/worldEntities');
     const worldClock = require('../server/domain/worldClock');
+    const epistemic = require('../server/domain/epistemic');
+    const storyLedger = require('../server/domain/storyLedger');
     const offscreenEngine = require('../server/domain/offscreenEngine');
     const branches = require('../server/domain/branches');
     orchestrator = require('../server/simulation/orchestrator');
@@ -826,12 +1435,32 @@ async function runWorldModelAcceptance(rawOpts = {}) {
       personality: '老练、务实',
     })).character;
 
-    // Private intelligence recorded in character_beliefs for Su only (unknown to Lin)
+    // Seed active character goals for proactive scheduling (Issue #110)
+    const initialGoals = [
+      [lin, '十五日内完成沉星海沟安全航图测绘与交付'],
+      [su, '在双钥审核规程下守护潮汐档案局暗礁密档'],
+      [zhou, '稳固灰帆商会外海补给船队并维护航线议价权'],
+    ];
+    for (const [ch, goalText] of initialGoals) {
+      storyLedger.commitEvent(bookId, {
+        title: `设定初始目标：${ch.name}`,
+        chapter_id: chapterId,
+        story_time_order: 1,
+        changes: [{
+          change_kind: 'character_state',
+          subject_ref: String(ch.id),
+          field_key: 'goal',
+          new_value: goalText,
+        }],
+      }, 'acceptance_setup');
+    }
+
+    // Private intelligence recorded in character_beliefs for Su only (unknown to Lin) at story_time_order=1
     db.run(
       `INSERT INTO character_beliefs (
          book_id, character_id, subject_kind, subject_ref, fact_key, status, belief_claim,
          secret_keywords_json, updated_chapter_id, effective_chapter_id, story_time_order, version, confidence, note, created_at, updated_at
-       ) VALUES (?, ?, 'fact', 'reef_map', 'secret_reef_map', 'known', ?, ?, ?, ?, 10, 1, 1.0, '苏微澜独知机密', ?, ?)`,
+       ) VALUES (?, ?, 'fact', 'reef_map', 'secret_reef_map', 'known', ?, ?, ?, ?, 1, 1, 1.0, '苏微澜独知机密', ?, ?)`,
       [
         bookId,
         su.id,
@@ -847,7 +1476,7 @@ async function runWorldModelAcceptance(rawOpts = {}) {
       `INSERT INTO character_beliefs (
          book_id, character_id, subject_kind, subject_ref, fact_key, status, belief_claim,
          secret_keywords_json, updated_chapter_id, effective_chapter_id, story_time_order, version, confidence, note, created_at, updated_at
-       ) VALUES (?, ?, 'fact', 'reef_map', 'secret_reef_map', 'unknown', '林栖舟尚不知晓暗礁秘图口令', ?, ?, ?, 10, 1, 1.0, '林栖舟未知机密', ?, ?)`,
+       ) VALUES (?, ?, 'fact', 'reef_map', 'secret_reef_map', 'unknown', '林栖舟尚不知晓暗礁秘图口令', ?, ?, ?, 1, 1, 1.0, '林栖舟未知机密', ?, ?)`,
       [
         bookId,
         lin.id,
@@ -865,39 +1494,73 @@ async function runWorldModelAcceptance(rawOpts = {}) {
         `INSERT INTO character_commitments (
            book_id, branch_id, character_id, commitment_id, counterparty_id, summary,
            status, progress, due_condition, effective_chapter_id, story_time_order, updated_at
-         ) VALUES (?, ?, ?, 'cmt_15day_reef_chart', ?, '十五日内完成沉星海沟安全航图测绘与交付', 'active', 0, '第15日前完成测绘并交付，否则失去领航公会资助', ?, 10, ?)`,
+         ) VALUES (?, ?, ?, 'cmt_15day_reef_chart', ?, '十五日内完成沉星海沟安全航图测绘与交付', 'active', 0, '第15日前完成测绘并交付，否则失去领航公会资助', ?, 1, ?)`,
         [bookId, mainBranchId, lin.id, su.id, chapterId, now]
       ).lastInsertRowid
     );
 
-    // Off-screen evolution profiles for the 2 factions & departing character (Zhou)
-    offscreenEngine.upsertActorEvolutionProfile(bookId, {
-      actor_type: 'faction',
-      actor_id: navGuild.id,
-      importance_tier: 'primary',
-      goals: ['在十五日内完成外海暗礁安全航图测绘'],
-      plans: [{ step: '在青岚码头调度测绘小艇并核对潮汐记录', location_id: port.id }],
-      resources: { silver: 800, supplies: 60 },
-      offscreen_enabled: 1,
+    // Off-screen evolution profiles for the 2 factions & departing character (Zhou) at Day 0
+    const day0Profiles = [
+      {
+        actor_type: 'faction',
+        actor_id: navGuild.id,
+        importance_tier: 'primary',
+        goals: ['在十五日内完成外海暗礁安全航图测绘'],
+        plans: [{ step: '在青岚码头调度测绘小艇并核对潮汐记录', location_id: port.id }],
+        resources: { silver: 800, supplies: 60 },
+        offscreen_enabled: 1,
+      },
+      {
+        actor_type: 'faction',
+        actor_id: greySail.id,
+        importance_tier: 'primary',
+        goals: ['稳固外海补给垄断并提高运费筹码'],
+        plans: [{ step: '在青岚码头控盘淡水与晶核补给箱', location_id: port.id }],
+        resources: { silver: 1200, supplies: 60 },
+        offscreen_enabled: 1,
+      },
+      {
+        actor_type: 'character',
+        actor_id: zhou.id,
+        importance_tier: 'secondary',
+        goals: ['离港前往外海暗礁核查补给船队并带回航道情报'],
+        plans: [{ step: '离港巡航后返回青岚码头汇报补给缺口', location_id: port.id }],
+        resources: { silver: 300, supplies: 25 },
+        offscreen_enabled: 1,
+      },
+    ];
+    for (const prof of day0Profiles) {
+      offscreenEngine.upsertActorEvolutionProfile(bookId, prof);
+    }
+
+    // Issue #109: Fork altBranch from identical Day-0 baseline BEFORE Stage 2 runs,
+    // seed identical Day-0 actor_evolution_profiles onto altBranchId, and toggle ONLY secret_reef_map for Lin.
+    const altBranch = branches.createBranch(bookId, {
+      name: '平行分支：提前公开暗礁秘图',
+      description: '单变量反事实实验：仅切换林栖舟对 secret_reef_map 的认知状态为 known。',
+      parent_branch_id: mainBranchId,
     });
-    offscreenEngine.upsertActorEvolutionProfile(bookId, {
-      actor_type: 'faction',
-      actor_id: greySail.id,
-      importance_tier: 'primary',
-      goals: ['稳固外海补给垄断并提高运费筹码'],
-      plans: [{ step: '在青岚码头控盘淡水与晶核补给箱', location_id: port.id }],
-      resources: { silver: 1200, supplies: 60 },
-      offscreen_enabled: 1,
-    });
-    offscreenEngine.upsertActorEvolutionProfile(bookId, {
-      actor_type: 'character',
-      actor_id: zhou.id,
-      importance_tier: 'secondary',
-      goals: ['离港前往外海暗礁核查补给船队并带回航道情报'],
-      plans: [{ step: '离港巡航后返回青岚码头汇报补给缺口', location_id: port.id }],
-      resources: { silver: 300, supplies: 25 },
-      offscreen_enabled: 1,
-    });
+    const altBranchId = Number(altBranch.id ?? altBranch.branch?.id);
+    for (const prof of day0Profiles) {
+      offscreenEngine.upsertActorEvolutionProfile(bookId, {
+        ...prof,
+        branch_id: altBranchId,
+      });
+    }
+    epistemic.commitBeliefViaLedger(bookId, {
+      character_id: lin.id,
+      subject_kind: 'fact',
+      subject_ref: 'reef_map',
+      fact_key: 'secret_reef_map',
+      status: 'known',
+      belief_claim: `林栖舟已知暗礁秘图口令：${PRIVATE_TOKENS.suIntel}`,
+      secret_keywords: [PRIVATE_TOKENS.suIntel, '沉星海沟暗礁秘图'],
+      effective_chapter_id: chapterId,
+      story_time_order: 1,
+      branch_id: altBranchId,
+      confidence: 1.0,
+      note: 'Stage 3 单变量反事实干预：仅切换林栖舟 secret_reef_map 认知为 known',
+    }, 'counterfactual_setup');
 
     const stage1 = {
       passed: true,
@@ -913,96 +1576,155 @@ async function runWorldModelAcceptance(rawOpts = {}) {
     // =========================================================================
     // Stage 2: 30-day multi-turn progression with off-screen departure & return
     // =========================================================================
+    const sharedPremise = '青岚星港三十日博弈：两派势力与三名角色围绕暗礁航道、有限补给与十五日承诺展开推演。';
+    const sharedDaysPerTurn = Math.max(1, Math.ceil(30 / opts.turns));
+    const sharedSimConfig = {
+      turns: opts.turns,
+      horizonDays: 30,
+      daysPerTurn: sharedDaysPerTurn,
+      offscreenEnabled: true,
+      protagonistId: lin.id,
+      protagonistLocationId: port.id,
+      presentCharacterIds: [lin.id, su.id],
+      proactiveMode: requestedProactiveMode,
+      premise: sharedPremise,
+      storyTimeOrder: 1,
+    };
+
     const mainRunner = opts.mode === 'live'
       ? undefined
-      : makeScenarioRunner({ lin, su, zhou, variant: 'main' });
+      : makeScenarioRunner({ lin, su, zhou });
 
     const sim30 = await orchestrator.runSimulation({
       bookId,
       chapterId,
       branchId: mainBranchId,
-      premise: '青岚星港三十日博弈：两派势力与三名角色围绕暗礁航道、有限补给与十五日承诺展开推演。',
       characterIds: [lin.id, su.id, zhou.id],
-      turns: opts.turns,
-      horizonDays: 30,
-      daysPerTurn: Math.max(1, Math.ceil(30 / opts.turns)),
-      offscreenEnabled: true,
-      protagonistId: lin.id,
-      protagonistLocationId: port.id,
-      presentCharacterIds: [lin.id, su.id], // Zhou departs off-screen and returns via offscreen clues/evolution
+      ...sharedSimConfig,
       headlessRunner: mainRunner,
     });
 
     const offscreenEventsCount = (sim30.offscreenEvents || []).length;
     const discoveredCluesCount = (sim30.discoveredClues || []).length;
     const worldDayReached = Number(sim30.worldClockDay || 1);
-    const causalChainVerified = (sim30.transcript || []).length >= opts.turns && offscreenEventsCount > 0 && discoveredCluesCount > 0;
+    const turnsExecuted = (sim30.transcript || []).length;
+
+    const stage2CausalCheck = verifyStage2CausalChain(db, {
+      bookId,
+      branchId: mainBranchId,
+      simResult: sim30,
+      protagonistId: lin.id,
+      minElapsedDays: 30,
+      initialClockTime: Number(sim30.startWorldDay ?? 1),
+    });
+    const stage2Proactive = collectStageProactiveTelemetry(orchestrator, sim30.id, sim30, {
+      requestedProactiveMode,
+      suppressProactiveSchedule: Boolean(opts.suppressProactiveSchedule),
+    });
+    const stage2ProactivePassed = !opts.requireProactive
+      || (stage2Proactive.effectiveProactiveMode === true && stage2Proactive.proactiveScheduleEventCount >= turnsExecuted);
 
     const stage2 = {
-      passed: sim30.status === 'finished' && worldDayReached >= 30 && causalChainVerified,
+      passed:
+        sim30.status === 'finished' &&
+        worldDayReached >= 30 &&
+        stage2CausalCheck.causalChainVerified &&
+        stage2ProactivePassed,
       simId: sim30.id,
       status: sim30.status,
-      turnsExecuted: (sim30.transcript || []).length,
+      turnsExecuted,
+      startWorldDay: Number(sim30.startWorldDay ?? 1),
       worldDayReached,
+      elapsedDays: stage2CausalCheck.elapsedDays,
+      persistedWorldClock: stage2CausalCheck.persistedWorldClock,
       offscreenEventsCount,
       discoveredCluesCount,
-      causalChainVerified,
+      causalEdgeCount: stage2CausalCheck.causalEdgeCount,
+      verifiedChainsCount: stage2CausalCheck.verifiedChains.length,
+      causalChainVerified: stage2CausalCheck.causalChainVerified,
+      firstBreakpoint: stage2CausalCheck.firstBreakpoint,
+      requestedProactiveMode: stage2Proactive.requestedProactiveMode,
+      effectiveProactiveMode: stage2Proactive.effectiveProactiveMode,
+      proactiveScheduleEventCount: stage2Proactive.proactiveScheduleEventCount,
+      proactiveScheduleSummaries: stage2Proactive.proactiveScheduleSummaries,
+      planStateTransitions: stage2Proactive.planStateTransitions,
+      proactiveGatePassed: stage2ProactivePassed,
     };
 
     // =========================================================================
-    // Stage 3: Independent Branch Comparison (altered initial condition)
+    // Stage 3: Single-Variable Counterfactual Comparison & 9-Table Non-Pollution
     // =========================================================================
-    const altBranch = branches.createBranch(bookId, {
-      name: '平行分支：提前公开暗礁秘图',
-      description: '假设苏微澜在第一日即公开沉星海沟暗礁秘图，观察两派博弈走向分化。',
-      parent_branch_id: mainBranchId,
-    });
-    const altBranchId = Number(altBranch.id ?? altBranch.branch?.id);
-    const mainTurnCountBeforeBranch = db.get(
-      'SELECT COUNT(*) AS n FROM simulation_turns WHERE sim_id = ?',
-      [sim30.id]
-    ).n;
+    const canonicalSnapshotBeforeStage3 = computeCanonicalSnapshotDigest(db, bookId, sim30.id);
 
     const altRunner = opts.mode === 'live'
       ? undefined
-      : makeScenarioRunner({ lin, su, zhou, variant: 'alt' });
+      : makeScenarioRunner({ lin, su, zhou });
 
     const altSim = await orchestrator.runSimulation({
       bookId,
       chapterId,
       branchId: altBranchId,
-      premise: '【改变初始条件】苏微澜在第一日即公开沉星海沟暗礁秘图，青岚领航公会与灰帆商会展开联合勘测。',
       characterIds: [lin.id, su.id, zhou.id],
-      turns: 3,
-      horizonDays: 9,
-      daysPerTurn: 3,
-      offscreenEnabled: false,
+      ...sharedSimConfig,
       headlessRunner: altRunner,
     });
 
-    const mainTurnCountAfterBranch = db.get(
-      'SELECT COUNT(*) AS n FROM simulation_turns WHERE sim_id = ?',
-      [sim30.id]
-    ).n;
-    const mainSampleText = (sim30.transcript || []).map(t => t.resolution || '').join('\n');
-    const altSampleText = (altSim.transcript || []).map(t => t.resolution || '').join('\n');
-    const outcomesDiverged = opts.mode === 'live'
-      ? (mainSampleText !== altSampleText && altSampleText.trim().length > 0)
-      : (mainSampleText !== altSampleText && altSampleText.includes('联合勘测'));
-    const mainBranchUnpolluted = mainTurnCountBeforeBranch === mainTurnCountAfterBranch;
+    const canonicalSnapshotAfterStage3 = computeCanonicalSnapshotDigest(db, bookId, sim30.id);
+    const nonPollutionCheck = compareCanonicalSnapshots(
+      canonicalSnapshotBeforeStage3,
+      canonicalSnapshotAfterStage3
+    );
+
+    const turn0InputDiff = orchestrator.diffSimulationInputs(bookId, {
+      snapshotA: { simId: sim30.id, characterId: lin.id, turn: 0 },
+      snapshotB: { simId: altSim.id, characterId: lin.id, turn: 0 },
+    });
+    const configParityCheck = verifyStage3ConfigParity(
+      sharedSimConfig,
+      sharedSimConfig,
+      turn0InputDiff,
+      'secret_reef_map'
+    );
+
+    const branchDiff = branches.diffBranchAgainstCanon(bookId, altBranchId, { story_time_order: 1 });
+    const mainProfilesAfter = offscreenEngine.listActorEvolutionProfiles(db, bookId, { branchId: mainBranchId });
+    const altProfilesAfter = offscreenEngine.listActorEvolutionProfiles(db, bookId, { branchId: altBranchId });
+    const mainLinStates = orchestrator.getSimulationCharacterStates(sim30.id, lin.id);
+    const altLinStates = orchestrator.getSimulationCharacterStates(altSim.id, lin.id);
+    const structuredDivergence = verifyStage3StructuredDivergence({
+      branchDiff,
+      mainProfiles: mainProfilesAfter,
+      altProfiles: altProfilesAfter,
+      mainCharStates: mainLinStates,
+      altCharStates: altLinStates,
+      controlledFactKey: 'secret_reef_map',
+    });
+
+    const outcomesDiverged = structuredDivergence.outcomesDiverged;
+    const mainBranchUnpolluted = nonPollutionCheck.mainBranchUnpolluted;
+    const singleVariableControl = configParityCheck.singleVariableControl;
 
     const stage3 = {
-      passed: altSim.status === 'finished' && outcomesDiverged && mainBranchUnpolluted,
+      passed:
+        altSim.status === 'finished' &&
+        singleVariableControl &&
+        outcomesDiverged &&
+        mainBranchUnpolluted,
       altBranchId,
       altSimId: altSim.id,
+      controlledVariable: 'secret_reef_map',
+      singleVariableControl,
+      configParity: configParityCheck,
       outcomesDiverged,
+      structuredDivergence,
       mainBranchUnpolluted,
+      canonicalSnapshot: nonPollutionCheck,
     };
 
     // =========================================================================
     // Stage 4: Interrupt -> v5 Backup -> Delete -> Restore -> Resume Idempotency
     // =========================================================================
-    const pauseRunner = makeScenarioRunner({ lin, su, zhou, variant: 'main', pauseCriticOnTurn: 2 });
+    const pauseRunner = makeScenarioRunner({ lin, su, zhou, pauseCriticOnTurn: 2 });
     const pausedSim = await orchestrator.runSimulation({
       bookId,
       chapterId,
@@ -1060,7 +1782,7 @@ async function runWorldModelAcceptance(rawOpts = {}) {
     );
 
     // Resume the paused simulation after restore and verify zero duplicate turns
-    const resumeRunner = makeScenarioRunner({ lin, su, zhou, variant: 'main', pauseCriticOnTurn: null });
+    const resumeRunner = makeScenarioRunner({ lin, su, zhou, pauseCriticOnTurn: null });
     const resumed = await orchestrator.resumeSimulation(pausedSim.id, {
       headlessRunner: resumeRunner,
     });
@@ -1394,7 +2116,7 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
     console.log(
-      'Usage: node tools/run-world-model-acceptance.js [--mode=mock|live] [--chapters=20] [--turns=10] [--out-dir=<dir>] [--skip-stability]'
+      'Usage: node tools/run-world-model-acceptance.js [--mode=mock|live] [--chapters=20] [--turns=10] [--proactive|--no-proactive] [--out-dir=<dir>] [--skip-stability]'
     );
     process.exit(0);
   }
@@ -1436,6 +2158,13 @@ module.exports = {
   runWorldModelAcceptance,
   parseArgs,
   PRIVATE_TOKENS,
+  CANONICAL_SNAPSHOT_TABLES,
+  verifyStage2CausalChain,
+  computeCanonicalSnapshotDigest,
+  compareCanonicalSnapshots,
+  verifyStage3ConfigParity,
+  verifyStage3StructuredDivergence,
+  collectStageProactiveTelemetry,
   collectWorldStateTrajectory,
   compareWorldStateTrajectories,
   runStage4WorldStateEquivalence,

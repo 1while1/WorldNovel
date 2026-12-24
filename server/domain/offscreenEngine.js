@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const db = require('../db');
 const { DomainError } = require('./errors');
 const epistemic = require('./epistemic');
+const causalGraph = require('./causalGraph');
 
 const ACTOR_TYPES = new Set(['character', 'faction']);
 const IMPORTANCE_TIERS = new Set(['primary', 'secondary', 'background']);
@@ -282,10 +283,22 @@ function listActorEvolutionProfiles(dbOrBookId, bookIdOrFilters, maybeFilters = 
     clauses.push('importance_tier = ?');
     params.push(normalizeTier(filters.importance_tier));
   }
-  return conn.all(
+  const rows = conn.all(
     `SELECT * FROM actor_evolution_profiles WHERE ${clauses.join(' AND ')} ORDER BY id ASC`,
     params
-  ).map(decorateProfile);
+  );
+  if (branchId == null) {
+    return rows.map(decorateProfile);
+  }
+  const byActorKey = new Map();
+  for (const row of rows) {
+    const key = `${row.actor_type}:${row.actor_id}`;
+    const prev = byActorKey.get(key);
+    if (!prev || (prev.branch_id == null && row.branch_id != null)) {
+      byActorKey.set(key, row);
+    }
+  }
+  return [...byActorKey.values()].map(decorateProfile);
 }
 
 function getOffscreenWatermark(dbOrBookId, bookIdOrOptions, maybeOptions = {}) {
@@ -651,12 +664,49 @@ function runOffscreenEvolution(dbOrOptions, maybeOptions) {
         }
       }
 
-      conn.run(
-        `UPDATE actor_evolution_profiles
-         SET resources_json = ?, last_tick_day = ?, last_tick_minute = 1439, updated_at = ?
-         WHERE id = ?`,
-        [JSON.stringify(currentResources), toDay, now, profile.id]
-      );
+      if (branchId != null && profile.branch_id == null) {
+        const existingBranchProfile = conn.get(
+          `SELECT id FROM actor_evolution_profiles
+           WHERE book_id = ? AND branch_id = ? AND actor_type = ? AND actor_id = ?`,
+          [bid, branchId, profile.actor_type, profile.actor_id]
+        );
+        if (existingBranchProfile) {
+          conn.run(
+            `UPDATE actor_evolution_profiles
+             SET resources_json = ?, last_tick_day = ?, last_tick_minute = 1439, updated_at = ?
+             WHERE id = ?`,
+            [JSON.stringify(currentResources), toDay, now, existingBranchProfile.id]
+          );
+        } else {
+          conn.run(
+            `INSERT INTO actor_evolution_profiles
+             (book_id, branch_id, actor_type, actor_id, importance_tier, offscreen_enabled,
+              goals_json, plans_json, resources_json, last_tick_day, last_tick_minute, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1439, ?, ?)`,
+            [
+              bid,
+              branchId,
+              profile.actor_type,
+              profile.actor_id,
+              profile.importance_tier,
+              profile.offscreen_enabled,
+              JSON.stringify(Array.isArray(profile.goals) ? profile.goals : []),
+              JSON.stringify(Array.isArray(profile.plans) ? profile.plans : []),
+              JSON.stringify(currentResources),
+              toDay,
+              now,
+              now,
+            ]
+          );
+        }
+      } else {
+        conn.run(
+          `UPDATE actor_evolution_profiles
+           SET resources_json = ?, last_tick_day = ?, last_tick_minute = 1439, updated_at = ?
+           WHERE id = ?`,
+          [JSON.stringify(currentResources), toDay, now, profile.id]
+        );
+      }
     }
 
     // Update watermark idempotently
@@ -710,6 +760,33 @@ function runOffscreenEvolution(dbOrOptions, maybeOptions) {
   };
 }
 
+function ensureOffscreenEventStoryAnchor(conn, bookId, branchId, clueOrEventRow) {
+  const offscreenEventId = Number(clueOrEventRow.offscreen_event_id ?? clueOrEventRow.id);
+  const titlePrefix = `[offscreen_event:${offscreenEventId}]`;
+  const existing = conn.get(
+    `SELECT id FROM story_events
+     WHERE book_id = ? AND COALESCE(branch_id, 0) = COALESCE(?, 0)
+       AND origin = 'offscreen' AND title LIKE ?
+     ORDER BY id ASC LIMIT 1`,
+    [bookId, branchId, `${titlePrefix}%`]
+  );
+  if (existing) return Number(existing.id);
+
+  const summary = text(clueOrEventRow.event_summary || clueOrEventRow.summary || clueOrEventRow.clue_text)
+    || `离场演化事件 #${offscreenEventId}`;
+  const title = `${titlePrefix} ${summary}`.slice(0, 180);
+  const occurredDay = Number(clueOrEventRow.occurred_day ?? 1);
+  const now = new Date().toISOString();
+  const res = conn.run(
+    `INSERT INTO story_events
+     (book_id, branch_id, title, summary, chapter_id, story_time_order, narrative_sequence,
+      importance, origin, created_by, created_at)
+     VALUES (?, ?, ?, ?, NULL, ?, 0, 'normal', 'offscreen', 'offscreen_engine', ?)`,
+    [bookId, branchId, title, summary, occurredDay, now]
+  );
+  return Number(res.lastInsertRowid);
+}
+
 function discoverOffscreenClues(dbOrOptions, maybeOptions) {
   const usingDb = isDbLike(dbOrOptions);
   const conn = usingDb ? dbOrOptions : db;
@@ -726,7 +803,7 @@ function discoverOffscreenClues(dbOrOptions, maybeOptions) {
   const clauses = ['c.book_id = ?', "e.visibility IN ('clue_only', 'public')"];
   const params = [bid];
   if (branchId != null) {
-    clauses.push('(c.branch_id IS NULL OR c.branch_id = ?)');
+    clauses.push('c.branch_id = ?');
     params.push(branchId);
   } else {
     clauses.push('c.branch_id IS NULL');
@@ -759,9 +836,10 @@ function discoverOffscreenClues(dbOrOptions, maybeOptions) {
     if (list.includes(characterId)) continue;
 
     list.push(characterId);
+    const discoveredAtDay = currentDay != null ? Number(currentDay) : Number(row.occurred_day);
     conn.run(
       'UPDATE offscreen_clues SET discovered_by_json = ?, discovered_at_day = COALESCE(discovered_at_day, ?) WHERE id = ?',
-      [JSON.stringify(list), currentDay != null ? Number(currentDay) : row.occurred_day, row.id]
+      [JSON.stringify(list), discoveredAtDay, row.id]
     );
 
     const factKey = `offscreen_event:${row.offscreen_event_id}`;
@@ -773,17 +851,43 @@ function discoverOffscreenClues(dbOrOptions, maybeOptions) {
       status: 'known',
       belief_claim: row.clue_text || row.event_summary,
       branch_id: branchId,
+      story_time_order: discoveredAtDay,
       confidence: 0.9,
       note: `主角在地点 #${locationId ?? '未知'} 通过可见线索了解离场变化`,
       revision_reason: 'clue_discovered',
-      last_recalled_day: currentDay != null ? Number(currentDay) : row.occurred_day,
+      last_recalled_day: discoveredAtDay,
     }, 'offscreen_discovery');
 
-    newlyDiscovered.push(decorateClue({
-      ...row,
-      discovered_by_json: JSON.stringify(list),
-      discovered_at_day: currentDay != null ? Number(currentDay) : row.occurred_day,
-    }));
+    let anchorEventId = null;
+    const discoveryEventId = beliefRes?.event_id != null ? Number(beliefRes.event_id) : null;
+    if (discoveryEventId != null) {
+      try {
+        anchorEventId = ensureOffscreenEventStoryAnchor(conn, bid, branchId, row);
+        causalGraph.createCausalEdge(bid, {
+          source_event_id: anchorEventId,
+          target_event_id: discoveryEventId,
+          edge_type: 'enables',
+          branch_id: branchId,
+          actor_character_id: characterId,
+          precondition_key: factKey,
+          note: `离场事件 #${row.offscreen_event_id} 留下线索并促成角色 #${characterId} 认知更新`,
+        });
+      } catch (err) {
+        if (err?.code !== 'CAUSAL_EDGE_EXISTS') {
+          throw err;
+        }
+      }
+    }
+
+    newlyDiscovered.push({
+      ...decorateClue({
+        ...row,
+        discovered_by_json: JSON.stringify(list),
+        discovered_at_day: discoveredAtDay,
+      }),
+      offscreen_anchor_event_id: anchorEventId,
+      discovery_event_id: discoveryEventId,
+    });
     createdBeliefs.push(beliefRes.belief);
   }
 

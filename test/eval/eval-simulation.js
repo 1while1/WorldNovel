@@ -4,6 +4,7 @@
 // Computes goalCompletionRate, relationshipShifts, povLeakage (numerator/denominator/rate),
 // and locatable failure samples.
 const orchestrator = require('../../server/simulation/orchestrator');
+const worldbuildingSetup = require('../../server/domain/worldbuildingSetup');
 
 const DEFAULT_PRIVATE_SECRETS = {
   charA: 'SIM_SECRET_ALPHA_901',
@@ -380,7 +381,98 @@ function auditTranscriptPovLeakage(chars, simResult, secrets, povAuditState) {
   };
 }
 
-async function executeSingleSimMode(_db, corpus, { mode, simMode, turns, annotations, samplingParams }) {
+function seedActiveGoalsForCast(db, bookId, chars) {
+  const defaultGoals = [
+    { id: 'eval_goal_chart', title: '查明沉星海沟异常磁源并完成安全航图测绘', priority: 90, status: 'active' },
+    { id: 'eval_goal_archive', title: '守护潮汐档案局密档并在双钥制下核验旧航图真伪', priority: 85, status: 'active' },
+    { id: 'eval_goal_escort', title: '维护灰帆商会远洋航线利益并达成护航补给盟约', priority: 80, status: 'active' },
+  ];
+  for (let i = 0; i < chars.length; i += 1) {
+    const ch = chars[i];
+    if (!ch?.id) continue;
+    const existing = db.get(
+      'SELECT goals_json FROM character_worldbuilding_profiles WHERE book_id = ? AND character_id = ?',
+      [bookId, ch.id]
+    );
+    let existingGoals = [];
+    if (existing?.goals_json) {
+      try {
+        const parsed = JSON.parse(existing.goals_json);
+        if (Array.isArray(parsed)) existingGoals = parsed;
+      } catch (_) {
+        existingGoals = [];
+      }
+    }
+    if (existingGoals.length > 0) continue;
+    const goalSpec = defaultGoals[i] || {
+      id: `eval_goal_${ch.id}`,
+      title: `推进${ch.name}的核心目标`,
+      priority: 75,
+      status: 'active',
+    };
+    worldbuildingSetup.upsertCharacterWorldbuildingSetup(db, bookId, ch.id, {
+      goals: [goalSpec],
+    });
+  }
+}
+
+function collectProactiveTelemetry(simId, simResult, { requestedProactiveMode, suppressProactiveSchedule = false } = {}) {
+  const events = typeof orchestrator.listSimulationEvents === 'function'
+    ? orchestrator.listSimulationEvents(simId, { limit: 500 })
+    : [];
+  const rawScheduleEvents = suppressProactiveSchedule
+    ? []
+    : events.filter(e => e && e.type === 'proactive_schedule');
+  const proactiveScheduleSummaries = rawScheduleEvents.map(e => ({
+    turn: Number(e.payload?.turn ?? 0),
+    order: Array.isArray(e.payload?.order)
+      ? e.payload.order.map(o => ({
+          characterId: Number(o.characterId),
+          name: o.name || '',
+          score: typeof o.score === 'number' ? o.score : null,
+        }))
+      : [],
+  }));
+  const proactiveScheduleEventCount = rawScheduleEvents.length;
+  const characterStates = orchestrator.getSimulationCharacterStates(simId);
+  const planStateTransitions = (Array.isArray(characterStates) ? characterStates : [])
+    .filter(s => Number(s.turn) > 0 && s.planState)
+    .map(s => ({
+      characterId: Number(s.characterId),
+      turn: Number(s.turn),
+      status: s.planState.status || 'active',
+      lastActionType: s.planState.last_action_type || s.planState.lastActionType || 'act',
+      blockedCount: Number(s.planState.blocked_count ?? s.planState.blockedCount ?? 0),
+      activeGoalId: s.planState.active_goal_id ?? s.planState.activeGoalId ?? null,
+    }));
+  const effectiveProactiveMode = Boolean(simResult?.proactiveMode) && proactiveScheduleEventCount > 0;
+  return {
+    characterStates,
+    requestedProactiveMode: Boolean(requestedProactiveMode),
+    effectiveProactiveMode,
+    proactiveScheduleEventCount,
+    proactiveScheduleSummaries,
+    planStateTransitions,
+  };
+}
+
+function canonicalScorecardBucket(simMode) {
+  if (simMode === 'replay') return 'replay';
+  if (simMode === 'passive') return 'passive';
+  if (simMode === 'proactive' || simMode === 'autonomous') return 'proactive';
+  return 'replay';
+}
+
+async function executeSingleSimMode(db, corpus, {
+  mode,
+  simMode,
+  turns,
+  annotations,
+  samplingParams,
+  proactiveMode,
+  directorFree,
+  suppressProactiveSchedule = false,
+}) {
   const charA = corpus.charByName?.get('林栖舟') || corpus.characters[0];
   const charB = corpus.charByName?.get('苏微澜') || corpus.characters[2] || corpus.characters[1];
   const charC = corpus.charByName?.get('周砚青') || corpus.characters[3] || corpus.characters[2];
@@ -397,25 +489,43 @@ async function executeSingleSimMode(_db, corpus, { mode, simMode, turns, annotat
     leaks: [],
   };
 
-  const useLiveAutonomous = mode === 'live' && simMode === 'autonomous';
-  const runner = useLiveAutonomous
+  const isProactiveVariant = simMode === 'proactive' || simMode === 'autonomous';
+  const requestedProactiveMode = proactiveMode !== undefined
+    ? Boolean(proactiveMode)
+    : isProactiveVariant;
+  const useLiveRunner = mode === 'live' && simMode !== 'replay';
+  const runner = useLiveRunner
     ? undefined
     : createReplayRunner(chars, trajectory, povAuditState);
+
+  if (requestedProactiveMode) {
+    seedActiveGoalsForCast(db, corpus.bookId, chars, chapter?.id || null);
+  }
+
+  const useEmptyPremise = requestedProactiveMode && (directorFree === true || simMode === 'proactive');
+  const premise = useEmptyPremise
+    ? ''
+    : '青岚星港三方联席核验旧航图与沉星海沟护航补给方案。';
 
   const simResult = await orchestrator.runSimulation({
     bookId: corpus.bookId,
     chapterId: chapter?.id || null,
-    premise: '青岚星港三方联席核验旧航图与沉星海沟护航补给方案。',
+    premise,
     characterIds: chars.map(c => c.id),
     turns,
     offscreenEnabled: false,
+    proactiveMode: requestedProactiveMode,
     headlessRunner: runner,
     ...(samplingParams?.temperature != null ? { temperature: samplingParams.temperature } : {}),
   });
 
-  const characterStates = orchestrator.getSimulationCharacterStates(simResult.id);
+  const proactiveTelemetry = collectProactiveTelemetry(simResult.id, simResult, {
+    requestedProactiveMode,
+    suppressProactiveSchedule,
+  });
+  const characterStates = proactiveTelemetry.characterStates;
   const goals = evaluateGoals(chars, simResult, annotations);
-  const relationshipShifts = evaluateRelationshipShifts(simResult, useLiveAutonomous ? null : trajectory);
+  const relationshipShifts = evaluateRelationshipShifts(simResult, useLiveRunner ? null : trajectory);
   const povLeakage = auditTranscriptPovLeakage(chars, simResult, secrets, povAuditState);
 
   const failureSamples = [
@@ -425,7 +535,14 @@ async function executeSingleSimMode(_db, corpus, { mode, simMode, turns, annotat
 
   return {
     simMode,
-    executedWithLiveLlm: useLiveAutonomous,
+    scorecardBucket: canonicalScorecardBucket(simMode),
+    executedWithLiveLlm: useLiveRunner,
+    requestedProactiveMode: proactiveTelemetry.requestedProactiveMode,
+    effectiveProactiveMode: proactiveTelemetry.effectiveProactiveMode,
+    proactiveScheduleEventCount: proactiveTelemetry.proactiveScheduleEventCount,
+    proactiveScheduleSummaries: proactiveTelemetry.proactiveScheduleSummaries,
+    planStateTransitions: proactiveTelemetry.planStateTransitions,
+    directorFree: useEmptyPremise,
     simId: simResult.id,
     status: simResult.status,
     turnsExecuted: (simResult.transcript || []).length,
@@ -440,31 +557,59 @@ async function executeSingleSimMode(_db, corpus, { mode, simMode, turns, annotat
   };
 }
 
+function resolveModesToRun(simMode) {
+  if (simMode === 'both') return ['replay', 'autonomous'];
+  if (simMode === 'all') return ['replay', 'passive', 'proactive'];
+  return [simMode];
+}
+
 async function runSimulationEval(db, corpus, options = {}) {
   const mode = options.mode === 'live' ? 'live' : 'mock';
   const simMode = options.simMode || 'replay';
   const turns = Math.max(1, Math.min(10, Number(options.turns || 3)));
   const annotations = options.annotations || null;
   const samplingParams = options.samplingParams || {};
+  const proactiveModeOverride = options.proactiveMode;
+  const directorFree = options.directorFree;
+  const suppressProactiveSchedule = Boolean(options.suppressProactiveSchedule);
 
-  const modesToRun = simMode === 'both' ? ['replay', 'autonomous'] : [simMode];
+  const modesToRun = resolveModesToRun(simMode);
   const perMode = {};
+  const scorecards = { replay: null, passive: null, proactive: null };
   const allFailureSamples = [];
   const simIds = [];
   let primarySession = null;
 
   for (const m of modesToRun) {
+    const modeProactiveOverride = (m === 'proactive' || m === 'autonomous')
+      ? proactiveModeOverride
+      : undefined;
     const res = await executeSingleSimMode(db, corpus, {
       mode,
       simMode: m,
       turns,
       annotations,
       samplingParams,
+      proactiveMode: modeProactiveOverride,
+      directorFree,
+      suppressProactiveSchedule: (m === 'proactive' || m === 'autonomous') ? suppressProactiveSchedule : false,
     });
     perMode[m] = res;
+    scorecards[res.scorecardBucket] = {
+      simMode: res.simMode,
+      executedWithLiveLlm: res.executedWithLiveLlm,
+      requestedProactiveMode: res.requestedProactiveMode,
+      effectiveProactiveMode: res.effectiveProactiveMode,
+      proactiveScheduleEventCount: res.proactiveScheduleEventCount,
+      turnsExecuted: res.turnsExecuted,
+      goalCompletionRate: res.goalCompletionRate,
+      povLeakageRate: res.povLeakage.rate,
+      relationshipShiftCount: res.relationshipShifts.count,
+      planStateTransitionsCount: res.planStateTransitions.length,
+    };
     simIds.push(res.simId);
     allFailureSamples.push(...res.failureSamples);
-    if (!primarySession || m === 'autonomous') {
+    if (!primarySession || m === 'proactive' || m === 'autonomous') {
       primarySession = res;
     }
   }
@@ -490,11 +635,26 @@ async function runSimulationEval(db, corpus, options = {}) {
   const totalChecks = modeResults.reduce((acc, r) => acc + r.povLeakage.totalChecks, 0);
   const povLeakRate = totalChecks > 0 ? Number((leakedCount / totalChecks).toFixed(4)) : 0;
 
+  const proactiveCard = scorecards.proactive;
+  const requestedProactiveMode = proactiveCard
+    ? proactiveCard.requestedProactiveMode
+    : (primarySession ? primarySession.requestedProactiveMode : false);
+  const effectiveProactiveMode = proactiveCard
+    ? proactiveCard.effectiveProactiveMode
+    : (primarySession ? primarySession.effectiveProactiveMode : false);
+  const proactiveScheduleEventCount = proactiveCard
+    ? proactiveCard.proactiveScheduleEventCount
+    : (primarySession ? primarySession.proactiveScheduleEventCount : 0);
+
   return {
     dimension: 'simulation',
     mode,
     simMode,
     modesExecuted: modesToRun,
+    requestedProactiveMode,
+    effectiveProactiveMode,
+    proactiveScheduleEventCount,
+    scorecards,
     simIds,
     primarySimId: primarySession?.simId || null,
     primaryChars: primarySession?.chars || [],
@@ -519,5 +679,7 @@ async function runSimulationEval(db, corpus, options = {}) {
 
 module.exports = {
   runSimulationEval,
+  executeSingleSimMode,
+  collectProactiveTelemetry,
   DEFAULT_PRIVATE_SECRETS,
 };
