@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const db = require('../db');
 const { DomainError } = require('./errors');
 const { queryInChunks } = require('./batchQuery');
+const graphIndex = require('../evidence/graphIndex');
 
 const TYPES = new Set(['foreshadow', 'mystery', 'promise', 'debt', 'plan']);
 const STATUSES = new Set(['open', 'progressing', 'resolved', 'abandoned']);
@@ -309,12 +310,14 @@ function applyThreadTransitionProjection(bookId, eventId, change, existingMap = 
     if (Array.isArray(val.character_ids)) {
       replaceCharacters(threadId, val.character_ids);
     }
+    if (!existingMap) graphIndex.syncThread(bookId, threadId);
     return;
   }
   if (change.field_key === 'character_ids') {
     replaceCharacters(threadId, Array.isArray(change.new_value) ? change.new_value : []);
     db.run('UPDATE story_threads SET updated_at = ? WHERE id = ? AND book_id = ?', [time, threadId, bookId]);
     if (existingMap) existing.updated_at = time;
+    else graphIndex.syncThread(bookId, threadId);
     return;
   }
   if (change.field_key === 'status') {
@@ -330,6 +333,8 @@ function applyThreadTransitionProjection(bookId, eventId, change, existingMap = 
       existing.status = nextStatus;
       existing.resolved_event_id = nextResolved;
       existing.updated_at = time;
+    } else {
+      graphIndex.syncThread(bookId, threadId);
     }
     return;
   }
@@ -341,6 +346,8 @@ function applyThreadTransitionProjection(bookId, eventId, change, existingMap = 
     if (existingMap) {
       existing[change.field_key] = change.new_value;
       existing.updated_at = time;
+    } else {
+      graphIndex.syncThread(bookId, threadId);
     }
   }
 }
@@ -380,6 +387,7 @@ function rebuildThreadProjectionInternal(bookId) {
   }
   const rebuiltAt = new Date().toISOString();
   const checksum = updateThreadWatermark(bookId, lastEventId, rebuiltAt);
+  graphIndex.invalidateBookGraph(bookId);
   return {
     projection: 'story_threads',
     last_event_id: lastEventId,
@@ -418,6 +426,7 @@ function createThread(bookId, input = {}) {
       [value.book_id]
     );
     updateThreadWatermark(value.book_id, wm ? wm.last_event_id : 0, wm ? wm.rebuilt_at : null);
+    graphIndex.syncThread(value.book_id, threadId);
     return getThread(value.book_id, threadId);
   });
 }

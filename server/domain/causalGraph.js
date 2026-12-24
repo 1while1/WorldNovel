@@ -1,5 +1,6 @@
 const db = require('../db');
 const { DomainError } = require('./errors');
+const graphIndex = require('../evidence/graphIndex');
 
 const EDGE_TYPES = new Set(['caused_by', 'enables', 'prevents', 'resolves']);
 
@@ -127,6 +128,7 @@ function createCausalEdgeInTransaction(bookId, input = {}) {
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [bid, source.id, target.id, edgeType, branchId, text(input.note), createdAt]
     );
+    graphIndex.syncCausalEdge(bid, source.id, target.id, branchId);
     return db.get('SELECT * FROM event_causal_edges WHERE id = ?', [res.lastInsertRowid]);
   } catch (err) {
     if (/UNIQUE/.test(err.message)) {
@@ -188,9 +190,14 @@ function listCausalEdges(bookId, filters = {}) {
 function deleteCausalEdge(bookId, edgeId) {
   const bid = ensureBook(bookId);
   const id = positiveId(edgeId, 'edge_id');
-  const existing = db.get('SELECT id FROM event_causal_edges WHERE id = ? AND book_id = ?', [id, bid]);
+  const existing = db.get('SELECT id, source_event_id, target_event_id FROM event_causal_edges WHERE id = ? AND book_id = ?', [id, bid]);
   if (!existing) throw new DomainError('CAUSAL_EDGE_NOT_FOUND', '因果边不存在', 404);
-  db.run('DELETE FROM event_causal_edges WHERE id = ? AND book_id = ?', [id, bid]);
+  const deleteWork = () => {
+    db.run('DELETE FROM event_causal_edges WHERE id = ? AND book_id = ?', [id, bid]);
+    graphIndex.deleteCausalEdge(bid, existing.source_event_id, existing.target_event_id);
+  };
+  if (db.inTransaction()) deleteWork();
+  else db.transaction(deleteWork);
   return { deleted: true, edge_id: id };
 }
 

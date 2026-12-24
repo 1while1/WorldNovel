@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const db = require('../db');
 const vectorStore = require('../vector/store');
+const graphIndex = require('../evidence/graphIndex');
 const { DomainError } = require('./errors');
 
 function chapter(bookId, chapterId) {
@@ -110,9 +111,14 @@ function invalidateChapter(bookId, chapterId, reason = '正文已变化') {
 }
 
 function unlockChapter(bookId, chapterId, reason = '章节已解锁') {
-  const invalidated = invalidateChapter(bookId, chapterId, reason);
-  // S1-03：状态（定稿/解锁）也是可持久化字段变化，revision 只前进
-  db.run('UPDATE chapters SET locked = 0, locked_at = NULL, revision = revision + 1 WHERE id = ? AND book_id = ?', [Number(chapterId), Number(bookId)]);
+  const work = () => {
+    const invalidated = invalidateChapter(bookId, chapterId, reason);
+    // S1-03：状态（定稿/解锁）也是可持久化字段变化，revision 只前进
+    db.run('UPDATE chapters SET locked = 0, locked_at = NULL, revision = revision + 1 WHERE id = ? AND book_id = ?', [Number(chapterId), Number(bookId)]);
+    graphIndex.syncChapterPassages(Number(bookId), Number(chapterId));
+    return invalidated;
+  };
+  const invalidated = db.inTransaction() ? work() : db.transaction(work);
   return { ok: true, chapterId: Number(chapterId), locked: false, invalidated };
 }
 
@@ -160,10 +166,15 @@ function relockChapter(bookId, chapterId, opts = {}) {
     );
   }
 
-  db.run(
-    "UPDATE chapters SET locked = 1, locked_at = datetime('now','localtime'), relock_pending = 0, revision = revision + 1 WHERE id = ?",
-    [row.id]
-  );
+  const lockWork = () => {
+    db.run(
+      "UPDATE chapters SET locked = 1, locked_at = datetime('now','localtime'), relock_pending = 0, revision = revision + 1 WHERE id = ?",
+      [row.id]
+    );
+    graphIndex.syncChapterPassages(Number(bookId), Number(row.id));
+  };
+  if (db.inTransaction()) lockWork();
+  else db.transaction(lockWork);
   const indexer = require('../vector/indexer');
   indexer.indexChapter(Number(row.id))
     .then(result => {

@@ -2,6 +2,7 @@ const express = require('express');
 const db = require('../db');
 const worldEntities = require('../domain/worldEntities');
 const worldRules = require('../domain/worldRules');
+const graphIndex = require('../evidence/graphIndex');
 const { sendDomainError } = require('../domain/errors');
 
 const router = express.Router({ mergeParams: true });
@@ -185,6 +186,7 @@ router.post('/:bookId/world', (req, res, next) => {
       );
       const created = db.get('SELECT * FROM world_entries WHERE id = ?', [result.lastInsertRowid]);
       const mirrored = worldEntities.syncFromWorldEntry(req.params.bookId, created);
+      graphIndex.syncWorldEntry(req.params.bookId, created.id);
       return { entry: created, entity: mirrored };
     });
     scheduleWorldEntryIndex(entry.id);
@@ -226,6 +228,7 @@ router.put('/:bookId/world/:id', (req, res, next) => {
         [req.params.id, req.params.bookId]
       );
       const mirrored = worldEntities.syncFromWorldEntry(req.params.bookId, updated);
+      graphIndex.syncWorldEntry(req.params.bookId, updated.id);
       return { entry: updated, entity: mirrored };
     });
     scheduleWorldEntryIndex(entry.id);
@@ -248,6 +251,7 @@ router.delete('/:bookId/world/:id', (req, res, next) => {
         'DELETE FROM world_entries WHERE id = ? AND book_id = ?',
         [req.params.id, req.params.bookId]
       );
+      graphIndex.deleteWorldEntry(req.params.bookId, existing.id);
     });
     removeWorldEntryIndex(existing.id);
     return res.json({ ok: true });

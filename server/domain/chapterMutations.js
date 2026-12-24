@@ -9,6 +9,7 @@ const { DomainError } = require('./errors');
 const versions = require('../versions');
 const catalog = require('./chapterCatalog');
 const lifecycle = require('./chapterLifecycle');
+const graphIndex = require('../evidence/graphIndex');
 
 // 调用者可写的章节字段白名单；id/book_id/revision/locked 等由系统或专门生命周期入口管理，
 // 直接出现在 patch 里一律拒绝，防止调用者绕过版本守卫覆盖标识或状态
@@ -163,6 +164,9 @@ function applyChapterMutationInTransaction({
   let summaryStale = false;
   if ('summary' in changes) {
     summaryStale = lifecycle.markVolumeSummaryStale(book, id);
+  }
+  if (contentChanged || 'title' in changes) {
+    graphIndex.syncChapterPassages(book, id);
   }
 
   return {

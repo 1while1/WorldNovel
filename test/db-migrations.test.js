@@ -44,6 +44,7 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
       { version: 'message_source_v1' },
       { version: 'message_tools_persistence_v1' },
       { version: 'messages_book_index_v1' },
+      { version: 'persistent_graph_cache_v1' },
       { version: 'planning_handoffs_v1' },
       { version: 'polish_history_fk_v1' },
       { version: 'proposal_discard_ledger_v1' },
@@ -93,6 +94,9 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
     'simulation_turns',
     'simulation_character_states',
     'simulation_renders',
+    'graph_nodes',
+    'graph_edges',
+    'graph_meta',
   ]) {
     assert.equal(tables.has(name), true, `missing table ${name}`);
   }
@@ -144,7 +148,7 @@ test('migration is idempotent and seedBook initializes books created later', asy
   db.close();
   await db.init({ filePath: location.filePath });
 
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 43);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 44);
   assert.equal(
     db.get('SELECT COUNT(*) AS n FROM state_field_definitions WHERE book_id = ?', [location.bookId]).n,
     8
@@ -1024,6 +1028,57 @@ test('simulation_bdi_beats_renders_v1：BDI/节拍/正文渲染表与扩展列�
   db.run("DELETE FROM simulation_sessions WHERE id = 'sim_mig_044'");
   assert.equal(db.get("SELECT COUNT(*) AS n FROM simulation_character_states WHERE sim_id = 'sim_mig_044'").n, 0);
   assert.equal(db.get("SELECT COUNT(*) AS n FROM simulation_renders WHERE id = 'rnd_mig_044'").n, 0);
+});
+
+test('045-persistent-graph-cache creates graph tables, indexes, cascades on book delete, and is idempotent', async t => {
+  const location = await createLegacySeed();
+  t.after(() => cleanup(location));
+  await db.init({ filePath: location.filePath });
+
+  const tables = new Set(db.all("SELECT name FROM sqlite_master WHERE type='table'").map(r => r.name));
+  for (const name of ['graph_nodes', 'graph_edges', 'graph_meta']) {
+    assert.equal(tables.has(name), true, `missing table ${name}`);
+  }
+
+  const indexes = new Set(db.all("SELECT name FROM sqlite_master WHERE type='index'").map(r => r.name));
+  for (const idx of [
+    'idx_graph_nodes_book_type',
+    'idx_graph_nodes_book_chapter',
+    'idx_graph_edges_book_src',
+    'idx_graph_edges_book_dst',
+  ]) {
+    assert.equal(indexes.has(idx), true, `missing index ${idx}`);
+  }
+
+  const now = new Date().toISOString();
+  db.run(
+    `INSERT INTO graph_meta (book_id, graph_revision, hydrated, last_rebuilt_at)
+     VALUES (?, 3, 1, ?)`,
+    [location.bookId, now]
+  );
+  db.run(
+    `INSERT INTO graph_nodes (book_id, node_key, source_type, source_id, title, quote, context, updated_at)
+     VALUES (?, 'char:1:name', 'character', '1', '人物 · 角辰', '主角', '', ?)`,
+    [location.bookId, now]
+  );
+  db.run(
+    `INSERT INTO graph_edges (book_id, src_key, dst_key, edge_kind, weight, updated_at)
+     VALUES (?, 'char:1:name', 'event:1', 'event_change', 1.1, ?)`,
+    [location.bookId, now]
+  );
+
+  // Idempotent re-run preserves existing data
+  const m045 = require('../server/migrations/045-persistent-graph-cache');
+  assert.doesNotThrow(() => m045.up(db));
+  assert.equal(db.get('SELECT graph_revision FROM graph_meta WHERE book_id = ?', [location.bookId]).graph_revision, 3);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM graph_nodes WHERE book_id = ?', [location.bookId]).n, 1);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM graph_edges WHERE book_id = ?', [location.bookId]).n, 1);
+
+  // Deleting book cascades to graph_nodes, graph_edges, graph_meta
+  db.run('DELETE FROM books WHERE id = ?', [location.bookId]);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM graph_meta WHERE book_id = ?', [location.bookId]).n, 0);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM graph_nodes WHERE book_id = ?', [location.bookId]).n, 0);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM graph_edges WHERE book_id = ?', [location.bookId]).n, 0);
 });
 
 

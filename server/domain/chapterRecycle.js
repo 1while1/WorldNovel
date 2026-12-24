@@ -8,6 +8,7 @@ const db = require('../db');
 const lifecycle = require('./chapterLifecycle');
 const ledger = require('./storyLedger');
 const runSvc = require('../runtime/run-service');
+const graphIndex = require('../evidence/graphIndex');
 
 class RecycleError extends Error {
   constructor(code, message, status, details) {
@@ -79,6 +80,7 @@ function deleteChapterWithRecycleInTransaction({ bookId, chapterId, reason }) {
 
   const invalidated = lifecycle.invalidateChapter(book, chId, '来源章节已删除，保留快照供人工核对');
   db.run('DELETE FROM chapters WHERE id = ? AND book_id = ?', [chId, book]);
+  graphIndex.deleteChapterPassages(book, chId);
   // 事务内核版：外层已在 db.transaction 内，AfterStructureChange 包装会再开事务（嵌套拒绝）
   const projection = ledger.rebuildProjectionsInTransaction(book);
 
@@ -226,6 +228,7 @@ function restoreRecycledChapterInTransaction({ bookId, recycleId, volumeId }, se
   needsReview.push('正文与历史版本已恢复；定稿状态与向量索引需重新定稿重建');
 
   const projection = ledger.rebuildProjectionsInTransaction(book);
+  graphIndex.syncChapterPassages(book, rec.chapter_id);
 
   // 恢复成功即消费回收记录（重复恢复返回 404）；不触发任何模型调用
   db.run('DELETE FROM chapter_recycle WHERE id = ?', [rec.id]);

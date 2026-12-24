@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const db = require('../db');
 const { DomainError } = require('./errors');
+const graphIndex = require('../evidence/graphIndex');
 
 const ENTITY_TYPES = new Set(['location', 'faction', 'item', 'rule', 'lore']);
 const VALUE_TYPES = new Set(['text', 'enum', 'list', 'level', 'entity_ref']);
@@ -121,13 +122,28 @@ function createEntity(bookId, input = {}) {
   const isUnique = input.is_unique ? 1 : 0;
   const legacyWorldEntryId = positiveId(input.legacy_world_entry_id, 'legacy_world_entry_id', true);
   const time = new Date().toISOString();
-  const res = db.run(
-    `INSERT INTO world_entities
-     (book_id, entity_type, name, summary, parent_entity_id, is_unique, legacy_world_entry_id, archived_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
-    [bid, entityType, name, summary, parentEntityId, isUnique, legacyWorldEntryId, time, time]
-  );
-  return getEntity(bid, res.lastInsertRowid);
+  const entityId = db.inTransaction()
+    ? (() => {
+      const res = db.run(
+        `INSERT INTO world_entities
+         (book_id, entity_type, name, summary, parent_entity_id, is_unique, legacy_world_entry_id, archived_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        [bid, entityType, name, summary, parentEntityId, isUnique, legacyWorldEntryId, time, time]
+      );
+      graphIndex.syncWorldEntity(bid, res.lastInsertRowid);
+      return res.lastInsertRowid;
+    })()
+    : db.transaction(() => {
+      const res = db.run(
+        `INSERT INTO world_entities
+         (book_id, entity_type, name, summary, parent_entity_id, is_unique, legacy_world_entry_id, archived_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        [bid, entityType, name, summary, parentEntityId, isUnique, legacyWorldEntryId, time, time]
+      );
+      graphIndex.syncWorldEntity(bid, res.lastInsertRowid);
+      return res.lastInsertRowid;
+    });
+  return getEntity(bid, entityId);
 }
 
 function updateEntity(bookId, entityId, patch = {}) {
@@ -168,10 +184,15 @@ function updateEntity(bookId, entityId, patch = {}) {
   if (!fields.length) return existing;
   fields.push('updated_at = ?');
   params.push(new Date().toISOString(), existing.id, existing.book_id);
-  db.run(
-    `UPDATE world_entities SET ${fields.join(', ')} WHERE id = ? AND book_id = ?`,
-    params
-  );
+  const runUpdate = () => {
+    db.run(
+      `UPDATE world_entities SET ${fields.join(', ')} WHERE id = ? AND book_id = ?`,
+      params
+    );
+    graphIndex.syncWorldEntity(existing.book_id, existing.id);
+  };
+  if (db.inTransaction()) runUpdate();
+  else db.transaction(runUpdate);
   return getEntity(existing.book_id, existing.id);
 }
 
@@ -196,6 +217,7 @@ function syncFromWorldEntry(bookId, entry) {
        WHERE id = ? AND book_id = ?`,
       [title, content, time, existing.id, bid]
     );
+    graphIndex.syncWorldEntity(bid, existing.id);
     return getEntity(bid, existing.id);
   }
   const res = db.run(
@@ -204,6 +226,7 @@ function syncFromWorldEntry(bookId, entry) {
      VALUES (?, 'lore', ?, ?, NULL, 0, ?, NULL, ?, ?)`,
     [bid, title, content, entry.id, time, time]
   );
+  graphIndex.syncWorldEntity(bid, res.lastInsertRowid);
   return getEntity(bid, res.lastInsertRowid);
 }
 
@@ -219,6 +242,7 @@ function archiveByWorldEntry(bookId, entryId) {
     'UPDATE world_entities SET archived_at = ?, legacy_world_entry_id = NULL, updated_at = ? WHERE id = ? AND book_id = ?',
     [time, time, existing.id, bid]
   );
+  graphIndex.syncWorldEntity(bid, existing.id);
   return getEntity(bid, existing.id);
 }
 
@@ -431,13 +455,14 @@ function normalizeEntityStateChange(bookId, raw, options = {}) {
   };
 }
 
-function applyEntityStateProjection(bookId, eventId, change) {
+function applyEntityStateProjection(bookId, eventId, change, options = {}) {
   const entityId = Number(change.subject_ref);
   if (change.new_value === null) {
     db.run(
       'DELETE FROM entity_state_values WHERE book_id = ? AND entity_id = ? AND field_key = ?',
       [bookId, entityId, change.field_key]
     );
+    if (!options.skipGraphSync) graphIndex.syncWorldEntityStates(bookId, entityId);
     return;
   }
   db.run(
@@ -450,6 +475,7 @@ function applyEntityStateProjection(bookId, eventId, change) {
        updated_at = excluded.updated_at`,
     [bookId, entityId, change.field_key, json(change.new_value), eventId, eventId, new Date().toISOString()]
   );
+  if (!options.skipGraphSync) graphIndex.syncWorldEntityStates(bookId, entityId);
 }
 
 function entityStateChecksum(bookId) {
@@ -503,11 +529,12 @@ function rebuildEntityStateProjectionInternal(bookId) {
       subject_ref: row.subject_ref,
       field_key: row.field_key,
       new_value: parseJson(row.new_value_json),
-    });
+    }, { skipGraphSync: true });
     lastEventId = Math.max(lastEventId, row.event_id);
   }
   const rebuiltAt = new Date().toISOString();
   const checksum = updateEntityStateWatermark(bookId, lastEventId, rebuiltAt);
+  graphIndex.invalidateBookGraph(bookId);
   return {
     projection: 'world_entities',
     last_event_id: lastEventId,
@@ -752,27 +779,32 @@ function createEntityLink(bookId, payload = {}) {
   });
 
   const time = new Date().toISOString();
-  const res = db.run(
-    `INSERT INTO world_entity_links
-     (book_id, source_entity_id, target_entity_id, link_type, label, symmetric, note, metadata_json, valid_from_event_id, valid_to_event_id, branch_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      bid,
-      sourceEntityId,
-      targetEntityId,
-      linkType,
-      label,
-      symmetric,
-      note,
-      json(metadata),
-      validFromEventId,
-      validToEventId,
-      branchId,
-      time,
-      time,
-    ]
-  );
-  return getEntityLink(bid, res.lastInsertRowid);
+  const insertWork = () => {
+    const res = db.run(
+      `INSERT INTO world_entity_links
+       (book_id, source_entity_id, target_entity_id, link_type, label, symmetric, note, metadata_json, valid_from_event_id, valid_to_event_id, branch_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        bid,
+        sourceEntityId,
+        targetEntityId,
+        linkType,
+        label,
+        symmetric,
+        note,
+        json(metadata),
+        validFromEventId,
+        validToEventId,
+        branchId,
+        time,
+        time,
+      ]
+    );
+    graphIndex.syncWorldEntityLink(bid, sourceEntityId, targetEntityId);
+    return res.lastInsertRowid;
+  };
+  const linkId = db.inTransaction() ? insertWork() : db.transaction(insertWork);
+  return getEntityLink(bid, linkId);
 }
 
 function updateEntityLink(bookId, linkId, patch = {}) {
@@ -841,16 +873,26 @@ function updateEntityLink(bookId, linkId, patch = {}) {
 
   fields.push('updated_at = ?');
   params.push(new Date().toISOString(), existing.id, bid);
-  db.run(
-    `UPDATE world_entity_links SET ${fields.join(', ')} WHERE id = ? AND book_id = ?`,
-    params
-  );
+  const updateWork = () => {
+    db.run(
+      `UPDATE world_entity_links SET ${fields.join(', ')} WHERE id = ? AND book_id = ?`,
+      params
+    );
+    graphIndex.syncWorldEntityLink(bid, existing.source_entity_id, existing.target_entity_id);
+  };
+  if (db.inTransaction()) updateWork();
+  else db.transaction(updateWork);
   return getEntityLink(bid, existing.id);
 }
 
 function deleteEntityLink(bookId, linkId) {
   const existing = getEntityLink(bookId, linkId);
-  db.run('DELETE FROM world_entity_links WHERE id = ? AND book_id = ?', [existing.id, existing.book_id]);
+  const deleteWork = () => {
+    db.run('DELETE FROM world_entity_links WHERE id = ? AND book_id = ?', [existing.id, existing.book_id]);
+    graphIndex.syncWorldEntityLink(existing.book_id, existing.source_entity_id, existing.target_entity_id);
+  };
+  if (db.inTransaction()) deleteWork();
+  else db.transaction(deleteWork);
   return { deleted: true, id: existing.id };
 }
 

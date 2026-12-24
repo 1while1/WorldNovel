@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const db = require('../db');
 const { DomainError } = require('./errors');
 const { queryInChunks } = require('./batchQuery');
+const graphIndex = require('../evidence/graphIndex');
 
 const IMPORTANCE = new Set(['low', 'normal', 'high', 'critical']);
 const ORIGINS = new Set(['manual', 'proposal', 'advisor', 'import']);
@@ -685,6 +686,7 @@ function commitEventInTransaction(bookId, input, actor = 'author', options = {})
       }
     }
   }
+  graphIndex.syncStoryEvent(event.book_id, eventId);
   return {
     event: getEvent(event.book_id, eventId),
     projections: isBranch
@@ -803,6 +805,7 @@ function rebuildProjectionsInTransaction(bookId) {
   const storyThreadsProjection = require('./threads').rebuildThreadProjectionInternal(bid);
   const characterBeliefsProjection = epistemic.rebuildBeliefProjectionInternal(bid);
   const eventWitnessesProjection = epistemic.rebuildWitnessProjectionInternal(bid);
+  graphIndex.invalidateBookGraph(bid);
   return {
     ...characterState,
     character_state: characterState,
@@ -885,6 +888,11 @@ function correctEventInTransaction(bookId, eventId, replacement, actor = 'author
       character_beliefs: epistemic.rebuildBeliefProjectionInternal(bid),
       event_witnesses: epistemic.rebuildWitnessProjectionInternal(bid),
     };
+  if (isBranch) {
+    graphIndex.syncStoryEvent(bid, replacementId);
+  } else {
+    graphIndex.invalidateBookGraph(bid);
+  }
   return {
     event: getEvent(bid, replacementId),
     superseded_event_id: original.id,
@@ -952,6 +960,11 @@ function retractEventInTransaction(bookId, eventId, options = {}, actor = 'autho
       character_beliefs: epistemic.rebuildBeliefProjectionInternal(bid),
       event_witnesses: epistemic.rebuildWitnessProjectionInternal(bid),
     };
+  if (isBranch) {
+    graphIndex.syncStoryEvent(bid, retractionId);
+  } else {
+    graphIndex.invalidateBookGraph(bid);
+  }
   return {
     event: getEvent(bid, retractionId),
     retracted_event_id: original.id,
