@@ -52,9 +52,9 @@ const PROVIDER_WEIGHTS = {
 // 身份节在其他活跃节仍需 token 时的软上限占比（防止 16K identity 在 2K/4K/8K 预算下饿死大纲与状态簿）
 const IDENTITY_SOFT_SHARE = 0.40;
 
-// KV-Cache 前缀稳定性：静态书级节永远排在动态轮次节之前，保证跨轮提示词前缀确定性复用
-const STATIC_EMIT_ORDER = ['identity', 'style', 'worldview', 'characters', 'outline'];
-const DYNAMIC_EMIT_ORDER = ['hub', 'threads', 'storyState', 'memory', 'scene', 'writingTarget', 'retrieval'];
+// KV-Cache 前缀稳定性：纯静态书级节（identity/style/outline）永远排在动态/按问题重排节之前，保证跨轮提示词前缀确定性复用
+const STATIC_EMIT_ORDER = ['identity', 'style', 'outline'];
+const DYNAMIC_EMIT_ORDER = ['worldview', 'characters', 'hub', 'threads', 'storyState', 'memory', 'scene', 'writingTarget', 'retrieval'];
 const EMIT_RANK = new Map([
   ...STATIC_EMIT_ORDER.map((name, idx) => [name, idx]),
   ...DYNAMIC_EMIT_ORDER.map((name, idx) => [name, STATIC_EMIT_ORDER.length + idx]),
@@ -228,69 +228,83 @@ async function assembleDetailed(ctx) {
     built.set(p.name, { provider: p, text, wrapTokens, fullTokens });
   }
 
-  // 为节间分隔符预留预算（含可能的 style 节）
-  const maxSectionCount = built.size + 1;
-  const sepReserve = Math.max(0, maxSectionCount - 1) * SECTION_SEP_TOKENS;
+  // 为节间分隔符预留固定预算（与动态节是否命中无关，保障静态前缀 KV-Cache 字节级稳定）
+  const sepReserve = Math.max(0, PROVIDERS.length - 1) * SECTION_SEP_TOKENS;
   const sectionBudget = Math.max(0, budget - sepReserve);
+  const STATIC_SET = new Set(STATIC_EMIT_ORDER);
+  const staticProviders = sorted.filter(p => STATIC_SET.has(p.name));
+  const dynamicProviders = sorted.filter(p => !STATIC_SET.has(p.name));
 
-  // 第一遍（Pass 1）：为活跃的保底节预留最低 token 下限（含 XML 包装开销）
-  // identity 在 Pass 1 保留上限不超过 25%（且软上限 40%），确保 16K identity 不会在 2K/4K/8K 预算下饿死 outline/storyState
+  // 解耦静态前缀与动态轮次节的预算分配：
+  // 静态书级节（identity/style/worldview/characters/outline）仅基于 (sectionBudget, staticBuilt, 非检索动态需求) 确定性分配，
+  // 绝不受本轮动态检索（retrieval）命中与否或长短变化影响，
+  // 从而在 8K–128K 所有档位下严格保证跨轮 KV-Cache 静态前缀逐字节一致；
+  // 同时在无章节/无动态节的纯静态书上不人为腰斩 identity 预算。
+  const nonRetrievalDynamicNeed = dynamicProviders
+    .filter(p => p.name !== 'retrieval')
+    .reduce((sum, p) => {
+      const entry = built.get(p.name);
+      return entry ? sum + entry.fullTokens : sum;
+    }, 0);
+  const dynamicFloorReserve = Math.min(Math.floor(sectionBudget * 0.52), nonRetrievalDynamicNeed);
+  const staticEnvelope = Math.max(0, sectionBudget - dynamicFloorReserve);
   const allocations = new Map();
+
+  // ---- 阶段 A：静态书级节确定性分配（仅依赖 sectionBudget 与静态节内容） ----
   const identityEntry = built.get('identity');
   const identitySoftCap = identityEntry
     ? Math.min(identityEntry.fullTokens, Math.max(identityEntry.wrapTokens + 20, Math.floor(sectionBudget * IDENTITY_SOFT_SHARE)))
     : 0;
   const identityMin = identityEntry
-    ? Math.min(identitySoftCap, Math.max(identityEntry.wrapTokens + 20, Math.floor(sectionBudget * 0.25)))
+    ? Math.min(identitySoftCap, Math.max(identityEntry.wrapTokens + 20, Math.floor(staticEnvelope * 0.35)))
     : 0;
   if (identityEntry && identityMin > identityEntry.wrapTokens) {
-    allocations.set('identity', identityMin);
+    allocations.set('identity', Math.min(identityMin, staticEnvelope));
   }
-  const floorBudgetAvailable = Math.max(0, sectionBudget - (allocations.get('identity') || 0));
 
-  const floorNeeds = [];
-  let totalFloorWant = 0;
-  for (const p of sorted) {
+  const staticFloorAvail = Math.max(0, staticEnvelope - (allocations.get('identity') || 0));
+  const staticFloorNeeds = [];
+  let staticFloorWant = 0;
+  for (const p of staticProviders) {
     const floor = PROVIDER_FLOORS[p.name];
     if (!floor) continue;
     const entry = built.get(p.name);
     if (!entry) continue;
     const want = Math.min(entry.fullTokens, Math.max(entry.wrapTokens + 1, floor));
-    floorNeeds.push({ name: p.name, want, wrapTokens: entry.wrapTokens });
-    totalFloorWant += want;
+    staticFloorNeeds.push({ name: p.name, want, wrapTokens: entry.wrapTokens });
+    staticFloorWant += want;
   }
 
-  let reservedFloorTokens = allocations.get('identity') || 0;
-  if (totalFloorWant <= floorBudgetAvailable) {
-    for (const item of floorNeeds) {
+  let staticReserved = allocations.get('identity') || 0;
+  if (staticFloorWant <= staticFloorAvail) {
+    for (const item of staticFloorNeeds) {
       allocations.set(item.name, item.want);
-      reservedFloorTokens += item.want;
+      staticReserved += item.want;
     }
-  } else if (floorBudgetAvailable > 0 && totalFloorWant > 0) {
-    // 总保底需求超限时按比例等比缩放所有保底节（确保 outline / storyState 仍获得非零配额）
-    let left = floorBudgetAvailable;
-    for (const item of floorNeeds) {
+  } else if (staticFloorAvail > 0 && staticFloorWant > 0) {
+    let left = staticFloorAvail;
+    for (const item of staticFloorNeeds) {
       if (left <= item.wrapTokens) continue;
-      const scaled = Math.min(left, Math.max(item.wrapTokens + 1, Math.floor((item.want * floorBudgetAvailable) / totalFloorWant)));
+      const scaled = Math.min(left, Math.max(item.wrapTokens + 1, Math.floor((item.want * staticFloorAvail) / staticFloorWant)));
       allocations.set(item.name, scaled);
-      reservedFloorTokens += scaled;
+      staticReserved += scaled;
       left -= scaled;
     }
   }
 
-  // 动态约束风格层：扣除保底额度与身份节所需后，按 systemTokenBudget 比例上限触发 compileCardsText 分层降级
+  // 动态约束风格层（静态节）：仅依赖 staticEnvelope 与其他静态保底，保证与动态节变化解耦
   const styleProvider = sorted.find(p => p.name === 'style');
   if (styleProvider) {
-    const otherFloors = reservedFloorTokens - (allocations.get('identity') || 0);
+    const otherStaticFloors = staticReserved - (allocations.get('identity') || 0);
     const identityReserved = identityEntry
-      ? Math.min(identityEntry.fullTokens, Math.max(0, sectionBudget - otherFloors))
+      ? Math.min(identityEntry.fullTokens, Math.max(0, staticEnvelope - otherStaticFloors))
       : 0;
-    const styleReserved = otherFloors + identityReserved;
+    const styleReserved = otherStaticFloors + identityReserved;
     const styleTokenCap = Math.max(
       0,
       Math.min(
         Math.floor(sectionBudget * style.STYLE_MAX_TOKEN_SHARE),
-        sectionBudget - styleReserved
+        staticEnvelope - styleReserved
       )
     );
     ctx.reservedFloorTokens = styleReserved;
@@ -313,67 +327,117 @@ async function assembleDetailed(ctx) {
     }
   }
 
-  // 第二遍（Pass 2）：加权水漫灌（weighted water-filling），随窗口平滑分配剩余 token；
-  // 其他活跃节未满载前，identity 受 40% 软上限约束，防止长提示词吞光大纲与状态簿配额。
-  let remaining = Math.max(0, sectionBudget - reservedFloorTokens);
-  const softCeilingOf = (p, entry) => {
+  // 静态节加权水漫灌（在 staticEnvelope 内完成，不受动态节影响）
+  const waterFill = (providersList, initialRemaining, ceilingFn) => {
+    let rem = Math.max(0, initialRemaining);
+    for (let round = 0; round < 16 && rem > 0; round += 1) {
+      const hungry = [];
+      let weightSum = 0;
+      for (const p of providersList) {
+        const entry = built.get(p.name);
+        if (!entry) continue;
+        const already = allocations.get(p.name) || 0;
+        const ceiling = ceilingFn(p, entry);
+        const need = Math.max(0, ceiling - already);
+        if (need <= 0) continue;
+        if (already === 0 && rem <= entry.wrapTokens) continue;
+        const weight = PROVIDER_WEIGHTS[p.name] || 1.0;
+        hungry.push({ p, entry, already, need, weight });
+        weightSum += weight;
+      }
+      if (!hungry.length || weightSum <= 0) break;
+
+      let distributed = 0;
+      for (const item of hungry) {
+        if (rem <= 0) break;
+        const share = Math.max(1, Math.floor((rem * item.weight) / weightSum));
+        let grant = Math.min(item.need, share, rem);
+        if (item.already === 0 && grant <= item.entry.wrapTokens) {
+          if (rem > item.entry.wrapTokens) {
+            grant = Math.min(item.need, rem, item.entry.wrapTokens + 1);
+          } else {
+            continue;
+          }
+        }
+        allocations.set(item.p.name, item.already + grant);
+        rem -= grant;
+        distributed += grant;
+      }
+      if (distributed === 0) break;
+    }
+    return rem;
+  };
+
+  let staticRem = waterFill(staticProviders, staticEnvelope - staticReserved, (p, entry) => {
     const hardCeiling = entry.ceilingTokens !== undefined ? entry.ceilingTokens : entry.fullTokens;
     if (p.name === 'identity') return Math.min(hardCeiling, identitySoftCap);
     return hardCeiling;
-  };
-
-  for (let round = 0; round < 16 && remaining > 0; round += 1) {
-    const hungry = [];
-    let weightSum = 0;
-    for (const p of sorted) {
-      const entry = built.get(p.name);
-      if (!entry) continue;
-      const already = allocations.get(p.name) || 0;
-      const ceiling = softCeilingOf(p, entry);
-      const need = Math.max(0, ceiling - already);
-      if (need <= 0) continue;
-      if (already === 0 && remaining <= entry.wrapTokens) continue;
-      const weight = PROVIDER_WEIGHTS[p.name] || 1.0;
-      hungry.push({ p, entry, already, need, weight });
-      weightSum += weight;
-    }
-    if (!hungry.length || weightSum <= 0) break;
-
-    let distributed = 0;
-    for (const item of hungry) {
-      if (remaining <= 0) break;
-      const share = Math.max(1, Math.floor((remaining * item.weight) / weightSum));
-      let grant = Math.min(item.need, share, remaining);
-      if (item.already === 0 && grant <= item.entry.wrapTokens) {
-        if (remaining > item.entry.wrapTokens) {
-          grant = Math.min(item.need, remaining, item.entry.wrapTokens + 1);
-        } else {
-          continue;
-        }
-      }
-      allocations.set(item.p.name, item.already + grant);
-      remaining -= grant;
-      distributed += grant;
-    }
-    if (distributed === 0) break;
+  });
+  // 静态节内其余节已满足软上限后，在 staticEnvelope 内释放余量给 identity
+  if (staticRem > 0) {
+    staticRem = waterFill(staticProviders, staticRem, (_p, entry) => (
+      entry.ceilingTokens !== undefined ? entry.ceilingTokens : entry.fullTokens
+    ));
   }
 
-  // 第三遍（Pass 3）：所有其他节已满足软上限后，将剩余余量释放给 identity（及任何仍未满载的节）
-  if (remaining > 0) {
-    for (const p of sorted) {
-      if (remaining <= 0) break;
-      const entry = built.get(p.name);
-      if (!entry) continue;
-      const already = allocations.get(p.name) || 0;
-      const hardCeiling = entry.ceilingTokens !== undefined ? entry.ceilingTokens : entry.fullTokens;
-      const need = Math.max(0, hardCeiling - already);
-      if (need <= 0) continue;
-      if (already === 0 && remaining <= entry.wrapTokens) continue;
-      const grant = Math.min(need, remaining);
-      allocations.set(p.name, already + grant);
-      remaining -= grant;
+  let staticAllocatedTotal = 0;
+  for (const p of staticProviders) {
+    staticAllocatedTotal += allocations.get(p.name) || 0;
+  }
+
+  // ---- 阶段 B：动态轮次节分配（接收全部动态预算 + 静态节未用完的余量） ----
+  const CRITICAL_DYNAMIC = new Set(['writingTarget', 'scene']);
+  const dynamicBudgetAvail = Math.max(0, sectionBudget - staticAllocatedTotal);
+  let dynamicReserved = 0;
+
+  // 先保底关键动态节（writingTarget、scene/POV），防止紧窗口下被长 memory/hub 等比挤压截断
+  for (const p of dynamicProviders) {
+    if (!CRITICAL_DYNAMIC.has(p.name)) continue;
+    const floor = PROVIDER_FLOORS[p.name];
+    const entry = built.get(p.name);
+    if (!floor || !entry) continue;
+    const avail = Math.max(0, dynamicBudgetAvail - dynamicReserved);
+    const want = Math.min(entry.fullTokens, Math.max(entry.wrapTokens + 1, floor));
+    if (avail > entry.wrapTokens) {
+      const grant = Math.min(want, avail);
+      allocations.set(p.name, grant);
+      dynamicReserved += grant;
     }
   }
+
+  const remainingDynamicForFloors = Math.max(0, dynamicBudgetAvail - dynamicReserved);
+  const dynamicFloorNeeds = [];
+  let dynamicFloorWant = 0;
+  for (const p of dynamicProviders) {
+    if (CRITICAL_DYNAMIC.has(p.name)) continue;
+    const floor = PROVIDER_FLOORS[p.name];
+    if (!floor) continue;
+    const entry = built.get(p.name);
+    if (!entry) continue;
+    const want = Math.min(entry.fullTokens, Math.max(entry.wrapTokens + 1, floor));
+    dynamicFloorNeeds.push({ name: p.name, want, wrapTokens: entry.wrapTokens });
+    dynamicFloorWant += want;
+  }
+
+  if (dynamicFloorWant <= remainingDynamicForFloors) {
+    for (const item of dynamicFloorNeeds) {
+      allocations.set(item.name, item.want);
+      dynamicReserved += item.want;
+    }
+  } else if (remainingDynamicForFloors > 0 && dynamicFloorWant > 0) {
+    let left = remainingDynamicForFloors;
+    for (const item of dynamicFloorNeeds) {
+      if (left <= item.wrapTokens) continue;
+      const scaled = Math.min(left, Math.max(item.wrapTokens + 1, Math.floor((item.want * remainingDynamicForFloors) / dynamicFloorWant)));
+      allocations.set(item.name, scaled);
+      dynamicReserved += scaled;
+      left -= scaled;
+    }
+  }
+
+  waterFill(dynamicProviders, dynamicBudgetAvail - dynamicReserved, (_p, entry) => (
+    entry.ceilingTokens !== undefined ? entry.ceilingTokens : entry.fullTokens
+  ));
 
   // 解耦分配优先级与输出顺序：静态书级节先于动态轮次节输出，保障跨轮 KV-Cache 前缀稳定性
   const emitSorted = [...PROVIDERS].sort((a, b) => {

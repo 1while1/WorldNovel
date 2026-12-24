@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { percentile } = require('./eval-graphrag-latency');
+const { DEFAULT_TIERS, parseTiersArg } = require('./eval-budget-telemetry');
 
 const ANNOTATIONS_PATH = path.join(__dirname, 'annotations', 'v1', 'corpus-annotations.json');
 
@@ -31,6 +32,7 @@ function parseArgs(argv) {
     maxCostUsd: null,
     sensitivity: true,
     auditSampleSize: 10,
+    tiers: [...DEFAULT_TIERS],
     outDir: null,
     baseline: null,
     failOnRegression: false,
@@ -87,6 +89,10 @@ function parseArgs(argv) {
       opts.auditSampleSize = Number(arg.slice('--audit-sample-size='.length));
     } else if (arg === '--audit-sample-size' && argv[i + 1]) {
       opts.auditSampleSize = Number(argv[++i]);
+    } else if (arg.startsWith('--tiers=')) {
+      opts.tiers = parseTiersArg(arg.slice('--tiers='.length));
+    } else if (arg === '--tiers' && argv[i + 1]) {
+      opts.tiers = parseTiersArg(argv[++i]);
     } else if (arg.startsWith('--out-dir=')) {
       opts.outDir = arg.slice('--out-dir='.length).trim();
     } else if (arg === '--out-dir' && argv[i + 1]) {
@@ -431,6 +437,54 @@ function evaluateGates(report, mode) {
     );
   }
 
+  if (report.dimensions.budgetAndTelemetry) {
+    const bt = report.dimensions.budgetAndTelemetry;
+    gates.push(
+      {
+        name: 'budget_matrix_overflow_count',
+        target: '== 0',
+        actual: bt.overflowCount,
+        passed: bt.overflowCount === 0,
+      },
+      {
+        name: 'budget_matrix_critical_section_drop_count',
+        target: '== 0',
+        actual: bt.criticalSectionDropCount,
+        passed: bt.criticalSectionDropCount === 0,
+      },
+      {
+        name: 'budget_matrix_graceful_degradation_violations',
+        target: '== 0',
+        actual: bt.gracefulDegradationViolationCount ?? 0,
+        passed: (bt.gracefulDegradationViolationCount ?? 0) === 0,
+      },
+      {
+        name: 'budget_matrix_prefix_mutation_count',
+        target: '== 0',
+        actual: bt.prefixMutationCount,
+        passed: bt.prefixMutationCount === 0,
+      },
+      {
+        name: 'starvation_fault_failure_count',
+        target: '== 0',
+        actual: bt.starvationFailureCount,
+        passed: bt.starvationFailureCount === 0,
+      },
+      {
+        name: 'telemetry_unclassified_scope_count',
+        target: '== 0',
+        actual: bt.unclassifiedScopeCount,
+        passed: bt.unclassifiedScopeCount === 0,
+      },
+      {
+        name: 'telemetry_log_failure_count',
+        target: '== 0',
+        actual: bt.logFailureCount ?? 0,
+        passed: (bt.logFailureCount ?? 0) === 0,
+      }
+    );
+  }
+
   return {
     allPassed: gates.every(g => g.passed),
     gates,
@@ -573,6 +627,7 @@ function collectFailureSamplesForRepeat(repeatIndex, dims) {
   for (const item of (dims.simulation?.failureSamples || [])) push(item);
   for (const item of (dims.proseSupport?.failureSamples || [])) push(item);
   for (const item of (dims.sensitivity?.failureSamples || [])) push(item);
+  for (const item of (dims.budgetAndTelemetry?.failureSamples || [])) push(item);
 
   return samples;
 }
@@ -770,6 +825,18 @@ function formatMarkdownSummary(report) {
     );
   }
 
+  if (report.dimensions.budgetAndTelemetry) {
+    const bt = report.dimensions.budgetAndTelemetry;
+    lines.push(
+      '',
+      '## 8b. Multi-Tier Token-Budget Matrix & Telemetry Contract',
+      '',
+      `- **Tiers Evaluated**: \`${(bt.tiers || []).join(', ')}\``,
+      `- **Overflows**: ${bt.overflowCount} | **Critical-Section Drops**: ${bt.criticalSectionDropCount} | **Prefix Mutations**: ${bt.prefixMutationCount}`,
+      `- **Starvation Checks**: ${bt.starvationChecksRun} (failures=${bt.starvationFailureCount}) | **Unclassified Scopes**: ${bt.unclassifiedScopeCount} | **Log Failures**: ${bt.logFailureCount ?? 0}`,
+    );
+  }
+
   lines.push(
     '',
     '## 9. Regression Gates',
@@ -814,11 +881,13 @@ async function runEvalSuite(rawOpts = {}) {
     maxCostUsd: null,
     sensitivity: true,
     auditSampleSize: 10,
+    tiers: [...DEFAULT_TIERS],
     outDir: null,
     baseline: null,
     failOnRegression: false,
     ...rawOpts,
   };
+  opts.tiers = parseTiersArg(opts.tiers);
 
   if (opts.mode !== 'mock' && opts.mode !== 'live') {
     throw new Error(`Invalid --mode "${opts.mode}". Expected "mock" or "live".`);
@@ -852,6 +921,7 @@ async function runEvalSuite(rawOpts = {}) {
     const { runSimulationEval } = require('./eval-simulation');
     const { runProseSupportEval } = require('./eval-prose-support');
     const { runSensitivityEval } = require('./eval-sensitivity');
+    const { runBudgetAndTelemetryEval } = require('./eval-budget-telemetry');
 
     const repeatRuns = [];
     const allFailureSamples = [];
@@ -918,6 +988,7 @@ async function runEvalSuite(rawOpts = {}) {
         simulationResult: simulation,
       });
       const sensitivity = opts.sensitivity ? await runSensitivityEval(db, corpus) : null;
+      const budgetAndTelemetry = await runBudgetAndTelemetryEval(db, corpus, { tiers: opts.tiers });
 
       const dims = {
         extraction,
@@ -927,6 +998,7 @@ async function runEvalSuite(rawOpts = {}) {
         simulation,
         proseSupport,
         ...(sensitivity ? { sensitivity } : {}),
+        budgetAndTelemetry,
       };
 
       const telemetry = collectLlmTelemetry(db, pricingTable, opts, configuredModel);
@@ -969,6 +1041,7 @@ async function runEvalSuite(rawOpts = {}) {
         maxCostUsd: opts.maxCostUsd,
         sensitivity: opts.sensitivity,
         auditSampleSize: opts.auditSampleSize,
+        tiers: opts.tiers,
         failOnRegression: opts.failOnRegression,
       },
       provenance,
@@ -1064,7 +1137,8 @@ async function main() {
       'Usage: node test/eval/run-eval.js [--mode=mock|live] [--sim-mode=replay|autonomous|both] ' +
       '[--chapters=36] [--repeats=1] [--temperature=N] [--top-p=N] [--seed=N] ' +
       '[--pricing-file=<file>] [--max-cost-usd=N] [--sensitivity|--no-sensitivity] ' +
-      '[--audit-sample-size=10] [--out-dir=<dir>] [--baseline=<file>] [--fail-on-regression]'
+      '[--audit-sample-size=10] [--tiers=8192,16384,32768,65536,131072] ' +
+      '[--out-dir=<dir>] [--baseline=<file>] [--fail-on-regression]'
     );
     process.exit(0);
   }

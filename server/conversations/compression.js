@@ -65,17 +65,26 @@ function formatMessageLine(m) {
  */
 function buildCompressTranscript(messages, { perMessage = 500, total = 12000 } = {}) {
   const list = Array.isArray(messages) ? messages : [];
+  const perLimit = Number.isFinite(Number(perMessage)) && Number(perMessage) > 0
+    ? Math.floor(Number(perMessage))
+    : 0;
+  const totalLimit = Number.isFinite(Number(total)) && Number(total) > 0
+    ? Math.floor(Number(total))
+    : 0;
   const transcript = list
     .map(m => {
       const content = String((m && m.content) || '');
-      const clipped = Number.isFinite(Number(perMessage)) && Number(perMessage) > 0 && content.length > Number(perMessage)
-        ? truncateChars(content, Number(perMessage), { suffix: '…', reserveSuffix: false }).content
+      const clipped = perLimit > 0 && Array.from(content).length > perLimit
+        ? truncateChars(content, perLimit, { suffix: '…', reserveSuffix: false }).content
         : content;
       return (m && m.role === 'user' ? '作者：' : 'AI：') + clipped;
     })
     .join('\n');
-  if (Number.isFinite(Number(total)) && Number(total) > 0 && transcript.length > Number(total)) {
-    return transcript.slice(transcript.length - Math.floor(Number(total)));
+  if (totalLimit > 0) {
+    const chars = Array.from(transcript);
+    if (chars.length > totalLimit) {
+      return chars.slice(chars.length - totalLimit).join('');
+    }
   }
   return transcript;
 }
