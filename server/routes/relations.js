@@ -64,4 +64,25 @@ router.post('/:bookId/relations/changes', (req, res, next) => {
   );
 });
 
+router.get('/:bookId/relations/trust', (req, res, next) => {
+  handle(res, next, () => relations.getDirectionalTrust(
+    req.params.bookId,
+    req.query.from_character_id ?? req.query.fromCharacterId,
+    req.query.to_character_id ?? req.query.toCharacterId
+  ));
+});
+
+router.put('/:bookId/relations/trust', (req, res, next) => {
+  handle(res, next, () => {
+    const body = req.body || {};
+    return relations.setDirectionalTrust(
+      req.params.bookId,
+      body.from_character_id ?? body.fromCharacterId,
+      body.to_character_id ?? body.toCharacterId,
+      body.trust_score ?? body.trust ?? body.score,
+      body
+    );
+  });
+});
+
 module.exports = router;

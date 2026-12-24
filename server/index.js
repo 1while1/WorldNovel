@@ -38,6 +38,13 @@ db.init().then(() => {
       console.log(`[actionStore] 重启恢复：${recoveredActions.interrupted} 个执行中断确认标记为 interrupted，${recoveredActions.restored} 个凭 durable 凭据恢复`);
     }
   } catch (e) { console.error('[actionStore] 重启恢复失败（不影响服务）:', e.message); }
+  // Issue #78：扫描服务异常重启后残留的 running 推演会话，安全转为 paused 保留最新检查点
+  try {
+    const recoveredSims = require('./domain/simulationControl').recoverInterruptedSimulations(db);
+    if (recoveredSims.recovered) {
+      console.log(`[simulationControl] 重启恢复：${recoveredSims.recovered} 个残留推演会话已安全暂停并保留检查点`);
+    }
+  } catch (e) { console.error('[simulationControl] 重启恢复失败（不影响服务）:', e.message); }
   const app = createApp();
   app.listen(PORT, HOST, () => {
     console.log(`AI 小说工坊已启动: http://localhost:${PORT} (监听 ${HOST})`);

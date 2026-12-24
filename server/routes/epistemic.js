@@ -361,4 +361,43 @@ router.post('/:bookId/epistemic/disclosure-check', asyncRoute(async req => {
   });
 }));
 
+router.post('/:bookId/epistemic/transmissions', (req, res, next) => {
+  handle(res, next, () => {
+    const body = req.body || {};
+    return epistemic.recordTransmission(req.params.bookId, body, body.actor || 'author');
+  }, 201);
+});
+
+router.get('/:bookId/epistemic/transmissions', (req, res, next) => {
+  handle(res, next, () => ({
+    items: epistemic.listTransmissions(req.params.bookId, req.query || {}),
+  }));
+});
+
+router.get('/:bookId/epistemic/transmissions/:transmissionId/chain', (req, res, next) => {
+  handle(res, next, () => epistemic.getTransmissionChain(req.params.bookId, req.params.transmissionId));
+});
+
+router.post('/:bookId/epistemic/transmissions/ablation', (req, res, next) => {
+  handle(res, next, () => epistemic.compareTransmissionAblation(req.params.bookId, req.body || {}));
+});
+
+router.post('/:bookId/epistemic/beliefs/correct', (req, res, next) => {
+  handle(res, next, () => {
+    const body = req.body || {};
+    return epistemic.correctBelief(req.params.bookId, body, body.actor || 'author');
+  }, 201);
+});
+
+router.get('/:bookId/epistemic/beliefs/salience', (req, res, next) => {
+  handle(res, next, () => epistemic.decayBeliefSalience(req.params.bookId, {
+    ...(req.query || {}),
+    persist: false,
+  }));
+});
+
+router.post('/:bookId/epistemic/beliefs/decay', (req, res, next) => {
+  handle(res, next, () => epistemic.decayBeliefSalience(req.params.bookId, req.body || {}));
+});
+
 module.exports = router;

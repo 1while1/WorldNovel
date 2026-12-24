@@ -13,7 +13,27 @@ module.exports = {
     const secretKeywords = isPov && Array.isArray(narrativeScope?.epistemic?.secretKeywords)
       ? narrativeScope.epistemic.secretKeywords
       : [];
+    const hiddenEntityStateKeys = isPov && narrativeScope?.epistemic?.hiddenEntityStateKeys instanceof Set
+      ? narrativeScope.epistemic.hiddenEntityStateKeys
+      : null;
+    const hiddenOffscreenEntityIds = new Set();
+    if (isPov && hiddenEntityStateKeys && hiddenEntityStateKeys.size > 0) {
+      for (const key of hiddenEntityStateKeys) {
+        const prefix = String(key).split(':')[0];
+        const eid = Number(prefix);
+        if (Number.isInteger(eid) && eid > 0) hiddenOffscreenEntityIds.add(eid);
+      }
+    }
     let world = listMergedWorldview(book.id);
+    if (isPov && hiddenOffscreenEntityIds.size > 0) {
+      // Hide entity entries whose offscreen state changes have not yet been discovered by the POV character
+      world = world.filter(w => {
+        if (w.entity_id != null && hiddenOffscreenEntityIds.has(Number(w.entity_id))) {
+          return false;
+        }
+        return true;
+      });
+    }
     if (secretKeywords.length) {
       world = world.filter(w => !containsSecretKeyword(`${w.title || ''} ${w.content || ''}`, secretKeywords));
     }
