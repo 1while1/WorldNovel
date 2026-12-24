@@ -12,18 +12,25 @@ import {
 	getDefaultStreamStore,
 } from "../lib/chat-event-hub.js";
 import {
+	advanceWorldClock,
 	cancelSimulation,
 	exportSimulationRender,
 	getSimulation,
 	getSimulationCharacterStates,
+	getWorldClock,
 	interveneSimulation,
 	listBranches,
 	listScenes,
 	listSimulationRenders,
 	listSimulations,
+	pauseSimulation,
+	pauseWorldClock,
+	previewBranchTimeSkip,
+	previewWorldClockSkip,
 	promoteSimulationProposals,
 	renderSimulationProse,
 	resumeSimulation,
+	resumeWorldClock,
 	revealFact,
 	startSimulation,
 	streamSimulation,
@@ -67,6 +74,60 @@ const ACTION_TYPE_LABELS = {
 	abandon: "放弃（Abandon）",
 	replan: "重规划（Replan）",
 };
+
+const CLOCK_STATUS_LABELS = {
+	running: "运行中",
+	paused: "已暂停",
+};
+
+function fmtStructuredValue(v) {
+	if (v === null || v === undefined || v === "") return "（空）";
+	if (typeof v === "object") return JSON.stringify(v);
+	return String(v);
+}
+
+function normalizeTurnObservations(raw) {
+	if (!raw) return [];
+	if (Array.isArray(raw)) {
+		return raw.filter(Boolean).map((item, idx) =>
+			typeof item === "string"
+				? { key: `obs-${idx}`, label: `观察 #${idx + 1}`, text: item }
+				: {
+						key: String(item.character_id ?? item.characterId ?? idx),
+						characterId: item.character_id ?? item.characterId ?? null,
+						label:
+							item.character_name ||
+							item.characterName ||
+							(item.character_id != null
+								? `角色 #${item.character_id}`
+								: item.characterId != null
+									? `角色 #${item.characterId}`
+									: `观察 #${idx + 1}`),
+						text:
+							item.observation ??
+							item.text ??
+							item.summary ??
+							item.content ??
+							fmtStructuredValue(item),
+					},
+		);
+	}
+	if (typeof raw === "object") {
+		return Object.entries(raw).map(([k, val]) => ({
+			key: String(k),
+			characterId: Number.isFinite(Number(k)) ? Number(k) : null,
+			label: Number.isFinite(Number(k)) ? `角色 #${k}` : k,
+			text:
+				typeof val === "string"
+					? val
+					: (val?.observation ??
+						val?.text ??
+						val?.summary ??
+						fmtStructuredValue(val)),
+		}));
+	}
+	return [];
+}
 
 const TERMINAL_SSE_TYPES = new Set([
 	"simulation_finished",
@@ -492,6 +553,12 @@ export default function DirectorSimulationPanel({
 	const [gateDecisionNote, setGateDecisionNote] = useState("");
 	const [selectedProposalIds, setSelectedProposalIds] = useState([]);
 
+	// World Clock & Read-Only Time-Skip Preview (#69)
+	const [worldClock, setWorldClock] = useState(null);
+	const [clockBusy, setClockBusy] = useState(false);
+	const [clockSkipDays, setClockSkipDays] = useState("1");
+	const [clockPreview, setClockPreview] = useState(null);
+
 	const streamHandleRef = useRef(null);
 	const mountedRef = useRef(true);
 	const seqByActorRef = useRef(new Map());
@@ -631,6 +698,34 @@ export default function DirectorSimulationPanel({
 		}
 		runPreflightValidation(selectedCharIds);
 	}, [bookId, selectedCharIds, runPreflightValidation]);
+
+	useEffect(() => {
+		if (!bookId) return;
+		let alive = true;
+		getWorldClock(bookId, branchId ? { branch_id: branchId } : undefined)
+			.then((res) => {
+				if (!alive) return;
+				if (res?.clock) {
+					setWorldClock(res.clock);
+				} else {
+					setWorldClock({
+						current_story_time: 0,
+						story_time_label: "第0日",
+						status: "running",
+						calendar_unit: "day",
+						branch_id: branchId ? Number(branchId) : null,
+						persisted: false,
+					});
+				}
+			})
+			.catch(() => {
+				if (!alive) return;
+				setWorldClock((prev) => prev || null);
+			});
+		return () => {
+			alive = false;
+		};
+	}, [bookId, branchId]);
 
 	useEffect(() => {
 		const unsub = store.subscribe({ runId }, () => {
@@ -1137,6 +1232,103 @@ export default function DirectorSimulationPanel({
 			setError(err?.message || "取消推演失败");
 		} finally {
 			if (mountedRef.current) setBusyAction(false);
+		}
+	}
+
+	async function handlePauseSimulation() {
+		if (!activeSim?.id) return;
+		setBusyAction(true);
+		setError(null);
+		try {
+			const res = await pauseSimulation(bookId, activeSim.id, {});
+			stopStreamOnly();
+			if (!mountedRef.current) return;
+			const sim = res?.simulation || { ...activeSim, status: "paused" };
+			setActiveSim(sim);
+			setStatus(sim.status || "paused");
+			setSimulations((prev) => [sim, ...prev.filter((s) => s.id !== sim.id)]);
+			setNotice("已发送暂停请求，推演将在安全检查点暂停，随时可点击继续推演。");
+		} catch (err) {
+			if (!mountedRef.current) return;
+			setError(err?.message || "暂停推演失败");
+		} finally {
+			if (mountedRef.current) setBusyAction(false);
+		}
+	}
+
+	async function handleToggleWorldClock() {
+		if (!bookId) return;
+		setClockBusy(true);
+		setError(null);
+		try {
+			const payload = branchId ? { branch_id: Number(branchId) } : {};
+			const isPaused = worldClock?.status === "paused";
+			const res = isPaused
+				? await resumeWorldClock(bookId, payload)
+				: await pauseWorldClock(bookId, payload);
+			if (!mountedRef.current) return;
+			if (res?.clock) setWorldClock(res.clock);
+			setNotice(isPaused ? "世界时钟已恢复运行。" : "世界时钟已暂停。");
+		} catch (err) {
+			if (!mountedRef.current) return;
+			setError(err?.message || "切换世界时钟状态失败");
+		} finally {
+			if (mountedRef.current) setClockBusy(false);
+		}
+	}
+
+	async function handleAdvanceWorldClock() {
+		if (!bookId) return;
+		const delta = Number(clockSkipDays);
+		if (!Number.isFinite(delta) || delta <= 0) {
+			setError("跳时步长必须为正数");
+			return;
+		}
+		setClockBusy(true);
+		setError(null);
+		try {
+			const payload = {
+				days: delta,
+				...(branchId ? { branch_id: Number(branchId) } : {}),
+			};
+			const res = await advanceWorldClock(bookId, payload);
+			if (!mountedRef.current) return;
+			if (res?.clock) setWorldClock(res.clock);
+			setClockPreview(null);
+			const trigCount = Array.isArray(res?.triggered)
+				? res.triggered.length
+				: 0;
+			setNotice(
+				`世界时钟已推进 ${delta} 单位（触发 ${trigCount} 条定时事件）。`,
+			);
+		} catch (err) {
+			if (!mountedRef.current) return;
+			setError(err?.message || "世界时钟推进失败");
+		} finally {
+			if (mountedRef.current) setClockBusy(false);
+		}
+	}
+
+	async function handlePreviewWorldClockSkip() {
+		if (!bookId) return;
+		const delta = Number(clockSkipDays);
+		if (!Number.isFinite(delta) || delta < 0) {
+			setError("预览跳时步长必须为非负数");
+			return;
+		}
+		setClockBusy(true);
+		setError(null);
+		try {
+			const res = branchId
+				? await previewBranchTimeSkip(bookId, branchId, { days: delta })
+				: await previewWorldClockSkip(bookId, { days: delta });
+			if (!mountedRef.current) return;
+			setClockPreview(res || null);
+		} catch (err) {
+			if (!mountedRef.current) return;
+			setError(err?.message || "只读跳时预览失败");
+		} finally {
+			if (mountedRef.current) setClockBusy(false);
 		}
 	}
 
@@ -1776,15 +1968,26 @@ export default function DirectorSimulationPanel({
 						开始真实推演
 					</button>
 					{status === "running" ? (
-						<button
-							type="button"
-							className="btn btn-outline btn-small"
-							data-sim-cancel="1"
-							disabled={busyAction}
-							onClick={handleCancel}
-						>
-							取消推演
-						</button>
+						<>
+							<button
+								type="button"
+								className="btn btn-outline btn-small"
+								data-sim-pause="1"
+								disabled={busyAction}
+								onClick={handlePauseSimulation}
+							>
+								暂停推演
+							</button>
+							<button
+								type="button"
+								className="btn btn-outline btn-small"
+								data-sim-cancel="1"
+								disabled={busyAction}
+								onClick={handleCancel}
+							>
+								取消推演
+							</button>
+						</>
 					) : null}
 					{status === "paused" ? (
 						<button
@@ -1831,6 +2034,152 @@ export default function DirectorSimulationPanel({
 				<div className="studio-notice" role="status">
 					{notice}
 				</div>
+			) : null}
+
+			{worldClock ? (
+				<section
+					className="director-clock-bar"
+					data-director-clock-bar="1"
+					aria-label="世界时钟与跳时控制"
+				>
+					<div className="director-clock-readout">
+						<span className="workbench-kicker">WORLD CLOCK</span>
+						<strong data-clock-time="1">
+							T={worldClock.current_story_time ?? 0}
+							{worldClock.story_time_label
+								? ` · ${worldClock.story_time_label}`
+								: ""}
+						</strong>
+						<span
+							className={`studio-badge is-clock-${worldClock.status || "running"}`}
+							data-clock-status={worldClock.status || "running"}
+						>
+							{CLOCK_STATUS_LABELS[worldClock.status] ||
+								worldClock.status ||
+								"running"}
+						</span>
+						{branchId ? (
+							<span className="studio-badge">分支 #{branchId}</span>
+						) : (
+							<span className="studio-badge">正典主线</span>
+						)}
+					</div>
+					<div className="director-clock-actions">
+						{worldClock.status === "paused" ? (
+							<button
+								type="button"
+								className="btn btn-outline btn-small"
+								data-clock-resume="1"
+								disabled={clockBusy}
+								onClick={handleToggleWorldClock}
+							>
+								恢复时钟
+							</button>
+						) : (
+							<button
+								type="button"
+								className="btn btn-outline btn-small"
+								data-clock-pause="1"
+								disabled={clockBusy}
+								onClick={handleToggleWorldClock}
+							>
+								暂停时钟
+							</button>
+						)}
+						<input
+							type="number"
+							min="0"
+							step="1"
+							className="director-clock-input"
+							aria-label="跳时步长"
+							data-clock-advance-input="1"
+							value={clockSkipDays}
+							onChange={(e) => setClockSkipDays(e.target.value)}
+						/>
+						<button
+							type="button"
+							className="btn btn-primary btn-small"
+							data-clock-advance="1"
+							disabled={clockBusy || worldClock.status === "paused"}
+							onClick={handleAdvanceWorldClock}
+						>
+							跳时推进
+						</button>
+						<button
+							type="button"
+							className="btn btn-outline btn-small"
+							data-clock-preview-skip="1"
+							disabled={clockBusy}
+							onClick={handlePreviewWorldClockSkip}
+						>
+							只读跳时预览
+						</button>
+					</div>
+					{clockPreview ? (
+						<div
+							className="clock-preview-summary"
+							data-clock-preview-result="1"
+						>
+							<div className="studio-detail-head">
+								<strong>
+									只读跳时预览（T={clockPreview.from_story_time} → T=
+									{clockPreview.target_story_time}，零数据库写入）
+								</strong>
+								<button
+									type="button"
+									className="btn btn-ghost btn-small"
+									onClick={() => setClockPreview(null)}
+								>
+									收起预览
+								</button>
+							</div>
+							<div className="clock-preview-grid">
+								<div>
+									<h5>已触发（{(clockPreview.triggered || []).length}）</h5>
+									<ul>
+										{(clockPreview.triggered || []).map((it, idx) => (
+											<li key={it.scheduled_event_id ?? idx}>
+												{it.title}（T={it.due_story_time}）
+											</li>
+										))}
+									</ul>
+								</div>
+								<div>
+									<h5>已延期（{(clockPreview.rescheduled || []).length}）</h5>
+									<ul>
+										{(clockPreview.rescheduled || []).map((it, idx) => (
+											<li key={it.scheduled_event_id ?? idx}>
+												{it.title} → T={it.rescheduled_to_time}
+												{it.reason ? `（${it.reason}）` : ""}
+											</li>
+										))}
+									</ul>
+								</div>
+								<div>
+									<h5>前置失效（{(clockPreview.invalidated || []).length}）</h5>
+									<ul>
+										{(clockPreview.invalidated || []).map((it, idx) => (
+											<li key={it.scheduled_event_id ?? idx}>
+												{it.title}
+												{it.reason ? `：${it.reason}` : ""}
+											</li>
+										))}
+									</ul>
+								</div>
+								<div>
+									<h5>未执行（{(clockPreview.unexecuted || []).length}）</h5>
+									<ul>
+										{(clockPreview.unexecuted || []).map((it, idx) => (
+											<li key={it.scheduled_event_id ?? idx}>
+												{it.title}（T={it.due_story_time}）
+											</li>
+										))}
+									</ul>
+								</div>
+							</div>
+						</div>
+					) : null}
+				</section>
 			) : null}
 
 			{hasBlockingPreflightErrors ? (
@@ -2714,6 +3063,265 @@ export default function DirectorSimulationPanel({
 							</li>
 						))}
 					</ul>
+				</section>
+			) : null}
+
+			{Array.isArray(activeSim?.transcript) &&
+			activeSim.transcript.length > 0 ? (
+				<section
+					className="director-turn-history"
+					data-sim-turn-history="1"
+					aria-label="回合历史与结构化裁决"
+				>
+					<h3>回合历史与结构化裁决（{activeSim.transcript.length} 回合）</h3>
+					<ol className="director-turn-list">
+						{activeSim.transcript.map((turnItem, idx) => {
+							const turnNo = turnItem?.turn ?? idx + 1;
+							const intents = Array.isArray(
+								turnItem?.action_intents ?? turnItem?.actionIntents,
+							)
+								? (turnItem.action_intents ?? turnItem.actionIntents)
+								: [];
+							const verdicts = Array.isArray(
+								turnItem?.adjudication_verdicts ??
+									turnItem?.adjudicationVerdicts,
+							)
+								? (turnItem.adjudication_verdicts ??
+									turnItem.adjudicationVerdicts)
+								: [];
+							const deltas = Array.isArray(
+								turnItem?.state_deltas ?? turnItem?.stateDeltas,
+							)
+								? (turnItem.state_deltas ?? turnItem.stateDeltas)
+								: [];
+							const perCharObs = normalizeTurnObservations(
+								turnItem?.observations,
+							);
+							const legacyActions = Array.isArray(turnItem?.actions)
+								? turnItem.actions
+								: [];
+							return (
+								<li
+									key={`turn-${turnNo}`}
+									className="director-turn-card"
+									data-sim-turn-card={turnNo}
+								>
+									<div className="director-turn-head">
+										<strong>第 {turnNo} 回合</strong>
+										{turnItem?.story_time_order != null ||
+										turnItem?.story_time_label ? (
+											<span className="studio-badge">
+												{turnItem.story_time_order != null
+													? `T=${turnItem.story_time_order}`
+													: ""}
+												{turnItem.story_time_label
+													? ` ${turnItem.story_time_label}`
+													: ""}
+											</span>
+										) : null}
+									</div>
+
+									{turnItem?.observation ? (
+										<p className="director-turn-obs">
+											<strong>场景观察：</strong>
+											{turnItem.observation}
+										</p>
+									) : null}
+
+									{perCharObs.length > 0 ? (
+										<div
+											className="director-turn-section"
+											data-turn-observations={turnNo}
+										>
+											<h4>
+												角色视角观察（Observations · {perCharObs.length}）
+											</h4>
+											<ul className="wb-compact-list">
+												{perCharObs.map((obs) => {
+													const matchedChar =
+														obs.characterId != null
+															? characters.find(
+																	(c) =>
+																		String(c.id) === String(obs.characterId),
+																)
+															: null;
+													return (
+														<li key={obs.key}>
+															<strong>
+																{matchedChar?.name || obs.label}：
+															</strong>
+															<span>{obs.text}</span>
+														</li>
+													);
+												})}
+											</ul>
+										</div>
+									) : null}
+
+									{intents.length > 0 ? (
+										<div
+											className="director-turn-section"
+											data-turn-action-intents={turnNo}
+										>
+											<h4>动作意图（Action Intents · {intents.length}）</h4>
+											<ul className="wb-compact-list">
+												{intents.map((intent, iIdx) => {
+													const cid =
+														intent.character_id ??
+														intent.characterId ??
+														intent.actor_character_id;
+													const cName =
+														intent.character_name ||
+														intent.characterName ||
+														characters.find((c) => String(c.id) === String(cid))
+															?.name ||
+														(cid != null ? `角色 #${cid}` : "角色");
+													return (
+														<li key={intent.action_id ?? intent.id ?? iIdx}>
+															<strong>{cName}</strong>
+															{intent.action_id ? (
+																<span className="studio-badge">
+																	{intent.action_id}
+																</span>
+															) : null}{" "}
+															<span>
+																{intent.title ||
+																	intent.summary ||
+																	intent.action ||
+																	fmtStructuredValue(intent)}
+															</span>
+														</li>
+													);
+												})}
+											</ul>
+										</div>
+									) : null}
+
+									{verdicts.length > 0 ? (
+										<div
+											className="director-turn-section"
+											data-turn-verdicts={turnNo}
+										>
+											<h4>
+												裁决结果（Adjudication Verdicts · {verdicts.length}）
+											</h4>
+											<ul className="director-verdict-list">
+												{verdicts.map((v, vIdx) => {
+													const rawStatus = String(
+														v.status ??
+															v.verdict ??
+															(v.approved === true
+																? "approved"
+																: v.approved === false
+																	? "rejected"
+																	: "approved"),
+													).toLowerCase();
+													const isRejected =
+														rawStatus === "rejected" ||
+														rawStatus === "denied" ||
+														rawStatus === "blocked" ||
+														v.approved === false;
+													const badgeStatus = isRejected
+														? "rejected"
+														: "approved";
+													const reasonCode =
+														v.reason_code || v.reasonCode || v.code || "";
+													const ruleKey = v.rule_key || v.ruleKey || "";
+													return (
+														<li
+															key={v.action_id ?? v.id ?? vIdx}
+															className={`director-verdict-item is-${badgeStatus}`}
+															data-verdict-status={badgeStatus}
+														>
+															<span
+																className={`studio-badge is-verdict-${badgeStatus}`}
+															>
+																{isRejected
+																	? "拒绝（Rejected）"
+																	: "批准（Approved）"}
+															</span>
+															{v.action_id ? (
+																<strong>{v.action_id}</strong>
+															) : null}
+															{reasonCode ? (
+																<code className="director-reason-code">
+																	{reasonCode}
+																</code>
+															) : null}
+															{ruleKey ? (
+																<span className="studio-badge">
+																	规则：{ruleKey}
+																</span>
+															) : null}
+															{v.message || v.reason ? (
+																<span>{v.message || v.reason}</span>
+															) : null}
+														</li>
+													);
+												})}
+											</ul>
+										</div>
+									) : null}
+
+									{deltas.length > 0 ? (
+										<div
+											className="director-turn-section"
+											data-turn-state-deltas={turnNo}
+										>
+											<h4>状态变更（State Deltas · {deltas.length}）</h4>
+											<ul className="wb-compact-list">
+												{deltas.map((d, dIdx) => (
+													<li
+														// biome-ignore lint/suspicious/noArrayIndexKey: 状态增量按序展示
+														key={`${d.subject_ref ?? d.subject ?? dIdx}-${d.field_key ?? dIdx}-${dIdx}`}
+													>
+														<strong>
+															{d.subject_name ||
+																d.subject_ref ||
+																d.subject ||
+																"对象"}
+														</strong>{" "}
+														· {d.field_key || d.field || "state"}：
+														<s>{fmtStructuredValue(d.old_value ?? d.before)}</s>{" "}
+														→{" "}
+														<span>
+															{fmtStructuredValue(d.new_value ?? d.after)}
+														</span>
+													</li>
+												))}
+											</ul>
+										</div>
+									) : null}
+
+									{intents.length === 0 && legacyActions.length > 0 ? (
+										<div className="director-turn-section">
+											<h4>角色行动（{legacyActions.length}）</h4>
+											<ul className="wb-compact-list">
+												{legacyActions.map((act, aIdx) => (
+													<li key={act.action_id ?? act.characterId ?? aIdx}>
+														<strong>
+															{act.characterName ||
+																act.character_name ||
+																`角色 #${act.characterId ?? act.character_id ?? aIdx + 1}`}
+															：
+														</strong>
+														<span>{act.action || act.publicAction || ""}</span>
+													</li>
+												))}
+											</ul>
+										</div>
+									) : null}
+
+									{turnItem?.resolution ? (
+										<p className="director-turn-resolution">
+											<strong>回合结算：</strong>
+											{turnItem.resolution}
+										</p>
+									) : null}
+								</li>
+							);
+						})}
+					</ol>
 				</section>
 			) : null}
 
