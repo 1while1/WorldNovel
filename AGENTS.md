@@ -29,6 +29,7 @@ WorldNovel (世界小说系统) is a local-first writing environment with an AI 
 | World Studio frontend panels | `frontend/lib/world-model-api.js`, `frontend/components/DirectorSimulationPanel.jsx`, `frontend/components/CausalTimelinePanel.jsx`, `frontend/components/WorldWorkbenchPanel.jsx`, `frontend/components/WorldOntologyPanel.jsx`, `frontend/components/ScenesBranchesPanel.jsx`, `frontend/components/EpistemicInspectorPanel.jsx`, `frontend/components/ConsistencyVerifierPanel.jsx`, `frontend/components/RelationMap.jsx` |
 | Style tooling | `server/style/`, `tools/distill/` |
 | Schema changes | `server/migrations/`, `test/db-migrations.test.js` |
+| Long-form evaluation harness | `test/eval/` |
 
 ## Behavioral constraints
 
@@ -42,6 +43,6 @@ WorldNovel (世界小说系统) is a local-first writing environment with an AI 
 
 ## Validation
 
-Use Node.js 24.x and the lockfile. Set a temporary `NOVEL_DB_FILE` before `npm test`. Frontend validation is `npm run test:fe -- --no-file-parallelism`, `npx biome check frontend`, and `npm run build`. Use focused tests for the changed behavior; perform a browser smoke check for UI behavior changes. Never start services on an existing user's application port.
+Use Node.js 24.x and the lockfile. Set a temporary `NOVEL_DB_FILE` before `npm test`. Run `npm run eval -- --fail-on-regression` for the standalone 30–50 chapter synthetic world-model benchmark (it creates and cleans up its own temporary SQLite DB). Frontend validation is `npm run test:fe -- --no-file-parallelism`, `npx biome check frontend`, and `npm run build`. Use focused tests for the changed behavior; perform a browser smoke check for UI behavior changes. Never start services on an existing user's application port.
 
 Read [the architecture](docs/architecture.md), [project history](docs/project-history.md), [contributing guide](CONTRIBUTING.md), and [security policy](SECURITY.md) for additional context.

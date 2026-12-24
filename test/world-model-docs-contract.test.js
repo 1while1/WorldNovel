@@ -7,6 +7,7 @@ const ROOT = path.resolve(__dirname, '..');
 
 const DOC_FILES = [
   'docs/world-model-blueprint.md',
+  'docs/world-model-gaps.md',
   'docs/architecture.md',
   'AGENTS.md',
 ];
@@ -90,4 +91,21 @@ test('AGENTS.md code map lists only existing repository paths', () => {
       `AGENTS.md Code map path "${relPath}" does not exist on disk`
     );
   }
+});
+
+test('world-model blueprint and package.json stay wired to npm run eval when test/eval/ exists', () => {
+  const evalDir = path.join(ROOT, 'test/eval');
+  if (!fs.existsSync(evalDir)) return;
+
+  const blueprint = readRepoFile('docs/world-model-blueprint.md');
+  assert.ok(
+    blueprint.includes('npm run eval'),
+    'docs/world-model-blueprint.md must reference "npm run eval" when test/eval/ exists'
+  );
+
+  const pkg = JSON.parse(readRepoFile('package.json'));
+  assert.ok(
+    pkg.scripts && typeof pkg.scripts.eval === 'string' && pkg.scripts.eval.trim().length > 0,
+    'package.json must define a non-empty "eval" script when test/eval/ exists'
+  );
 });

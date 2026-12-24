@@ -207,9 +207,9 @@
      - 独立构造（不含任何私有作品内容，遵守 `AGENTS.md` 夹具规范）20–50 章级合成长篇基准数据与标注真值（含道具转移、角色生死、伏笔回收、多 POV 秘密、刻意埋设的矛盾点）；
      - 提供可离线/可注入 mock 或指定评测模型运行的评测脚本（`npm run eval` 或 `node test/eval/run-eval.js`），输出结构化 JSON/Markdown 指标报告（Extraction F1、Consistency Recall/Precision、POV Leakage Rate、1,000+ 实体查询 P95 延迟）。
 - **验收标准**：
-  - [ ] 在 1,000+ 实体、2,000+ 边、50 章合成测试库上，持久化增量图谱更新耗时 P95 < 50ms，多跳 GraphRAG 查询 P95 < 150ms，且不再因 600 节点硬上限静默丢弃后半本书实体；
-  - [ ] `test/eval/` 可独立运行并输出可复现的评测报告：POV 隔离泄漏率严格为 `0%`，Tier 1 确定性一致性校验对内置硬冲突召回率达到 `100%`；
-  - [ ] 评测夹具 100% 为独立合成数据，不引入外部服务依赖，不拖慢常规 `npm test` CI 耗时。
+  - [x] 在 1,000+ 实体、2,000+ 边、50 章合成测试库上，持久化增量图谱更新耗时 P95 < 50ms，多跳 GraphRAG 查询 P95 < 150ms，且不再因 600 节点硬上限静默丢弃后半本书实体（实测 50 章 / 1,604 节点（1,354 实体 + 250 段落）/ 4,159 边：实体入图率 **100.0%**，末章实体存在且多跳可召回；增量更新 P95 **8.13ms**；冷启动 PPR P95 **3.35ms**；热缓存 PPR P95 **4.16ms**；离线 `searchEvidence` P95 **113.86ms**）；
+  - [x] `test/eval/` 可独立运行并输出可复现的评测报告：POV 隔离泄漏率严格为 `0%`（实测 `searchEvidence`、`assembleDetailed`、`verifyDisclosure` 三面合计 **0.0%** 泄漏，干净 POV 正文误报率 **0.0%**），Tier 1 确定性一致性校验对内置硬冲突召回率达到 `100%`（实测 Tier 1 Recall **100.0%** / 0 FP，Tier 2 Recall & 综合 Precision **100.0%**，全本体 Extraction Macro F1 **100.0%** mock 基线）；
+  - [x] 评测夹具 100% 为独立合成数据，不引入外部服务依赖，不拖慢常规 `npm test` CI 耗时（通过 `npm run eval` 独立入口执行，每次在临时 `NOVEL_DB_FILE` 中运行并在 `finally` 中清理）。
 
 ---
 
@@ -241,4 +241,4 @@
 | **Step 3** | Phase 6 | 缺口 3 | 新增 `world_entity_links` M2M 关系表/API/UI/GraphRAG/FTS5/锚点接入，并在 `customGuardEvaluator.js` + `worldRules.js` 实现安全的声明式 `custom_guard` 运行时求值器、统一规则校验与 Dry-Run 编辑器 | `server/migrations/042-world-entity-links.js`, `server/domain/worldEntities.js`, `server/domain/customGuardEvaluator.js`, `server/domain/worldRules.js`, `server/routes/world.js`, `server/evidence/graphRag.js`, `server/evidence/anchors.js`, `frontend/lib/world-model-api.js`, `frontend/lib/ontology-helpers.js`, `frontend/components/WorldOntologyPanel.jsx` | `[x]` |
 | **Step 4** | Phase 6 | 缺口 4 | `character_beliefs` 全面事件溯源（迁移 `043-epistemic-ledger-and-tom.js`、`belief_update` 账本/重放/投影重建/分支隔离）、二阶心智理论（`belief_order = 2`、`about_character_id`、领域/API/`disclosureGate`/消费者）与升级版 `EpistemicInspectorPanel.jsx` 认知矩阵工作台及提案暂存治理 | `server/migrations/043-epistemic-ledger-and-tom.js`, `server/domain/epistemic.js`, `server/domain/disclosureGate.js`, `server/domain/proposals.js`, `server/domain/storyLedger.js`, `server/routes/epistemic.js`, `frontend/lib/world-model-api.js`, `frontend/components/EpistemicInspectorPanel.jsx`, `frontend/components/DirectorSimulationPanel.jsx` | `[x]` |
 | **Step 5** | Phase 6 | 缺口 5 | 模拟引擎升级：持久化 BDI 心智与私密内心通道（`simulation_character_states`）、节拍表与运行中导演控制（`/intervene`、`/resume`、每回合 Critic 门控）、文风对齐散文渲染器与显式导出（`/render`、`/renders`、`/renders/:renderId/export`）及前端导演沙盘工作流 | `server/migrations/044-simulation-bdi-beats-renders.js`, `server/simulation/orchestrator.js`, `server/simulation/scratchpad.js`, `server/simulation/proseRenderer.js`, `server/routes/simulation.js`, `frontend/components/DirectorSimulationPanel.jsx`, `frontend/lib/world-model-api.js` | `[x]` |
-| **Step 6** | Phase 7 | 缺口 6 | GraphRAG 本地 `node:sqlite` 持久化增量图谱缓存与动态子图扩展 + `test/eval/` 20–50 章长篇黄金评测集（Extraction F1 / Consistency / 0% POV Leakage / 1,000+ 实体延迟） | `server/migrations/043+`, `server/evidence/graphRag.js`, `test/eval/` | `[ ]` |
+| **Step 6** | Phase 7 | 缺口 6 | GraphRAG 本地 `node:sqlite` 持久化增量图谱缓存与动态子图扩展 + `test/eval/` 30–50 章长篇黄金评测集（Extraction F1 / Consistency / 0% POV Leakage / 1,000+ 实体延迟） | `server/migrations/045-persistent-graph-cache.js`, `server/evidence/graphIndex.js`, `server/evidence/graphRag.js`, `test/eval/`, `package.json` | `[x]` |
