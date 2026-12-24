@@ -68,16 +68,31 @@ test('Issue #115 压缩转录：显式限额边界、省略标记、opt-out 与�
   assert.equal(optOutNull, optOutZero);
 
   // 3. total 精确边界：等于 total 不裁、超出 1 码点按尾保留且不劈开代理对
+  const exactTotalInput = [{ role: 'user', content: '一二三四五' }]; // '作者：一二三四五' 共 8 码点
+  const exactTotal = buildCompressTranscript(exactTotalInput, { perMessage: 0, total: 8 });
+  assert.equal(exactTotal, '作者：一二三四五', '恰好等于 total 码点数时不得截断');
+  const overTotalByOne = buildCompressTranscript(exactTotalInput, { perMessage: 0, total: 7 });
+  assert.equal(overTotalByOne, '者：一二三四五', '超出 total 1 码点时应按尾保留最后 7 码点');
+
+  // 4. 多字节代理对安全（emoji + 扩展区汉字 𠮷）：perMessage 与 total 奇数偏移保尾均不得劈开 UTF-16 代理对
   const emojiContent = '😀'.repeat(15); // 每个 emoji 占 2 个 UTF-16 码元、1 个 Unicode 码点
   const perEmoji = buildCompressTranscript([{ role: 'user', content: emojiContent }], { perMessage: 10, total: 0 });
   assert.equal((perEmoji.match(/😀/g) || []).length, 10, 'perMessage 按码点保留 10 个完整 emoji');
   assert.ok(perEmoji.endsWith('…'));
+  assert.ok(perEmoji.isWellFormed(), 'perMessage 截断结果必须是合法 UTF-16 串');
   assert.ok(!/[\uD800-\uDFFF]/.test(perEmoji.replace(/😀/g, '')), 'perMessage 截断不得残留孤立代理项');
 
-  const tailEmoji = buildCompressTranscript([{ role: 'user', content: '前文' + '🚀'.repeat(12) }], { perMessage: 0, total: 8 });
-  assert.equal((tailEmoji.match(/🚀/g) || []).length, 8, 'total 保尾截断按码点保留 8 个完整 emoji');
-  assert.ok(!tailEmoji.includes('\uFFFD'), 'total 截断不得产生替换字符');
-  assert.ok(!/[\uD800-\uDFFF]/.test(tailEmoji.replace(/🚀/g, '')), 'total 截断不得劈开代理对');
+  // 奇数 total（7）在 UTF-16 裸 slice(-7) 下会正好劈开代理对；码点安全保尾应保留完整 7 个 emoji
+  const tailEmojiOdd = buildCompressTranscript([{ role: 'user', content: '前文' + '🚀'.repeat(12) }], { perMessage: 0, total: 7 });
+  assert.equal(tailEmojiOdd, '🚀'.repeat(7), 'total 奇数限额保尾应按码点保留 7 个完整 emoji');
+  assert.ok(tailEmojiOdd.isWellFormed(), 'total 保尾截断不得劈开代理对');
+  assert.ok(!tailEmojiOdd.includes('\uFFFD'), 'total 截断不得产生替换字符');
+  assert.ok(!/[\uD800-\uDFFF]/.test(tailEmojiOdd.replace(/🚀/g, '')), 'total 截断不得残留孤立代理项');
+
+  // 混合代理对（CJK Extension B '𠮷' + emoji '🚀'）与 BMP 尾字符：裸 slice(-5) 会落在代理对中间
+  const mixedTail = buildCompressTranscript([{ role: 'user', content: '前' + '𠮷🚀'.repeat(4) + '尾' }], { perMessage: 0, total: 5 });
+  assert.equal(mixedTail, '𠮷🚀𠮷🚀尾', '混合代理对与 BMP 字符的保尾截断应保持码点完整');
+  assert.ok(mixedTail.isWellFormed(), '混合代理对保尾截断结果必须是合法 UTF-16 串');
 });
 
 test('grep_chapters：空/空白关键词报错，不返回伪命中', async t => {
