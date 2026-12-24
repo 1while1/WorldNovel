@@ -10,6 +10,35 @@ const {
 
 const EPISTEMIC_MODES = new Set(['omniscient', 'pov']);
 
+function containsSecretKeyword(text, secretKeywords) {
+  if (!Array.isArray(secretKeywords) || !secretKeywords.length) return false;
+  const hay = String(text || '').toLocaleLowerCase('zh-CN');
+  if (!hay) return false;
+  return secretKeywords.some(kw => {
+    const needle = String(kw || '').trim().toLocaleLowerCase('zh-CN');
+    return needle.length > 0 && hay.includes(needle);
+  });
+}
+
+function resolveChapterStoryTimeOrder(bookId, chapterId) {
+  if (chapterId == null) return null;
+  try {
+    const row = db.get(
+      `SELECT MAX(val) AS max_order FROM (
+         SELECT story_time_order AS val FROM scenes
+         WHERE book_id = ? AND chapter_id = ? AND story_time_order IS NOT NULL
+         UNION ALL
+         SELECT story_time_order AS val FROM story_events
+         WHERE book_id = ? AND chapter_id = ? AND branch_id IS NULL AND story_time_order IS NOT NULL
+       )`,
+      [bookId, Number(chapterId), bookId, Number(chapterId)]
+    );
+    return row && row.max_order != null ? Number(row.max_order) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 function narrativeScope(bookId, chapterId, positions, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const rawViewerId = opts.viewerCharacterId !== undefined ? opts.viewerCharacterId : opts.viewer_character_id;
@@ -26,18 +55,30 @@ function narrativeScope(bookId, chapterId, positions, options = {}) {
     historical: false,
     allowedIds: null,
     allowedIdSet: null,
+    storyTimeOrder: null,
   };
   if (chapterId != null) {
     const chapters = positions || listChapterPositions(bookId);
     const current = chapters.find(chapter => chapter.id === Number(chapterId));
     if (!current) throw new DomainError('CHAPTER_NOT_FOUND', '叙事边界章节不属于本书', 404);
     const allowedIds = chapters.filter(chapter => chapter.global_ordinal <= current.global_ordinal).map(chapter => chapter.id);
+    const explicitStoryTime = opts.storyTimeOrder !== undefined ? opts.storyTimeOrder : opts.story_time_order;
+    const storyTimeOrder = explicitStoryTime !== undefined && explicitStoryTime !== null && explicitStoryTime !== ''
+      ? Number(explicitStoryTime)
+      : resolveChapterStoryTimeOrder(bookId, current.id);
     chapterScope = {
       chapterId: current.id,
       historical: current.global_ordinal < chapters.length,
       allowedIds,
       allowedIdSet: new Set(allowedIds),
+      storyTimeOrder: Number.isFinite(storyTimeOrder) ? storyTimeOrder : null,
     };
+  } else {
+    const explicitStoryTime = opts.storyTimeOrder !== undefined ? opts.storyTimeOrder : opts.story_time_order;
+    if (explicitStoryTime !== undefined && explicitStoryTime !== null && explicitStoryTime !== '') {
+      const parsed = Number(explicitStoryTime);
+      chapterScope.storyTimeOrder = Number.isFinite(parsed) ? parsed : null;
+    }
   }
 
   let epistemic = null;
@@ -45,6 +86,8 @@ function narrativeScope(bookId, chapterId, positions, options = {}) {
   if (epistemicMode === 'pov') {
     epistemic = getViewerEpistemicState(bookId, rawViewerId, {
       allowedIdSet: chapterScope.allowedIdSet,
+      allowedIds: chapterScope.allowedIds,
+      storyTimeOrder: chapterScope.storyTimeOrder,
     });
     viewerCharacterId = epistemic.viewerCharacterId;
   }
@@ -73,6 +116,10 @@ function allowsHit(scope, hit) {
       if (!isRelationVisibleToViewer({ public_id: hit.sourceId, secrecy: isSecret ? 'secret' : 'public' }, scope.epistemic)) {
         return false;
       }
+    }
+    if (hit.sourceType !== 'belief' && Array.isArray(scope.epistemic.secretKeywords) && scope.epistemic.secretKeywords.length) {
+      const hay = `${hit.title || ''} ${hit.quote || ''} ${hit.context || ''}`;
+      if (containsSecretKeyword(hay, scope.epistemic.secretKeywords)) return false;
     }
   }
   if (!Array.isArray(scope.allowedIds)) return true;
@@ -185,4 +232,11 @@ function getAsOfState(bookId, query) {
   return require('./temporalState').getAsOfState(bookId, query);
 }
 
-module.exports = { narrativeScope, chapterClause, allowsHit, historicalStateText, getAsOfState };
+module.exports = {
+  narrativeScope,
+  chapterClause,
+  allowsHit,
+  historicalStateText,
+  getAsOfState,
+  containsSecretKeyword,
+};

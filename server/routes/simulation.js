@@ -57,7 +57,8 @@ router.get('/:bookId/simulations/:simId', (req, res, next) => {
   try {
     const simulation = assertSimulationBook(req.params.bookId, req.params.simId);
     const afterSeq = Number(req.query.afterSeq || 0);
-    const events = sim.listSimulationEvents(req.params.simId, { afterSeq });
+    const limit = req.query.limit !== undefined ? Number(req.query.limit) : undefined;
+    const events = sim.listSimulationEvents(req.params.simId, { afterSeq, limit });
     return res.json({ simulation, events });
   } catch (err) {
     next(err);
@@ -80,11 +81,22 @@ router.get('/:bookId/simulations/:simId/stream', (req, res, next) => {
       res.write(`id: ${evt.seq}\nevent: ${evt.type}\ndata: ${JSON.stringify(evt)}\n\n`);
     };
 
-    const missed = sim.listSimulationEvents(req.params.simId, { afterSeq });
-    for (const evt of missed) writeEvent(evt);
-
     const terminalTypes = new Set(['simulation_finished', 'simulation_error', 'simulation_cancelled', 'simulation_paused']);
-    if (simulation.status !== 'running' || missed.some(e => terminalTypes.has(e.type))) {
+    let cursor = afterSeq;
+    let sawTerminal = false;
+    const PAGE_SIZE = 500;
+    while (true) {
+      const batch = sim.listSimulationEvents(req.params.simId, { afterSeq: cursor, limit: PAGE_SIZE });
+      if (!batch.length) break;
+      for (const evt of batch) {
+        writeEvent(evt);
+        if (terminalTypes.has(evt.type)) sawTerminal = true;
+      }
+      cursor = batch[batch.length - 1].seq;
+      if (batch.length < PAGE_SIZE) break;
+    }
+
+    if (simulation.status !== 'running' || sawTerminal) {
       res.end();
       return;
     }

@@ -9,9 +9,17 @@ module.exports = {
   title: '人物卡片',
   priority: 20,
   budget: 2500,
-  build({ book, db, query, chapterId }) {
+  build({ book, db, query, chapterId, narrativeScope }) {
+    const { chapterClause, containsSecretKeyword } = require('../../domain/narrativeScope');
+    const { isEventVisibleToViewer } = require('../../domain/epistemic');
+    const isPov = narrativeScope?.epistemicMode === 'pov' && Boolean(narrativeScope?.viewerCharacterId);
+    const viewerId = isPov ? Number(narrativeScope.viewerCharacterId) : null;
+    const secretKeywords = isPov && Array.isArray(narrativeScope?.epistemic?.secretKeywords)
+      ? narrativeScope.epistemic.secretKeywords
+      : [];
+
     const chars = db.all(`
-      SELECT c.*, GROUP_CONCAT(ca.alias, '\\n') AS aliases
+      SELECT c.*, GROUP_CONCAT(ca.alias, '\n') AS aliases
       FROM characters c LEFT JOIN character_aliases ca ON ca.character_id = c.id
       WHERE c.book_id = ?
       GROUP BY c.id
@@ -23,11 +31,16 @@ module.exports = {
       : null;
     // 场景信号取正文保尾：正在写的位置在结尾，前文已由上下文其他节覆盖
     const sceneText = current ? String(current.content || '').slice(-4000) : '';
-    const recentIds = new Set(db.all(`
-      SELECT ec.subject_ref FROM story_event_changes ec
+    const recentRows = db.all(`
+      SELECT ec.subject_ref, e.id AS event_id FROM story_event_changes ec
       JOIN story_events e ON e.id = ec.event_id
-      WHERE e.book_id = ? AND ec.change_kind = 'character_state'
-      ORDER BY e.id DESC LIMIT 60`, [book.id]).map(r => Number(r.subject_ref)));
+      WHERE e.book_id = ? AND ec.change_kind = 'character_state'${narrativeScope?.historical ? chapterClause(narrativeScope, 'e.chapter_id') : ''}
+      ORDER BY e.id DESC LIMIT 60`, [book.id]);
+    const recentIds = new Set(
+      recentRows
+        .filter(r => !isPov || isEventVisibleToViewer(r.event_id, narrativeScope.epistemic))
+        .map(r => Number(r.subject_ref))
+    );
     const score = (c) => {
       const aliases = String(c.aliases || '').split('\n').filter(Boolean);
       const named = q && (q.includes(c.name) || aliases.some(a => q.includes(a)));
@@ -35,13 +48,18 @@ module.exports = {
       return (named ? 4 : 0) + (onStage ? 2 : 0) + (recentIds.has(c.id) ? 1 : 0);
     };
     chars.sort((a, b) => score(b) - score(a));
+    const safeField = (label, value) => {
+      if (!value) return '';
+      if (secretKeywords.length && containsSecretKeyword(value, secretKeywords)) return '';
+      return `${label}：${value}`;
+    };
     return chars.map(c => {
       const fields = [
-        c.role && `定位：${c.role}`,
-        c.appearance && `外貌：${c.appearance}`,
-        c.personality && `性格：${c.personality}`,
-        c.background && `背景：${c.background}`,
-        c.note && `备注：${c.note}`,
+        safeField('定位', c.role),
+        safeField('外貌', c.appearance),
+        safeField('性格', c.personality),
+        safeField('背景', c.background),
+        (!isPov || Number(c.id) === viewerId) ? safeField('备注', c.note) : '',
       ].filter(Boolean).join('；');
       return `◆ ${c.name}${fields ? '（' + fields + '）' : ''}`;
     }).join('\n');

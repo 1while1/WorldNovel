@@ -16,9 +16,11 @@ const { createScratchpad } = require('./scratchpad');
 const DEFAULT_TURNS = 3;
 const MAX_TURNS = 20;
 const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
+const DEFAULT_MAX_CACHED_SESSIONS = 100;
 const REDACTED_ACTION_TEXT = '[已由视角保密门禁拦截：输出包含该角色未知的受控秘密]';
 
 let sessionTtlMs = DEFAULT_SESSION_TTL_MS;
+let maxCachedSessions = DEFAULT_MAX_CACHED_SESSIONS;
 
 const GM_SYSTEM_PROMPT = `你是故事推演沙盒的「主持人（Game Master）」。
 你的职责：
@@ -292,12 +294,34 @@ function evictExpiredSessions(now = Date.now()) {
       evicted += 1;
     }
   }
+  if (sessions.size > maxCachedSessions) {
+    const evictable = [];
+    for (const [id, session] of sessions.entries()) {
+      if (session.status === 'running' || session.subscribers.size > 0) continue;
+      const anchor = session.lastAccessedAt
+        || Date.parse(session.finishedAt || session.createdAt)
+        || 0;
+      evictable.push({ id, session, anchor });
+    }
+    evictable.sort((a, b) => a.anchor - b.anchor);
+    for (const item of evictable) {
+      if (sessions.size <= maxCachedSessions) break;
+      persistSession(item.session);
+      sessions.delete(item.id);
+      evicted += 1;
+    }
+  }
   return evicted;
 }
 
 function setSessionTtlMs(ms) {
   const val = Number(ms);
   sessionTtlMs = Number.isFinite(val) && val >= 0 ? val : DEFAULT_SESSION_TTL_MS;
+}
+
+function setMaxCachedSessions(limit) {
+  const val = Number(limit);
+  maxCachedSessions = Number.isInteger(val) && val >= 0 ? val : DEFAULT_MAX_CACHED_SESSIONS;
 }
 
 function hasInMemorySession(simId) {
@@ -349,14 +373,19 @@ function createSessionObject({
   };
 
   session.emit = (type, payload = {}) => {
+    const isEphemeral = (type === 'agent_event' && payload && payload.type === 'text_delta')
+      || type === 'text_delta';
     const evt = {
-      seq: events.length + 1,
+      seq: isEphemeral ? events.length : events.length + 1,
+      ...(isEphemeral ? { ephemeral: true } : {}),
       simId,
       type,
       payload,
       createdAt: new Date().toISOString(),
     };
-    events.push(evt);
+    if (!isEphemeral) {
+      events.push(evt);
+    }
     for (const listener of [...subscribers]) {
       try { listener(evt); } catch (_) { /* 单个订阅者异常不影响推演 */ }
     }
@@ -440,6 +469,33 @@ function startSimulation(options = {}) {
   const isTimedOut = () => (Date.now() - sessionStartedAt) >= budgets.maxDurationMs;
   const remainingMs = () => Math.max(1, budgets.maxDurationMs - (Date.now() - sessionStartedAt));
 
+  const handleRunnerOutcome = (result, turn) => {
+    const outcome = result && result.outcome && typeof result.outcome === 'object' ? result.outcome : null;
+    const status = outcome ? outcome.status : null;
+    if (session.controller.signal.aborted || status === 'cancelled') {
+      session.status = 'cancelled';
+      session.reason = (outcome && outcome.reason) || 'user_cancelled';
+      session.emit('simulation_cancelled', { turn, reason: session.reason });
+      return true;
+    }
+    if (status === 'paused') {
+      session.status = 'paused';
+      session.reason = (outcome && outcome.reason) || 'paused';
+      session.emit('simulation_paused', { turn, reason: session.reason });
+      return true;
+    }
+    if (status === 'failed') {
+      session.status = 'failed';
+      session.reason = (outcome && outcome.reason) || 'runner_failed';
+      session.error = (outcome && (outcome.error || outcome.message))
+        || (result && result.error)
+        || session.reason;
+      session.emit('simulation_error', { turn, code: session.reason, message: session.error });
+      return true;
+    }
+    return false;
+  };
+
   const runLoop = async () => {
     session.emit('simulation_started', {
       bookId: book.id,
@@ -476,49 +532,84 @@ function startSimulation(options = {}) {
           turn,
         };
 
-        // Step 1: Game Master frames the scene observation for this turn.
-        const obsPrompt = [
-          `【场景前提】${premise}`,
-          `【参与角色】${characters.map(c => `${c.name}(id=${c.id})`).join('、')}`,
-          historySummary.length ? `【前序回合摘要】\n${historySummary.join('\n')}` : '【前序回合摘要】本回合为第 1 回合。',
-          `请作为主持人（Game Master）描述第 ${turn} 回合的当前局面与各角色观察到的情境。`,
-        ].join('\n\n');
+        // Step 1: Game Master frames private per-character observations for this turn.
+        const observations = [];
+        const observationsByCharId = new Map();
+        const gmObsToolEvents = [];
+        for (const char of characters) {
+          if (session.controller.signal.aborted) {
+            session.status = 'cancelled';
+            session.reason = 'user_cancelled';
+            session.emit('simulation_cancelled', { turn, reason: session.reason });
+            return session.toJSON();
+          }
+          if (isTimedOut()) {
+            session.status = 'paused';
+            session.reason = 'time_budget';
+            session.emit('simulation_paused', { turn, reason: session.reason });
+            return session.toJSON();
+          }
 
-        const gmObsResult = await runner(
-          [{ role: 'user', content: obsPrompt }],
-          {
-            role: 'game_master',
-            systemPrompt: GM_SYSTEM_PROMPT,
-            modelOverride: modelOverrides.game_master,
-            toolProfile: 'agent',
-            autonomyMode: 'sandbox',
-            scratchpad: session.scratchpad,
-            maxSteps: budgets.maxSteps,
-            maxResultChars: budgets.maxResultChars,
-            watchdogMs: turnWatchdogMs,
-            signal: session.controller.signal,
+          const obsPrompt = [
+            `【场景前提】${premise}`,
+            `【目标视角角色】${char.name}(id=${char.id})`,
+            `【参与角色】${characters.map(c => `${c.name}(id=${c.id})`).join('、')}`,
+            historySummary.length ? `【前序回合摘要】\n${historySummary.join('\n')}` : '【前序回合摘要】本回合为第 1 回合。',
+            `请作为主持人（Game Master），仅从「${char.name}」的视角描述第 ${turn} 回合该角色能够观察到的当前局面与线索；不得向其泄露其他角色的私密信息或未见证的秘密。`,
+          ].join('\n\n');
+
+          const gmObsResult = await runner(
+            [{ role: 'user', content: obsPrompt }],
+            {
+              role: 'game_master',
+              systemPrompt: GM_SYSTEM_PROMPT,
+              modelOverride: modelOverrides.game_master,
+              toolProfile: 'agent',
+              autonomyMode: 'sandbox',
+              targetCharacterId: char.id,
+              scratchpad: session.scratchpad,
+              maxSteps: budgets.maxSteps,
+              maxResultChars: budgets.maxResultChars,
+              watchdogMs: Math.min(budgets.turnMaxDurationMs, remainingMs()),
+              signal: session.controller.signal,
+              turn,
+              onEvent: (evt) => session.emit('agent_event', { turn, phase: 'observation', characterId: char.id, ...evt }),
+            },
+            turnContext
+          );
+
+          if (handleRunnerOutcome(gmObsResult, turn)) {
+            return session.toJSON();
+          }
+
+          const charObsText = gmObsResult.finalContent || gmObsResult.text || '';
+          observationsByCharId.set(char.id, charObsText);
+          observations.push({
+            characterId: char.id,
+            characterName: char.name,
+            text: charObsText,
+            modelName: gmObsResult.modelName,
+            outcome: gmObsResult.outcome,
+          });
+          if (Array.isArray(gmObsResult.toolEvents)) {
+            gmObsToolEvents.push(...gmObsResult.toolEvents);
+          }
+          session.emit('gm_observation', {
             turn,
-            onEvent: (evt) => session.emit('agent_event', { turn, phase: 'observation', ...evt }),
-          },
-          turnContext
-        );
-
-        if (session.controller.signal.aborted) {
-          session.status = 'cancelled';
-          session.reason = 'user_cancelled';
-          session.emit('simulation_cancelled', { turn, reason: session.reason });
-          return session.toJSON();
+            characterId: char.id,
+            characterName: char.name,
+            text: charObsText,
+            modelName: gmObsResult.modelName,
+            outcome: gmObsResult.outcome,
+          });
         }
 
-        const observationText = gmObsResult.finalContent || gmObsResult.text || '';
-        session.emit('gm_observation', {
-          turn,
-          text: observationText,
-          modelName: gmObsResult.modelName,
-          outcome: gmObsResult.outcome,
-        });
+        const observationText = observations.length === 1
+          ? observations[0].text
+          : observations.map(o => `${o.characterName}：${o.text}`).join('\n');
 
-        // Step 2: Each participating character queries canon via 'character' profile and proposes an action.
+        // Step 2: Each participating character queries canon via 'character' profile and proposes an action
+        // based solely on their own private GM observation (never raw unadjudicated peer actions).
         const actions = [];
         for (const char of characters) {
           if (session.controller.signal.aborted) {
@@ -534,11 +625,9 @@ function startSimulation(options = {}) {
             return session.toJSON();
           }
 
+          const charObservation = observationsByCharId.get(char.id) || '';
           const charPrompt = [
-            `【第 ${turn} 回合·主持人观察】\n${observationText}`,
-            actions.length
-              ? `【本回合已有角色行动】\n${actions.map(a => `${a.characterName}：${a.action}`).join('\n')}`
-              : '',
+            `【第 ${turn} 回合·你的私人观察】\n${charObservation}`,
             `请以「${char.name}」的身份提出你在本回合的行动与台词。`,
           ].filter(Boolean).join('\n\n');
 
@@ -573,8 +662,11 @@ function startSimulation(options = {}) {
               turnContext
             );
 
+            if (handleRunnerOutcome(charResult, turn)) {
+              return session.toJSON();
+            }
+
             candidateAction = charResult.finalContent || charResult.text || '';
-            if (session.controller.signal.aborted) break;
 
             verification = await disclosureGate.verifyDisclosure(book.id, char.id, candidateAction, {
               allowedIdSet: chapterScope ? chapterScope.allowedIdSet : undefined,
@@ -690,16 +782,21 @@ function startSimulation(options = {}) {
           turnContext
         );
 
+        if (handleRunnerOutcome(gmResolveResult, turn)) {
+          return session.toJSON();
+        }
+
         const resolutionText = gmResolveResult.finalContent || gmResolveResult.text || '';
         session.scratchpad.addNote({ turn, role: 'game_master', text: resolutionText });
 
         const turnEntry = {
           turn,
           observation: observationText,
+          observations,
           actions,
           resolution: resolutionText,
           gmModelName: gmResolveResult.modelName,
-          gmToolEvents: [...(gmObsResult.toolEvents || []), ...(gmResolveResult.toolEvents || [])],
+          gmToolEvents: [...gmObsToolEvents, ...(gmResolveResult.toolEvents || [])],
           outcome: gmResolveResult.outcome,
         };
         session.transcript.push(turnEntry);
@@ -738,6 +835,9 @@ function startSimulation(options = {}) {
           },
           { bookId: book.id, chapterId, sessionId: `sim:${simId}` }
         );
+        if (handleRunnerOutcome(criticResult, session.currentTurn)) {
+          return session.toJSON();
+        }
         session.criticNotes = criticResult.finalContent || criticResult.text || '';
         session.emit('critic_review', { text: session.criticNotes, modelName: criticResult.modelName });
       }
@@ -891,6 +991,7 @@ module.exports = {
   clearSessions,
   evictExpiredSessions,
   setSessionTtlMs,
+  setMaxCachedSessions,
   hasInMemorySession,
   REDACTED_ACTION_TEXT,
   GM_SYSTEM_PROMPT,

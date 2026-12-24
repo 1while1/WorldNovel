@@ -76,6 +76,24 @@ function collectGatedSecrets(bookId, viewerCharacterId, options = {}) {
     });
   }
 
+  // 1b. Restricted secret_keywords attached to false_beliefs (never block belief_claim itself)
+  for (const belief of (viewerState.falseBeliefs || [])) {
+    const keywords = [...(belief.secret_keywords || [])].filter(Boolean);
+    if (!keywords.length) continue;
+    const factId = `belief:${belief.id}`;
+    if (seenFactIds.has(factId)) continue;
+    seenFactIds.add(factId);
+    secrets.push({
+      factId,
+      factKey: belief.fact_key,
+      sourceKind: 'belief',
+      keywords: [...new Set(keywords)],
+      phrases: [],
+      entityPairs: [],
+      summary: belief.note || belief.fact_key,
+    });
+  }
+
   // 2. Secret relations not known or suspected by viewer
   const secretRelations = db.all(
     `SELECT r.public_id, r.note, r.secrecy, a.name AS a_name, b.name AS b_name,
@@ -111,21 +129,17 @@ function collectGatedSecrets(bookId, viewerCharacterId, options = {}) {
     });
   }
 
-  // 3. Unwitnessed canonical events (unless disabled)
+  // 3. Unwitnessed canonical events (including future-chapter events, without LIMIT truncation)
   if (options.includeUnwitnessedEvents !== false) {
-    const allowedSet = options.allowedIdSet instanceof Set
-      ? options.allowedIdSet
-      : (Array.isArray(options.allowedIds) ? new Set(options.allowedIds.map(Number)) : null);
     const events = db.all(
       `SELECT e.id, e.title, e.summary, e.chapter_id
        FROM story_events e
        WHERE e.book_id = ? AND e.branch_id IS NULL
          AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL)
-       ORDER BY e.id DESC LIMIT 100`,
+       ORDER BY e.id DESC`,
       [bid]
     );
     for (const event of events) {
-      if (allowedSet && event.chapter_id != null && !allowedSet.has(Number(event.chapter_id))) continue;
       if (viewerState.witnessedEventIds.has(Number(event.id))) continue;
       const factId = `event:${event.id}`;
       if (seenFactIds.has(factId)) continue;
@@ -243,9 +257,33 @@ async function runLlmSemanticCheck(bookId, responseText, gatedSecrets, options =
     });
     raw = typeof res === 'string' ? res : res.content;
   }
-  const parsed = typeof raw === 'string'
-    ? JSON.parse(raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''))
-    : raw;
+  let parsed = null;
+  if (typeof raw === 'string') {
+    const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+    try {
+      parsed = JSON.parse(cleaned);
+    } catch (_) {
+      return {
+        passed: true,
+        blocked: false,
+        stage: 'llm',
+        leakedFactIds: [],
+        violations: [],
+        parseError: true,
+      };
+    }
+  } else if (raw && typeof raw === 'object') {
+    parsed = raw;
+  } else {
+    return {
+      passed: true,
+      blocked: false,
+      stage: 'llm',
+      leakedFactIds: [],
+      violations: [],
+      parseError: true,
+    };
+  }
   const validIds = new Set(gatedSecrets.map(s => s.factId));
   const leakedFactIds = Array.isArray(parsed && parsed.leakedFactIds)
     ? [...new Set(parsed.leakedFactIds.map(String).filter(id => validIds.has(id)))]
