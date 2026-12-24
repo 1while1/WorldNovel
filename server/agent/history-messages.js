@@ -55,6 +55,22 @@ function extractHistorySummaries(messages) {
   return summaries;
 }
 
+function mergeConsecutiveSameRole(messages) {
+  const merged = [];
+  for (const msg of (Array.isArray(messages) ? messages : [])) {
+    if (!msg || (msg.role !== 'user' && msg.role !== 'assistant')) continue;
+    const prev = merged[merged.length - 1];
+    if (prev && prev.role === msg.role) {
+      const a = typeof prev.content === 'string' ? prev.content : '';
+      const b = typeof msg.content === 'string' ? msg.content : '';
+      prev.content = a && b ? `${a}\n\n${b}` : (a || b);
+    } else {
+      merged.push({ role: msg.role, content: msg.content });
+    }
+  }
+  return merged;
+}
+
 function toModelHistory(messages, { maxTokens } = {}) {
   const converted = (Array.isArray(messages) ? messages : []).flatMap(message => {
     if (!message || message.role === 'system') return [];
@@ -67,7 +83,7 @@ function toModelHistory(messages, { maxTokens } = {}) {
   });
 
   if (maxTokens === undefined || maxTokens === null || !Number.isFinite(Number(maxTokens))) {
-    return converted;
+    return mergeConsecutiveSameRole(converted);
   }
   const budget = Math.floor(Number(maxTokens));
   if (budget <= 0 || !converted.length) return [];
@@ -94,11 +110,12 @@ function toModelHistory(messages, { maxTokens } = {}) {
 
   // Keep valid turn sequence starting with a user message when dropping older turns
   while (kept.length && kept[0].role !== 'user') kept.shift();
-  return kept;
+  return mergeConsecutiveSameRole(kept);
 }
 
 module.exports = {
   toModelHistory,
+  mergeConsecutiveSameRole,
   extractHistorySummaries,
   formatSystemEventEnvelope,
   isSystemEventEnvelope,

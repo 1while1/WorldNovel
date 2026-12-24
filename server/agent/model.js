@@ -58,6 +58,7 @@ function wrapStallGuardedResponse(res, { stallTimeoutMs, attemptAc, externalSign
   };
 
   let streamController = null;
+  let pendingAbortError = null;
   const onStreamExternalAbort = () => {
     if (settled) return;
     settled = true;
@@ -68,6 +69,8 @@ function wrapStallGuardedResponse(res, { stallTimeoutMs, attemptAc, externalSign
     try { reader.cancel(reason).catch(() => {}); } catch { /* 流已关闭 */ }
     if (streamController) {
       try { streamController.error(reason); } catch { /* 流已终结 */ }
+    } else {
+      pendingAbortError = reason;
     }
   };
 
@@ -82,8 +85,19 @@ function wrapStallGuardedResponse(res, { stallTimeoutMs, attemptAc, externalSign
   const guardedBody = new ReadableStream({
     start(controller) {
       streamController = controller;
+      if (pendingAbortError !== null) {
+        const err = pendingAbortError;
+        pendingAbortError = null;
+        try { controller.error(err); } catch { /* 流已终结 */ }
+      }
     },
     pull(controller) {
+      if (pendingAbortError !== null) {
+        const err = pendingAbortError;
+        pendingAbortError = null;
+        try { controller.error(err); } catch { /* 流已终结 */ }
+        return;
+      }
       if (settled) return;
       return new Promise((resolve) => {
         stallTimer = setTimeout(() => {
@@ -342,4 +356,4 @@ async function getModel(options = {}) {
   return { model: provider(model), modelName: model, baseUrl, role };
 }
 
-module.exports = { getModel, resolveModelConfig, createAgentFetch, PROVIDER_NAME };
+module.exports = { getModel, resolveModelConfig, createAgentFetch, wrapStallGuardedResponse, PROVIDER_NAME };

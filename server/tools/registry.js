@@ -84,9 +84,22 @@ function resolveToolScope(context, overrideChapterId = undefined) {
     });
   }
   const scopeOpts = extractScopeOptions(context);
-  const chapterId = overrideChapterId !== undefined
-    ? overrideChapterId
-    : (context.chapterId ?? null);
+  const ceilingChapterId = context.chapterId ?? null;
+  if (ceilingChapterId != null) {
+    const ceilingScope = narrativeScope(context.bookId, ceilingChapterId, null, scopeOpts);
+    if (overrideChapterId === undefined || overrideChapterId === null) {
+      return ceilingScope;
+    }
+    const targetChapterId = Number(overrideChapterId);
+    if (targetChapterId === Number(ceilingChapterId)) {
+      return ceilingScope;
+    }
+    if (ceilingScope && ceilingScope.allowedIdSet && !ceilingScope.allowedIdSet.has(targetChapterId)) {
+      return ceilingScope;
+    }
+    return narrativeScope(context.bookId, targetChapterId, null, scopeOpts);
+  }
+  const chapterId = overrideChapterId !== undefined ? overrideChapterId : null;
   if (chapterId == null && !hasScopeOptions(scopeOpts)) return null;
   return narrativeScope(context.bookId, chapterId, null, scopeOpts);
 }
@@ -311,10 +324,13 @@ for (const schema of bookTools.SCHEMAS) {
     inputSchema: fn.parameters || objectSchema(),
     profiles: ['writing', 'agent'],
     execute: async context => {
-      const readChapterId = context.chapterId ?? context.args?.chapterId ?? context.args?.chapter_id ?? null;
+      const requestedChapterId = context.args?.chapterId ?? context.args?.chapter_id ?? context.chapterId ?? null;
+      const resolvedScope = mutation === 'read'
+        ? resolveToolScope(context, requestedChapterId)
+        : (context.narrativeScope || null);
       const readOptions = {
-        chapterId: readChapterId,
-        narrativeScope: mutation === 'read' ? resolveToolScope(context, readChapterId) : (context.narrativeScope || null),
+        chapterId: resolvedScope?.chapterId ?? context.chapterId ?? null,
+        narrativeScope: resolvedScope,
       };
       const result = mutation === 'read'
         ? bookTools.executeRead(context.bookId, fn.name, context.args, readOptions)
@@ -350,14 +366,15 @@ native({
     chapter_id: integer,
   }, ['query']),
   execute: async context => {
-    const chapterId = context.args.chapter_id !== undefined
+    const requestedChapterId = context.args.chapter_id !== undefined
       ? context.args.chapter_id
       : (context.chapterId ?? null);
-    const scope = resolveToolScope(context, chapterId);
+    const scope = resolveToolScope(context, requestedChapterId);
+    const effectiveChapterId = scope && scope.chapterId != null ? scope.chapterId : requestedChapterId;
     const result = await searchEvidence(context.bookId, context.args.query, {
       topK: context.args.top_k,
       excludeChapterId: context.args.exclude_chapter_id,
-      chapterId,
+      chapterId: effectiveChapterId,
       branchId: scope?.branchId ?? context.branchId,
       sceneId: scope?.sceneId ?? context.sceneId,
       storyTimeOrder: scope?.storyTimeOrder ?? context.storyTimeOrder,
@@ -1416,6 +1433,7 @@ writeNative({
   capability: 'relations.write',
   inputSchema: objectSchema({
     title: string,
+    summary: string,
     relation: { type: 'object' },
   }, ['title', 'relation']),
   execute: context => {

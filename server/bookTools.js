@@ -376,28 +376,68 @@ function searchEnabled() {
 const SEARCH_DISABLED_MSG = '联网搜索已在设置中停用，请到设置页开启';
 
 // ---------------- 只读工具：立即执行 ----------------
+function resolveReadScope(bookId, requestedChapterId, options = {}) {
+  const ceilingScope = options.narrativeScope
+    || (options.chapterId != null ? narrativeScope(bookId, options.chapterId) : null);
+  if (ceilingScope) {
+    if (requestedChapterId == null) {
+      return {
+        scope: ceilingScope,
+        chapterId: ceilingScope.chapterId ?? options.chapterId ?? null,
+      };
+    }
+    const targetChapterId = Number(requestedChapterId);
+    if (ceilingScope.chapterId != null && targetChapterId === Number(ceilingScope.chapterId)) {
+      return { scope: ceilingScope, chapterId: ceilingScope.chapterId };
+    }
+    // 禁止模型传入的 chapterId 突破会话叙事上限（不允许向后窥视未来章节）
+    if (ceilingScope.allowedIdSet && !ceilingScope.allowedIdSet.has(targetChapterId)) {
+      return {
+        scope: ceilingScope,
+        chapterId: ceilingScope.chapterId ?? options.chapterId ?? null,
+      };
+    }
+    const narrowed = narrativeScope(bookId, targetChapterId, null, {
+      branchId: ceilingScope.branchId ?? undefined,
+      viewerCharacterId: ceilingScope.viewerCharacterId ?? undefined,
+      epistemicMode: ceilingScope.epistemicMode ?? undefined,
+      storyTimeOrder: ceilingScope.storyTimeOrder ?? undefined,
+    });
+    return { scope: narrowed, chapterId: targetChapterId };
+  }
+  if (requestedChapterId != null) {
+    return {
+      scope: narrativeScope(bookId, requestedChapterId),
+      chapterId: requestedChapterId,
+    };
+  }
+  return { scope: null, chapterId: null };
+}
+
 async function executeRead(bookId, name, args, options = {}) {
   const safeArgs = args && typeof args === 'object' ? args : {};
-  const chapterId = safeArgs.chapterId !== undefined
+  const requestedChapterId = safeArgs.chapterId !== undefined
     ? safeArgs.chapterId
-    : (safeArgs.chapter_id !== undefined ? safeArgs.chapter_id : (options.chapterId ?? null));
-  const resolveScope = () => options.narrativeScope || (chapterId != null ? narrativeScope(bookId, chapterId) : null);
+    : (safeArgs.chapter_id !== undefined ? safeArgs.chapter_id : null);
+  const chapterId = requestedChapterId !== null ? requestedChapterId : (options.chapterId ?? null);
+  const resolveScoped = () => resolveReadScope(bookId, requestedChapterId, options);
+  const resolveScope = () => resolveScoped().scope;
 
   switch (name) {
     case 'search_story': {
       try {
-        const scope = resolveScope();
+        const { scope, chapterId: effectiveChapterId } = resolveScoped();
         const topK = safeArgs.topK || 3;
         const result = await searchEvidence(bookId, safeArgs.query, {
           topK,
-          chapterId,
+          chapterId: effectiveChapterId,
           narrativeScope: scope,
         });
         const hits = result && Array.isArray(result.hits) ? result.hits : [];
         if (!hits.length) {
           const vecHits = await vectorSearch.search(bookId, safeArgs.query, {
             topK,
-            chapterId,
+            chapterId: effectiveChapterId,
             narrativeScope: scope,
           });
           if (!vecHits.length) return { message: '未检索到相关片段（可能相关章节尚未定稿，可改用 grep_chapters 关键词查）' };

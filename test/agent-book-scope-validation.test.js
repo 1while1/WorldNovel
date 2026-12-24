@@ -293,8 +293,8 @@ test('Agent confirm route does not acquire book:write:0 when action.bookId is nu
 
   const pending = actionStore.create(null, 'create_character', { name: '无书动作' }, { sessionId: 'agent:null-book' });
   const r = await json(http.baseUrl, 'POST', `/api/agent/actions/${pending.id}/confirm`, { approve: true });
-  // Should proceed to executeTool (not 409 BOOK_BUSY) and settle as failed (BOOK_NOT_FOUND)
-  assert.equal(r.status, 200);
-  assert.equal(r.body.status, 'failed');
+  // Should proceed to executeTool (not 409 BOOK_BUSY) and return real 404 BOOK_NOT_FOUND without masking unsettled action as HTTP 200 failed
+  assert.equal(r.status, 404);
   assert.equal(r.body.error.code, 'BOOK_NOT_FOUND');
+  assert.equal(actionStore.get(pending.id).status, 'pending');
 });
