@@ -6,7 +6,7 @@ WorldNovel (世界小说系统) is a local-first writing environment with an AI 
 
 - Start work from `dev` and target pull requests at `dev`.
 - Promote `main` only after explicit maintainer confirmation of stability and successful CI. Promotion uses fast-forward; passing CI does not automatically promote code.
-- Keep the current React, Express and sql.js architecture. Discuss broad redesigns before implementation.
+- Keep the current React, Express and built-in `node:sqlite` architecture. Discuss broad redesigns before implementation.
 - Never run tests, migrations or seed scripts against a user's writing database. Set `NOVEL_DB_FILE` to a fresh temporary path; use a separate port for integration checks.
 - Never commit manuscripts, derived private story examples, databases, backups, logs, real credentials, provider configurations or private screenshots.
 - Use short, independently invented test fixtures. Replacing names in a private story does not make that story a suitable public fixture.
@@ -18,12 +18,15 @@ WorldNovel (世界小说系统) is a local-first writing environment with an AI 
 |---|---|
 | Application setup | `server/index.js`, `server/app.js`, `server/db.js` |
 | React shell and navigation | `frontend/entry.jsx`, `frontend/AppRouter.jsx`, `frontend/pages/` |
-| Writing conversations | `server/routes/chat.js`, `server/chat/`, `frontend/lib/chat-transport.js` |
+| Writing conversations | `server/routes/chat.js`, `server/chat/`, `frontend/lib/chat-transport.js`, `frontend/lib/chat-event-hub.js` |
 | Agent tools and permissions | `server/agent/`, `server/tools/registry.js`, `server/tools/profiles/` |
-| Context assembly | `server/context/`, `server/contextBudget.js` |
-| Local retrieval | `server/vector/`, `server/evidence/` |
+| Context assembly | `server/context/`, `server/context/providers/scene.js`, `server/contextBudget.js` |
+| Local retrieval & evidence | `server/vector/`, `server/evidence/`, `server/routes/evidence.js` |
 | Conversations and compression | `server/conversations/` |
-| Story state and proposals | `server/domain/`, `server/resources/` |
+| Story state, ontology & proposals | `server/domain/`, `server/resources/`, `server/routes/world.js`, `server/routes/ledger.js` |
+| Scenes, branches & epistemic isolation | `server/routes/scenes.js`, `server/routes/branches.js`, `server/routes/epistemic.js` |
+| Multi-agent simulation | `server/simulation/`, `server/routes/simulation.js` |
+| World Studio frontend panels | `frontend/lib/world-model-api.js`, `frontend/components/DirectorSimulationPanel.jsx`, `frontend/components/CausalTimelinePanel.jsx`, `frontend/components/WorldWorkbenchPanel.jsx`, `frontend/components/WorldOntologyPanel.jsx`, `frontend/components/ScenesBranchesPanel.jsx`, `frontend/components/EpistemicInspectorPanel.jsx`, `frontend/components/ConsistencyVerifierPanel.jsx`, `frontend/components/RelationMap.jsx` |
 | Style tooling | `server/style/`, `tools/distill/` |
 | Schema changes | `server/migrations/`, `test/db-migrations.test.js` |
 
