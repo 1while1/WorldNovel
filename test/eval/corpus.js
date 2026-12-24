@@ -582,10 +582,12 @@ function seedGoldenCorpus(db, options = {}) {
     );
   });
 
-  // Ground-truth manifest for all 4 evaluators
+  // Ground-truth manifest for all evaluators (clamped safely for 20-50 chapter runs)
+  const extChA = chapters[Math.min(23, Math.max(0, chapters.length - 2))];
+  const extChB = chapters[Math.min(29, Math.max(0, chapters.length - 1))];
   const extractionCases = [
     {
-      chapter: chapters[23], // Ch24
+      chapter: extChA, // Ch24 (or Ch19 when chapters=20)
       expectedProposals: [
         {
           title: '林栖舟转赴南珊瑚港',
@@ -635,7 +637,7 @@ function seedGoldenCorpus(db, options = {}) {
       ],
     },
     {
-      chapter: chapters[29], // Ch30
+      chapter: extChB, // Ch30 (or Ch20 when chapters=20)
       expectedProposals: [
         {
           title: '北极星哨站失联电报线索回收',

@@ -9,6 +9,7 @@
     "build": "vite build",
     "test": "node --test --test-concurrency=1 test/*.test.js test/api/*.test.js",
     "eval": "node test/eval/run-eval.js",
+    "test:acceptance": "node tools/run-world-model-acceptance.js",
     "test:fe": "vitest run",
     "test:e2e": "node tools/e2e-test.js",
     "test:db": "node --test --test-concurrency=1 test/db-migrations.test.js",

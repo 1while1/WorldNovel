@@ -1,4 +1,5 @@
 const { performance } = require('node:perf_hooks');
+const ftsIndex = require('../../server/evidence/ftsIndex');
 const graphIndex = require('../../server/evidence/graphIndex');
 const graphRag = require('../../server/evidence/graphRag');
 const { searchEvidence } = require('../../server/evidence/search');
@@ -29,11 +30,16 @@ async function runGraphRagLatencyEval(db, options = {}) {
   const { bookId } = scaleCorpus;
 
   graphRag.resetGraphCache();
+  ftsIndex.resetFtsCache();
 
-  // 1. Hydrate persistent SQLite graph index and measure entity admission rate
+  // 1. Hydrate persistent SQLite graph index & FTS5 lexical index and measure entity admission rate
   const hydrateStart = performance.now();
   graphIndex.hydrateBookGraph(bookId);
   const hydrateMs = Number((performance.now() - hydrateStart).toFixed(2));
+
+  const ftsHydrateStart = performance.now();
+  ftsIndex.syncBookFts(bookId);
+  const ftsHydrateMs = Number((performance.now() - ftsHydrateStart).toFixed(2));
 
   const totalNodes = Number(
     db.get('SELECT COUNT(*) AS n FROM graph_nodes WHERE book_id = ?', [bookId]).n
@@ -138,6 +144,11 @@ async function runGraphRagLatencyEval(db, options = {}) {
   }
 
   // 4. Benchmark full offline searchEvidence (structured + FTS5 + draft + GraphRAG PPR)
+  // Sync FTS5 incremental mutations from step 2 before timing steady-state searchEvidence queries
+  const ftsIncStart = performance.now();
+  ftsIndex.syncBookFts(bookId);
+  const ftsIncrementalSyncMs = Number((performance.now() - ftsIncStart).toFixed(2));
+
   const queries = [
     '沧溟星枢仪 玄冰观潮台',
     '裴沧澜 谢听风 启仪',
@@ -173,6 +184,8 @@ async function runGraphRagLatencyEval(db, options = {}) {
     },
     entityAdmissionRate: Number(entityAdmissionRate.toFixed(4)),
     hydrateMs,
+    ftsHydrateMs,
+    ftsIncrementalSyncMs,
     incrementalUpdate: {
       overall: summarizeLatencies(allIncrementalSamples),
       entity: summarizeLatencies(entityUpdateSamples),

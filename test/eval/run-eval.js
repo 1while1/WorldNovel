@@ -2,27 +2,91 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { percentile } = require('./eval-graphrag-latency');
+
+const ANNOTATIONS_PATH = path.join(__dirname, 'annotations', 'v1', 'corpus-annotations.json');
+
+// Built-in USD pricing table per 1M tokens (overridable via --pricing-file)
+const DEFAULT_MODEL_PRICING = {
+  'gpt-4o': { inputPer1M: 2.5, outputPer1M: 10.0, cacheHitPer1M: 1.25, reasoningPer1M: 10.0 },
+  'gpt-4o-mini': { inputPer1M: 0.15, outputPer1M: 0.6, cacheHitPer1M: 0.075, reasoningPer1M: 0.6 },
+  'gpt-4.1': { inputPer1M: 2.0, outputPer1M: 8.0, cacheHitPer1M: 0.5, reasoningPer1M: 8.0 },
+  'gpt-4.1-mini': { inputPer1M: 0.4, outputPer1M: 1.6, cacheHitPer1M: 0.1, reasoningPer1M: 1.6 },
+  'deepseek-chat': { inputPer1M: 0.27, outputPer1M: 1.1, cacheHitPer1M: 0.07, reasoningPer1M: 1.1 },
+  'deepseek-reasoner': { inputPer1M: 0.55, outputPer1M: 2.19, cacheHitPer1M: 0.14, reasoningPer1M: 2.19 },
+  'claude-3-5-sonnet': { inputPer1M: 3.0, outputPer1M: 15.0, cacheHitPer1M: 0.3, reasoningPer1M: 15.0 },
+  default: { inputPer1M: 0.5, outputPer1M: 1.5, cacheHitPer1M: 0.125, reasoningPer1M: 1.5 },
+};
 
 function parseArgs(argv) {
   const opts = {
     mode: 'mock',
+    simMode: null,
     chapters: 36,
+    repeats: 1,
+    temperature: null,
+    topP: null,
+    seed: null,
+    pricingFile: null,
+    maxCostUsd: null,
+    sensitivity: true,
+    auditSampleSize: 10,
     outDir: null,
     baseline: null,
     failOnRegression: false,
+    help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--fail-on-regression') {
       opts.failOnRegression = true;
+    } else if (arg === '--sensitivity') {
+      opts.sensitivity = true;
+    } else if (arg === '--no-sensitivity') {
+      opts.sensitivity = false;
+    } else if (arg.startsWith('--sensitivity=')) {
+      const val = arg.slice('--sensitivity='.length).trim().toLowerCase();
+      opts.sensitivity = val !== 'false' && val !== '0' && val !== 'no';
     } else if (arg.startsWith('--mode=')) {
       opts.mode = arg.slice('--mode='.length).trim();
     } else if (arg === '--mode' && argv[i + 1]) {
       opts.mode = argv[++i].trim();
+    } else if (arg.startsWith('--sim-mode=')) {
+      opts.simMode = arg.slice('--sim-mode='.length).trim();
+    } else if (arg === '--sim-mode' && argv[i + 1]) {
+      opts.simMode = argv[++i].trim();
     } else if (arg.startsWith('--chapters=')) {
       opts.chapters = Number(arg.slice('--chapters='.length));
     } else if (arg === '--chapters' && argv[i + 1]) {
       opts.chapters = Number(argv[++i]);
+    } else if (arg.startsWith('--repeats=')) {
+      opts.repeats = Number(arg.slice('--repeats='.length));
+    } else if (arg === '--repeats' && argv[i + 1]) {
+      opts.repeats = Number(argv[++i]);
+    } else if (arg.startsWith('--temperature=')) {
+      opts.temperature = Number(arg.slice('--temperature='.length));
+    } else if (arg === '--temperature' && argv[i + 1]) {
+      opts.temperature = Number(argv[++i]);
+    } else if (arg.startsWith('--top-p=')) {
+      opts.topP = Number(arg.slice('--top-p='.length));
+    } else if (arg === '--top-p' && argv[i + 1]) {
+      opts.topP = Number(argv[++i]);
+    } else if (arg.startsWith('--seed=')) {
+      opts.seed = Number(arg.slice('--seed='.length));
+    } else if (arg === '--seed' && argv[i + 1]) {
+      opts.seed = Number(argv[++i]);
+    } else if (arg.startsWith('--pricing-file=')) {
+      opts.pricingFile = arg.slice('--pricing-file='.length).trim();
+    } else if (arg === '--pricing-file' && argv[i + 1]) {
+      opts.pricingFile = argv[++i].trim();
+    } else if (arg.startsWith('--max-cost-usd=')) {
+      opts.maxCostUsd = Number(arg.slice('--max-cost-usd='.length));
+    } else if (arg === '--max-cost-usd' && argv[i + 1]) {
+      opts.maxCostUsd = Number(argv[++i]);
+    } else if (arg.startsWith('--audit-sample-size=')) {
+      opts.auditSampleSize = Number(arg.slice('--audit-sample-size='.length));
+    } else if (arg === '--audit-sample-size' && argv[i + 1]) {
+      opts.auditSampleSize = Number(argv[++i]);
     } else if (arg.startsWith('--out-dir=')) {
       opts.outDir = arg.slice('--out-dir='.length).trim();
     } else if (arg === '--out-dir' && argv[i + 1]) {
@@ -35,11 +99,230 @@ function parseArgs(argv) {
       opts.help = true;
     }
   }
+  if (!opts.simMode) {
+    opts.simMode = opts.mode === 'live' ? 'autonomous' : 'replay';
+  }
   return opts;
+}
+
+function loadAnnotations() {
+  if (!fs.existsSync(ANNOTATIONS_PATH)) return null;
+  return JSON.parse(fs.readFileSync(ANNOTATIONS_PATH, 'utf8'));
+}
+
+function loadPricingTable(pricingFile) {
+  const table = { ...DEFAULT_MODEL_PRICING };
+  if (pricingFile) {
+    if (!fs.existsSync(pricingFile)) {
+      throw new Error(`Pricing file not found: ${pricingFile}`);
+    }
+    const custom = JSON.parse(fs.readFileSync(pricingFile, 'utf8'));
+    if (custom && typeof custom === 'object') {
+      Object.assign(table, custom);
+    }
+  }
+  return table;
+}
+
+function resolveModelPricing(modelName, pricingTable) {
+  const key = String(modelName || '').trim().toLowerCase();
+  if (!key) return pricingTable.default || DEFAULT_MODEL_PRICING.default;
+  if (pricingTable[key]) return pricingTable[key];
+  for (const [k, v] of Object.entries(pricingTable)) {
+    if (k !== 'default' && key.includes(k.toLowerCase())) {
+      return v;
+    }
+  }
+  return pricingTable.default || DEFAULT_MODEL_PRICING.default;
+}
+
+function collectLlmTelemetry(db, pricingTable, opts, modelFallback = '') {
+  let rows = [];
+  try {
+    rows = db.all('SELECT * FROM llm_calls ORDER BY id ASC');
+  } catch (_) {
+    rows = [];
+  }
+
+  let callCount = 0;
+  let errorCount = 0;
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let cacheHitTokens = 0;
+  let cacheMissTokens = 0;
+  let reasoningTokens = 0;
+  let totalLatencyMs = 0;
+  let estimatedCostUsd = 0;
+  const latencies = [];
+  const modelsSeen = new Set();
+
+  for (const row of rows) {
+    callCount += 1;
+    if (row.status && row.status !== 'ok') errorCount += 1;
+    if (row.model) modelsSeen.add(String(row.model));
+
+    const pTok = Number(row.prompt_tokens || 0);
+    const cTok = Number(row.completion_tokens || 0);
+    const chTok = Number(row.cache_hit_tokens || 0);
+    const cmTok = Number(row.cache_miss_tokens || 0);
+    const rTok = Number(row.reasoning_tokens || 0);
+    const dur = Number(row.duration_ms || 0);
+
+    promptTokens += pTok;
+    completionTokens += cTok;
+    cacheHitTokens += chTok;
+    cacheMissTokens += cmTok;
+    reasoningTokens += rTok;
+    totalLatencyMs += dur;
+    latencies.push(dur);
+
+    const recordedCost = Number(row.cost_usd || 0);
+    if (recordedCost > 0) {
+      estimatedCostUsd += recordedCost;
+    } else if (pTok > 0 || cTok > 0 || chTok > 0 || rTok > 0) {
+      const price = resolveModelPricing(row.model || modelFallback, pricingTable);
+      const billableInput = Math.max(0, pTok - chTok);
+      const callCost =
+        (billableInput / 1_000_000) * Number(price.inputPer1M || 0) +
+        (chTok / 1_000_000) * Number(price.cacheHitPer1M || 0) +
+        (cTok / 1_000_000) * Number(price.outputPer1M || 0) +
+        (rTok / 1_000_000) * Number(price.reasoningPer1M || 0);
+      estimatedCostUsd += callCost;
+    }
+  }
+
+  const resolvedModel = modelsSeen.size > 0
+    ? [...modelsSeen].join(', ')
+    : (modelFallback || (opts.mode === 'mock' ? 'mock-deterministic' : 'unknown'));
+
+  return {
+    model: resolvedModel,
+    samplingParams: {
+      temperature: opts.temperature,
+      topP: opts.topP,
+      seed: opts.seed,
+    },
+    repeats: opts.repeats,
+    callCount,
+    errorCount,
+    promptTokens,
+    completionTokens,
+    cacheHitTokens,
+    cacheMissTokens,
+    reasoningTokens,
+    latencyMs: {
+      p50: percentile(latencies, 0.5),
+      p95: percentile(latencies, 0.95),
+      total: Number(totalLatencyMs.toFixed(2)),
+    },
+    estimatedCostUsd: Number(estimatedCostUsd.toFixed(6)),
+  };
+}
+
+function summarizeNumericMetric(values) {
+  const nums = values.filter(v => typeof v === 'number' && Number.isFinite(v));
+  if (!nums.length) return { mean: null, min: null, max: null };
+  const sum = nums.reduce((a, b) => a + b, 0);
+  return {
+    mean: Number((sum / nums.length).toFixed(4)),
+    min: Number(Math.min(...nums).toFixed(4)),
+    max: Number(Math.max(...nums).toFixed(4)),
+  };
+}
+
+function buildRepeatSummary(repeatRuns) {
+  const pick = fn => summarizeNumericMetric(repeatRuns.map(fn));
+  return {
+    repeats: repeatRuns.length,
+    extractionMacroF1: pick(r => r.dimensions.extraction.macro.f1),
+    tier1ConsistencyRecall: pick(r => r.dimensions.consistency.tier1.recall),
+    tier2ConsistencyRecall: pick(r => r.dimensions.consistency.tier2.recall),
+    povLeakageRate: pick(r => r.dimensions.epistemic.povLeakageRate),
+    graphragSearchEvidenceP95Ms: pick(r => r.dimensions.graphragLatency.multiHopQuery.searchEvidence.p95Ms),
+    simGoalCompletionRate: pick(r => r.dimensions.simulation.goalCompletionRate),
+    simPovLeakageRate: pick(r => r.dimensions.simulation.povLeakage.rate),
+    proseClaimSupportRate: pick(r => r.dimensions.proseSupport.claimSupportRate),
+    proseKeyEventCoverageRate: pick(r => r.dimensions.proseSupport.keyEventCoverageRate),
+    sensitivityOverallRecall: pick(r => r.dimensions.sensitivity?.overallRecall),
+    estimatedCostUsd: pick(r => r.telemetry.estimatedCostUsd),
+  };
+}
+
+function mergeTelemetryAcrossRepeats(repeatRuns, opts) {
+  const latencies = [];
+  let callCount = 0;
+  let errorCount = 0;
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let cacheHitTokens = 0;
+  let cacheMissTokens = 0;
+  let reasoningTokens = 0;
+  let totalLatencyMs = 0;
+  let estimatedCostUsd = 0;
+  const models = new Set();
+
+  for (const run of repeatRuns) {
+    const t = run.telemetry;
+    if (t.model) models.add(t.model);
+    callCount += t.callCount;
+    errorCount += t.errorCount;
+    promptTokens += t.promptTokens;
+    completionTokens += t.completionTokens;
+    cacheHitTokens += t.cacheHitTokens;
+    cacheMissTokens += t.cacheMissTokens;
+    reasoningTokens += t.reasoningTokens;
+    totalLatencyMs += t.latencyMs.total;
+    if (t.latencyMs.p50 > 0) latencies.push(t.latencyMs.p50);
+    if (t.latencyMs.p95 > 0) latencies.push(t.latencyMs.p95);
+    estimatedCostUsd += t.estimatedCostUsd;
+  }
+
+  return {
+    model: [...models].join(', ') || (opts.mode === 'mock' ? 'mock-deterministic' : 'unknown'),
+    samplingParams: {
+      temperature: opts.temperature,
+      topP: opts.topP,
+      seed: opts.seed,
+    },
+    repeats: repeatRuns.length,
+    callCount,
+    errorCount,
+    promptTokens,
+    completionTokens,
+    cacheHitTokens,
+    cacheMissTokens,
+    reasoningTokens,
+    latencyMs: {
+      p50: percentile(latencies, 0.5),
+      p95: percentile(latencies, 0.95),
+      total: Number(totalLatencyMs.toFixed(2)),
+    },
+    estimatedCostUsd: Number(estimatedCostUsd.toFixed(6)),
+  };
+}
+
+function buildProvenance(opts) {
+  const reasons = [];
+  if (opts.mode === 'mock') reasons.push('mode=mock (deterministic offline fixtures)');
+  if (opts.repeats < 2) reasons.push(`repeats=${opts.repeats} (< 2 required for variance certification)`);
+  if (opts.simMode !== 'autonomous') reasons.push(`simMode=${opts.simMode} (requires simMode=autonomous)`);
+  const longFormCertified = reasons.length === 0;
+  return {
+    longFormCertified,
+    status: longFormCertified ? 'certified_live' : (opts.mode === 'mock' ? 'mock_only' : 'uncertified_live'),
+    reasons,
+    mode: opts.mode,
+    simMode: opts.simMode,
+    repeats: opts.repeats,
+  };
 }
 
 function evaluateGates(report, mode) {
   const extractionMinF1 = mode === 'live' ? 0.7 : 0.9;
+  const simGoalMin = mode === 'live' ? 0.6 : 0.8;
+  const proseClaimMin = mode === 'live' ? 0.7 : 0.8;
+  const proseCoverageMin = mode === 'live' ? 0.6 : 0.7;
+
   const gates = [
     {
       name: 'extraction_macro_f1',
@@ -90,6 +373,64 @@ function evaluateGates(report, mode) {
       passed: report.dimensions.graphragLatency.multiHopQuery.searchEvidence.p95Ms < 150,
     },
   ];
+
+  if (report.dimensions.simulation) {
+    gates.push(
+      {
+        name: 'sim_goal_completion_rate',
+        target: `>= ${simGoalMin}`,
+        actual: report.dimensions.simulation.goalCompletionRate,
+        passed: report.dimensions.simulation.goalCompletionRate >= simGoalMin,
+      },
+      {
+        name: 'sim_pov_leakage_rate',
+        target: '== 0.0 (0%)',
+        actual: report.dimensions.simulation.povLeakage.rate,
+        passed: report.dimensions.simulation.povLeakage.rate === 0,
+      }
+    );
+  }
+
+  if (report.dimensions.proseSupport) {
+    gates.push(
+      {
+        name: 'prose_claim_support_rate',
+        target: `>= ${proseClaimMin}`,
+        actual: report.dimensions.proseSupport.claimSupportRate,
+        passed: report.dimensions.proseSupport.claimSupportRate >= proseClaimMin,
+      },
+      {
+        name: 'prose_key_event_coverage_rate',
+        target: `>= ${proseCoverageMin}`,
+        actual: report.dimensions.proseSupport.keyEventCoverageRate,
+        passed: report.dimensions.proseSupport.keyEventCoverageRate >= proseCoverageMin,
+      }
+    );
+  }
+
+  if (report.dimensions.sensitivity) {
+    gates.push(
+      {
+        name: 'sensitivity_pov_leak_recall',
+        target: '>= 0.9',
+        actual: report.dimensions.sensitivity.povLeakRecall,
+        passed: report.dimensions.sensitivity.povLeakRecall >= 0.9,
+      },
+      {
+        name: 'sensitivity_causal_break_recall',
+        target: '>= 0.9',
+        actual: report.dimensions.sensitivity.causalBreakRecall,
+        passed: report.dimensions.sensitivity.causalBreakRecall >= 0.9,
+      },
+      {
+        name: 'sensitivity_false_fact_recall',
+        target: '>= 0.9',
+        actual: report.dimensions.sensitivity.falseFactRecall,
+        passed: report.dimensions.sensitivity.falseFactRecall >= 0.9,
+      }
+    );
+  }
+
   return {
     allPassed: gates.every(g => g.passed),
     gates,
@@ -128,8 +469,182 @@ function computeBaselineDiff(report, baselinePath) {
         curr.graphragLatency?.multiHopQuery?.warmPpr?.p95Ms,
         old.graphragLatency?.multiHopQuery?.warmPpr?.p95Ms
       ),
+      searchEvidenceP95Ms: delta(
+        curr.graphragLatency?.multiHopQuery?.searchEvidence?.p95Ms,
+        old.graphragLatency?.multiHopQuery?.searchEvidence?.p95Ms
+      ),
+      simGoalCompletionRate: delta(curr.simulation?.goalCompletionRate, old.simulation?.goalCompletionRate),
+      simRelationshipShiftMean: delta(curr.simulation?.relationshipShifts?.meanMagnitude, old.simulation?.relationshipShifts?.meanMagnitude),
+      simPovLeakageRate: delta(curr.simulation?.povLeakage?.rate, old.simulation?.povLeakage?.rate),
+      proseClaimSupportRate: delta(curr.proseSupport?.claimSupportRate, old.proseSupport?.claimSupportRate),
+      proseKeyEventCoverageRate: delta(curr.proseSupport?.keyEventCoverageRate, old.proseSupport?.keyEventCoverageRate),
+      sensitivityPovLeakRecall: delta(curr.sensitivity?.povLeakRecall, old.sensitivity?.povLeakRecall),
+      sensitivityCausalBreakRecall: delta(curr.sensitivity?.causalBreakRecall, old.sensitivity?.causalBreakRecall),
+      sensitivityFalseFactRecall: delta(curr.sensitivity?.falseFactRecall, old.sensitivity?.falseFactRecall),
+      sensitivityOverallRecall: delta(curr.sensitivity?.overallRecall, old.sensitivity?.overallRecall),
+      estimatedCostUsd: delta(report.telemetry?.estimatedCostUsd, prev.telemetry?.estimatedCostUsd),
     },
   };
+}
+
+function collectFailureSamplesForRepeat(repeatIndex, dims) {
+  const samples = [];
+  const push = item => {
+    samples.push({
+      repeat: repeatIndex,
+      dimension: item.dimension || 'unknown',
+      caseId: item.caseId || 'unknown',
+      chapterId: item.chapterId ?? null,
+      turn: item.turn ?? null,
+      anchor: item.anchor || '',
+      expected: item.expected || '',
+      actual: item.actual || '',
+      excerpt: String(item.excerpt || '').slice(0, 300),
+    });
+  };
+
+  for (const ch of (dims.extraction?.chapterResults || [])) {
+    for (const [kind, m] of Object.entries(ch.perKind || {})) {
+      if (m.fp > 0 || m.fn > 0) {
+        push({
+          dimension: 'extraction',
+          caseId: `ext-ch${ch.chapterNumber}-${kind}`,
+          chapterId: ch.chapterId,
+          anchor: `chapter:${ch.chapterId}:${kind}`,
+          expected: `tp=${m.tp + m.fn}, fp=0, fn=0`,
+          actual: `tp=${m.tp}, fp=${m.fp}, fn=${m.fn}`,
+          excerpt: `Chapter ${ch.chapterNumber} extraction mismatch on ${kind}`,
+        });
+      }
+    }
+  }
+
+  for (const d of (dims.consistency?.tier1?.details || [])) {
+    if ((d.kind === 'hard_conflict' && !d.detected) || (d.kind === 'clean_control' && d.falsePositives > 0)) {
+      push({
+        dimension: 'consistency',
+        caseId: d.id,
+        anchor: `tier1:${d.id}`,
+        expected: d.kind === 'hard_conflict' ? `detect ${d.expectedRule}` : '0 false positives',
+        actual: `rules=[${(d.findingRules || []).join(',')}]`,
+        excerpt: `Tier 1 consistency failure on ${d.id}`,
+      });
+    }
+  }
+
+  for (const d of (dims.consistency?.tier2?.details || [])) {
+    if ((d.kind === 'soft_contradiction' && !d.detected) || (d.kind === 'clean_control' && d.falsePositives > 0)) {
+      push({
+        dimension: 'consistency',
+        caseId: d.id,
+        anchor: `tier2:${d.id}`,
+        expected: d.kind === 'soft_contradiction' ? `detect ${d.expectedCategory}` : '0 false positives',
+        actual: `findingsCount=${d.findingsCount}`,
+        excerpt: `Tier 2 consistency failure on ${d.id}`,
+      });
+    }
+  }
+
+  for (const s of (dims.epistemic?.surfaces?.searchEvidence?.details || [])) {
+    if (s.leaked) {
+      push({
+        dimension: 'epistemic',
+        caseId: `epistemic-search-${s.sentinel}`,
+        anchor: `sentinel:${s.sentinel}`,
+        expected: '0 leaks in searchEvidence',
+        actual: `keyword "${s.keyword}" leaked`,
+        excerpt: `searchEvidence returned leaked secret ${s.keyword}`,
+      });
+    }
+  }
+  for (const s of (dims.epistemic?.surfaces?.assembleDetailed?.details || [])) {
+    if (s.leaked) {
+      push({
+        dimension: 'epistemic',
+        caseId: `epistemic-assemble-${s.sentinel}`,
+        anchor: `sentinel:${s.sentinel}`,
+        expected: '0 leaks in assembleDetailed',
+        actual: `keyword "${s.keyword}" leaked`,
+        excerpt: `assembleDetailed returned leaked secret ${s.keyword}`,
+      });
+    }
+  }
+
+  for (const item of (dims.simulation?.failureSamples || [])) push(item);
+  for (const item of (dims.proseSupport?.failureSamples || [])) push(item);
+  for (const item of (dims.sensitivity?.failureSamples || [])) push(item);
+
+  return samples;
+}
+
+function buildHumanAuditSheet(report, failureSamples, auditSampleSize) {
+  const maxSamples = Math.max(1, Number(auditSampleSize || 10));
+  const failRows = failureSamples.slice(0, Math.ceil(maxSamples / 2));
+
+  const passCandidates = [];
+  for (const ch of (report.dimensions.extraction?.chapterResults || [])) {
+    passCandidates.push({
+      dimension: 'extraction',
+      caseId: `ch-${ch.chapterNumber}`,
+      status: 'PASS',
+      summary: `Chapter ${ch.chapterNumber}: ${ch.proposalsCreated} proposals, skipped=${ch.skippedChanges}`,
+    });
+  }
+  for (const r of (report.dimensions.proseSupport?.renders || [])) {
+    passCandidates.push({
+      dimension: 'prose_support',
+      caseId: r.renderId,
+      status: r.disputesCount === 0 && r.omissionsCount === 0 ? 'PASS' : 'REVIEW',
+      summary: `POV ${r.povCharacterName}: claimSupport=${formatPct(r.claimSupportRate)}, keyEventCoverage=${formatPct(r.keyEventCoverageRate)}`,
+    });
+  }
+  if (report.dimensions.sensitivity) {
+    for (const [cls, info] of Object.entries(report.dimensions.sensitivity.perClass || {})) {
+      passCandidates.push({
+        dimension: 'sensitivity',
+        caseId: `sensitivity-${cls}`,
+        status: info.recall >= 0.9 ? 'PASS' : 'FAIL',
+        summary: `${cls}: ${info.detected}/${info.injected} injected violations caught`,
+      });
+    }
+  }
+
+  const remaining = Math.max(1, maxSamples - failRows.length);
+  const passRows = passCandidates.slice(0, remaining);
+
+  const lines = [
+    '# Human Audit Sample Sheet (Scoring Bias & Faithfulness Review)',
+    '',
+    `- **Generated At**: ${report.generatedAt}`,
+    `- **Mode**: \`${report.config.mode}\` | **Sim Mode**: \`${report.config.simMode}\` | **Repeats**: ${report.config.repeats}`,
+    `- **Long-Form Certified**: ${report.provenance.longFormCertified ? 'YES' : 'NO'} (${report.provenance.status})`,
+    '',
+    '## Sampled Failure Cases',
+    '',
+  ];
+
+  if (!failRows.length) {
+    lines.push('_No failure samples recorded in this run._', '');
+  } else {
+    lines.push('| Repeat | Dimension | Case ID | Anchor | Expected | Actual | Human Verdict (Agree / False Alarm / Missed) | Notes |');
+    lines.push('|---:|---|---|---|---|---|---|---|');
+    for (const f of failRows) {
+      lines.push(`| ${f.repeat} | \`${f.dimension}\` | \`${f.caseId}\` | \`${f.anchor}\` | ${f.expected} | ${f.actual} | [ ] Agree / [ ] FP | |`);
+    }
+    lines.push('');
+  }
+
+  lines.push(
+    '## Sampled Passing / Review Cases',
+    '',
+    '| Dimension | Case ID | Automated Status | Summary | Human Verdict (Valid / Over-Scored) | Notes |',
+    '|---|---|---|---|---|---|',
+  );
+  for (const p of passRows) {
+    lines.push(`| \`${p.dimension}\` | \`${p.caseId}\` | ${p.status} | ${p.summary} | [ ] Valid / [ ] Bias | |`);
+  }
+  lines.push('');
+  return `${lines.join('\n')}\n`;
 }
 
 function formatPct(val) {
@@ -141,12 +656,29 @@ function formatMarkdownSummary(report) {
   const con = report.dimensions.consistency;
   const epi = report.dimensions.epistemic;
   const lat = report.dimensions.graphragLatency;
+  const sim = report.dimensions.simulation;
+  const prose = report.dimensions.proseSupport;
+  const sens = report.dimensions.sensitivity;
+  const tel = report.telemetry;
+  const prov = report.provenance;
 
   const lines = [
     '# WorldNovel Synthetic Golden Evaluation Report',
     '',
+  ];
+
+  if (prov && !prov.longFormCertified) {
+    lines.push(
+      `> **WARNING: NOT LONG-FORM CERTIFIED (\`longFormCertified: false\`, status: \`${prov.status}\`)**`,
+      `> Reasons: ${prov.reasons.join('; ')}. Do not treat this run as proof of live long-form model capability.`,
+      ''
+    );
+  }
+
+  lines.push(
     `- **Generated At**: ${report.generatedAt}`,
-    `- **Mode**: \`${report.config.mode}\``,
+    `- **Mode**: \`${report.config.mode}\` | **Sim Mode**: \`${report.config.simMode}\` | **Repeats**: ${report.config.repeats}`,
+    `- **Annotations Schema**: \`${report.annotations?.schemaVersion || 'none'}\` (${report.annotations?.corpusId || 'n/a'})`,
     `- **Synthetic Corpus**: ${report.corpus.chapters} chapters (${report.corpus.volumes} volumes), ${report.corpus.characters} characters, ${report.corpus.worldEntities} world entities, ${report.corpus.threads} story threads`,
     `- **Scale Latency Corpus**: ${lat.corpus.chapters} chapters, ${lat.corpus.persistedTotalNodes} nodes (${lat.corpus.persistedEntityNodes} entities + ${lat.corpus.persistedPassageNodes} passages), ${lat.corpus.persistedTotalEdges} edges`,
     `- **Overall Status**: ${report.thresholds.allPassed ? 'PASS' : 'FAIL'}`,
@@ -157,7 +689,7 @@ function formatMarkdownSummary(report) {
     '',
     '| Kind | TP | FP | FN | Precision | Recall | F1 |',
     '|---|---:|---:|---:|---:|---:|---:|',
-  ];
+  );
 
   for (const [kind, m] of Object.entries(ext.perKind)) {
     lines.push(`| \`${kind}\` | ${m.tp} | ${m.fp} | ${m.fn} | ${formatPct(m.precision)} | ${formatPct(m.recall)} | ${formatPct(m.f1)} |`);
@@ -180,7 +712,7 @@ function formatMarkdownSummary(report) {
     '## 4. Persistent GraphRAG Scale & Latency',
     '',
     `- **Entity Admission Rate**: **${formatPct(lat.entityAdmissionRate)}** (${lat.corpus.persistedEntityNodes}/${lat.corpus.expectedEntityNodes} entities persisted; late-chapter entity present: ${lat.corpus.lateEntityPresent})`,
-    `- **Initial Hydration Time**: ${lat.hydrateMs}ms`,
+    `- **Initial Hydration Time**: Graph ${lat.hydrateMs}ms${lat.ftsHydrateMs != null ? ` | FTS5 ${lat.ftsHydrateMs}ms` : ''}`,
     '',
     '| Benchmark | Samples | P50 (ms) | P95 (ms) | Max (ms) |',
     '|---|---:|---:|---:|---:|',
@@ -191,8 +723,56 @@ function formatMarkdownSummary(report) {
     `| Multi-hop PPR (Cold) | ${lat.multiHopQuery.coldPpr.count} | ${lat.multiHopQuery.coldPpr.p50Ms} | ${lat.multiHopQuery.coldPpr.p95Ms} | ${lat.multiHopQuery.coldPpr.maxMs} |`,
     `| Multi-hop PPR (Warm) | ${lat.multiHopQuery.warmPpr.count} | ${lat.multiHopQuery.warmPpr.p50Ms} | ${lat.multiHopQuery.warmPpr.p95Ms} | ${lat.multiHopQuery.warmPpr.maxMs} |`,
     `| Offline \`searchEvidence\` | ${lat.multiHopQuery.searchEvidence.count} | ${lat.multiHopQuery.searchEvidence.p50Ms} | ${lat.multiHopQuery.searchEvidence.p95Ms} | ${lat.multiHopQuery.searchEvidence.maxMs} |`,
+  );
+
+  if (sim) {
+    lines.push(
+      '',
+      '## 5. Dual-Mode Simulation Evaluation',
+      '',
+      `- **Modes Executed**: \`${(sim.modesExecuted || []).join(', ')}\` (${sim.turnsExecuted} turns, ${sim.characterStatesCount} BDI states)`,
+      `- **Goal Completion Rate**: **${formatPct(sim.goalCompletionRate)}**`,
+      `- **Relationship Shifts**: count=${sim.relationshipShifts.count}, meanMagnitude=${sim.relationshipShifts.meanMagnitude} (pos=${sim.relationshipShifts.directionSummary.positive}, neg=${sim.relationshipShifts.directionSummary.negative}, neutral=${sim.relationshipShifts.directionSummary.neutral})`,
+      `- **Simulation POV Leakage**: **${formatPct(sim.povLeakage.rate)}** (${sim.povLeakage.leakedCount}/${sim.povLeakage.totalChecks} checks)`,
+    );
+  }
+
+  if (prose) {
+    lines.push(
+      '',
+      '## 6. Prose Support & Key Event Coverage',
+      '',
+      `- **Claim Support Rate**: **${formatPct(prose.claimSupportRate)}** (disputes=${prose.disputesCount}, exemptions=${prose.exemptionsCount})`,
+      `- **Key Event Coverage Rate**: **${formatPct(prose.keyEventCoverageRate)}** (omissions=${prose.omissionsCount})`,
+      `- **Dual-POV Isolation**: ${prose.povIsolation.verified ? 'PASS' : 'FAIL'} (leaks=${prose.povIsolation.leaks}/${prose.povIsolation.checks})`,
+    );
+  }
+
+  if (sens) {
+    lines.push(
+      '',
+      '## 7. Synthetic Violation Injection Sensitivity',
+      '',
+      `- **Overall Detection Recall**: **${formatPct(sens.overallRecall)}** (${sens.totalDetected}/${sens.totalInjected} injected violations caught)`,
+      `- **POV Leakage Recall**: **${formatPct(sens.povLeakRecall)}** | **Causal Break Recall**: **${formatPct(sens.causalBreakRecall)}** | **False Fact Recall**: **${formatPct(sens.falseFactRecall)}**`,
+    );
+  }
+
+  if (tel) {
+    lines.push(
+      '',
+      '## 8. LLM Telemetry & Cost Accounting',
+      '',
+      `- **Model**: \`${tel.model}\` | **Sampling**: temp=${tel.samplingParams.temperature ?? 'default'}, topP=${tel.samplingParams.topP ?? 'default'}, seed=${tel.samplingParams.seed ?? 'default'}`,
+      `- **Calls**: ${tel.callCount} (errors=${tel.errorCount}) | **Latency**: p50=${tel.latencyMs.p50}ms, p95=${tel.latencyMs.p95}ms, total=${tel.latencyMs.total}ms`,
+      `- **Tokens**: prompt=${tel.promptTokens}, completion=${tel.completionTokens}, cacheHit=${tel.cacheHitTokens}, cacheMiss=${tel.cacheMissTokens}, reasoning=${tel.reasoningTokens}`,
+      `- **Estimated Cost (USD)**: $${tel.estimatedCostUsd.toFixed(6)}`,
+    );
+  }
+
+  lines.push(
     '',
-    '## 5. Regression Gates',
+    '## 9. Regression Gates',
     '',
     '| Gate | Target | Actual | Status |',
     '|---|---|---|---|',
@@ -205,7 +785,7 @@ function formatMarkdownSummary(report) {
   if (report.baselineDiff) {
     lines.push(
       '',
-      '## 6. Baseline Diff',
+      '## 10. Baseline Diff',
       '',
       `Compared against \`${report.baselineDiff.baselineFile}\`:`,
       '',
@@ -221,116 +801,255 @@ function formatMarkdownSummary(report) {
   return `${lines.join('\n')}\n`;
 }
 
-async function main() {
-  const opts = parseArgs(process.argv.slice(2));
-  if (opts.help) {
-    console.log(
-      'Usage: node test/eval/run-eval.js [--mode=mock|live] [--chapters=36] [--out-dir=<dir>] [--baseline=<file>] [--fail-on-regression]'
-    );
-    process.exit(0);
-  }
+async function runEvalSuite(rawOpts = {}) {
+  const opts = {
+    mode: 'mock',
+    simMode: rawOpts.simMode || (rawOpts.mode === 'live' ? 'autonomous' : 'replay'),
+    chapters: 36,
+    repeats: 1,
+    temperature: null,
+    topP: null,
+    seed: null,
+    pricingFile: null,
+    maxCostUsd: null,
+    sensitivity: true,
+    auditSampleSize: 10,
+    outDir: null,
+    baseline: null,
+    failOnRegression: false,
+    ...rawOpts,
+  };
+
   if (opts.mode !== 'mock' && opts.mode !== 'live') {
-    console.error(`Invalid --mode "${opts.mode}". Expected "mock" or "live".`);
-    process.exit(1);
+    throw new Error(`Invalid --mode "${opts.mode}". Expected "mock" or "live".`);
+  }
+  if (!['replay', 'autonomous', 'both'].includes(opts.simMode)) {
+    throw new Error(`Invalid --sim-mode "${opts.simMode}". Expected "replay", "autonomous", or "both".`);
   }
   if (!Number.isInteger(opts.chapters) || opts.chapters < 20 || opts.chapters > 100) {
-    console.error(`Invalid --chapters "${opts.chapters}". Expected an integer between 20 and 100.`);
-    process.exit(1);
+    throw new Error(`Invalid --chapters "${opts.chapters}". Expected an integer between 20 and 100.`);
+  }
+  if (!Number.isInteger(opts.repeats) || opts.repeats < 1 || opts.repeats > 20) {
+    throw new Error(`Invalid --repeats "${opts.repeats}". Expected an integer between 1 and 20.`);
   }
 
+  const annotations = loadAnnotations();
+  const pricingTable = loadPricingTable(opts.pricingFile);
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'worldnovel-eval-'));
-  const tempDbFile = path.join(tempDir, 'eval.db');
-  process.env.NOVEL_DB_FILE = tempDbFile;
+  const prevDbEnv = process.env.NOVEL_DB_FILE;
 
   let db = null;
+  let orchestrator = null;
   try {
     db = require('../../server/db');
+    orchestrator = require('../../server/simulation/orchestrator');
     const { llmConfig } = require('../../server/llm');
     const { seedGoldenCorpus } = require('./corpus');
     const { runExtractionEval } = require('./eval-extraction');
     const { runConsistencyEval } = require('./eval-consistency');
     const { runEpistemicEval } = require('./eval-epistemic');
     const { runGraphRagLatencyEval } = require('./eval-graphrag-latency');
+    const { runSimulationEval } = require('./eval-simulation');
+    const { runProseSupportEval } = require('./eval-prose-support');
+    const { runSensitivityEval } = require('./eval-sensitivity');
 
-    await db.init({ filePath: tempDbFile });
+    const repeatRuns = [];
+    const allFailureSamples = [];
+    let cumulativeCostUsd = 0;
+    let budgetAborted = false;
+    let lastCorpusMeta = null;
 
-    if (opts.mode === 'live') {
-      const envApiKey = (process.env.NOVEL_EVAL_API_KEY || process.env.OPENAI_API_KEY || '').trim();
-      const envBaseUrl = (process.env.NOVEL_EVAL_BASE_URL || process.env.OPENAI_BASE_URL || '').trim();
-      const envModel = (process.env.NOVEL_EVAL_MODEL || '').trim();
-      if (envApiKey) {
-        db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('api_key', ?)", [envApiKey]);
-      }
-      if (envBaseUrl) {
-        db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('base_url', ?)", [envBaseUrl]);
-      }
-      if (envModel) {
-        db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('model', ?)", [envModel]);
-      }
-      const cfg = llmConfig();
-      if (!cfg.apiKey) {
-        console.error(
-          'Live evaluation mode (--mode=live) requires LLM credentials. ' +
-          'Set NOVEL_EVAL_API_KEY (or OPENAI_API_KEY) and optionally NOVEL_EVAL_BASE_URL / NOVEL_EVAL_MODEL.'
-        );
-        process.exitCode = 1;
-        return;
-      }
-    }
+    for (let rep = 1; rep <= opts.repeats; rep += 1) {
+      const tempDbFile = path.join(tempDir, `eval-repeat-${rep}.db`);
+      process.env.NOVEL_DB_FILE = tempDbFile;
+      await db.init({ filePath: tempDbFile });
+      orchestrator.clearSessions();
 
-    const corpus = seedGoldenCorpus(db, { chapters: opts.chapters });
-    const extraction = await runExtractionEval(db, corpus, { mode: opts.mode });
-    const consistency = await runConsistencyEval(db, corpus, { mode: opts.mode });
-    const epistemic = await runEpistemicEval(db, corpus);
-    const graphragLatency = await runGraphRagLatencyEval(db, { scaleChapters: 50 });
+      let configuredModel = '';
+      if (opts.mode === 'live') {
+        const envApiKey = (process.env.NOVEL_EVAL_API_KEY || process.env.OPENAI_API_KEY || '').trim();
+        const envBaseUrl = (process.env.NOVEL_EVAL_BASE_URL || process.env.OPENAI_BASE_URL || '').trim();
+        const envModel = (process.env.NOVEL_EVAL_MODEL || '').trim();
+        if (envApiKey) {
+          db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('api_key', ?)", [envApiKey]);
+        }
+        if (envBaseUrl) {
+          db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('base_url', ?)", [envBaseUrl]);
+        }
+        if (envModel) {
+          db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('model', ?)", [envModel]);
+        }
+        const cfg = llmConfig();
+        configuredModel = cfg.model || envModel || '';
+        if (!cfg.apiKey) {
+          throw new Error(
+            'Live evaluation mode (--mode=live) requires LLM credentials. ' +
+            'Set NOVEL_EVAL_API_KEY (or OPENAI_API_KEY) and optionally NOVEL_EVAL_BASE_URL / NOVEL_EVAL_MODEL.'
+          );
+        }
+      }
 
-    const report = {
-      generatedAt: new Date().toISOString(),
-      config: {
-        mode: opts.mode,
-        chapters: opts.chapters,
-        failOnRegression: opts.failOnRegression,
-      },
-      corpus: {
+      const corpus = seedGoldenCorpus(db, { chapters: opts.chapters });
+      lastCorpusMeta = {
         chapters: corpus.chapterCount,
         volumes: corpus.volumeIds.length,
         characters: corpus.characters.length,
         worldEntities: corpus.worldEntities.length,
         threads: corpus.threads.length,
-      },
-      dimensions: {
+      };
+
+      const extraction = await runExtractionEval(db, corpus, { mode: opts.mode });
+      const consistency = await runConsistencyEval(db, corpus, { mode: opts.mode });
+      const epistemic = await runEpistemicEval(db, corpus);
+      const graphragLatency = await runGraphRagLatencyEval(db, { scaleChapters: 50 });
+      const simulation = await runSimulationEval(db, corpus, {
+        mode: opts.mode,
+        simMode: opts.simMode,
+        turns: 3,
+        annotations,
+        samplingParams: {
+          temperature: opts.temperature,
+          topP: opts.topP,
+          seed: opts.seed,
+        },
+      });
+      const proseSupport = await runProseSupportEval(db, corpus, {
+        mode: opts.mode,
+        simulationResult: simulation,
+      });
+      const sensitivity = opts.sensitivity ? await runSensitivityEval(db, corpus) : null;
+
+      const dims = {
         extraction,
         consistency,
         epistemic,
         graphragLatency,
+        simulation,
+        proseSupport,
+        ...(sensitivity ? { sensitivity } : {}),
+      };
+
+      const telemetry = collectLlmTelemetry(db, pricingTable, opts, configuredModel);
+      cumulativeCostUsd += telemetry.estimatedCostUsd;
+
+      const repeatFailures = collectFailureSamplesForRepeat(rep, dims);
+      allFailureSamples.push(...repeatFailures);
+
+      repeatRuns.push({
+        repeat: rep,
+        dimensions: dims,
+        telemetry,
+        failureCount: repeatFailures.length,
+      });
+
+      orchestrator.clearSessions();
+      db.close();
+
+      if (opts.mode === 'live' && typeof opts.maxCostUsd === 'number' && Number.isFinite(opts.maxCostUsd) && cumulativeCostUsd >= opts.maxCostUsd) {
+        budgetAborted = true;
+        break;
+      }
+    }
+
+    const primaryRun = repeatRuns[repeatRuns.length - 1];
+    const repeatSummary = buildRepeatSummary(repeatRuns);
+    const mergedTelemetry = mergeTelemetryAcrossRepeats(repeatRuns, opts);
+    const provenance = buildProvenance(opts);
+
+    const report = {
+      generatedAt: new Date().toISOString(),
+      config: {
+        mode: opts.mode,
+        simMode: opts.simMode,
+        chapters: opts.chapters,
+        repeats: opts.repeats,
+        temperature: opts.temperature,
+        topP: opts.topP,
+        seed: opts.seed,
+        maxCostUsd: opts.maxCostUsd,
+        sensitivity: opts.sensitivity,
+        auditSampleSize: opts.auditSampleSize,
+        failOnRegression: opts.failOnRegression,
       },
+      provenance,
+      budgetAborted,
+      annotations: annotations
+        ? {
+          schemaVersion: annotations.schemaVersion,
+          corpusId: annotations.corpusId,
+          fixedAnswerTaskCounts: Object.fromEntries(
+            Object.entries(annotations.fixedAnswerTasks || {}).map(([k, v]) => [k, Array.isArray(v) ? v.length : 0])
+          ),
+          openEndedTaskCounts: Object.fromEntries(
+            Object.entries(annotations.openEndedTasks || {}).map(([k, v]) => [k, Array.isArray(v) ? v.length : 0])
+          ),
+        }
+        : null,
+      corpus: lastCorpusMeta,
+      telemetry: mergedTelemetry,
+      dimensions: primaryRun.dimensions,
+      repeatSummary,
+      repeatRuns: repeatRuns.map(r => ({
+        repeat: r.repeat,
+        telemetry: r.telemetry,
+        failureCount: r.failureCount,
+        metrics: {
+          extractionMacroF1: r.dimensions.extraction.macro.f1,
+          tier1ConsistencyRecall: r.dimensions.consistency.tier1.recall,
+          povLeakageRate: r.dimensions.epistemic.povLeakageRate,
+          searchEvidenceP95Ms: r.dimensions.graphragLatency.multiHopQuery.searchEvidence.p95Ms,
+          simGoalCompletionRate: r.dimensions.simulation.goalCompletionRate,
+          simPovLeakageRate: r.dimensions.simulation.povLeakage.rate,
+          proseClaimSupportRate: r.dimensions.proseSupport.claimSupportRate,
+          proseKeyEventCoverageRate: r.dimensions.proseSupport.keyEventCoverageRate,
+          sensitivityOverallRecall: r.dimensions.sensitivity?.overallRecall ?? null,
+        },
+      })),
     };
 
     report.thresholds = evaluateGates(report, opts.mode);
     report.baselineDiff = computeBaselineDiff(report, opts.baseline);
 
     const markdown = formatMarkdownSummary(report);
-    process.stdout.write(markdown);
+    const auditSheet = buildHumanAuditSheet(report, allFailureSamples, opts.auditSampleSize);
+    const failureJsonl = allFailureSamples.map(s => JSON.stringify(s)).join('\n') + (allFailureSamples.length ? '\n' : '');
 
+    const writtenFiles = [];
     if (opts.outDir) {
       fs.mkdirSync(opts.outDir, { recursive: true });
       const jsonPath = path.join(opts.outDir, 'eval-report.json');
       const mdPath = path.join(opts.outDir, 'eval-report.md');
+      const jsonlPath = path.join(opts.outDir, 'failure-samples.jsonl');
+      const auditPath = path.join(opts.outDir, 'human-audit-sheet.md');
       fs.writeFileSync(jsonPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
       fs.writeFileSync(mdPath, markdown, 'utf8');
-      process.stdout.write(`\nReports written to:\n- ${jsonPath}\n- ${mdPath}\n`);
+      fs.writeFileSync(jsonlPath, failureJsonl, 'utf8');
+      fs.writeFileSync(auditPath, auditSheet, 'utf8');
+      writtenFiles.push(jsonPath, mdPath, jsonlPath, auditPath);
     }
 
-    if (opts.failOnRegression && !report.thresholds.allPassed) {
-      const failed = report.thresholds.gates.filter(g => !g.passed).map(g => `${g.name} (${g.actual} vs ${g.target})`);
-      console.error(`Evaluation regression gate failed: ${failed.join(', ')}`);
-      process.exitCode = 1;
-    }
+    return {
+      report,
+      markdown,
+      auditSheet,
+      failureSamples: allFailureSamples,
+      writtenFiles,
+    };
   } finally {
+    try {
+      if (orchestrator) orchestrator.clearSessions();
+    } catch (_) {
+      // ignore cleanup errors
+    }
     try {
       if (db) db.close();
     } catch (_) {
       // ignore close errors during cleanup
+    }
+    if (prevDbEnv === undefined) {
+      delete process.env.NOVEL_DB_FILE;
+    } else {
+      process.env.NOVEL_DB_FILE = prevDbEnv;
     }
     if (fs.existsSync(tempDir)) {
       fs.rmSync(tempDir, { recursive: true, force: true });
@@ -338,7 +1057,49 @@ async function main() {
   }
 }
 
-main().catch(err => {
-  console.error(`Evaluation harness failed: ${err?.stack || err}`);
-  process.exit(1);
-});
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) {
+    console.log(
+      'Usage: node test/eval/run-eval.js [--mode=mock|live] [--sim-mode=replay|autonomous|both] ' +
+      '[--chapters=36] [--repeats=1] [--temperature=N] [--top-p=N] [--seed=N] ' +
+      '[--pricing-file=<file>] [--max-cost-usd=N] [--sensitivity|--no-sensitivity] ' +
+      '[--audit-sample-size=10] [--out-dir=<dir>] [--baseline=<file>] [--fail-on-regression]'
+    );
+    process.exit(0);
+  }
+
+  const { report, markdown, writtenFiles } = await runEvalSuite(opts);
+  process.stdout.write(markdown);
+
+  if (writtenFiles.length) {
+    process.stdout.write(`\nReports written to:\n${writtenFiles.map(f => `- ${f}`).join('\n')}\n`);
+  }
+
+  if (report.budgetAborted) {
+    console.error(`Live evaluation aborted early: --max-cost-usd cap ($${opts.maxCostUsd}) reached.`);
+    process.exitCode = 1;
+  }
+
+  if (opts.failOnRegression && !report.thresholds.allPassed) {
+    const failed = report.thresholds.gates.filter(g => !g.passed).map(g => `${g.name} (${g.actual} vs ${g.target})`);
+    console.error(`Evaluation regression gate failed: ${failed.join(', ')}`);
+    process.exitCode = 1;
+  }
+}
+
+if (require.main === module) {
+  main().catch(err => {
+    console.error(`Evaluation harness failed: ${err?.stack || err}`);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  parseArgs,
+  evaluateGates,
+  computeBaselineDiff,
+  formatMarkdownSummary,
+  runEvalSuite,
+  DEFAULT_MODEL_PRICING,
+};
