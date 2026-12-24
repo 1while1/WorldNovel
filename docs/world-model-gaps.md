@@ -172,9 +172,9 @@
      - 新增 `server/simulation/proseRenderer.js` 与 `POST /api/books/:bookId/simulations/:simId/render-prose`；
      - 复用本书 `style` 上下文与目标 `povCharacterId`/`sceneId`，将选定推演回合（含公开行动与仅限 POV 角色的私密心理）渲染为小说正文草稿；渲染结果默认以预览/候选草稿返回或创建/附加到草稿章节（遵守乐观锁，绝不覆盖锁定章节）。
 - **验收标准**：
-  - [ ] 推演回合中角色 A 的 `private_thought` 持久化在 `simulation_turns` 且前端导演面板可见，但在构造角色 B 的下回合提示词时 100% 过滤，零跨角色私密泄漏；
-  - [ ] 作者可在推演暂停或运行中通过 `/director-note` 注入新指令并通过 `/resume` 继续执行，节拍表进度随 SSE 事件实时推送至 `chat-event-hub.js`；
-  - [ ] `/render-prose` 能基于推演记录与指定 POV 生成散文草稿，且仅包含 POV 角色的私密心理、不泄漏其他角色的 `private_thought`，不直接修改锁定章节或正典台账。
+  - [x] 推演回合中角色 A 的 `private_thought` 持久化在 `simulation_turns` 且前端导演面板可见，但在构造角色 B 的下回合提示词时 100% 过滤，零跨角色私密泄漏；
+  - [x] 作者可在推演暂停或运行中通过 `/director-note` 注入新指令并通过 `/resume` 继续执行，节拍表进度随 SSE 事件实时推送至 `chat-event-hub.js`；
+  - [x] `/render-prose` 能基于推演记录与指定 POV 生成散文草稿，且仅包含 POV 角色的私密心理、不泄漏其他角色的 `private_thought`，不直接修改锁定章节或正典台账。
 
 ---
 
@@ -240,5 +240,5 @@
 | **Step 2** | Phase 5 | 缺口 2 | 全本体自动抽取升级：支持 `world_entity_state`、`thread_transition`、`plot_event` 及 `scenes`/`event_witnesses`/`character_beliefs`/`event_causal_edges` 候选提案与 World Studio 提案评审台 | `server/domain/chapterSummaryProposals.js`, `server/domain/proposals.js`, `server/domain/backfill.js`, `frontend/lib/world-model-api.js`, `frontend/lib/proposal-review.js`, `frontend/components/ProposalReviewWorkspace.jsx` | `[x]` |
 | **Step 3** | Phase 6 | 缺口 3 | 新增 `world_entity_links` M2M 关系表/API/UI/GraphRAG/FTS5/锚点接入，并在 `customGuardEvaluator.js` + `worldRules.js` 实现安全的声明式 `custom_guard` 运行时求值器、统一规则校验与 Dry-Run 编辑器 | `server/migrations/042-world-entity-links.js`, `server/domain/worldEntities.js`, `server/domain/customGuardEvaluator.js`, `server/domain/worldRules.js`, `server/routes/world.js`, `server/evidence/graphRag.js`, `server/evidence/anchors.js`, `frontend/lib/world-model-api.js`, `frontend/lib/ontology-helpers.js`, `frontend/components/WorldOntologyPanel.jsx` | `[x]` |
 | **Step 4** | Phase 6 | 缺口 4 | `character_beliefs` 全面事件溯源（迁移 `043-epistemic-ledger-and-tom.js`、`belief_update` 账本/重放/投影重建/分支隔离）、二阶心智理论（`belief_order = 2`、`about_character_id`、领域/API/`disclosureGate`/消费者）与升级版 `EpistemicInspectorPanel.jsx` 认知矩阵工作台及提案暂存治理 | `server/migrations/043-epistemic-ledger-and-tom.js`, `server/domain/epistemic.js`, `server/domain/disclosureGate.js`, `server/domain/proposals.js`, `server/domain/storyLedger.js`, `server/routes/epistemic.js`, `frontend/lib/world-model-api.js`, `frontend/components/EpistemicInspectorPanel.jsx`, `frontend/components/DirectorSimulationPanel.jsx` | `[x]` |
-| **Step 5** | Phase 6 | 缺口 5 | 模拟引擎升级：持久化 BDI 心智与私密内心通道、节拍表与运行中导演控制（`/director-note`、`/resume`）、文风对齐散文渲染器（`/render-prose`） | `server/simulation/orchestrator.js`, `server/simulation/proseRenderer.js`, `server/routes/simulation.js`, `frontend/components/DirectorSimulationPanel.jsx`, `frontend/lib/world-model-api.js` | `[ ]` |
+| **Step 5** | Phase 6 | 缺口 5 | 模拟引擎升级：持久化 BDI 心智与私密内心通道（`simulation_character_states`）、节拍表与运行中导演控制（`/intervene`、`/resume`、每回合 Critic 门控）、文风对齐散文渲染器与显式导出（`/render`、`/renders`、`/renders/:renderId/export`）及前端导演沙盘工作流 | `server/migrations/044-simulation-bdi-beats-renders.js`, `server/simulation/orchestrator.js`, `server/simulation/scratchpad.js`, `server/simulation/proseRenderer.js`, `server/routes/simulation.js`, `frontend/components/DirectorSimulationPanel.jsx`, `frontend/lib/world-model-api.js` | `[x]` |
 | **Step 6** | Phase 7 | 缺口 6 | GraphRAG 本地 `node:sqlite` 持久化增量图谱缓存与动态子图扩展 + `test/eval/` 20–50 章长篇黄金评测集（Extraction F1 / Consistency / 0% POV Leakage / 1,000+ 实体延迟） | `server/migrations/043+`, `server/evidence/graphRag.js`, `test/eval/` | `[ ]` |
