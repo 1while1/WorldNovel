@@ -154,6 +154,24 @@ const READ_SCHEMAS = [
   {
     type: 'function',
     function: {
+      name: 'verify_chapter_consistency',
+      description: '对章节草稿或已保存章节执行双层一致性核验（Tier 1 确定性正典不变量 + 可选 Tier 2 证据锚定 LLM 核验），遵守叙事边界。',
+      parameters: {
+        type: 'object',
+        properties: {
+          chapterId: { type: 'integer', description: '可选：目标章节真实ID（省略 content 时自动读取该章正文）' },
+          title: { type: 'string', description: '可选：章节标题' },
+          content: { type: 'string', description: '可选：待核验的草稿正文（省略时读取 chapterId 对应正文）' },
+          runTier1: { type: 'boolean', description: '是否运行 Tier 1 确定性不变量检查，默认 true' },
+          runTier2: { type: 'boolean', description: '是否运行 Tier 2 证据锚定 LLM 核验，默认 true' },
+          maxClaims: { type: 'integer', description: '可选：Tier 2 最大原子声明数（默认 12，上限 24）' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'web_search',
       description: '联网搜索实时信息（内置通道）：查资料、核对事实、找素材。写作需要真实背景知识（历史/地理/职业细节等）时使用。',
       parameters: {
@@ -255,6 +273,8 @@ const WRITE_SCHEMAS = [
           chapterId: { type: 'number' },
           text: { type: 'string', description: '要追加的正文' },
           expected_revision: { type: 'number', description: '章节版本乐观锁：确认时由系统自动绑定快照版本，模型无需提供' },
+          allow_retcon: { type: 'boolean', description: '可选：仅在作者明确要求刻意吃书/覆写正典冲突时传 true，切勿自动开启' },
+          retcon_reason: { type: 'string', description: '可选：开启 allow_retcon 时的覆写/吃书原因说明' },
         },
         required: ['chapterId', 'text'],
       },
@@ -271,6 +291,8 @@ const WRITE_SCHEMAS = [
           chapterId: { type: 'number' },
           content: { type: 'string', description: '替换后的完整正文' },
           expected_revision: { type: 'number', description: '章节版本乐观锁：确认时由系统自动绑定快照版本，模型无需提供' },
+          allow_retcon: { type: 'boolean', description: '可选：仅在作者明确要求刻意吃书/覆写正典冲突时传 true，切勿自动开启' },
+          retcon_reason: { type: 'string', description: '可选：开启 allow_retcon 时的覆写/吃书原因说明' },
         },
         required: ['chapterId', 'content'],
       },
@@ -441,6 +463,20 @@ async function executeRead(bookId, name, args, options = {}) {
       const volumes = db.all('SELECT id, title, outline, summary FROM volumes WHERE book_id = ? ORDER BY sort_order, id', [bookId]);
       return { ...book, volumes };
     }
+    case 'verify_chapter_consistency': {
+      const targetChapterId = chapterId != null ? Number(chapterId) : null;
+      const scope = resolveScope();
+      const { verifyChapterConsistency } = require('./domain/consistencyVerifier');
+      return await verifyChapterConsistency(bookId, {
+        chapterId: targetChapterId,
+        title: safeArgs.title,
+        content: safeArgs.content,
+        runTier1: safeArgs.runTier1 !== undefined ? safeArgs.runTier1 !== false : safeArgs.run_tier1 !== false,
+        runTier2: safeArgs.runTier2 !== undefined ? safeArgs.runTier2 !== false : safeArgs.run_tier2 !== false,
+        maxClaims: safeArgs.maxClaims ?? safeArgs.max_claims,
+        narrativeScope: scope,
+      });
+    }
     case 'web_search': {
       if (!searchEnabled()) throw fail('SEARCH_DISABLED', SEARCH_DISABLED_MSG, 403);
       try {
@@ -502,9 +538,18 @@ async function executeWrite(bookId, name, args) {
       const applied = require('./domain/chapterMutations').applyChapterMutation({
         bookId, chapterId: ch.id, expectedRevision: args.expected_revision,
         patch: { content: next }, reason: 'before-ai-append',
+        allowRetcon: args.allow_retcon === true,
+        retconReason: args.retcon_reason || '',
       });
       // 事实抽取改为「定稿」时统一触发，AI 追加正文不再即时抽取
-      return { ok: true, chapterId: ch.id, newChars: next.length, revision: applied.chapter.revision, invalidated: applied.invalidated };
+      return {
+        ok: true,
+        chapterId: ch.id,
+        newChars: next.length,
+        revision: applied.chapter.revision,
+        invalidated: applied.invalidated,
+        ...(applied.verification ? { verification: applied.verification } : {}),
+      };
     }
     case 'replace_chapter': {
       const ch = db.get('SELECT * FROM chapters WHERE id = ? AND book_id = ?', [args.chapterId, bookId]);
@@ -512,9 +557,18 @@ async function executeWrite(bookId, name, args) {
       const applied = require('./domain/chapterMutations').applyChapterMutation({
         bookId, chapterId: ch.id, expectedRevision: args.expected_revision,
         patch: { content: args.content }, reason: 'before-ai-replace',
+        allowRetcon: args.allow_retcon === true,
+        retconReason: args.retcon_reason || '',
       });
       // 事实抽取改为「定稿」时统一触发，AI 替换正文不再即时抽取
-      return { ok: true, chapterId: ch.id, newChars: args.content.length, revision: applied.chapter.revision, invalidated: applied.invalidated };
+      return {
+        ok: true,
+        chapterId: ch.id,
+        newChars: args.content.length,
+        revision: applied.chapter.revision,
+        invalidated: applied.invalidated,
+        ...(applied.verification ? { verification: applied.verification } : {}),
+      };
     }
     case 'set_chapter_meta': {
       const ch = db.get('SELECT id FROM chapters WHERE id = ? AND book_id = ?', [args.chapterId, bookId]);

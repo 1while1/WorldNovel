@@ -13,6 +13,30 @@ const anchors = require('../evidence/anchors');
 const CHUNK_CHAR_LIMIT = 24000;
 const CHUNK_OVERLAP_CHARS = 500;
 const DEFAULT_MAX_CLAIMS = 12;
+const EVIDENCE_TOTAL_CAP = 80;
+const EVIDENCE_LEDGER_QUOTA = 50;
+const EVIDENCE_RETRIEVED_QUOTA = 30;
+
+function selectBalancedEvidence(ledgerEntries, retrievedList, opts = {}) {
+  const totalCap = Math.max(1, Number(opts.totalCap) || EVIDENCE_TOTAL_CAP);
+  const ledgerQuota = Math.max(0, Number(opts.ledgerQuota) || EVIDENCE_LEDGER_QUOTA);
+  const retrievedQuota = Math.max(0, Number(opts.retrievedQuota) || EVIDENCE_RETRIEVED_QUOTA);
+
+  const ledgerBase = ledgerEntries.slice(0, ledgerQuota);
+  const retrievedBase = retrievedList.slice(0, retrievedQuota);
+  let remaining = Math.max(0, totalCap - ledgerBase.length - retrievedBase.length);
+
+  const extraRetrieved = remaining > 0
+    ? retrievedList.slice(retrievedBase.length, retrievedBase.length + remaining)
+    : [];
+  remaining = Math.max(0, remaining - extraRetrieved.length);
+
+  const extraLedger = remaining > 0
+    ? ledgerEntries.slice(ledgerBase.length, ledgerBase.length + remaining)
+    : [];
+
+  return [...ledgerBase, ...extraLedger, ...retrievedBase, ...extraRetrieved];
+}
 
 function parseJsonLoose(raw) {
   const s = String(raw || '').trim();
@@ -255,7 +279,11 @@ async function runTier2Verification(bookId, opts = {}) {
     }
   }
 
-  const allEvidence = [...ledgerEntries, ...retrievedList];
+  const allEvidence = selectBalancedEvidence(ledgerEntries, retrievedList, {
+    totalCap: opts.maxEvidence || EVIDENCE_TOTAL_CAP,
+    ledgerQuota: opts.ledgerQuota || EVIDENCE_LEDGER_QUOTA,
+    retrievedQuota: opts.retrievedQuota || EVIDENCE_RETRIEVED_QUOTA,
+  });
   if (!allEvidence.length) {
     return { tier: 2, ran: true, claims_checked: claims.length, findings: [] };
   }
@@ -264,7 +292,7 @@ async function runTier2Verification(bookId, opts = {}) {
   const claimsText = claims.map(c =>
     `- [${c.id}] (${c.category}) 主体:${c.subject || '未知'} | 声明:${c.claim} | 草稿原句:${c.quote}`
   ).join('\n');
-  const evidenceText = allEvidence.slice(0, 80).map(e =>
+  const evidenceText = allEvidence.map(e =>
     `- [${e.anchor}] ${e.title}：${e.quote}`
   ).join('\n');
 
@@ -298,18 +326,19 @@ async function runTier2Verification(bookId, opts = {}) {
     const severity = ['high', 'medium', 'low'].includes(item.severity) ? item.severity : 'medium';
     const anchor = String(item.source_anchor || '').trim();
     const matchedClaim = claimMap.get(String(item.claim_id || ''));
-    const citation = evidenceByAnchor.get(anchor) || null;
+    const citation = anchor ? (evidenceByAnchor.get(anchor) || null) : null;
+    const hasVerifiedCitation = Boolean(citation && citation.anchor);
     findings.push({
       tier: 2,
       rule: 'evidence_contradiction',
       claim_id: matchedClaim ? matchedClaim.id : (item.claim_id || null),
       severity,
-      blocking: severity === 'high',
+      blocking: severity === 'high' && hasVerifiedCitation,
       category: String(item.category || matchedClaim?.category || 'factual'),
       message: String(item.message).trim(),
       conflicting_quote: String(item.conflicting_quote || matchedClaim?.quote || '').trim(),
       evidence_quote: String(item.evidence_quote || citation?.quote || '').trim(),
-      source_anchor: anchor || (citation ? citation.anchor : 'unanchored'),
+      source_anchor: hasVerifiedCitation ? citation.anchor : (anchor || 'unanchored'),
       citation,
       suggestion: String(item.suggestion || '').trim(),
     });
@@ -340,9 +369,19 @@ async function verifyChapterConsistency(bookId, opts = {}) {
     }
   }
   const resolvedContent = String(content || '');
+  const resolvedNarrativeScope = opts.narrativeScope !== undefined
+    ? opts.narrativeScope
+    : (chapterId != null ? require('./narrativeScope').narrativeScope(bid, chapterId) : null);
   const tier1 = opts.runTier1 === false
     ? { tier: 1, ok: true, blocked: false, findings: [], summary: { total: 0, blocking: 0, high: 0, medium: 0, low: 0 } }
-    : checkChapterInvariants(bid, { chapterId, content: resolvedContent, strictProjection: opts.strictProjection });
+    : checkChapterInvariants(bid, {
+      chapterId,
+      sceneId: opts.sceneId ?? opts.scene_id ?? null,
+      storyTimeOrder: opts.storyTimeOrder ?? opts.story_time_order ?? null,
+      branchId: opts.branchId ?? opts.branch_id ?? null,
+      content: resolvedContent,
+      strictProjection: opts.strictProjection,
+    });
 
   let tier2 = { tier: 2, ran: false, skipped_reason: 'disabled', claims_checked: 0, findings: [] };
   if (opts.runTier2 !== false) {
@@ -351,6 +390,7 @@ async function verifyChapterConsistency(bookId, opts = {}) {
       chapterId,
       title,
       content: resolvedContent,
+      narrativeScope: resolvedNarrativeScope,
     });
   }
 
@@ -381,6 +421,7 @@ module.exports = {
   runTier2Verification,
   decomposeAtomicClaims,
   collectCanonicalLedgerEntries,
+  selectBalancedEvidence,
   parseJsonLoose,
   chunkFullText,
 };

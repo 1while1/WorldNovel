@@ -7,15 +7,21 @@
 const db = require('../db');
 const stateAudit = require('./stateAudit');
 const { listChapterPositions } = require('./chapterNavigation');
+const { getAsOfState } = require('./temporalState');
 
 const DEAD_VALUES = new Set(['死亡', '已死', '身亡', '阵亡', '逝世', '殒命', 'dead', 'deceased']);
 const DEAD_BLOCKED_FIELDS = new Set(['location', 'goal', 'possession', 'action', 'emotion']);
 
-const ACTIVE_ACTION_RE = /(?:说道|笑道|冷笑道|低声道|沉声道|开口|问道|喊道|答道|喝道|起身|站起|走上前|走进|走出|转身|抬头|挥手|拔剑|拔刀|出手|冲向|拿起|接过|点头|摇头|拍了拍|看向|凝视|推门|跃起|挥舞|说道：|道：|问：)/u;
-const FLASHBACK_RE = /(?:回忆|生前|曾经|当年|昔日|遗言|墓碑|坟前|梦中|梦到|梦见|想起|追忆|旧事|亡魂|鬼魂|碑文|祭奠)/u;
-const TRAVEL_RE = /(?:赶到|抵达|来到|前往|离开|出发|传送|飞抵|奔赴|回到|进入|踏入|赶赴|千里之外|传音|书信|通信|电话)/u;
-const ITEM_USE_RE = /(?:拔出|抽出|握着|手持|拿着|取出|拿出|祭出|挥动|佩着|佩戴|亮出|掏出|紧握|举起)/u;
-const ITEM_TRANSFER_RE = /(?:递给|交给|归还|交还|夺过|抢过|递向|交予|奉上|转交)/u;
+const ACTIVE_ACTION_RE = /(?:说道|笑道|冷笑道|低声道|沉声道|开口|问道|喊道|答道|喝道|起身|站起|走上前|走进|走出|转身|抬头|挥手|拔剑|拔刀|出手|冲向|拿起|接过|点头|摇头|拍了拍|看向|凝视|推门|跃起|挥舞|说道：|道：|问：)|\b(?:said|spoke|replied|shouted|laughed|smiled|walked|ran|stood|rose|drew|attacked|waved|nodded|shook|grabbed|opened|entered)\b/iu;
+const FLASHBACK_RE = /(?:回忆|生前|曾经|当年|昔日|遗言|墓碑|坟前|梦中|梦到|梦见|想起|追忆|旧事|亡魂|鬼魂|碑文|祭奠)|\b(?:remembered|recalled|flashback|memory of|in a dream|dreamed of|tombstone)\b/iu;
+const TRAVEL_RE = /(?:赶到|抵达|来到|前往|离开|出发|传送|飞抵|奔赴|回到|进入|踏入|赶赴|千里之外|传音|书信|通信|电话)|\b(?:arrived|traveled|departed|teleported|returned|entered)\b/iu;
+const ITEM_USE_RE = /(?:拔出|抽出|握着|手持|拿着|取出|拿出|祭出|挥动|佩着|佩戴|亮出|掏出|紧握|举起)|\b(?:drew|wielded|held|swung|brandished|gripped|pulled out|raised)\b/iu;
+const ITEM_TRANSFER_RE = /(?:递给|交给|归还|交还|夺过|抢过|递向|交予|奉上|转交)|\b(?:handed|gave|returned|snatched|passed)\b/iu;
+
+const ZH_OBJECT_PREFIX_RE = /(?:向|朝|对着|对|冲着|冲|给|替|为|把|将|被|让|叫|令|使|与|跟|同|和|帮|杀|刺|劈向|劈|砍向|砍|打|望向|望着|看向|看着|盯着|想起|想到|念起|提起|提到|说到|谈起|关于|祭奠|祭拜|告别|纪念|缅怀|悼念|已故|亡故|逝去|死去|死去的|已死的)(?:着|了|过)?$/u;
+const EN_OBJECT_PREFIX_RE = /\b(?:to|for|with|from|of|by|at|about|against|toward|towards|near|beside|behind|before|after|remembering|mourning|mentioning|attacking|facing|visiting|burying)\s+(?:the\s+)?(?:dead\s+|late\s+|deceased\s+)?$/i;
+const POSSESSIVE_SUFFIX_RE = /^(?:的|'s\b|’s\b)/iu;
+const OTHER_SUBJECT_RE = /(?:众人|大家|他们|她们|人们)|\b(?:they|everyone|somebody|someone)\b/iu;
 
 function parseJson(value, fallback = null) {
   try { return JSON.parse(value); } catch (_) { return fallback; }
@@ -33,6 +39,138 @@ function splitParagraphs(text) {
     .split(/\n+/)
     .map(p => p.trim())
     .filter(Boolean);
+}
+
+function stripQuotedDialogue(sentence) {
+  return String(sentence || '')
+    .replace(/“[^”]*”/gu, ' ')
+    .replace(/「[^」]*」/gu, ' ')
+    .replace(/『[^』]*』/gu, ' ')
+    .replace(/"[^"]*"/g, ' ');
+}
+
+function splitClauses(narration) {
+  return String(narration || '')
+    .split(/[，,；;：:——…\n]+/u)
+    .map(c => c.trim())
+    .filter(Boolean);
+}
+
+function isAsciiWordChar(ch) {
+  return Boolean(ch && /[A-Za-z0-9_]/.test(ch));
+}
+
+function findAllOccurrences(text, needle) {
+  const results = [];
+  if (!needle) return results;
+  const asciiWord = /^[A-Za-z0-9_ ]+$/.test(needle);
+  let pos = 0;
+  while (pos <= text.length - needle.length) {
+    const idx = text.indexOf(needle, pos);
+    if (idx === -1) break;
+    const end = idx + needle.length;
+    if (!asciiWord || (!isAsciiWordChar(text[idx - 1]) && !isAsciiWordChar(text[end]))) {
+      results.push({ start: idx, end, name: needle });
+    }
+    pos = idx + needle.length;
+  }
+  return results;
+}
+
+function isObjectOrPossessiveMention(clause, start, end) {
+  const prefix = clause.slice(Math.max(0, start - 24), start).trimEnd();
+  if (prefix && (ZH_OBJECT_PREFIX_RE.test(prefix) || EN_OBJECT_PREFIX_RE.test(prefix))) {
+    return true;
+  }
+  const suffix = clause.slice(end, end + 4);
+  if (suffix && POSSESSIVE_SUFFIX_RE.test(suffix)) {
+    return true;
+  }
+  return false;
+}
+
+function findClauseSubjectCandidates(clause, charDir) {
+  const candidates = [];
+  for (const [cid, info] of charDir) {
+    for (const name of info.names) {
+      if (!name) continue;
+      for (const hit of findAllOccurrences(clause, name)) {
+        if (isObjectOrPossessiveMention(clause, hit.start, hit.end)) continue;
+        candidates.push({ charId: cid, name: hit.name, start: hit.start, end: hit.end });
+      }
+    }
+  }
+  candidates.sort((a, b) => a.start - b.start || b.end - a.end);
+  return candidates;
+}
+
+function resolveClauseActor(clause, verbIndex, candidates, carriedSubjectId) {
+  let closest = null;
+  for (const cand of candidates) {
+    if (cand.end <= verbIndex && verbIndex - cand.end <= 32) {
+      closest = cand;
+    }
+  }
+  if (closest) {
+    const between = clause.slice(closest.end, verbIndex);
+    if (!OTHER_SUBJECT_RE.test(between)) {
+      return { charId: closest.charId, confidence: 'high' };
+    }
+    return null;
+  }
+  const beforeVerb = clause.slice(0, verbIndex);
+  if (carriedSubjectId != null && verbIndex <= 10 && !OTHER_SUBJECT_RE.test(beforeVerb)) {
+    return { charId: carriedSubjectId, confidence: 'high' };
+  }
+  return null;
+}
+
+function matchDeadCharacterActing(sentence, targetChar, charDir) {
+  const narration = stripQuotedDialogue(sentence);
+  const clauses = splitClauses(narration);
+  let carriedSubjectId = null;
+
+  for (const clause of clauses) {
+    const candidates = findClauseSubjectCandidates(clause, charDir);
+    const verbMatch = clause.match(ACTIVE_ACTION_RE);
+    if (verbMatch) {
+      const actor = resolveClauseActor(clause, verbMatch.index, candidates, carriedSubjectId);
+      if (actor && actor.charId === targetChar.id) {
+        return actor;
+      }
+      if (actor) {
+        carriedSubjectId = actor.charId;
+      } else if (candidates.length > 0) {
+        carriedSubjectId = candidates[0].charId;
+      }
+    } else if (candidates.length > 0) {
+      carriedSubjectId = candidates[0].charId;
+    }
+  }
+  return null;
+}
+
+function findItemUseViolator(sentence, item, ownerInfo, charDir) {
+  const narration = stripQuotedDialogue(sentence);
+  const clauses = splitClauses(narration);
+  let carriedSubjectId = null;
+
+  for (const clause of clauses) {
+    const candidates = findClauseSubjectCandidates(clause, charDir);
+    const verbMatch = clause.match(ITEM_USE_RE);
+    if (verbMatch && clause.includes(item.name)) {
+      const actor = resolveClauseActor(clause, verbMatch.index, candidates, carriedSubjectId);
+      if (actor) {
+        if (actor.charId === ownerInfo.holderId) return null;
+        const cinfo = charDir.get(actor.charId);
+        if (cinfo) return { charId: actor.charId, cinfo, confidence: actor.confidence };
+      }
+    }
+    if (candidates.length > 0) {
+      carriedSubjectId = candidates[0].charId;
+    }
+  }
+  return null;
 }
 
 function loadCharacterDirectory(bookId) {
@@ -101,15 +239,53 @@ function buildSummary(findings) {
   };
 }
 
+function resolveAsOfSnapshot(bid, opts, ordinalByChapterId) {
+  const chapterId = opts.chapterId != null && ordinalByChapterId.has(Number(opts.chapterId))
+    ? Number(opts.chapterId)
+    : null;
+  const sceneId = opts.sceneId ?? opts.scene_id ?? null;
+  const storyTimeOrder = opts.storyTimeOrder ?? opts.story_time_order ?? null;
+  const branchId = opts.branchId ?? opts.branch_id ?? null;
+
+  const query = {};
+  if (branchId != null) query.branch_id = branchId;
+
+  if (storyTimeOrder !== null && storyTimeOrder !== undefined && storyTimeOrder !== '') {
+    query.as_of_story_time = Number(storyTimeOrder);
+    query.mode = opts.mode || 'story_time';
+  } else if (sceneId !== null && sceneId !== undefined && sceneId !== '') {
+    query.as_of_scene = Number(sceneId);
+    if (opts.mode) query.mode = opts.mode;
+  } else if (chapterId !== null) {
+    const hasScenesTable = db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'scenes'");
+    const sceneTimeRow = hasScenesTable
+      ? db.get(
+        'SELECT MAX(story_time_order) AS max_sto FROM scenes WHERE book_id = ? AND chapter_id = ? AND story_time_order IS NOT NULL',
+        [bid, chapterId]
+      )
+      : null;
+    if (sceneTimeRow && sceneTimeRow.max_sto !== null && sceneTimeRow.max_sto !== undefined) {
+      query.as_of_story_time = Number(sceneTimeRow.max_sto);
+      query.mode = opts.mode || 'story_time';
+    } else {
+      query.as_of_chapter = chapterId;
+      query.mode = opts.mode || 'narrative';
+    }
+  }
+
+  return getAsOfState(bid, query);
+}
+
 /**
  * 检查章节正文草稿的 Tier 1 确定性不变量（零 LLM 调用）。
  * @param {number} bookId
- * @param {{ chapterId?: number|null, content?: string, strictProjection?: boolean }} [opts]
+ * @param {{ chapterId?: number|null, sceneId?: number|null, storyTimeOrder?: number|null, branchId?: number|null, mode?: string, content?: string, strictProjection?: boolean }} [opts]
  */
 function checkChapterInvariants(bookId, opts = {}) {
   const bid = Number(bookId);
   const content = String(opts.content || '');
   const chapterId = opts.chapterId != null ? Number(opts.chapterId) : null;
+  const branchId = opts.branchId ?? opts.branch_id ?? null;
   const findings = [];
 
   if (!db.get('SELECT id FROM books WHERE id = ?', [bid])) {
@@ -119,34 +295,59 @@ function checkChapterInvariants(bookId, opts = {}) {
   const charDir = loadCharacterDirectory(bid);
   const positions = listChapterPositions(bid);
   const ordinalByChapterId = new Map(positions.map(p => [Number(p.id), p.global_ordinal]));
-  const currentOrdinal = chapterId && ordinalByChapterId.has(chapterId)
-    ? ordinalByChapterId.get(chapterId)
-    : Number.POSITIVE_INFINITY;
+  const snapshot = resolveAsOfSnapshot(bid, opts, ordinalByChapterId);
 
-  // 1) 已死亡角色行动检查（尊重叙事时间序：仅当死亡事件不晚于当前章时生效）
-  const lifeRows = db.all(
-    `SELECT v.character_id, v.value_json, v.last_event_id, e.chapter_id AS death_chapter_id
-     FROM character_state_values v
-     LEFT JOIN story_events e ON e.id = v.last_event_id
-     WHERE v.book_id = ? AND v.field_key = 'life_status'`,
-    [bid]
-  );
+  const charStateMap = new Map();
+  for (const c of snapshot.characters) {
+    charStateMap.set(Number(c.character_id), { ...c.states });
+  }
+  const entityStateMap = new Map();
+  for (const ent of snapshot.world_entities) {
+    entityStateMap.set(Number(ent.entity_id), { ...ent.states });
+  }
+
+  // Timeless/unscoped canonical states (events without chapter_id or story_time_order)
+  // are merged only when the field is absent from the temporal snapshot and no branch overlay is active.
+  if (branchId == null) {
+    const timelessCharRows = db.all(
+      `SELECT v.character_id, v.field_key, v.value_json, v.last_event_id
+       FROM character_state_values v
+       LEFT JOIN story_events e ON e.id = v.last_event_id
+       WHERE v.book_id = ?
+         AND v.field_key IN ('life_status', 'location', 'possession')
+         AND (v.last_event_id IS NULL OR (e.chapter_id IS NULL AND e.story_time_order IS NULL AND e.branch_id IS NULL))`,
+      [bid]
+    );
+    for (const row of timelessCharRows) {
+      const cid = Number(row.character_id);
+      if (!charStateMap.has(cid)) charStateMap.set(cid, {});
+      const states = charStateMap.get(cid);
+      if (!(row.field_key in states)) {
+        states[row.field_key] = {
+          value: parseJson(row.value_json),
+          event_id: row.last_event_id || null,
+          chapter_id: null,
+        };
+      }
+    }
+  }
+
+  // 1) 已死亡角色行动检查（基于双时间快照 getAsOfState + 分句主语绑定）
   const deadChars = [];
-  for (const row of lifeRows) {
-    const val = parseJson(row.value_json);
-    if (!DEAD_VALUES.has(String(val || '').trim())) continue;
-    const deathOrdinal = row.death_chapter_id != null && ordinalByChapterId.has(Number(row.death_chapter_id))
-      ? ordinalByChapterId.get(Number(row.death_chapter_id))
-      : -1;
-    // 若角色在更晚章节才死亡，或当前正编辑死亡发生的那一章，则不误报
-    if (chapterId && deathOrdinal >= currentOrdinal) continue;
-    const info = charDir.get(Number(row.character_id));
+  for (const [cid, states] of charStateMap) {
+    const life = states.life_status;
+    if (!life) continue;
+    const val = String(life.value || '').trim();
+    if (!DEAD_VALUES.has(val)) continue;
+    // 若当前正编辑死亡发生的那一章，则不误报
+    if (chapterId && life.chapter_id != null && Number(life.chapter_id) === chapterId) continue;
+    const info = charDir.get(cid);
     if (info) {
       deadChars.push({
         ...info,
         life_status: val,
-        last_event_id: row.last_event_id,
-        death_chapter_id: row.death_chapter_id,
+        last_event_id: life.event_id || null,
+        death_chapter_id: life.chapter_id || null,
       });
     }
   }
@@ -157,12 +358,14 @@ function checkChapterInvariants(bookId, opts = {}) {
       for (const sentence of sentences) {
         if (!matchedName(sentence, dc.names)) continue;
         if (FLASHBACK_RE.test(sentence)) continue;
-        if (!ACTIVE_ACTION_RE.test(sentence)) continue;
+        const match = matchDeadCharacterActing(sentence, dc, charDir);
+        if (!match) continue;
+        const isHighConfidence = match.confidence === 'high';
         findings.push({
           tier: 1,
           rule: 'dead_character_acting',
-          severity: 'high',
-          blocking: true,
+          severity: isHighConfidence ? 'high' : 'medium',
+          blocking: isHighConfidence,
           character_id: dc.id,
           character_name: dc.name,
           message: `人物「${dc.name}」在正典中已处于「${dc.life_status}」状态，但正文草稿描写其主动说话或行动`,
@@ -182,18 +385,13 @@ function checkChapterInvariants(bookId, opts = {}) {
     }
   }
 
-  // 2) 同场角色位置冲突检查（同一段落中两位角色同场互动，但正典位置明确不同且无移动线索）
-  const locRows = db.all(
-    `SELECT character_id, value_json, last_event_id
-     FROM character_state_values
-     WHERE book_id = ? AND field_key = 'location'`,
-    [bid]
-  );
+  // 2) 同场角色位置冲突检查（基于双时间快照 getAsOfState）
   const locByChar = new Map();
-  for (const row of locRows) {
-    const val = String(parseJson(row.value_json) || '').trim();
+  for (const [cid, states] of charStateMap) {
+    const loc = states.location;
+    const val = loc ? String(loc.value || '').trim() : '';
     if (val) {
-      locByChar.set(Number(row.character_id), { location: val, last_event_id: row.last_event_id });
+      locByChar.set(cid, { location: val, last_event_id: loc.event_id || null });
     }
   }
   if (content && locByChar.size >= 2) {
@@ -238,7 +436,7 @@ function checkChapterInvariants(bookId, opts = {}) {
     }
   }
 
-  // 3) 唯一物品归属冲突检查（正文描写非持有者挥舞/使用唯一物品）
+  // 3) 唯一物品归属冲突检查（基于双时间快照 getAsOfState + 分句主语绑定）
   const hasWorldEntities = db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'world_entities'");
   if (content && hasWorldEntities) {
     const uniqueItems = db.all(
@@ -246,29 +444,58 @@ function checkChapterInvariants(bookId, opts = {}) {
       [bid]
     );
     if (uniqueItems.length) {
-      const holderMap = new Map();
-      for (const row of db.all(
-        "SELECT entity_id, value_json, last_event_id FROM entity_state_values WHERE book_id = ? AND field_key = 'holder'",
-        [bid]
-      )) {
-        const cid = parseRefTargetId(parseJson(row.value_json));
-        if (cid) holderMap.set(Number(row.entity_id), { holderId: cid, eventId: row.last_event_id, source: 'entity_state_values' });
-      }
-      const possRows = db.all(
-        "SELECT character_id, value_json, last_event_id FROM character_state_values WHERE book_id = ? AND field_key = 'possession'",
-        [bid]
-      );
-      for (const item of uniqueItems) {
-        if (!holderMap.has(Number(item.id))) {
-          for (const pr of possRows) {
-            const list = parseJson(pr.value_json, []);
-            if (Array.isArray(list) && list.some(e => itemMatchesPossessionEntry(item, e))) {
-              holderMap.set(Number(item.id), { holderId: Number(pr.character_id), eventId: pr.last_event_id, source: 'character_state_values' });
-              break;
-            }
+      if (branchId == null) {
+        const timelessEntityRows = db.all(
+          `SELECT ev.entity_id, ev.value_json, ev.last_event_id
+           FROM entity_state_values ev
+           LEFT JOIN story_events e ON e.id = ev.last_event_id
+           WHERE ev.book_id = ? AND ev.field_key = 'holder'
+             AND (ev.last_event_id IS NULL OR (e.chapter_id IS NULL AND e.story_time_order IS NULL AND e.branch_id IS NULL))`,
+          [bid]
+        );
+        for (const row of timelessEntityRows) {
+          const eid = Number(row.entity_id);
+          if (!entityStateMap.has(eid)) entityStateMap.set(eid, {});
+          const states = entityStateMap.get(eid);
+          if (!('holder' in states)) {
+            states.holder = {
+              value: parseJson(row.value_json),
+              event_id: row.last_event_id || null,
+              chapter_id: null,
+            };
           }
         }
       }
+
+      const holderMap = new Map();
+      for (const item of uniqueItems) {
+        const eid = Number(item.id);
+        const entStates = entityStateMap.get(eid);
+        if (entStates && entStates.holder) {
+          const cid = parseRefTargetId(entStates.holder.value);
+          if (cid) {
+            holderMap.set(eid, {
+              holderId: cid,
+              eventId: entStates.holder.event_id || null,
+              source: 'entity_state_values',
+            });
+            continue;
+          }
+        }
+        for (const [cid, states] of charStateMap) {
+          const poss = states.possession;
+          if (!poss || !Array.isArray(poss.value)) continue;
+          if (poss.value.some(e => itemMatchesPossessionEntry(item, e))) {
+            holderMap.set(eid, {
+              holderId: cid,
+              eventId: poss.event_id || null,
+              source: 'character_state_values',
+            });
+            break;
+          }
+        }
+      }
+
       const sentences = splitSentences(content);
       for (const item of uniqueItems) {
         const ownerInfo = holderMap.get(Number(item.id));
@@ -279,29 +506,28 @@ function checkChapterInvariants(bookId, opts = {}) {
           if (!ITEM_USE_RE.test(sentence) || FLASHBACK_RE.test(sentence)) continue;
           // 若持有者本人在句中且存在递交/夺取语境，不误报
           if (owner && matchedName(sentence, owner.names) && ITEM_TRANSFER_RE.test(sentence)) continue;
-          for (const [cid, cinfo] of charDir) {
-            if (cid === ownerInfo.holderId) continue;
-            if (!matchedName(sentence, cinfo.names)) continue;
-            findings.push({
-              tier: 1,
-              rule: 'missing_tracked_item',
-              severity: 'high',
-              blocking: true,
-              character_id: cid,
-              character_name: cinfo.name,
-              message: `唯一物品「${item.name}」正典持有者为「${owner ? owner.name : `#${ownerInfo.holderId}`}」，但草稿描写「${cinfo.name}」正持有或使用该物品`,
-              conflicting_quote: sentence.slice(0, 180),
-              source_anchor: `world_entity:${item.id}:holder`,
-              ledger_ref: {
-                table: ownerInfo.source,
-                entity_id: Number(item.id),
-                item_name: item.name,
-                holder_character_id: ownerInfo.holderId,
-                event_id: ownerInfo.eventId || null,
-              },
-            });
-            break;
-          }
+          const violator = findItemUseViolator(sentence, item, ownerInfo, charDir);
+          if (!violator) continue;
+          const isHighConfidence = violator.confidence === 'high';
+          findings.push({
+            tier: 1,
+            rule: 'missing_tracked_item',
+            severity: isHighConfidence ? 'high' : 'medium',
+            blocking: isHighConfidence,
+            character_id: violator.charId,
+            character_name: violator.cinfo.name,
+            message: `唯一物品「${item.name}」正典持有者为「${owner ? owner.name : `#${ownerInfo.holderId}`}」，但草稿描写「${violator.cinfo.name}」正持有或使用该物品`,
+            conflicting_quote: sentence.slice(0, 180),
+            source_anchor: `world_entity:${item.id}:holder`,
+            ledger_ref: {
+              table: ownerInfo.source,
+              entity_id: Number(item.id),
+              item_name: item.name,
+              holder_character_id: ownerInfo.holderId,
+              event_id: ownerInfo.eventId || null,
+            },
+          });
+          break;
         }
       }
     }

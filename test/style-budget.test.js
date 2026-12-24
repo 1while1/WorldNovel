@@ -117,10 +117,10 @@ test('预算紧张时风格层是「可牺牲的一节」，不是硬塞', async
   db.run('UPDATE books SET system_prompt = ? WHERE id = ?', [longPrompt, bookId]);
   const book = db.get('SELECT * FROM books WHERE id = ?', [bookId]);
 
-  // 预算刚好只够 identity（含固定后缀），风格节必须让路而不是抢额度
+  // 预算刚好只够 identity（含 XML 包装与 writingTarget 保底），风格节必须让路而不是抢额度
   const identityTokens = estimateTokens(identity.build({ book, db }));
   const tight = await context.assembleDetailed({
-    book, chapterId: null, db, systemTokenBudget: identityTokens + 10,
+    book, chapterId: null, db, systemTokenBudget: identityTokens + 160,
   });
   const identityPart = tight.parts.find(p => p.name === identity.title);
   assert.ok(identityPart, '身份节必须保留（优先级最高）');

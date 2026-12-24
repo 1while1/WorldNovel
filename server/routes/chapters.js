@@ -213,36 +213,20 @@ router.post('/:bookId/chapters/:id/verify-consistency', async (req, res, next) =
 // POST /:bookId/chapters/:id/lock —— 定稿：锁定章节并异步建立向量索引
 router.post('/:bookId/chapters/:id/lock', (req, res, next) => {
   try {
-    const bookId = Number(req.params.bookId);
-    const id = Number(req.params.id);
     const body = req.body || {};
-    const chapter = db.get('SELECT * FROM chapters WHERE id = ? AND book_id = ?', [id, bookId]);
-    let verification = null;
-    if (chapter && chapter.content) {
-      const { checkChapterInvariants } = require('../domain/consistencyInvariants');
-      const tier1 = checkChapterInvariants(bookId, { chapterId: id, content: chapter.content });
-      if (tier1.blocked && body.allow_retcon !== true) {
-        const firstBlocking = tier1.findings.find(f => f.blocking) || tier1.findings[0];
-        return res.status(409).json({
-          error: firstBlocking ? firstBlocking.message : '定稿前正典一致性校验未通过',
-          code: 'CONSISTENCY_VIOLATION',
-          details: {
-            findings: tier1.findings,
-            tier1,
-            can_override: true,
-            override_hint: '传入 allow_retcon: true 可显式覆写（刻意吃书/改写设定）',
-          },
-        });
-      }
-      verification = {
-        tier1,
-        overridden: Boolean(tier1.blocked && body.allow_retcon === true),
-        ...(body.allow_retcon === true && body.retcon_reason ? { retcon_reason: String(body.retcon_reason).trim() } : {}),
-      };
-    }
-    const locked = lifecycle.relockChapter(req.params.bookId, req.params.id);
-    res.json({ ...locked, ...(verification ? { verification } : {}) });
+    const locked = lifecycle.relockChapter(req.params.bookId, req.params.id, {
+      allowRetcon: body.allow_retcon === true,
+      retconReason: body.retcon_reason || '',
+    });
+    res.json(locked);
   } catch (err) {
+    if (err.code && err.status) {
+      return res.status(err.status).json({
+        error: err.message,
+        code: err.code,
+        ...(err.details !== undefined ? { details: err.details } : {}),
+      });
+    }
     next(err);
   }
 });

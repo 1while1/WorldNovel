@@ -1935,9 +1935,18 @@ router.post('/:bookId/chat-actions/:actionId/confirm', async (req, res) => {
     let relocked = null;
     if (relock === true && ['append_chapter', 'replace_chapter'].includes(action.name)) {
       try {
-        relocked = require('../domain/chapterLifecycle').relockChapter(Number(bookId), action.args.chapterId);
+        relocked = require('../domain/chapterLifecycle').relockChapter(Number(bookId), action.args.chapterId, {
+          allowRetcon: action.args.allow_retcon === true,
+          retconReason: action.args.retcon_reason || '',
+        });
       } catch (e) {
-        return res.status(400).json({ error: '写入成功，但重新定稿失败：' + e.message, result });
+        const status = e && e.status ? e.status : 400;
+        return res.status(status).json({
+          error: '写入成功，但重新定稿失败：' + e.message,
+          ...(e && e.code ? { code: e.code } : {}),
+          ...(e && e.details !== undefined ? { details: e.details } : {}),
+          result,
+        });
       }
     }
     res.json({ ok: true, status: 'approved', result, relocked });
