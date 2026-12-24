@@ -20,11 +20,14 @@ import {
 	getWorldClock,
 	interveneSimulation,
 	listBranches,
+	listRenderVerifications,
 	listScenes,
 	listSimulationRenders,
+	listSimulationStorylines,
 	listSimulations,
 	pauseSimulation,
 	pauseWorldClock,
+	planSimulationStoryline,
 	previewBranchTimeSkip,
 	previewWorldClockSkip,
 	promoteSimulationProposals,
@@ -34,12 +37,18 @@ import {
 	revealFact,
 	startSimulation,
 	streamSimulation,
+	updateSimulationStoryline,
 	upsertBelief,
 	validateSimulationSetup,
+	verifySimulationRender,
 } from "../lib/world-model-api.js";
 import OffscreenEvolutionPanel from "./OffscreenEvolutionPanel.jsx";
+import ProseFactVerificationSection, {
+	isBlockingDispute,
+} from "./ProseFactVerificationSection.jsx";
 import SimulationControlPanel from "./SimulationControlPanel.jsx";
 import SimulationPreviewDiffPanel from "./SimulationPreviewDiffPanel.jsx";
+import StorylinePlannerSection from "./StorylinePlannerSection.jsx";
 
 const STATUS_LABELS = {
 	idle: "待命",
@@ -404,6 +413,7 @@ function normalizeRenderRecord(raw) {
 		id,
 		simId: raw.simId ?? raw.sim_id,
 		povCharacterId: raw.povCharacterId ?? raw.pov_character_id ?? null,
+		storylineId: raw.storylineId ?? raw.storyline_id ?? null,
 		turnStart: Number(raw.turnStart ?? raw.turn_start ?? 1) || 1,
 		turnEnd: Number(raw.turnEnd ?? raw.turn_end ?? 1) || 1,
 		prose: String(raw.prose ?? raw.content ?? raw.rendered_prose ?? ""),
@@ -417,6 +427,30 @@ function normalizeRenderRecord(raw) {
 	};
 }
 
+function normalizeProseText(text) {
+	return String(text || "")
+		.replace(/\r\n/g, "\n")
+		.trim();
+}
+
+function isSha256Hex(value) {
+	return typeof value === "string" && /^[0-9a-f]{64}$/i.test(value.trim());
+}
+
+async function computeSha256Hex(text) {
+	try {
+		const subtle = globalThis.crypto?.subtle;
+		if (!subtle || typeof subtle.digest !== "function") return null;
+		const encoded = new TextEncoder().encode(normalizeProseText(text));
+		const buf = await subtle.digest("SHA-256", encoded);
+		return Array.from(new Uint8Array(buf))
+			.map((b) => b.toString(16).padStart(2, "0"))
+			.join("");
+	} catch {
+		return null;
+	}
+}
+
 function extractErrorCode(err) {
 	return (
 		err?.code || err?.data?.code || err?.body?.code || err?.error?.code || ""
@@ -426,6 +460,36 @@ function extractErrorCode(err) {
 function formatExportError(err) {
 	const code = extractErrorCode(err);
 	const rawMsg = err?.message || "";
+	if (
+		code === "VERIFICATION_REQUIRED" ||
+		rawMsg.includes("VERIFICATION_REQUIRED")
+	) {
+		return {
+			code: "VERIFICATION_REQUIRED",
+			message:
+				"导出被拒绝（409 VERIFICATION_REQUIRED）：导出前必须先点击「核对事实 / Verify Facts」完成双向事实校验。",
+			isConsistencyViolation: false,
+		};
+	}
+	if (code === "VERIFICATION_STALE" || rawMsg.includes("VERIFICATION_STALE")) {
+		return {
+			code: "VERIFICATION_STALE",
+			message:
+				"导出被拒绝（409 VERIFICATION_STALE）：正文已修改，请点击「重新核对 / Re-Verify」后再导出。",
+			isConsistencyViolation: false,
+		};
+	}
+	if (
+		code === "UNCONFIRMED_DISPUTES" ||
+		rawMsg.includes("UNCONFIRMED_DISPUTES")
+	) {
+		return {
+			code: "UNCONFIRMED_DISPUTES",
+			message:
+				"导出被拒绝（409 UNCONFIRMED_DISPUTES）：存在未确认的阻断性事实争议，请逐项勾选确认或修改正文重新核对后再试。",
+			isConsistencyViolation: false,
+		};
+	}
 	if (code === "CHAPTER_LOCKED" || rawMsg.includes("CHAPTER_LOCKED")) {
 		return {
 			code: "CHAPTER_LOCKED",
@@ -549,6 +613,21 @@ export default function DirectorSimulationPanel({
 	const [exportAllowRetcon, setExportAllowRetcon] = useState(false);
 	const [exportRetconReason, setExportRetconReason] = useState("");
 	const [exportNeedsRetconOption, setExportNeedsRetconOption] = useState(false);
+
+	// Storyline Planner (#75)
+	const [storylines, setStorylines] = useState([]);
+	const [activeStorylineId, setActiveStorylineId] = useState("");
+	const [useStorylineForRender, setUseStorylineForRender] = useState(false);
+	const [storylineBusy, setStorylineBusy] = useState(false);
+	const [storylineError, setStorylineError] = useState(null);
+
+	// Pre-Export Bidirectional Fact Verification (#76)
+	const [latestVerification, setLatestVerification] = useState(null);
+	const [verifiedProseText, setVerifiedProseText] = useState(null);
+	const [verificationLoading, setVerificationLoading] = useState(false);
+	const [verifyingProse, setVerifyingProse] = useState(false);
+	const [confirmedDisputeIds, setConfirmedDisputeIds] = useState([]);
+	const verificationReqIdRef = useRef(0);
 
 	const [laneTick, setLaneTick] = useState(0);
 	const [busyAction, setBusyAction] = useState(false);
@@ -1682,12 +1761,62 @@ export default function DirectorSimulationPanel({
 		setBeatSheet((prev) => prev.filter((_, i) => i !== idx));
 	}
 
-	// ---- Workflow 4: Prose Renderer Modal & Export ----
+	// ---- Workflow 4: Prose Renderer Modal, Storyline Planner (#75) & Fact Verification (#76) ----
 
-	function applySelectedRender(renderObj) {
+	async function loadRenderVerification(simId, renderObj) {
+		const reqId = ++verificationReqIdRef.current;
+		setLatestVerification(null);
+		setVerifiedProseText(null);
+		setConfirmedDisputeIds([]);
+		if (!bookId || !simId || !renderObj?.id) {
+			setVerificationLoading(false);
+			return;
+		}
+		setVerificationLoading(true);
+		try {
+			const res = await listRenderVerifications(bookId, simId, renderObj.id);
+			if (!mountedRef.current || verificationReqIdRef.current !== reqId) return;
+			const list = Array.isArray(res)
+				? res
+				: res?.verifications || res?.items || [];
+			const latest = list.length > 0 ? list[0] : null;
+			setLatestVerification(latest);
+			if (latest) {
+				const initialText = normalizeProseText(renderObj.prose || "");
+				if (isSha256Hex(latest.contentHash)) {
+					const computed = await computeSha256Hex(initialText);
+					if (!mountedRef.current || verificationReqIdRef.current !== reqId) {
+						return;
+					}
+					setVerifiedProseText(
+						!computed || computed === latest.contentHash.toLowerCase()
+							? initialText
+							: null,
+					);
+				} else {
+					setVerifiedProseText(initialText);
+				}
+			}
+		} catch {
+			if (!mountedRef.current || verificationReqIdRef.current !== reqId) return;
+			setLatestVerification(null);
+			setVerifiedProseText(null);
+		} finally {
+			if (mountedRef.current && verificationReqIdRef.current === reqId) {
+				setVerificationLoading(false);
+			}
+		}
+	}
+
+	function applySelectedRender(renderObj, simIdOverride) {
 		if (!renderObj) {
+			verificationReqIdRef.current += 1;
 			setSelectedRenderId("");
 			setProseDraftContent("");
+			setLatestVerification(null);
+			setVerifiedProseText(null);
+			setConfirmedDisputeIds([]);
+			setVerificationLoading(false);
 			setProseSceneMeta({
 				title: "",
 				abstract_act: "",
@@ -1710,6 +1839,10 @@ export default function DirectorSimulationPanel({
 		if (meta.title && !exportTitle) {
 			setExportTitle(String(meta.title));
 		}
+		const targetSimId = simIdOverride || activeSim?.id;
+		if (targetSimId) {
+			void loadRenderVerification(targetSimId, renderObj);
+		}
 	}
 
 	async function refreshBookChapters() {
@@ -1729,6 +1862,7 @@ export default function DirectorSimulationPanel({
 
 	async function handleOpenProseModal() {
 		if (!activeSim?.id) return;
+		const simId = activeSim.id;
 		const maxTurn = Math.max(
 			1,
 			Number(
@@ -1742,6 +1876,7 @@ export default function DirectorSimulationPanel({
 		setProseTurnEnd(maxTurn);
 		setProseError(null);
 		setProseNotice(null);
+		setStorylineError(null);
 		setExportNeedsRetconOption(false);
 		setExportAllowRetcon(false);
 		setExportRetconReason("");
@@ -1750,9 +1885,12 @@ export default function DirectorSimulationPanel({
 
 		setProseBusy(true);
 		try {
-			const [rendersRes, chapterList] = await Promise.all([
-				listSimulationRenders(bookId, activeSim.id).catch(() => ({
+			const [rendersRes, storylinesRes, chapterList] = await Promise.all([
+				listSimulationRenders(bookId, simId).catch(() => ({
 					renders: [],
+				})),
+				listSimulationStorylines(bookId, simId).catch(() => ({
+					storylines: [],
 				})),
 				refreshBookChapters(),
 			]);
@@ -1763,16 +1901,126 @@ export default function DirectorSimulationPanel({
 			const normalized = rawList.map(normalizeRenderRecord).filter(Boolean);
 			setProseRenders(normalized);
 			if (normalized.length > 0) {
-				applySelectedRender(normalized[0]);
+				applySelectedRender(normalized[0], simId);
 			} else {
-				applySelectedRender(null);
+				applySelectedRender(null, simId);
 			}
+
+			const rawStorylines = Array.isArray(storylinesRes)
+				? storylinesRes
+				: storylinesRes?.storylines || storylinesRes?.items || [];
+			setStorylines(rawStorylines);
+			if (rawStorylines.length > 0) {
+				setActiveStorylineId(String(rawStorylines[0].id));
+			} else {
+				setActiveStorylineId("");
+				setUseStorylineForRender(false);
+			}
+
 			const firstUnlocked = chapterList.find((ch) => !ch.locked);
 			if (firstUnlocked) {
 				setExportChapterId(String(firstUnlocked.id));
 			}
 		} finally {
 			if (mountedRef.current) setProseBusy(false);
+		}
+	}
+
+	async function handleGenerateStoryline() {
+		if (!activeSim?.id) return;
+		setStorylineBusy(true);
+		setStorylineError(null);
+		setProseNotice(null);
+		try {
+			const start = Math.max(1, Number(proseTurnStart) || 1);
+			const end = Math.max(start, Number(proseTurnEnd) || start);
+			const res = await planSimulationStoryline(bookId, activeSim.id, {
+				turnStart: start,
+				turnEnd: end,
+			});
+			if (!mountedRef.current) return;
+			const created = res?.storyline || res;
+			if (created?.id) {
+				setStorylines((prev) => [
+					created,
+					...prev.filter((s) => String(s.id) !== String(created.id)),
+				]);
+				setActiveStorylineId(String(created.id));
+				setUseStorylineForRender(true);
+				setProseNotice(
+					`已生成候选故事线规划（共 ${created.candidates?.length || 0} 个候选弧线），可切换弧线或重排叙事节拍后再渲染正文。`,
+				);
+			}
+		} catch (err) {
+			if (!mountedRef.current) return;
+			setStorylineError(err?.message || "生成候选故事线失败");
+		} finally {
+			if (mountedRef.current) setStorylineBusy(false);
+		}
+	}
+
+	async function handleSelectStorylineCandidate(candidateId) {
+		if (!activeSim?.id || !activeStoryline?.id || !candidateId) return;
+		setStorylineBusy(true);
+		setStorylineError(null);
+		try {
+			const res = await updateSimulationStoryline(
+				bookId,
+				activeSim.id,
+				activeStoryline.id,
+				{ selectedCandidateId: candidateId },
+			);
+			if (!mountedRef.current) return;
+			const updated = res?.storyline || res;
+			if (updated?.id) {
+				setStorylines((prev) =>
+					prev.map((s) => (String(s.id) === String(updated.id) ? updated : s)),
+				);
+			}
+		} catch (err) {
+			if (!mountedRef.current) return;
+			setStorylineError(err?.message || "切换候选故事线失败");
+		} finally {
+			if (mountedRef.current) setStorylineBusy(false);
+		}
+	}
+
+	async function handleMoveStorylineBeat(beatId, delta) {
+		if (!activeSim?.id || !activeStoryline?.id || !beatId) return;
+		const ordered = [...(activeStoryline.beats || [])].sort(
+			(a, b) =>
+				Number(a.narrativeOrder || 0) - Number(b.narrativeOrder || 0) ||
+				Number(a.chronologicalOrder || 0) - Number(b.chronologicalOrder || 0),
+		);
+		const idx = ordered.findIndex((b) => String(b.beatId) === String(beatId));
+		const target = idx + delta;
+		if (idx < 0 || target < 0 || target >= ordered.length) return;
+		const reordered = [...ordered];
+		const [moved] = reordered.splice(idx, 1);
+		reordered.splice(target, 0, moved);
+		const beatOrder = reordered.map((b) => b.beatId);
+
+		setStorylineBusy(true);
+		setStorylineError(null);
+		try {
+			const res = await updateSimulationStoryline(
+				bookId,
+				activeSim.id,
+				activeStoryline.id,
+				{ beatOrder },
+			);
+			if (!mountedRef.current) return;
+			const updated = res?.storyline || res;
+			if (updated?.id) {
+				setStorylines((prev) =>
+					prev.map((s) => (String(s.id) === String(updated.id) ? updated : s)),
+				);
+			}
+		} catch (err) {
+			if (!mountedRef.current) return;
+			setStorylineError(err?.message || "调整节拍叙事顺序失败");
+		} finally {
+			if (mountedRef.current) setStorylineBusy(false);
 		}
 	}
 
@@ -1790,6 +2038,9 @@ export default function DirectorSimulationPanel({
 					Number(proseTurnEnd) || 1,
 				),
 				styleEnabled: proseStyleEnabled,
+				...(useStorylineForRender && activeStoryline?.id
+					? { storylineId: activeStoryline.id }
+					: {}),
 			};
 			const res = await renderSimulationProse(bookId, activeSim.id, payload);
 			if (!mountedRef.current) return;
@@ -1799,7 +2050,7 @@ export default function DirectorSimulationPanel({
 					created,
 					...prev.filter((r) => String(r.id) !== String(created.id)),
 				]);
-				applySelectedRender(created);
+				applySelectedRender(created, activeSim.id);
 				if (created.sceneMetadata?.title) {
 					setExportTitle(String(created.sceneMetadata.title));
 				}
@@ -1813,6 +2064,52 @@ export default function DirectorSimulationPanel({
 		} finally {
 			if (mountedRef.current) setProseBusy(false);
 		}
+	}
+
+	async function handleVerifyProse() {
+		if (!activeSim?.id || !selectedRenderId || !proseDraftContent.trim())
+			return;
+		const reqId = ++verificationReqIdRef.current;
+		const submittedContent = proseDraftContent;
+		setVerifyingProse(true);
+		setProseError(null);
+		setProseNotice(null);
+		try {
+			const res = await verifySimulationRender(
+				bookId,
+				activeSim.id,
+				selectedRenderId,
+				{ content: submittedContent },
+			);
+			if (!mountedRef.current || verificationReqIdRef.current !== reqId) return;
+			const verification = res?.verification || res;
+			setLatestVerification(verification || null);
+			setVerifiedProseText(normalizeProseText(submittedContent));
+			setConfirmedDisputeIds([]);
+			const blockingCount = (
+				Array.isArray(verification?.disputes) ? verification.disputes : []
+			).filter(isBlockingDispute).length;
+			setProseNotice(
+				blockingCount > 0
+					? `已完成事实核对，发现 ${blockingCount} 项阻断性争议，请逐项确认或修改正文后重新核对。`
+					: "已完成双向事实核对，未发现阻断性争议，可以执行导出。",
+			);
+		} catch (err) {
+			if (!mountedRef.current || verificationReqIdRef.current !== reqId) return;
+			setProseError(err?.message || "正文事实核对失败");
+		} finally {
+			if (mountedRef.current && verificationReqIdRef.current === reqId) {
+				setVerifyingProse(false);
+			}
+		}
+	}
+
+	function handleToggleConfirmDispute(disputeId) {
+		const id = String(disputeId || "");
+		if (!id) return;
+		setConfirmedDisputeIds((prev) =>
+			prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+		);
 	}
 
 	async function handleConfirmExport() {
@@ -1840,6 +2137,10 @@ export default function DirectorSimulationPanel({
 			mode: exportMode,
 			content: proseDraftContent,
 			createScene: exportMode === "scene_only" ? true : exportCreateScene,
+			confirmedDisputes: confirmedDisputeIds.map((id) => ({
+				id,
+				confirmed: true,
+			})),
 			sceneMetadata: {
 				title: proseSceneMeta.title || exportTitle || undefined,
 				abstract_act: proseSceneMeta.abstract_act || undefined,
@@ -1884,6 +2185,9 @@ export default function DirectorSimulationPanel({
 			if (!mountedRef.current) return;
 			const formatted = formatExportError(err);
 			setProseError(formatted.message);
+			if (formatted.code === "VERIFICATION_STALE") {
+				setVerifiedProseText(null);
+			}
 			if (formatted.isConsistencyViolation) {
 				setExportNeedsRetconOption(true);
 			}
@@ -1961,6 +2265,35 @@ export default function DirectorSimulationPanel({
 	const selectedRender = useMemo(
 		() => proseRenders.find((r) => String(r.id) === String(selectedRenderId)),
 		[proseRenders, selectedRenderId],
+	);
+
+	const activeStoryline = useMemo(
+		() =>
+			storylines.find((s) => String(s.id) === String(activeStorylineId)) ||
+			null,
+		[storylines, activeStorylineId],
+	);
+
+	const isVerificationStale = Boolean(
+		latestVerification &&
+			(verifiedProseText === null ||
+				normalizeProseText(proseDraftContent) !== verifiedProseText),
+	);
+
+	const unconfirmedBlockingDisputes = useMemo(() => {
+		if (!latestVerification || !Array.isArray(latestVerification.disputes)) {
+			return [];
+		}
+		const confirmedSet = new Set(confirmedDisputeIds);
+		return latestVerification.disputes.filter(
+			(d) => isBlockingDispute(d) && !confirmedSet.has(String(d.id || "")),
+		);
+	}, [latestVerification, confirmedDisputeIds]);
+
+	const exportGateBlocked = Boolean(
+		!latestVerification ||
+			isVerificationStale ||
+			unconfirmedBlockingDisputes.length > 0,
 	);
 
 	const bdiDrawerActor = useMemo(
@@ -3710,6 +4043,29 @@ export default function DirectorSimulationPanel({
 							</button>
 						</div>
 
+						<StorylinePlannerSection
+							storylines={storylines}
+							activeStoryline={activeStoryline}
+							useStorylineForRender={useStorylineForRender}
+							onToggleUseStoryline={setUseStorylineForRender}
+							onSelectStoryline={setActiveStorylineId}
+							onGenerateStoryline={handleGenerateStoryline}
+							onSelectCandidate={handleSelectStorylineCandidate}
+							onMoveBeat={handleMoveStorylineBeat}
+							characters={
+								participatingActors.length > 0
+									? participatingActors.map((a) => ({
+											id: a.characterId,
+											name: a.name,
+										}))
+									: characters
+							}
+							turnStart={proseTurnStart}
+							turnEnd={proseTurnEnd}
+							busy={storylineBusy || proseBusy}
+							error={storylineError}
+						/>
+
 						{proseRenders.length > 0 ? (
 							<div className="director-prose-history">
 								<label className="director-field">
@@ -3772,6 +4128,17 @@ export default function DirectorSimulationPanel({
 										onChange={(e) => setProseDraftContent(e.target.value)}
 									/>
 								</label>
+
+								<ProseFactVerificationSection
+									verification={latestVerification}
+									isStale={isVerificationStale}
+									loading={verificationLoading}
+									verifying={verifyingProse}
+									confirmedDisputeIds={confirmedDisputeIds}
+									onVerify={handleVerifyProse}
+									onToggleConfirmDispute={handleToggleConfirmDispute}
+									disabled={proseBusy || !proseDraftContent.trim()}
+								/>
 
 								<div
 									className="director-prose-scene-meta"
@@ -3954,12 +4321,27 @@ export default function DirectorSimulationPanel({
 									) : null}
 
 									<div className="director-prose-export-actions">
+										{exportGateBlocked ? (
+											<span
+												className="field-hint director-prose-export-gate-hint"
+												data-prose-export-gate-hint="1"
+											>
+												{!latestVerification
+													? "需先完成双向事实核对后方可导出"
+													: isVerificationStale
+														? "正文已修改，请重新核对后再导出"
+														: `尚有 ${unconfirmedBlockingDisputes.length} 项阻断性争议未确认`}
+											</span>
+										) : null}
 										<button
 											type="button"
 											className="btn btn-primary btn-small"
 											data-prose-export-submit="1"
 											disabled={
 												proseBusy ||
+												verifyingProse ||
+												verificationLoading ||
+												exportGateBlocked ||
 												!proseDraftContent.trim() ||
 												(exportMode === "append_chapter" && !exportChapterId)
 											}

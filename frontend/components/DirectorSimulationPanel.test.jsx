@@ -991,6 +991,24 @@ describe("DirectorSimulationPanel（真实后端推演与 SSE 流）", () => {
 				}
 				if (
 					method === "POST" &&
+					path === "/api/books/7/simulations/sim_done_1/renders/rnd_2/verify"
+				) {
+					return {
+						verification: {
+							id: "ver_rnd_2_1",
+							renderId: "rnd_2",
+							contentHash: "mock_hash_rnd_2",
+							claimSupportRate: 1,
+							keyEventCoverageRate: 1,
+							claims: [],
+							omissions: [],
+							disputes: [],
+							exemptions: [],
+						},
+					};
+				}
+				if (
+					method === "POST" &&
 					path === "/api/books/7/simulations/sim_done_1/renders/rnd_2/export"
 				) {
 					exportCallIndex += 1;
@@ -1050,6 +1068,18 @@ describe("DirectorSimulationPanel（真实后端推演与 SSE 流）", () => {
 			"沈砚按住袖中密信，听着雨声逼近。",
 		);
 		expect(modal.textContent).toContain("悬疑潜行");
+
+		// 导出前须先完成双向事实核对（#76 门禁）
+		expect(modal.querySelector('[data-prose-export-submit="1"]').disabled).toBe(
+			true,
+		);
+		await act(async () => {
+			modal.querySelector('[data-prose-verify-btn="1"]').click();
+		});
+		await flush(8);
+		expect(modal.querySelector('[data-prose-export-submit="1"]').disabled).toBe(
+			false,
+		);
 
 		// 切换导出模式为 append_chapter，验证锁定章节被禁用且传入 expectedRevision
 		const modeSelect = modal.querySelector('[data-prose-export-mode="1"]');

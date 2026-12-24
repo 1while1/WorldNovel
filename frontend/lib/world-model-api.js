@@ -96,6 +96,34 @@ export function resumeSimulation(bookId, simId, payload = {}) {
 	);
 }
 
+export function planSimulationStoryline(bookId, simId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/storylines`,
+		payload,
+	);
+}
+
+export function listSimulationStorylines(bookId, simId) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/storylines`,
+	);
+}
+
+export function updateSimulationStoryline(
+	bookId,
+	simId,
+	storylineId,
+	payload = {},
+) {
+	return api(
+		"PATCH",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/storylines/${encodeURIComponent(storylineId)}`,
+		payload,
+	);
+}
+
 export function renderSimulationProse(bookId, simId, payload = {}) {
 	return api(
 		"POST",
@@ -108,6 +136,21 @@ export function listSimulationRenders(bookId, simId) {
 	return api(
 		"GET",
 		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/renders`,
+	);
+}
+
+export function verifySimulationRender(bookId, simId, renderId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/renders/${encodeURIComponent(renderId)}/verify`,
+		payload,
+	);
+}
+
+export function listRenderVerifications(bookId, simId, renderId) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/renders/${encodeURIComponent(renderId)}/verifications`,
 	);
 }
 
