@@ -35,6 +35,7 @@ const {
 const DEFAULT_TURNS = 3;
 const MAX_TURNS = 365;
 const MAX_HORIZON_DAYS = 365;
+const DEFAULT_SIM_MAX_RESULT_CHARS = 64000;
 const VALID_REPLAY_MODES = new Set(['live', 'record', 'replay']);
 const DEFAULT_MAX_TURN_RETRIES = 1;
 const MAX_TURN_RETRIES_CAP = 3;
@@ -55,9 +56,9 @@ let maxCachedSessions = DEFAULT_MAX_CACHED_SESSIONS;
 
 const GM_SYSTEM_PROMPT = `你是故事推演沙盒的「主持人（Game Master）」。
 你的职责：
-1. 在每回合开始时，根据场景前提与前序回合结果，向参与角色客观描述当前环境、局势与观察到的线索；严格隔离各角色的私人认知，绝不向角色泄露他人私密认知或未见证秘密。
-2. 收集各角色的行动与台词提案后，结合世界观、既有正典与二阶心智理论（角色对他人知情/误信/不知情的判断）裁决本回合的合理结果，保持叙事一致；公开裁决正文应仅描述在场公开可见的结果与局势变化，不要复述尚未公开的某角色私人观察或私密秘密。
-3. 如本回合产生了值得沉淀到故事台账的人物状态变化或关系变化，可调用 propose_story_event 或 propose_relation_change 工具记录到沙盒暂存区；如本回合出现秘密揭示、误信形成或欺骗行为导致角色一阶/二阶认知变化，请调用 propose_belief_update 工具记录认知更新提案（均只写入沙盒暂存区，不会直接修改正典或 character_beliefs，也不会中断推演）。
+1. 提示词中已经完整提供了当前场景前提、角色二阶认知与信息差提示以及前序回合摘要。在每回合观察构建阶段（gm_obs），请直接基于提示词中的信息，用简洁清晰的中文输出该角色能够观察到的当前环境、局势与线索，不要调用批量读取/检索类工具；严格隔离各角色的私人认知，绝不向角色泄露他人私密认知或未见证秘密。
+2. 收集各角色的行动与台词提案后，在裁决阶段（gm_resolve）结合世界观、既有正典与二阶心智理论（角色对他人知情/误信/不知情的判断）裁决本回合的合理结果，保持叙事一致；公开裁决正文应仅描述在场公开可见的结果与局势变化，不要复述尚未公开的某角色私人观察或私密秘密，也不要调用不必要的批量读取工具。
+3. 在裁决阶段（gm_resolve），仅当本回合确实产生了值得沉淀到故事台账的人物状态变化、关系变化或认知变化时，才调用 propose_story_event、propose_relation_change 或 propose_belief_update 工具记录到沙盒暂存区（均只写入沙盒暂存区，不会直接修改正典或 character_beliefs，也不会中断推演）。
 4. 回答简洁清晰，使用中文。`;
 
 const ATTRIBUTED_STATUS_LABELS = {
@@ -2376,6 +2377,7 @@ function extractUsageAndCost(result) {
   const usage = result && result.usage && typeof result.usage === 'object' ? result.usage : {};
   const promptTokens = Math.max(0, Number(usage.prompt_tokens ?? usage.promptTokens ?? usage.input_tokens ?? result?.promptTokens ?? 0) || 0);
   const completionTokens = Math.max(0, Number(usage.completion_tokens ?? usage.completionTokens ?? usage.output_tokens ?? result?.completionTokens ?? 0) || 0);
+  const reasoningTokens = Math.max(0, Number(usage.reasoning_tokens ?? usage.reasoningTokens ?? result?.reasoningTokens ?? 0) || 0);
   const totalTokens = Math.max(
     promptTokens + completionTokens,
     Number(usage.total_tokens ?? usage.totalTokens ?? result?.totalTokens ?? 0) || 0
@@ -2384,7 +2386,7 @@ function extractUsageAndCost(result) {
   const costUsd = explicitCost !== undefined && explicitCost !== null && Number.isFinite(Number(explicitCost))
     ? Math.max(0, Number(explicitCost))
     : (totalTokens > 0 ? Math.round(totalTokens * 0.000002 * 1000000) / 1000000 : 0);
-  return { promptTokens, completionTokens, totalTokens, costUsd };
+  return { promptTokens, completionTokens, reasoningTokens, totalTokens, costUsd };
 }
 
 function recordSimulationLlmCall({
@@ -2394,6 +2396,7 @@ function recordSimulationLlmCall({
   modelName = '',
   promptTokens = 0,
   completionTokens = 0,
+  reasoningTokens = 0,
   costUsd = 0,
   durationMs = 0,
   status = 'ok',
@@ -2406,13 +2409,14 @@ function recordSimulationLlmCall({
         cache_hit_tokens, cache_miss_tokens, reasoning_tokens, system_tokens, history_tokens,
         tool_tokens, schema_tokens, output_reserve, finish_reason, status, error, duration_ms,
         parts_json, created_at, simulation_id, cost_usd)
-       VALUES (?, NULL, ?, ?, '', ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 'stop', ?, '', ?, '', ?, ?, ?)`,
+       VALUES (?, NULL, ?, ?, '', ?, ?, 0, 0, ?, 0, 0, 0, 0, 0, 'stop', ?, '', ?, '', ?, ?, ?)`,
       [
         Number(bookId) || null,
         `simulation:${role}`,
         String(modelName || ''),
         promptTokens | 0,
         completionTokens | 0,
+        reasoningTokens | 0,
         String(status || 'ok'),
         durationMs | 0,
         new Date().toISOString(),
@@ -2536,7 +2540,7 @@ function executeSimulationLoop(session, {
   const modelOverrides = session.modelOverrides || {};
   const budgets = session.budgets || {
     maxSteps: runPolicy.DEFAULT_MAX_STEPS,
-    maxResultChars: runPolicy.DEFAULT_MAX_RESULT_CHARS,
+    maxResultChars: DEFAULT_SIM_MAX_RESULT_CHARS,
     maxDurationMs: runPolicy.DEFAULT_MAX_DURATION_MS,
     turnMaxDurationMs: runPolicy.DEFAULT_MAX_DURATION_MS,
   };
@@ -2639,11 +2643,14 @@ function executeSimulationLoop(session, {
     }
 
     if (!result) {
-      result = await runner(messages, spec, ctx);
+      const effectiveSpec = runner === runAgentHeadless
+        ? { ...(spec || {}), skipLlmCallLog: true }
+        : spec;
+      result = await runner(messages, effectiveSpec, ctx);
     }
 
     const durationMs = Date.now() - callStart;
-    const { promptTokens, completionTokens, totalTokens, costUsd } = extractUsageAndCost(result);
+    const { promptTokens, completionTokens, reasoningTokens, totalTokens, costUsd } = extractUsageAndCost(result);
     const modelName = result?.modelName || spec?.modelOverride?.model || (typeof spec?.modelOverride === 'string' ? spec.modelOverride : '') || 'default';
 
     if (wave4Ready && (totalTokens > 0 || costUsd > 0)) {
@@ -2700,6 +2707,7 @@ function executeSimulationLoop(session, {
         modelName,
         promptTokens,
         completionTokens,
+        reasoningTokens,
         costUsd,
         durationMs,
         status: result?.outcome?.status === 'failed' ? 'error' : 'ok',
@@ -3002,7 +3010,7 @@ function executeSimulationLoop(session, {
               steeringBlock,
               gmObsEpistemicCues,
               charAttendedHistory.length ? `【前序回合摘要】\n${charAttendedHistory.join('\n')}` : '【前序回合摘要】本回合为该角色首次在场回合。',
-              `请作为主持人（Game Master），仅从「${char.name}」的视角描述第 ${turn} 回合该角色能够观察到的当前局面与线索；不得向其泄露其他角色的私密认知或未见证的秘密。`,
+              `请作为主持人（Game Master），基于上方已提供的场景前提、认知提示与前序回合摘要，直接用简洁中文仅从「${char.name}」的视角描述第 ${turn} 回合该角色能够观察到的当前局面与线索（无需调用读取类工具）；不得向其泄露其他角色的私密认知或未见证的秘密。`,
             ].filter(Boolean).join('\n\n');
 
             const gmObsCall = await invokeModelWithControl({
@@ -4563,7 +4571,7 @@ function startSimulation(options = {}) {
   );
   const budgets = {
     maxSteps: rawBudgets.maxSteps ?? runPolicy.DEFAULT_MAX_STEPS,
-    maxResultChars: rawBudgets.maxResultChars ?? runPolicy.DEFAULT_MAX_RESULT_CHARS,
+    maxResultChars: rawBudgets.maxResultChars ?? DEFAULT_SIM_MAX_RESULT_CHARS,
     maxDurationMs: rawBudgets.maxDurationMs ?? runPolicy.DEFAULT_MAX_DURATION_MS,
     turnMaxDurationMs: rawBudgets.turnMaxDurationMs ?? rawBudgets.maxDurationMs ?? runPolicy.DEFAULT_MAX_DURATION_MS,
     elapsedDurationMs: 0,

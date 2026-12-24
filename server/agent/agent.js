@@ -628,8 +628,9 @@ async function runAgentHeadless(messages, agentSpec = {}, context = {}) {
   let streamError = null;
   let callLogged = false;
   let stepCount = 0;
+  const skipLlmCallLog = Boolean(spec.skipLlmCallLog || context.skipLlmCallLog);
   const recordCall = ({ status, error, finishReason: reason, usage } = {}) => {
-    if (callLogged) return;
+    if (callLogged || skipLlmCallLog) return;
     callLogged = true;
     const u = extractAgentUsage(usage || lastUsage);
     llmCallLog.record({

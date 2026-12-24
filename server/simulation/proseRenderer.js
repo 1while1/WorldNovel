@@ -8,8 +8,9 @@ const runSvc = require('../runtime/run-service');
 const { DomainError } = require('../domain/errors');
 const stylePacks = require('../style/packs');
 const styleProvider = require('../context/providers/style');
-const { getModel } = require('../agent/model');
+const { getModel, PROVIDER_NAME } = require('../agent/model');
 const { loadSDK } = require('../agent/sdk');
+const { buildModelOptions } = require('../runtime/model-options');
 const chapterCatalog = require('../domain/chapterCatalog');
 const { applyChapterMutationInTransaction } = require('../domain/chapterMutations');
 const disclosureGate = require('../domain/disclosureGate');
@@ -565,11 +566,17 @@ async function renderSimulationProse(simId, options = {}) {
         loadSDK(),
       ]);
       resolvedModelName = modelName;
-      const result = await generateText({
+      const modelOptions = buildModelOptions({ model: modelName, operation: 'chat' });
+      const generateOpts = {
         model,
         system: systemPrompt,
         prompt: userPrompt,
-      });
+        maxOutputTokens: Math.max(6000, modelOptions.maxOutputTokens || 0),
+      };
+      if (Object.keys(modelOptions.requestOverrides).length) {
+        generateOpts.providerOptions = { [PROVIDER_NAME]: { ...modelOptions.requestOverrides } };
+      }
+      const result = await generateText(generateOpts);
       rawOutput = { text: result?.text || '', modelName };
     }
 

@@ -9,8 +9,9 @@ const runSvc = require('../runtime/run-service');
 const { DomainError } = require('../domain/errors');
 const causalGraph = require('../domain/causalGraph');
 const threads = require('../domain/threads');
-const { getModel } = require('../agent/model');
+const { getModel, PROVIDER_NAME } = require('../agent/model');
 const { loadSDK } = require('../agent/sdk');
+const { buildModelOptions } = require('../runtime/model-options');
 const orchestrator = require('./orchestrator');
 
 const ROUTINE_KEYWORDS = [
@@ -899,7 +900,17 @@ async function planSimulationStoryline(simId, options = {}) {
           compressedTurns: analysis.compressedTurns,
           openThreads: canonicalContext.openThreads.slice(0, 10),
         });
-        const result = await generateText({ model, system: systemPrompt, prompt: userPrompt });
+        const modelOptions = buildModelOptions({ model: modelName, operation: 'chat' });
+        const generateOpts = {
+          model,
+          system: systemPrompt,
+          prompt: userPrompt,
+          maxOutputTokens: Math.max(4096, modelOptions.maxOutputTokens || 0),
+        };
+        if (Object.keys(modelOptions.requestOverrides).length) {
+          generateOpts.providerOptions = { [PROVIDER_NAME]: { ...modelOptions.requestOverrides } };
+        }
+        const result = await generateText(generateOpts);
         const parsed = extractJsonObject(result?.text || '');
         if (parsed && Array.isArray(parsed.candidates) && parsed.candidates.length > 0) {
           rawCandidates = parsed.candidates;

@@ -92,6 +92,8 @@ function buildSyntheticChapterText(chNum, totalChapters, ctx) {
   const cA = SYNTHETIC_CHARACTERS[(chNum - 1) % 6];
   const cB = SYNTHETIC_CHARACTERS[(chNum + 2) % 12];
   const loc = SYNTHETIC_WORLD_ENTITIES[(chNum - 1) % 10];
+  const extChANum = Math.min(24, Math.max(1, totalChapters - 1));
+  const extChBNum = Math.min(30, Math.max(1, totalChapters));
 
   if (chNum === 6) {
     return [
@@ -114,14 +116,14 @@ function buildSyntheticChapterText(chNum, totalChapters, ctx) {
       `当夜，「青铜星象仪失窃案」线索取得突破，调查团锁定了外海沉星海沟的异常磁源。`,
     ].join('\n\n');
   }
-  if (chNum === 24) {
+  if (chNum === extChANum) {
     return [
       `第二十四章，${ctx.protagonistName}启程前往南珊瑚港与${ctx.smugglerName}会合，商议穿越沉星海沟的补给方案。`,
       `与此同时，青岚星港宣布启动大潮禁航令，潮汐档案局进入双钥封存状态。`,
       `${ctx.guardName}与${ctx.archivistName}清点了银纹潮汐钥，并在航务志中记录了本次封港事件。`,
     ].join('\n\n');
   }
-  if (chNum === 30) {
+  if (chNum === extChBNum) {
     return [
       `第三十章，双月共振周期临近，${ctx.protagonistName}在南珊瑚港完成深潜艇校准，并将霜核罗盘移交船坞主控室。`,
       `${ctx.navigatorName}通过极地电台确认北极星哨站观测数据与旧航图完全吻合。`,
