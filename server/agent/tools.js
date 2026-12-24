@@ -14,6 +14,12 @@ function parsePositiveInt(value) {
   return null;
 }
 
+function parseOptionalFiniteNumber(value) {
+  if (value === undefined || value === null || value === '' || typeof value === 'boolean') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
 function resolveToolProfile(context = {}) {
   const requested = typeof context.toolProfile === 'string' && context.toolProfile.trim()
     ? context.toolProfile.trim()
@@ -51,10 +57,16 @@ async function buildTools(context = {}) {
     // Headless simulation runtime: sandboxed autonomy, isolated scratchpad, and optional POV viewer
     autonomyMode: context.autonomyMode || 'interactive',
     scratchpad: context.scratchpad || null,
-    chapterId: parsePositiveInt(context.chapterId),
+    chapterId: parsePositiveInt(context.chapterId ?? context.chapter_id),
     narrativeScope: context.narrativeScope || null,
-    epistemicMode: context.epistemicMode || null,
-    viewerCharacterId: parsePositiveInt(context.viewerCharacterId),
+    branchId: parsePositiveInt(context.branchId ?? context.branch_id),
+    sceneId: parsePositiveInt(context.sceneId ?? context.scene_id),
+    epistemicMode: context.epistemicMode || context.epistemic_mode || null,
+    viewerCharacterId: parsePositiveInt(
+      context.viewerCharacterId ?? context.viewer_character_id ?? context.povCharacterId ?? context.pov_character_id
+    ),
+    povCharacterId: parsePositiveInt(context.povCharacterId ?? context.pov_character_id),
+    storyTimeOrder: parseOptionalFiniteNumber(context.storyTimeOrder ?? context.story_time_order),
     role: context.role || null,
     turn: context.turn ?? null,
     // S3-05：discuss / character 只读约束传给执行器（executeForModel 内 ensureAllowed 二次校验）

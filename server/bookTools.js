@@ -6,7 +6,7 @@
 const db = require('./db');
 const vectorSearch = require('./vector/search');
 const { searchEvidence } = require('./evidence/search');
-const { narrativeScope, chapterClause } = require('./domain/narrativeScope');
+const { narrativeScope, chapterClause, containsSecretKeyword } = require('./domain/narrativeScope');
 const { DomainError } = require('./domain/errors');
 const { truncateChars } = require('./utils/truncate');
 
@@ -428,18 +428,30 @@ async function executeRead(bookId, name, args, options = {}) {
          ORDER BY COALESCE(v.sort_order, 2147483647), c.sort_order, c.id`,
         [bookId]
       );
+      const secretKeywords = scope && scope.epistemicMode === 'pov' && scope.epistemic && Array.isArray(scope.epistemic.secretKeywords)
+        ? scope.epistemic.secretKeywords
+        : [];
+      if (secretKeywords.length && containsSecretKeyword(keyword, secretKeywords)) {
+        return { message: `全部章节中未找到"${keyword}"` };
+      }
       const out = [];
       for (const ch of chapters) {
         const content = ch.content || '';
         const count = content.split(keyword).length - 1;
         if (!count) continue;
         const snippets = [];
+        let safeCount = 0;
         let idx = 0;
-        while ((idx = content.indexOf(keyword, idx)) !== -1 && snippets.length < 3) {
-          snippets.push('…' + content.slice(Math.max(0, idx - 40), idx + keyword.length + 40) + '…');
+        while ((idx = content.indexOf(keyword, idx)) !== -1) {
+          const snippet = '…' + content.slice(Math.max(0, idx - 40), idx + keyword.length + 40) + '…';
+          if (!secretKeywords.length || !containsSecretKeyword(snippet, secretKeywords)) {
+            safeCount += 1;
+            if (snippets.length < 3) snippets.push(snippet);
+          }
           idx += keyword.length;
         }
-        out.push({ chapterId: ch.id, chapter: ch.title, count, snippets });
+        if (!safeCount) continue;
+        out.push({ chapterId: ch.id, chapter: ch.title, count: safeCount, snippets });
       }
       return out.length ? out : { message: `全部章节中未找到"${keyword}"` };
     }

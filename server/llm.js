@@ -586,8 +586,17 @@ function outputTokenBudget(model) {
 }
 
 // 组装防漂移系统提示词（管道式 Provider 架构）；query 供语义召回 Provider 使用
-async function buildSystemPrompt(book, chapterId, query) {
-  return context.assemble({ book, chapterId, db, query, systemTokenBudget: systemPromptTokenBudget() });
+async function buildSystemPrompt(book, chapterId, query, options = {}) {
+  const { extractScopeOptions } = require('./domain/narrativeScope');
+  const scopeOpts = extractScopeOptions(options);
+  return context.assemble({
+    book,
+    chapterId,
+    db,
+    query,
+    systemTokenBudget: systemPromptTokenBudget(),
+    ...scopeOpts,
+  });
 }
 
 // 组装完整消息列表：系统提示 + 最近对话历史 + 本次用户输入
@@ -619,6 +628,8 @@ function trimHistoryText(text, maxChars = HISTORY_OLD_MAX_CHARS) {
 // 防御兜底（按书取，等价旧行为）——生产路径的列表/stream/压缩估算全部先解析会话再进来，
 // 避免「压缩估算与实际发送用两份历史口径」（A-13 原则在会话维度延续）。
 async function buildChatMessages(book, userContent, chapterId, historyLimit = HISTORY_MESSAGE_LIMIT, conversationId = null, options = {}) {
+  const { extractScopeOptions } = require('./domain/narrativeScope');
+  const scopeOpts = extractScopeOptions(options);
   const history = require('./conversations/history-selection').selectHistory({ conversationId, bookId: book.id, limit: historyLimit });
   const ctx = {
     book,
@@ -626,8 +637,7 @@ async function buildChatMessages(book, userContent, chapterId, historyLimit = HI
     db,
     query: userContent,
     systemTokenBudget: systemPromptTokenBudget(),
-    viewerCharacterId: options.viewerCharacterId !== undefined ? options.viewerCharacterId : options.viewer_character_id,
-    epistemicMode: options.epistemicMode || options.epistemic_mode,
+    ...scopeOpts,
   };
   // 用 assembleDetailed：逐 Provider 组装层计量随请求返回，供调用台账落库（parts_json）与校准细分
   const assembled = await context.assembleDetailed(ctx);
@@ -659,6 +669,7 @@ async function buildChatMessages(book, userContent, chapterId, historyLimit = HI
     retrieval: ctx.retrievalHits || [],
     parts: assembled.parts || [],
     writingTarget: ctx.writingTarget,
+    narrativeScope: ctx.narrativeScope || null,
   };
 }
 
@@ -822,8 +833,17 @@ async function checkDriftResult(book, chapter, opts = {}) {
 }
 
 // 参谋模式：只出方案不写正文；返回附带 retrieval（本次召回的旧文片段）
-async function consult(book, question, chapterId) {
-  const ctx = { book, chapterId, db, query: question, systemTokenBudget: systemPromptTokenBudget() };
+async function consult(book, question, chapterId, options = {}) {
+  const { extractScopeOptions } = require('./domain/narrativeScope');
+  const scopeOpts = extractScopeOptions(options);
+  const ctx = {
+    book,
+    chapterId,
+    db,
+    query: question,
+    systemTokenBudget: systemPromptTokenBudget(),
+    ...scopeOpts,
+  };
   const systemContext = await context.assemble(ctx);
   const result = await callLLMFull([
     { role: 'system', content: `${systemContext}
@@ -835,6 +855,7 @@ async function consult(book, question, chapterId) {
     { role: 'user', content: question },
   ], { maxTokens: 3000, temperature: 0.7, meta: { bookId: book.id, scope: 'consult' } });
   result.retrieval = ctx.retrievalHits || [];
+  result.narrativeScope = ctx.narrativeScope || null;
   return result;
 }
 

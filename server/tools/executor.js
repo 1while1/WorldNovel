@@ -26,6 +26,12 @@ function parsePositiveInt(value) {
   return null;
 }
 
+function parseOptionalFiniteNumber(value) {
+  if (value === undefined || value === null || value === '' || typeof value === 'boolean') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
 function normalizeContext(context, tool, args, opts = {}) {
   const boundBookId = parsePositiveInt(context.bookId);
   const rawArgBookId = args && args.book_id !== undefined
@@ -74,10 +80,14 @@ function normalizeContext(context, tool, args, opts = {}) {
     // Headless simulation runtime: sandboxed scratchpad & optional POV viewer
     autonomyMode: context.autonomyMode === 'sandbox' ? 'sandbox' : 'interactive',
     scratchpad: context.scratchpad || null,
-    chapterId: parsePositiveInt(context.chapterId),
+    chapterId: parsePositiveInt(context.chapterId ?? context.chapter_id),
     narrativeScope: context.narrativeScope || null,
-    epistemicMode: context.epistemicMode || null,
-    viewerCharacterId: parsePositiveInt(context.viewerCharacterId),
+    branchId: parsePositiveInt(context.branchId ?? context.branch_id),
+    sceneId: parsePositiveInt(context.sceneId ?? context.scene_id),
+    epistemicMode: context.epistemicMode || context.epistemic_mode || null,
+    viewerCharacterId: parsePositiveInt(context.viewerCharacterId ?? context.viewer_character_id ?? context.povCharacterId ?? context.pov_character_id),
+    povCharacterId: parsePositiveInt(context.povCharacterId ?? context.pov_character_id),
+    storyTimeOrder: parseOptionalFiniteNumber(context.storyTimeOrder ?? context.story_time_order),
     role: typeof context.role === 'string' && context.role ? context.role : null,
     turn: context.turn ?? null,
   };
