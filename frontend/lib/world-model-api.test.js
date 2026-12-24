@@ -10,14 +10,18 @@ import {
 	deleteBelief,
 	deleteWitness,
 	deleteWorldEntityLink,
+	diffSimulationInputs,
 	exportSimulationRender,
 	extractChapterProposals,
 	getBackfillStatus,
+	getCharacterMentalState,
+	getCharacterWorldbuildingSetup,
 	getDramaticIrony,
 	getEpistemicGaps,
 	getEpistemicMatrix,
 	getProposal,
 	getSimulationCharacterStates,
+	getSimulationDecisionInputs,
 	interveneSimulation,
 	listBeliefHistory,
 	listBeliefs,
@@ -30,18 +34,22 @@ import {
 	listWitnesses,
 	listWorldEntityLinks,
 	mergeProposal,
+	previewSimulationInput,
 	recordWitness,
 	rejectProposal,
 	rejectProposalsByJob,
 	renderSimulationProse,
 	resumeSimulation,
 	revealFact,
+	runCounterfactualDiff,
+	saveCharacterWorldbuildingSetup,
 	startBackfill,
 	testWorldRule,
 	updateProposal,
 	updateWorldEntityLink,
 	upsertBelief,
 	upsertSecondOrderBelief,
+	validateSimulationSetup,
 	verifyProposal,
 } from "./world-model-api.js";
 
@@ -510,6 +518,104 @@ describe("world-model-api proposal & backfill wrappers", () => {
 				createScene: true,
 				sceneMetadata: { title: "渡口夜雨" },
 			},
+		);
+	});
+
+	it("wires Wave 1 character worldbuilding-setup/mental-state and Wave 2A simulation preflight/preview/diff/counterfactual wrappers", async () => {
+		const bid = "book/9";
+		const enc = encodeURIComponent(bid);
+
+		await getCharacterWorldbuildingSetup(bid, 5);
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/characters/5/worldbuilding-setup`,
+			undefined,
+		);
+
+		await saveCharacterWorldbuildingSetup(bid, 5, {
+			personality: "忠义谨慎",
+			traits: ["守信"],
+			loyalty_target_id: 6,
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"PUT",
+			`/api/books/${enc}/characters/5/worldbuilding-setup`,
+			{
+				personality: "忠义谨慎",
+				traits: ["守信"],
+				loyalty_target_id: 6,
+			},
+		);
+
+		await getCharacterMentalState(bid, 5, {
+			branchId: 2,
+			asOfChapter: 10,
+			storyTimeOrder: 4,
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/characters/5/mental-state?branchId=2&asOfChapter=10&storyTimeOrder=4`,
+			undefined,
+		);
+
+		await validateSimulationSetup(bid, { participantIds: [5, 6], branchId: 2 });
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/simulations/validate-setup`,
+			{ participantIds: [5, 6], branchId: 2 },
+		);
+
+		await previewSimulationInput(bid, {
+			participantIds: [5, 6],
+			proactiveMode: true,
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/simulations/preview-input`,
+			{ participantIds: [5, 6], proactiveMode: true },
+		);
+
+		await getSimulationDecisionInputs(bid, "sim/3", {
+			characterId: 5,
+			turn: 2,
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"GET",
+			`/api/books/${enc}/simulations/${encodeURIComponent("sim/3")}/decision-inputs?characterId=5&turn=2`,
+			undefined,
+		);
+
+		await diffSimulationInputs(bid, {
+			snapshotA: { characterId: 5 },
+			snapshotB: { characterId: 5, loyalty_target_id: 7 },
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/simulations/diff-inputs`,
+			{
+				snapshotA: { characterId: 5 },
+				snapshotB: { characterId: 5, loyalty_target_id: 7 },
+			},
+		);
+
+		await runCounterfactualDiff(bid, {
+			participantIds: [5, 6],
+			targetCharacterId: 5,
+			perturbation: { field: "loyalty_target_id", value: "6" },
+		});
+		expect(apiMock).toHaveBeenLastCalledWith(
+			"POST",
+			`/api/books/${enc}/simulations/counterfactual-diff`,
+			{
+				participantIds: [5, 6],
+				targetCharacterId: 5,
+				perturbation: { field: "loyalty_target_id", value: "6" },
+			},
+		);
+
+		apiMock.mockRejectedValueOnce(new Error("后端校验错误"));
+		await expect(validateSimulationSetup(bid, {})).rejects.toThrow(
+			"后端校验错误",
 		);
 	});
 });
