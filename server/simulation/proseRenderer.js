@@ -15,6 +15,8 @@ const { applyChapterMutationInTransaction } = require('../domain/chapterMutation
 const disclosureGate = require('../domain/disclosureGate');
 const scenes = require('../domain/scenes');
 const orchestrator = require('./orchestrator');
+const storylinePlanner = require('./storylinePlanner');
+const proseFactVerifier = require('./proseFactVerifier');
 
 const VALID_EXPORT_MODES = new Set(['new_chapter', 'append_chapter', 'scene_only']);
 
@@ -69,6 +71,7 @@ function formatRenderRow(row) {
     simId: row.sim_id,
     bookId: Number(row.book_id),
     povCharacterId: row.pov_character_id != null ? Number(row.pov_character_id) : null,
+    storylineId: row.storyline_id ?? null,
     turnStart: Number(row.turn_start),
     turnEnd: Number(row.turn_end),
     stylePacks: parseJsonSafe(row.style_packs_json, []),
@@ -340,10 +343,16 @@ async function renderSimulationProse(simId, options = {}) {
       throw new DomainError('VALIDATION_ERROR', '推演尚无已完成回合，无法渲染正文', 400, { simId: simKey });
     }
 
+    const rawStorylineId = options.storylineId ?? options.storyline_id;
+    let storyline = null;
+    if (rawStorylineId !== undefined && rawStorylineId !== null && String(rawStorylineId).trim()) {
+      storyline = storylinePlanner.getSimulationStoryline(bookId, simKey, String(rawStorylineId).trim());
+    }
+
     const minTurn = Number(transcript[0].turn) || 1;
     const maxTurn = Number(transcript[transcript.length - 1].turn) || minTurn;
-    const rawStart = parsePositiveInt(options.turnStart ?? options.turn_start);
-    const rawEnd = parsePositiveInt(options.turnEnd ?? options.turn_end);
+    const rawStart = parsePositiveInt(options.turnStart ?? options.turn_start) ?? (storyline ? storyline.turnStart : null);
+    const rawEnd = parsePositiveInt(options.turnEnd ?? options.turn_end) ?? (storyline ? storyline.turnEnd : null);
     const turnStart = rawStart != null ? Math.max(minTurn, Math.min(maxTurn, rawStart)) : minTurn;
     const turnEnd = rawEnd != null ? Math.max(turnStart, Math.min(maxTurn, rawEnd)) : maxTurn;
 
@@ -429,7 +438,7 @@ async function renderSimulationProse(simId, options = {}) {
       '{"prose":"完整小说正文（Markdown 段落）","sceneMetadata":{"title":"场景标题","abstract_act":"本场核心戏剧动作摘要","pov_character_id":null,"location_label":"地点","story_time_label":"时间标签"}}',
     ].filter(Boolean).join('\n\n');
 
-    const turnBlocks = selectedTurns.map((t) => {
+    const buildTurnBlock = (t) => {
       const obsLines = collectVisibleTurnObservations(t, povCharacter);
       const privateOnlyTokens = computePrivateOnlyTokens(transcript, stateRows, povCharacter, Number(t.turn));
       const lines = [
@@ -455,7 +464,62 @@ async function renderSimulationProse(simId, options = {}) {
         }
       }
       return lines.filter(Boolean).join('\n');
-    });
+    };
+
+    const turnByNumber = new Map(selectedTurns.map(t => [Number(t.turn), t]));
+    let narrativeContentBlock;
+    if (storyline && Array.isArray(storyline.beats) && storyline.beats.length > 0) {
+      const orderedBeats = [...storyline.beats].sort(
+        (a, b) => (Number(a.narrativeOrder || 0) - Number(b.narrativeOrder || 0))
+          || (Number(a.chronologicalOrder || 0) - Number(b.chronologicalOrder || 0))
+      );
+      const beatSections = orderedBeats.map((beat) => {
+        const boundTurns = (Array.isArray(beat.sourceTurnIds) ? beat.sourceTurnIds : [])
+          .map(tid => turnByNumber.get(Number(tid)))
+          .filter(Boolean);
+        const header = [
+          `## 叙事顺序 #${beat.narrativeOrder}（客观时间序 #${beat.chronologicalOrder} · 来源回合：${(beat.sourceTurnIds || []).join(', ')}）· ${beat.title}`,
+          beat.summary ? `【节拍摘要】${beat.summary}` : '',
+          Array.isArray(beat.consequences) && beat.consequences.length
+            ? `【因果后果】${beat.consequences.join('；')}`
+            : '',
+          Array.isArray(beat.unresolvedConflicts) && beat.unresolvedConflicts.length
+            ? `【未解冲突】${beat.unresolvedConflicts.join('；')}`
+            : '',
+          Array.isArray(beat.foreshadowing) && beat.foreshadowing.length
+            ? `【伏笔呼应】${beat.foreshadowing.join('；')}`
+            : '',
+          Array.isArray(beat.evidenceGaps) && beat.evidenceGaps.length
+            ? `【证据缺口护栏（禁止自行编造）】${beat.evidenceGaps.map(g => g.message || g.type).join('；')}`
+            : '',
+        ].filter(Boolean);
+        const turnDetails = boundTurns.map(buildTurnBlock);
+        return [...header, ...turnDetails].join('\n');
+      });
+
+      const compressedSection = Array.isArray(storyline.compressedTurns) && storyline.compressedTurns.length > 0
+        ? [
+          '【压缩日常过渡摘要（一笔带过，勿喧宾夺主）】',
+          ...storyline.compressedTurns.map(g => `- ${g.summary}`),
+        ].join('\n')
+        : '';
+
+      const gapGuardrailSection = Array.isArray(storyline.evidenceGaps) && storyline.evidenceGaps.length > 0
+        ? [
+          '【全局证据缺口护栏】以下动机或因果在推演中缺乏充分依据，请保持克制留白，切勿擅自补全未发生事实：',
+          ...storyline.evidenceGaps.map(g => `- ${g.message || g.type}`),
+        ].join('\n')
+        : '';
+
+      narrativeContentBlock = [
+        `【故事线规划】storylineId=${storyline.id}，已选候选=${storyline.selectedCandidateId || ''}。请严格按照下方「叙事顺序」展开正文，并尊重标注的「客观时间序」（支持倒叙/插叙但不得篡改事实先后）。`,
+        compressedSection,
+        ...beatSections,
+        gapGuardrailSection,
+      ].filter(Boolean).join('\n\n');
+    } else {
+      narrativeContentBlock = selectedTurns.map(buildTurnBlock).join('\n\n');
+    }
 
     const premisePrivateTokens = computePrivateOnlyTokens(transcript, stateRows, povCharacter, turnEnd);
     const safePremise = sanitizePerspectiveText(sim.premise || '', {
@@ -468,7 +532,7 @@ async function renderSimulationProse(simId, options = {}) {
       safePremise ? `【推演前提】${safePremise}` : '',
       `【回合范围】第 ${turnStart} 回合至第 ${turnEnd} 回合`,
       povCharacter ? `【指定 POV 角色】${povCharacter.name} (id=${povCharacter.id})` : '【指定 POV 角色】无（客观第三人称）',
-      turnBlocks.join('\n\n'),
+      narrativeContentBlock,
       '请基于以上推演记录输出 JSON（包含 prose 与 sceneMetadata）。',
     ].filter(Boolean).join('\n\n');
 
@@ -485,6 +549,8 @@ async function renderSimulationProse(simId, options = {}) {
         simId: simKey,
         bookId,
         povCharacterId: povCharacter ? povCharacter.id : null,
+        storylineId: storyline ? storyline.id : null,
+        storyline,
         turnStart,
         turnEnd,
         styleText,
@@ -526,15 +592,16 @@ async function renderSimulationProse(simId, options = {}) {
     // Zero-Auto-Canon: persist ONLY to simulation_renders; NEVER touch chapters or scenes.
     db.run(
       `INSERT INTO simulation_renders (
-         id, sim_id, book_id, pov_character_id, turn_start, turn_end,
+         id, sim_id, book_id, pov_character_id, storyline_id, turn_start, turn_end,
          style_packs_json, rendered_prose, scene_metadata_json,
          model_name, export_target_json, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
       [
         renderId,
         simKey,
         bookId,
         povCharacter ? povCharacter.id : null,
+        storyline ? storyline.id : null,
         turnStart,
         turnEnd,
         JSON.stringify(resolvedStylePacks),
@@ -614,6 +681,73 @@ function exportSimulationRender(bookId, simId, renderId, options = {}) {
   const createSceneFlag = Boolean(options.createScene ?? options.create_scene);
   const allowRetcon = Boolean(options.allowRetcon ?? options.allow_retcon);
   const retconReason = String(options.retconReason ?? options.retcon_reason ?? '').trim();
+
+  // Pre-export bidirectional fact verification gate (Issue #76)
+  const contentHash = proseFactVerifier.computeProseContentHash(proseContent);
+  const latestVerification = proseFactVerifier.getLatestRenderVerification(bid, simId, render.id);
+  if (!latestVerification) {
+    throw new DomainError(
+      'VERIFICATION_REQUIRED',
+      '导出前必须先完成正文双向事实校验',
+      409,
+      { renderId: render.id }
+    );
+  }
+  if (latestVerification.contentHash !== contentHash) {
+    throw new DomainError(
+      'VERIFICATION_STALE',
+      '正文内容在校验后已被修改，请重新校验后再导出',
+      409,
+      {
+        renderId: render.id,
+        verificationId: latestVerification.id,
+        expectedHash: latestVerification.contentHash,
+        actualHash: contentHash,
+      }
+    );
+  }
+
+  const rawConfirmed = options.confirmedDisputes ?? options.confirmed_disputes;
+  const normalizedConfirmedDisputes = [];
+  const confirmedIdSet = new Set();
+  if (Array.isArray(rawConfirmed)) {
+    for (const entry of rawConfirmed) {
+      if (typeof entry === 'string' && entry.trim()) {
+        const id = entry.trim();
+        if (!confirmedIdSet.has(id)) {
+          confirmedIdSet.add(id);
+          normalizedConfirmedDisputes.push({ id, confirmed: true });
+        }
+      } else if (entry && typeof entry === 'object') {
+        const id = String(entry.id ?? entry.disputeId ?? entry.dispute_id ?? '').trim();
+        const isConfirmed = entry.confirmed !== false;
+        if (id && isConfirmed && !confirmedIdSet.has(id)) {
+          confirmedIdSet.add(id);
+          normalizedConfirmedDisputes.push({
+            id,
+            confirmed: true,
+            note: String(entry.note || entry.reason || '').trim() || undefined,
+          });
+        }
+      }
+    }
+  }
+
+  const blockingDisputes = (Array.isArray(latestVerification.disputes) ? latestVerification.disputes : [])
+    .filter(d => d && (d.severity === 'blocking' || d.blocking === true));
+  const unconfirmedDisputes = blockingDisputes.filter(d => !confirmedIdSet.has(String(d.id || '')));
+  if (unconfirmedDisputes.length > 0) {
+    throw new DomainError(
+      'UNCONFIRMED_DISPUTES',
+      '存在未确认的阻断性事实争议，请逐项确认或修改正文后重试',
+      409,
+      {
+        renderId: render.id,
+        verificationId: latestVerification.id,
+        unconfirmedDisputes,
+      }
+    );
+  }
 
   return db.transaction(() => {
     let chapter = null;
@@ -712,6 +846,8 @@ function exportSimulationRender(bookId, simId, renderId, options = {}) {
       mode,
       chapterId: chapter ? Number(chapter.id) : (scene ? Number(scene.chapter_id) : null),
       sceneId: scene ? Number(scene.id) : null,
+      verificationId: latestVerification.id,
+      confirmedDisputes: normalizedConfirmedDisputes,
       exportedAt: new Date().toISOString(),
     };
     db.run(

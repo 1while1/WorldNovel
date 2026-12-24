@@ -112,7 +112,7 @@ test('整册恢复带回作家卡绑定：role/sort_order/生效链一致，共�
   // v2 备份含绑定与引用卡快照（manifest）；S3-01 起版本为 3（会话两表）；S4-04a 起为 4（规划笔记/交接两表）
   const backupPath = path.join(path.dirname(db.getFilePath()), 'backups', del.body.backup_file);
   const data = JSON.parse(fs.readFileSync(backupPath, 'utf8'));
-  assert.equal(data.version, 4, '备份版本应为 4（v2 绑定 + S3-01 会话表 + S4-04a 规划笔记/交接表）');
+  assert.equal(data.version, 5, '备份版本应为 5（含 simulation_storylines / simulation_render_verifications）');
   assert.equal(data.style.bindings.length, 2, '备份应含 book_style_packs 行');
   const snapIds = data.style.packs.map(p => p.id).sort();
   assert.deepEqual(snapIds, [main.id, aux.id].sort(), '引用卡的快照应随备份保存');

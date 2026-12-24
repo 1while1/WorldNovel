@@ -20,7 +20,9 @@ const RETENTION_DAYS = 30;
 // 备份的 messages 没有 conversation_id——恢复时按书归入补建的 legacy 会话，不留孤儿。
 // 备份版本 4（S4-04a）：新增 planning_notes / handoffs 两表（规划笔记与交接草案随书
 // 导出），并包含 world_entities / entity_field_definitions / entity_state_values / world_rules。
-const BACKUP_VERSION = 4;
+// 备份版本 5（Loop 5 Wave 1）：新增 simulation_storylines 与 simulation_render_verifications 两表，
+// 保持对 v1–v4 旧备份的完全向后兼容。
+const BACKUP_VERSION = 5;
 
 // 依赖序（先父后子）。scope 运行时自判：表有 book_id 列直接按书过滤；
 // 否则按 parent 表已导出的主键集过滤（chapter_versions/advisor_citations/advisor_adoptions）。
@@ -80,7 +82,9 @@ const TABLES = [
   { table: 'simulation_sessions' },
   { table: 'simulation_turns', parent: 'simulation_sessions', fk: 'sim_id' },
   { table: 'simulation_character_states', parent: 'simulation_sessions', fk: 'sim_id' },
+  { table: 'simulation_storylines' },
   { table: 'simulation_renders' },
+  { table: 'simulation_render_verifications' },
   { table: 'simulation_checkpoints' },
   { table: 'simulation_action_ledger' },
   { table: 'simulation_llm_cassettes' },
@@ -335,6 +339,12 @@ function restoreBookBackup(file, opts) {
     for (const def of TABLES) {
       const cols = tableColumns(def.table);
       const rawRows = (data.tables && data.tables[def.table]) || [];
+      if (
+        def.table === 'simulation_render_verifications'
+        && (!data.tables || !Array.isArray(data.tables.simulation_renders) || data.tables.simulation_renders.length === 0)
+      ) {
+        continue;
+      }
       const rows = def.table === 'world_entities'
         ? orderSelfReferencingRows(rawRows, 'parent_entity_id')
         : rawRows;
