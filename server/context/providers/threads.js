@@ -30,6 +30,12 @@ module.exports = {
   budget: 1600,
   build({ book, db, query, chapterId, narrativeScope }) {
     if (narrativeScope?.historical) return null;
+    const { containsSecretKeyword } = require('../../domain/narrativeScope');
+    const isPov = narrativeScope?.epistemicMode === 'pov' && Boolean(narrativeScope?.viewerCharacterId);
+    const viewerId = isPov ? Number(narrativeScope.viewerCharacterId) : null;
+    const secretKeywords = isPov && Array.isArray(narrativeScope?.epistemic?.secretKeywords)
+      ? narrativeScope.epistemic.secretKeywords
+      : [];
     const rows = db.all(
       `SELECT id, type, title, summary, status, importance,
               opened_chapter_id, target_chapter_id, updated_at
@@ -67,6 +73,23 @@ module.exports = {
       charsByThread.get(link.thread_id).push({ id: link.character_id, name: link.name });
     }
 
+    const visibleRows = isPov
+      ? rows.filter(row => {
+        if (narrativeScope.allowedIdSet && row.opened_chapter_id != null && !narrativeScope.allowedIdSet.has(Number(row.opened_chapter_id))) {
+          return false;
+        }
+        const linked = charsByThread.get(row.id) || [];
+        if (linked.length > 0 && !linked.some(c => Number(c.id) === viewerId)) {
+          return false;
+        }
+        if (secretKeywords.length && containsSecretKeyword(`${row.title || ''} ${row.summary || ''}`, secretKeywords)) {
+          return false;
+        }
+        return true;
+      })
+      : rows;
+    if (!visibleRows.length) return null;
+
     const q = String(query || '');
     const current = chapterId
       ? db.get('SELECT content FROM chapters WHERE id = ? AND book_id = ?', [chapterId, book.id])
@@ -81,7 +104,7 @@ module.exports = {
       return (inQuery ? 3 : 0) + (inScene ? 2 : 0);
     };
 
-    const scored = rows.map((row, idx) => {
+    const scored = visibleRows.map((row, idx) => {
       const linkedChars = charsByThread.get(row.id) || [];
       let score = 0;
       if (q && row.title && q.includes(row.title)) score += 4;

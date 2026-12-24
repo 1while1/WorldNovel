@@ -267,8 +267,9 @@ test('headless 3-turn Concordia simulation with 1 GM and 2 characters runs witho
   //   3. Bob calls get_character_relations (from character profile) -> then proposes action
   //   4. GM resolves: calls propose_story_event into scratchpad -> then outputs resolution text
   for (let turn = 1; turn <= 3; turn += 1) {
-    // 1. GM observation
-    stub.responders.push(() => sseText(`第${turn}回合观察：大厅烛火摇曳。`));
+    // 1. Per-character GM observations (Alice, then Bob)
+    stub.responders.push(() => sseText(`第${turn}回合林雾观察：大厅烛火摇曳。`));
+    stub.responders.push(() => sseText(`第${turn}回合沈墨观察：门口风声渐紧。`));
     // 2. Alice tool call + action
     stub.responders.push(() => sseToolCall(`tc_a_${turn}`, 'get_character_context', { character_id: alice.id }));
     stub.responders.push(() => sseText(`林雾在第${turn}回合审视沈墨的袖口。`));
@@ -791,4 +792,242 @@ test('simulation sessions and turns persist to SQLite, evict after TTL, and hydr
   const promoted = sim.promoteSimulationProposals(finished.id);
   assert.equal(promoted.promoted.length, 1);
   assert.equal(db.all("SELECT id FROM event_proposals WHERE book_id = ? AND status = 'pending'", [bookId]).length, 1);
+});
+
+test('simulation delivers private per-character GM observations and withholds raw unadjudicated peer actions', async t => {
+  const location = createTempLocation();
+  await db.init({ filePath: location.filePath });
+  t.after(() => cleanup(location));
+
+  const { bookId, chapterId, alice, bob } = seedBookWithCharacters();
+  const sim = require('../server/simulation/orchestrator');
+  t.after(() => sim.clearSessions());
+
+  const capturedPrompts = [];
+  const res = await sim.runSimulation({
+    bookId,
+    chapterId,
+    premise: '密室对峙：管家藏有秘密纸条',
+    characterIds: [alice.id, bob.id],
+    turns: 1,
+    headlessRunner: async (messages, spec) => {
+      const prompt = messages[0]?.content || '';
+      capturedPrompts.push({ role: spec.role, targetCharacterId: spec.targetCharacterId, viewerCharacterId: spec.viewerCharacterId, prompt });
+      if (spec.role === 'game_master' && spec.targetCharacterId === alice.id) {
+        return {
+          text: '林雾只看到壁炉灰烬和紧闭的窗帘。',
+          finalContent: '林雾只看到壁炉灰烬和紧闭的窗帘。',
+          outcome: { status: 'finished', reason: null },
+          toolEvents: [],
+          modelName: 'gm-stub',
+        };
+      }
+      if (spec.role === 'game_master' && spec.targetCharacterId === bob.id) {
+        return {
+          text: '沈墨摸到袖中藏着的密室纸条。',
+          finalContent: '沈墨摸到袖中藏着的密室纸条。',
+          outcome: { status: 'finished', reason: null },
+          toolEvents: [],
+          modelName: 'gm-stub',
+        };
+      }
+      if (spec.role === 'character' && spec.viewerCharacterId === alice.id) {
+        return {
+          text: '林雾悄悄拔出袖中银针准备试探。',
+          finalContent: '林雾悄悄拔出袖中银针准备试探。',
+          outcome: { status: 'finished', reason: null },
+          toolEvents: [],
+          modelName: 'actor-stub',
+        };
+      }
+      if (spec.role === 'character' && spec.viewerCharacterId === bob.id) {
+        return {
+          text: '沈墨不动声色地整理茶盘。',
+          finalContent: '沈墨不动声色地整理茶盘。',
+          outcome: { status: 'finished', reason: null },
+          toolEvents: [],
+          modelName: 'actor-stub',
+        };
+      }
+      return {
+        text: '回合裁决：两人各自试探。',
+        finalContent: '回合裁决：两人各自试探。',
+        outcome: { status: 'finished', reason: null },
+        toolEvents: [],
+        modelName: 'gm-stub',
+      };
+    },
+  });
+
+  assert.equal(res.status, 'finished');
+  assert.equal(res.transcript[0].observations.length, 2);
+
+  const alicePrompt = capturedPrompts.find(p => p.role === 'character' && p.viewerCharacterId === alice.id).prompt;
+  const bobPrompt = capturedPrompts.find(p => p.role === 'character' && p.viewerCharacterId === bob.id).prompt;
+
+  assert.ok(alicePrompt.includes('壁炉灰烬'), 'Alice must receive her own private observation');
+  assert.ok(!alicePrompt.includes('密室纸条'), 'Alice must NOT receive Bob private observation');
+  assert.ok(bobPrompt.includes('密室纸条'), 'Bob must receive his own private observation');
+  assert.ok(!bobPrompt.includes('壁炉灰烬'), 'Bob must NOT receive Alice private observation');
+  assert.ok(!bobPrompt.includes('袖中银针'), 'Bob must NOT receive Alice raw unadjudicated peer action');
+});
+
+test('orchestrator inspects runner outcome.status for failed, paused, and cancelled transitions', async t => {
+  const location = createTempLocation();
+  await db.init({ filePath: location.filePath });
+  t.after(() => cleanup(location));
+
+  const { bookId, alice } = seedBookWithCharacters();
+  const sim = require('../server/simulation/orchestrator');
+  t.after(() => sim.clearSessions());
+
+  // 1. failed outcome on character runner
+  const failedRes = await sim.runSimulation({
+    bookId,
+    premise: '失败状态测试',
+    characterIds: [alice.id],
+    turns: 1,
+    headlessRunner: async (_messages, spec) => {
+      if (spec.role === 'character') {
+        return {
+          text: '',
+          finalContent: '',
+          outcome: { status: 'failed', reason: 'watchdog_timeout', error: 'character turn timed out' },
+          toolEvents: [],
+          modelName: 'actor-stub',
+        };
+      }
+      return {
+        text: '观察完成',
+        finalContent: '观察完成',
+        outcome: { status: 'finished', reason: null },
+        toolEvents: [],
+        modelName: 'gm-stub',
+      };
+    },
+  });
+  assert.equal(failedRes.status, 'failed');
+  assert.equal(failedRes.reason, 'watchdog_timeout');
+  assert.equal(failedRes.error, 'character turn timed out');
+  const failEvts = sim.listSimulationEvents(failedRes.id);
+  assert.ok(failEvts.some(e => e.type === 'simulation_error' && e.payload.code === 'watchdog_timeout'));
+
+  // 2. paused outcome on GM resolution runner
+  const pausedRes = await sim.runSimulation({
+    bookId,
+    premise: '暂停状态测试',
+    characterIds: [alice.id],
+    turns: 1,
+    headlessRunner: async (messages, spec) => {
+      if (spec.role === 'game_master' && messages[0].content.includes('裁决')) {
+        return {
+          text: '',
+          finalContent: '',
+          outcome: { status: 'paused', reason: 'step_budget' },
+          toolEvents: [],
+          modelName: 'gm-stub',
+        };
+      }
+      return {
+        text: '正常输出',
+        finalContent: '正常输出',
+        outcome: { status: 'finished', reason: null },
+        toolEvents: [],
+        modelName: 'stub',
+      };
+    },
+  });
+  assert.equal(pausedRes.status, 'paused');
+  assert.equal(pausedRes.reason, 'step_budget');
+  const pauseEvts = sim.listSimulationEvents(pausedRes.id);
+  assert.ok(pauseEvts.some(e => e.type === 'simulation_paused' && e.payload.reason === 'step_budget'));
+});
+
+test('ephemeral text_delta chunks do not truncate >200-delta reconnect replay for structural and terminal events', async t => {
+  const location = createTempLocation();
+  await db.init({ filePath: location.filePath });
+  t.after(() => cleanup(location));
+
+  const { bookId, alice } = seedBookWithCharacters();
+  const sim = require('../server/simulation/orchestrator');
+  t.after(() => sim.clearSessions());
+
+  const { createApp } = require('../server/app');
+  const http = await listen(createApp());
+  t.after(() => http.close());
+
+  const finished = await sim.runSimulation({
+    bookId,
+    premise: '高频流式增量重放测试',
+    characterIds: [alice.id],
+    turns: 1,
+    headlessRunner: async (_messages, spec) => {
+      // Emit 260 ephemeral text_delta chunks per runner call (>200 total!)
+      if (typeof spec.onEvent === 'function') {
+        for (let i = 0; i < 260; i += 1) {
+          spec.onEvent({ type: 'text_delta', role: spec.role, text: `字${i}` });
+        }
+      }
+      return {
+        text: `${spec.role}-done`,
+        finalContent: `${spec.role}-done`,
+        outcome: { status: 'finished', reason: null },
+        toolEvents: [],
+        modelName: 'stub',
+      };
+    },
+  });
+
+  assert.equal(finished.status, 'finished');
+  const durableEvents = sim.listSimulationEvents(finished.id, { afterSeq: 0 });
+  assert.ok(!durableEvents.some(e => e.type === 'agent_event' && e.payload?.type === 'text_delta'), 'ephemeral text_delta must not pollute durable events');
+  assert.ok(durableEvents.some(e => e.type === 'gm_observation'));
+  assert.ok(durableEvents.some(e => e.type === 'character_action'));
+  assert.ok(durableEvents.some(e => e.type === 'gm_resolution'));
+  assert.ok(durableEvents.some(e => e.type === 'simulation_finished'));
+
+  // Reconnect via SSE /stream?afterSeq=0 must receive all structural and terminal events
+  const sseRes = await fetch(`${http.baseUrl}/api/books/${bookId}/simulations/${finished.id}/stream?afterSeq=0`);
+  assert.equal(sseRes.status, 200);
+  const sseBody = await sseRes.text();
+  assert.ok(sseBody.includes('event: gm_observation'));
+  assert.ok(sseBody.includes('event: character_action'));
+  assert.ok(sseBody.includes('event: gm_resolution'));
+  assert.ok(sseBody.includes('event: simulation_finished'));
+});
+
+test('maxCachedSessions LRU eviction caps non-running in-memory sessions while preserving SQLite hydration', async t => {
+  const location = createTempLocation();
+  await db.init({ filePath: location.filePath });
+  t.after(() => cleanup(location));
+
+  const { bookId, alice } = seedBookWithCharacters();
+  const sim = require('../server/simulation/orchestrator');
+  t.after(() => {
+    sim.setMaxCachedSessions(100);
+    sim.clearSessions();
+  });
+
+  sim.setMaxCachedSessions(2);
+  const okRunner = async () => ({
+    text: 'ok',
+    finalContent: 'ok',
+    outcome: { status: 'finished', reason: null },
+    toolEvents: [],
+    modelName: 'stub',
+  });
+
+  const s1 = await sim.runSimulation({ bookId, premise: '会话1', characterIds: [alice.id], turns: 1, headlessRunner: okRunner });
+  const s2 = await sim.runSimulation({ bookId, premise: '会话2', characterIds: [alice.id], turns: 1, headlessRunner: okRunner });
+  const s3 = await sim.runSimulation({ bookId, premise: '会话3', characterIds: [alice.id], turns: 1, headlessRunner: okRunner });
+  sim.evictExpiredSessions();
+
+  assert.equal(sim.hasInMemorySession(s1.id), false, 'oldest non-running session must be evicted when exceeding maxCachedSessions');
+  assert.equal(sim.hasInMemorySession(s2.id), true);
+  assert.equal(sim.hasInMemorySession(s3.id), true);
+
+  // Hydrates cleanly from SQLite on demand
+  const hydrated = sim.getSimulation(s1.id);
+  assert.equal(hydrated.id, s1.id);
+  assert.equal(hydrated.status, 'finished');
 });

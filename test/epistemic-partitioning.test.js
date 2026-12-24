@@ -646,3 +646,349 @@ test('changeSchema in server/tools/registry.js accepts world_entity and propose_
   assert.equal(proposal.changes[0].change_kind, 'world_entity_state');
   assert.equal(proposal.changes[0].subject_ref, String(compass.id));
 });
+
+test('POV searchEvidence leaks zero secretKeywords across FTS5, draftLexical, graphRag, semantic, and structured channels', async t => {
+  const env = await setupScenario(t);
+  const { searchEvidence } = require('../server/evidence/search');
+  const { searchStructured } = require('../server/evidence/structured');
+  const { syncBookFts } = require('../server/evidence/ftsIndex');
+  const worldEntities = require('../server/domain/worldEntities');
+
+  const secretKeyword = '刺客暗杀契约';
+  epistemic.upsertBelief(env.bookId, {
+    character_id: env.charA.id,
+    subject_kind: 'fact',
+    subject_ref: 'assassin_contract',
+    fact_key: 'fact:assassin_contract',
+    status: 'unknown',
+    belief_claim: '林墨秘密签署了刺客暗杀契约',
+    secret_keywords: [secretKeyword],
+    updated_chapter_id: env.ch1,
+  });
+
+  // Put the secret keyword into a draft chapter, a locked FTS5 chapter, a character note, and a world entry
+  db.run(
+    'UPDATE chapters SET content = ?, locked = 0 WHERE id = ?',
+    [`码头雾色深沉。\n林墨在船舱悄悄藏好了${secretKeyword}的抄本。`, env.ch1]
+  );
+  db.run(
+    'UPDATE chapters SET content = ?, locked = 1 WHERE id = ?',
+    [`夜色降临。\n黑帆使者核验了${secretKeyword}的火漆印。`, env.ch2]
+  );
+  syncBookFts(env.bookId);
+  db.run(
+    'UPDATE characters SET note = ?, background = ? WHERE id = ?',
+    [`作者秘密备注：持有${secretKeyword}`, `曾参与${secretKeyword}`, env.charB.id]
+  );
+  db.run(
+    'INSERT INTO world_entries (book_id, title, content) VALUES (?, ?, ?)',
+    [env.bookId, secretKeyword, `关于${secretKeyword}的地下组织密文规则。`]
+  );
+  worldEntities.createEntity(env.bookId, {
+    entity_type: 'item',
+    name: `${secretKeyword}卷轴`,
+    summary: `记录${secretKeyword}条款的羊皮卷`,
+  });
+
+  // Confirm getViewerEpistemicState exposes secretKeywords
+  const viewerState = epistemic.getViewerEpistemicState(env.bookId, env.charA.id);
+  assert.ok(viewerState.secretKeywords.includes(secretKeyword), 'getViewerEpistemicState must expose secretKeywords');
+
+  // Confirm omniscient search finds the secret keyword
+  const omniRes = await searchEvidence(env.bookId, secretKeyword, { chapterId: env.ch2 });
+  assert.ok(omniRes.hits.length > 0, 'omniscient search should find secret keyword');
+
+  // POV search across ALL 5 channels (including injected semantic & graph hits containing secretKeyword)
+  const povScope = narrativeScope(env.bookId, env.ch2, null, {
+    viewerCharacterId: env.charA.id,
+    epistemicMode: 'pov',
+  });
+  const povRes = await searchEvidence(
+    env.bookId,
+    secretKeyword,
+    {
+      chapterId: env.ch2,
+      viewerCharacterId: env.charA.id,
+      epistemicMode: 'pov',
+      narrativeScope: povScope,
+    },
+    {
+      semantic: async () => [{
+        source_type: 'chapter_final',
+        chapter_id: env.ch2,
+        chapter_title: '第二章 暗流',
+        paragraph_start: 1,
+        text: `语义命中：${secretKeyword}的火漆印`,
+        score: 0.95,
+      }],
+      graph: () => [{
+        anchor: `ch:${env.ch2}:p1:graph`,
+        sourceType: 'chapter_final',
+        sourceId: String(env.ch2),
+        title: '图谱扩展命中',
+        quote: `图谱段落提及${secretKeyword}`,
+        context: `上下文包含${secretKeyword}`,
+        relevance: 0.9,
+        location: { chapterId: env.ch2, paragraphIndex: 1 },
+      }],
+    }
+  );
+  assert.equal(povRes.hits.length, 0, `POV searchEvidence must return 0 hits for secretKeyword, got: ${JSON.stringify(povRes.hits)}`);
+
+  // Direct searchStructured call in POV mode also returns 0 secret leaks
+  const directStructured = searchStructured(env.bookId, secretKeyword, { narrativeScope: povScope });
+  assert.equal(directStructured.length, 0, 'direct searchStructured must filter secretKeywords in POV mode');
+});
+
+test('POV context providers redact/omit global secrets, secret character notes, and unwitnessed state', async t => {
+  const env = await setupScenario(t);
+  const threads = require('../server/domain/threads');
+  const secretToken = '幽灵密令';
+
+  epistemic.upsertBelief(env.bookId, {
+    character_id: env.charA.id,
+    subject_kind: 'fact',
+    subject_ref: 'ghost_order',
+    fact_key: 'fact:ghost_order',
+    status: 'unknown',
+    belief_claim: '林墨接到了幽灵密令',
+    secret_keywords: [secretToken],
+    updated_chapter_id: env.ch1,
+  });
+
+  // Seed omniscient secrets across all 7 context providers
+  db.run('UPDATE books SET master_outline = ? WHERE id = ?', [`总纲剧透：林墨将在结局执行${secretToken}。`, env.bookId]);
+  db.run('UPDATE volumes SET outline = ? WHERE book_id = ?', [`本卷大纲：揭露${secretToken}。`, env.bookId]);
+  db.run('UPDATE chapters SET beat = ?, summary = ?, content = ? WHERE id = ?', [
+    `正常节拍：角辰巡视甲板。\n隐藏节拍：林墨密谋${secretToken}。`,
+    `港口启航。\n林墨暗藏${secretToken}。`,
+    `角辰站在甲板上吹海风。\n林墨在舱底翻看${secretToken}。`,
+    env.ch1,
+  ]);
+  db.run('UPDATE characters SET note = ?, background = ? WHERE id = ?', [
+    '大副私密备注：绝密卧底身份',
+    `背景含${secretToken}`,
+    env.charB.id,
+  ]);
+  db.run(
+    "INSERT INTO story_state (book_id, kind, content, updated_at) VALUES (?, 'foreshadowing', ?, ?)",
+    [env.bookId, `作者伏笔草稿：${secretToken}将在第三章引爆`, new Date().toISOString()]
+  );
+  db.run(
+    "INSERT INTO story_state (book_id, kind, content, updated_at) VALUES (?, 'book_summary', ?, ?)",
+    [env.bookId, `全书摘要：围绕${secretToken}的阴谋`, new Date().toISOString()]
+  );
+  db.run(
+    'INSERT INTO world_entries (book_id, title, content) VALUES (?, ?, ?)',
+    [env.bookId, '港口律法', '商船进出港须登记货单。']
+  );
+  db.run(
+    'INSERT INTO world_entries (book_id, title, content) VALUES (?, ?, ?)',
+    [env.bookId, `${secretToken}条例`, `持有${secretToken}者可调动海盗。`]
+  );
+  threads.createThread(env.bookId, {
+    type: 'plan',
+    title: '商船补给线',
+    summary: '角辰采购淡水和干粮',
+    character_ids: [env.charA.id],
+  });
+  threads.createThread(env.bookId, {
+    type: 'plan',
+    title: `${secretToken}接头`,
+    summary: '林墨与苏晴秘密接头',
+    character_ids: [env.charB.id, env.charC.id],
+  });
+
+  const pov = await assembleDetailed({
+    book: db.get('SELECT * FROM books WHERE id = ?', [env.bookId]),
+    chapterId: env.ch2,
+    db,
+    query: '港口巡视',
+    viewerCharacterId: env.charA.id,
+    epistemicMode: 'pov',
+    systemTokenBudget: 999999,
+  });
+
+  assert.ok(!pov.text.includes(secretToken), 'POV context must not leak secretKeyword from any provider');
+  assert.ok(!pov.text.includes('总纲剧透'), 'POV outline provider must omit master_outline');
+  assert.ok(!pov.text.includes('本卷大纲'), 'POV outline provider must omit volume outline');
+  assert.ok(!pov.text.includes('大副私密备注'), 'POV characters provider must omit non-viewer notes');
+  assert.ok(!pov.text.includes('作者伏笔草稿'), 'POV storyState provider must omit omniscient draft');
+  assert.ok(!pov.text.includes('全书摘要'), 'POV memory provider must omit omniscient book_summary');
+  assert.ok(pov.text.includes('港口律法'), 'POV worldview provider must retain non-secret entries');
+  assert.ok(pov.text.includes('商船补给线'), 'POV threads provider must retain viewer-visible threads');
+});
+
+test('temporal character_beliefs versioning preserves historical snapshots for flashback POV queries', async t => {
+  const env = await setupScenario(t);
+
+  // In ch1 (story_time_order=10), charA has false_belief and unknown secret (seeded in setupScenario)
+  // Now in ch2 (story_time_order=20), charA learns the truth via revealFactToCharacter + upsertBelief
+  epistemic.revealFactToCharacter(env.bookId, {
+    character_id: env.charA.id,
+    event_id: env.secretEventId,
+    witness_role: 'reported',
+    chapter_id: env.ch2,
+    belief_claim: '第二章揭晓：林墨出卖了黄金航线',
+  });
+  const ch2Loyalty = epistemic.upsertBelief(env.bookId, {
+    character_id: env.charA.id,
+    subject_kind: 'fact',
+    subject_ref: 'b_loyalty',
+    fact_key: 'fact:b_loyalty',
+    status: 'known',
+    belief_claim: '第二章真相：林墨其实是叛徒',
+    effective_chapter_id: env.ch2,
+    story_time_order: 20,
+  });
+  assert.equal(ch2Loyalty.version, 2, 'updating belief in a later chapter should append version 2');
+
+  // Verify both versions exist in DB
+  const versions = db.all(
+    "SELECT * FROM character_beliefs WHERE book_id = ? AND character_id = ? AND fact_key = 'fact:b_loyalty' ORDER BY version",
+    [env.bookId, env.charA.id]
+  );
+  assert.equal(versions.length, 2, 'earlier belief snapshot must be preserved');
+  assert.equal(versions[0].status, 'false_belief');
+  assert.equal(versions[1].status, 'known');
+
+  // Flashback POV query at ch1 resolves historical false_belief & unknown secret
+  const flashbackScope = narrativeScope(env.bookId, env.ch1, null, {
+    viewerCharacterId: env.charA.id,
+    epistemicMode: 'pov',
+  });
+  const ch1Loyalty = flashbackScope.epistemic.allBeliefs.find(b => b.fact_key === 'fact:b_loyalty');
+  assert.equal(ch1Loyalty.status, 'false_belief', 'flashback at ch1 must resolve false_belief');
+  assert.ok(ch1Loyalty.belief_claim.includes('忠诚大副'));
+  assert.ok(flashbackScope.epistemic.secretKeywords.includes('黑帆密约'), 'flashback at ch1 must still gate secret_keywords');
+  assert.equal(epistemic.isEventVisibleToViewer(env.secretEventId, flashbackScope.epistemic), false, 'flashback at ch1 must hide secret event');
+
+  // Present POV query at ch2 resolves updated known belief
+  const presentScope = narrativeScope(env.bookId, env.ch2, null, {
+    viewerCharacterId: env.charA.id,
+    epistemicMode: 'pov',
+  });
+  const ch2Resolved = presentScope.epistemic.allBeliefs.find(b => b.fact_key === 'fact:b_loyalty');
+  assert.equal(ch2Resolved.status, 'known', 'query at ch2 must resolve updated known belief');
+  assert.ok(ch2Resolved.belief_claim.includes('叛徒'));
+  assert.equal(epistemic.isEventVisibleToViewer(env.secretEventId, presentScope.epistemic), true, 'query at ch2 must see revealed event');
+});
+
+test('disclosureGate includes future-chapter unwitnessed events, exceeds LIMIT 100, and survives malformed LLM JSON', async t => {
+  const env = await setupScenario(t);
+  const ledger = require('../server/domain/storyLedger');
+
+  // Commit a future-chapter unwitnessed event in ch2
+  const futureEvt = ledger.commitEvent(env.bookId, {
+    title: '未来密室政变',
+    summary: '第二章才会发生的夺权密谋',
+    chapter_id: env.ch2,
+    witnesses: [{ character_id: env.charB.id, witness_role: 'direct' }],
+    changes: [{
+      change_kind: 'plot_event',
+      subject_ref: String(env.bookId),
+      field_key: 'plot',
+      old_value: null,
+      new_value: '未来密室政变',
+    }],
+  });
+
+  // Also insert 105 older unwitnessed events to confirm LIMIT 100 truncation is removed
+  const oldTarget = ledger.commitEvent(env.bookId, {
+    title: '远古沉船密码',
+    summary: '一百多条事件之前的隐秘线索',
+    chapter_id: env.ch1,
+    witnesses: [{ character_id: env.charB.id, witness_role: 'direct' }],
+    changes: [{
+      change_kind: 'plot_event',
+      subject_ref: String(env.bookId),
+      field_key: 'plot',
+      old_value: null,
+      new_value: '远古沉船密码',
+    }],
+  });
+  const now = new Date().toISOString();
+  for (let i = 0; i < 105; i += 1) {
+    db.run(
+      `INSERT INTO story_events (book_id, title, summary, chapter_id, narrative_sequence, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [env.bookId, `常规事件${i}`, `摘要${i}`, env.ch1, i + 10, now]
+    );
+  }
+
+  // Querying disclosureGate at ch1 must STILL gate the future ch2 event AND the >100-old event
+  const ch1Scope = narrativeScope(env.bookId, env.ch1, null, {
+    viewerCharacterId: env.charA.id,
+    epistemicMode: 'pov',
+  });
+  const futureCheck = await disclosureGate.verifyDisclosure(
+    env.bookId,
+    env.charA.id,
+    '角辰突然提到未来密室政变。',
+    { allowedIdSet: ch1Scope.allowedIdSet }
+  );
+  assert.equal(futureCheck.blocked, true, 'future-chapter unwitnessed event must be gated');
+  assert.ok(futureCheck.leakedFactIds.includes(`event:${futureEvt.event.id}`));
+
+  const oldCheck = await disclosureGate.verifyDisclosure(
+    env.bookId,
+    env.charA.id,
+    '角辰脱口说出远古沉船密码。',
+    { allowedIdSet: ch1Scope.allowedIdSet }
+  );
+  assert.equal(oldCheck.blocked, true, 'unwitnessed event beyond 100 rows must not be truncated');
+  assert.ok(oldCheck.leakedFactIds.includes(`event:${oldTarget.event.id}`));
+
+  // Malformed LLM JSON must return safe fallback without throwing
+  const malformedCheck = await disclosureGate.verifyDisclosure(
+    env.bookId,
+    env.charA.id,
+    '角辰平静地望着海面。',
+    {
+      enableLlmCheck: true,
+      llmVerifier: async () => 'NOT VALID JSON {{{ broken',
+    }
+  );
+  assert.equal(malformedCheck.passed, true);
+  assert.equal(malformedCheck.blocked, false);
+  assert.equal(malformedCheck.parseError, true);
+});
+
+test('proposals.acceptProposal forwards witnesses and persists event_witnesses in the same transaction', async t => {
+  const env = await setupScenario(t);
+  const proposals = require('../server/domain/proposals');
+
+  const created = proposals.createProposal(env.bookId, {
+    title: '港口灯塔交接',
+    summary: '角辰在灯塔下接收补给清单',
+    chapter_id: env.ch2,
+    source_type: 'manual',
+    witnesses: [
+      { character_id: env.charA.id, witness_role: 'direct', note: '亲临现场' },
+    ],
+    changes: [{
+      change_kind: 'character_state',
+      subject_ref: String(env.charA.id),
+      field_key: 'location',
+      old_value: null,
+      new_value: '港口灯塔',
+    }],
+  });
+  assert.equal(created.witnesses.length, 1);
+
+  const accepted = proposals.acceptProposal(env.bookId, created.id, { actor: 'author' });
+  const eventId = accepted.event_id;
+  assert.ok(eventId > 0);
+
+  const witnessRows = epistemic.listWitnesses(env.bookId, { event_id: eventId });
+  assert.equal(witnessRows.length, 1, 'event_witnesses row must be recorded in same transaction');
+  assert.equal(witnessRows[0].character_id, env.charA.id);
+  assert.equal(witnessRows[0].witness_role, 'direct');
+
+  // Witnessing character sees the event in POV mode; non-witnessing character does not
+  const stateA = epistemic.getViewerEpistemicState(env.bookId, env.charA.id);
+  const stateB = epistemic.getViewerEpistemicState(env.bookId, env.charB.id);
+  assert.equal(epistemic.isEventVisibleToViewer(eventId, stateA), true);
+  assert.equal(epistemic.isEventVisibleToViewer(eventId, stateB), false);
+});
+

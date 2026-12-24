@@ -8,6 +8,7 @@ module.exports = {
   priority: 35,
   budget: 2500,
   build({ book, db, narrativeScope }) {
+    if (narrativeScope?.epistemicMode === 'pov') return null;
     if (narrativeScope?.historical) return '历史写作：未注入缺少叙事时间戳的全书状态草稿，请以截至目标章的事件和正文为准。';
     const rows = db.all(
       `SELECT kind, content, updated_at FROM story_state

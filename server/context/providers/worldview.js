@@ -6,9 +6,17 @@ module.exports = {
   title: '世界观设定',
   priority: 10,
   budget: 2000,
-  build({ book, db, query, chapterId }) {
+  build({ book, db, query, chapterId, narrativeScope }) {
     const { listMergedWorldview } = require('../../domain/worldEntities');
-    const world = listMergedWorldview(book.id);
+    const { containsSecretKeyword } = require('../../domain/narrativeScope');
+    const isPov = narrativeScope?.epistemicMode === 'pov' && Boolean(narrativeScope?.viewerCharacterId);
+    const secretKeywords = isPov && Array.isArray(narrativeScope?.epistemic?.secretKeywords)
+      ? narrativeScope.epistemic.secretKeywords
+      : [];
+    let world = listMergedWorldview(book.id);
+    if (secretKeywords.length) {
+      world = world.filter(w => !containsSecretKeyword(`${w.title || ''} ${w.content || ''}`, secretKeywords));
+    }
     if (!world.length) return null;
     const q = String(query || '');
     const current = chapterId

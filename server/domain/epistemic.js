@@ -1,5 +1,6 @@
 const db = require('../db');
 const { DomainError } = require('./errors');
+const { listChapterPositions } = require('./chapterNavigation');
 
 const WITNESS_ROLES = new Set(['direct', 'overheard', 'reported', 'inferred']);
 const BELIEF_STATUSES = new Set(['known', 'suspected', 'false_belief', 'unknown']);
@@ -37,11 +38,20 @@ function ensureCharacter(bookId, characterId, field = 'character_id') {
 
 function ensureEvent(bookId, eventId, field = 'event_id') {
   const id = positiveId(eventId, field);
-  const row = db.get('SELECT id, title, summary, chapter_id FROM story_events WHERE id = ? AND book_id = ?', [id, bookId]);
+  const row = db.get('SELECT id, title, summary, chapter_id, story_time_order FROM story_events WHERE id = ? AND book_id = ?', [id, bookId]);
   if (!row) {
     throw new DomainError('EVENT_NOT_FOUND', '故事事件不存在或不属于当前书籍', 404, { field });
   }
   return row;
+}
+
+function optionalFiniteNumber(value, field) {
+  if (value === undefined || value === null || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) {
+    throw new DomainError('VALIDATION_ERROR', `${field} 必须是有限数字`, 400, { field });
+  }
+  return n;
 }
 
 function ensureChapter(bookId, chapterId, field = 'chapter_id') {
@@ -69,10 +79,58 @@ function parseKeywords(raw) {
   return [];
 }
 
+function beliefEffectiveChapterId(row) {
+  if (!row) return null;
+  if (row.effective_chapter_id != null) return Number(row.effective_chapter_id);
+  if (row.updated_chapter_id != null) return Number(row.updated_chapter_id);
+  return null;
+}
+
+function compareBeliefOrder(left, right, chapterRanks) {
+  const lCh = beliefEffectiveChapterId(left);
+  const rCh = beliefEffectiveChapterId(right);
+  if (lCh != null && rCh != null && lCh !== rCh) {
+    const lRank = chapterRanks.has(lCh) ? chapterRanks.get(lCh) : Number.MAX_SAFE_INTEGER;
+    const rRank = chapterRanks.has(rCh) ? chapterRanks.get(rCh) : Number.MAX_SAFE_INTEGER;
+    if (lRank !== rRank) return lRank - rRank;
+  }
+  const lt = left.story_time_order;
+  const rt = right.story_time_order;
+  if (lt != null && rt != null && Number(lt) !== Number(rt)) {
+    return Number(lt) - Number(rt);
+  }
+  const lv = Number(left.version || 1);
+  const rv = Number(right.version || 1);
+  if (lv !== rv) return lv - rv;
+  return Number(left.id || 0) - Number(right.id || 0);
+}
+
+function resolveActiveBeliefs(rows, chapterRanks, { allowedSet = null, storyTimeOrder = null } = {}) {
+  const eligible = rows.filter(row => {
+    const effCh = beliefEffectiveChapterId(row);
+    if (allowedSet && effCh != null && !allowedSet.has(effCh)) return false;
+    if (storyTimeOrder != null && row.story_time_order != null && Number(row.story_time_order) > Number(storyTimeOrder)) {
+      return false;
+    }
+    return true;
+  });
+  const latestByKey = new Map();
+  for (const row of eligible) {
+    const key = `${row.character_id}:${row.fact_key}`;
+    const prev = latestByKey.get(key);
+    if (!prev || compareBeliefOrder(prev, row, chapterRanks) <= 0) {
+      latestByKey.set(key, row);
+    }
+  }
+  return [...latestByKey.values()].sort((a, b) => Number(a.id) - Number(b.id));
+}
+
 function decorateBelief(row) {
   if (!row) return null;
   return {
     ...row,
+    effective_chapter_id: beliefEffectiveChapterId(row),
+    version: Number(row.version || 1),
     secret_keywords: parseKeywords(row.secret_keywords_json),
   };
 }
@@ -213,9 +271,16 @@ function upsertBelief(bookId, input = {}) {
   const sourceEvent = input.source_event_id !== undefined && input.source_event_id !== null && input.source_event_id !== ''
     ? ensureEvent(bid, input.source_event_id, 'source_event_id')
     : null;
-  const updatedChapter = input.updated_chapter_id !== undefined && input.updated_chapter_id !== null && input.updated_chapter_id !== ''
-    ? ensureChapter(bid, input.updated_chapter_id, 'updated_chapter_id')
+  const rawChapterId = input.effective_chapter_id !== undefined && input.effective_chapter_id !== null && input.effective_chapter_id !== ''
+    ? input.effective_chapter_id
+    : input.updated_chapter_id;
+  const updatedChapter = rawChapterId !== undefined && rawChapterId !== null && rawChapterId !== ''
+    ? ensureChapter(bid, rawChapterId, 'updated_chapter_id')
     : (sourceEvent && sourceEvent.chapter_id ? { id: Number(sourceEvent.chapter_id) } : null);
+  const effectiveChapterId = updatedChapter ? updatedChapter.id : null;
+  const storyTimeOrder = input.story_time_order !== undefined && input.story_time_order !== null && input.story_time_order !== ''
+    ? optionalFiniteNumber(input.story_time_order, 'story_time_order')
+    : (sourceEvent && sourceEvent.story_time_order != null ? Number(sourceEvent.story_time_order) : null);
   const beliefClaim = text(input.belief_claim);
   const keywords = parseKeywords(input.secret_keywords !== undefined ? input.secret_keywords : input.secret_keywords_json);
   const confidence = input.confidence === undefined || input.confidence === null || input.confidence === ''
@@ -227,47 +292,93 @@ function upsertBelief(bookId, input = {}) {
   const note = text(input.note);
   const now = new Date().toISOString();
 
-  // 严格隔离：仅写入主观认知表 character_beliefs，绝不修改客观正典表
-  db.run(
-    `INSERT INTO character_beliefs
-     (book_id, character_id, subject_kind, subject_ref, fact_key, status,
-      belief_claim, secret_keywords_json, source_event_id, updated_chapter_id,
-      confidence, note, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(book_id, character_id, fact_key) DO UPDATE SET
-       subject_kind = excluded.subject_kind,
-       subject_ref = excluded.subject_ref,
-       status = excluded.status,
-       belief_claim = excluded.belief_claim,
-       secret_keywords_json = excluded.secret_keywords_json,
-       source_event_id = excluded.source_event_id,
-       updated_chapter_id = excluded.updated_chapter_id,
-       confidence = excluded.confidence,
-       note = excluded.note,
-       updated_at = excluded.updated_at`,
-    [
-      bid,
-      char.id,
-      subjectKind,
-      subjectRef,
-      factKey,
-      status,
-      beliefClaim,
-      JSON.stringify(keywords),
-      sourceEvent ? sourceEvent.id : null,
-      updatedChapter ? updatedChapter.id : null,
-      confidence,
-      note,
-      now,
-      now,
-    ]
+  // 严格隔离：仅写入主观认知表 character_beliefs，绝不修改客观正典表。
+  // 同一时间锚点（effective_chapter_id + story_time_order）原位更新；新章节/新故事时点追加新版本，保留历史快照。
+  const existingSameAnchor = db.get(
+    `SELECT id, version FROM character_beliefs
+     WHERE book_id = ? AND character_id = ? AND fact_key = ?
+       AND effective_chapter_id IS ? AND story_time_order IS ?
+     ORDER BY id DESC LIMIT 1`,
+    [bid, char.id, factKey, effectiveChapterId, storyTimeOrder]
   );
+
+  let targetId;
+  if (existingSameAnchor) {
+    db.run(
+      `UPDATE character_beliefs
+       SET subject_kind = ?,
+           subject_ref = ?,
+           status = ?,
+           belief_claim = ?,
+           secret_keywords_json = ?,
+           source_event_id = ?,
+           updated_chapter_id = ?,
+           effective_chapter_id = ?,
+           story_time_order = ?,
+           confidence = ?,
+           note = ?,
+           updated_at = ?
+       WHERE id = ? AND book_id = ?`,
+      [
+        subjectKind,
+        subjectRef,
+        status,
+        beliefClaim,
+        JSON.stringify(keywords),
+        sourceEvent ? sourceEvent.id : null,
+        effectiveChapterId,
+        effectiveChapterId,
+        storyTimeOrder,
+        confidence,
+        note,
+        now,
+        existingSameAnchor.id,
+        bid,
+      ]
+    );
+    targetId = existingSameAnchor.id;
+  } else {
+    const prevMax = db.get(
+      `SELECT MAX(version) AS max_ver FROM character_beliefs
+       WHERE book_id = ? AND character_id = ? AND fact_key = ?`,
+      [bid, char.id, factKey]
+    );
+    const nextVersion = (prevMax && prevMax.max_ver != null ? Number(prevMax.max_ver) : 0) + 1;
+    const inserted = db.run(
+      `INSERT INTO character_beliefs
+       (book_id, character_id, subject_kind, subject_ref, fact_key, status,
+        belief_claim, secret_keywords_json, source_event_id, updated_chapter_id,
+        effective_chapter_id, story_time_order, version,
+        confidence, note, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        bid,
+        char.id,
+        subjectKind,
+        subjectRef,
+        factKey,
+        status,
+        beliefClaim,
+        JSON.stringify(keywords),
+        sourceEvent ? sourceEvent.id : null,
+        effectiveChapterId,
+        effectiveChapterId,
+        storyTimeOrder,
+        nextVersion,
+        confidence,
+        note,
+        now,
+        now,
+      ]
+    );
+    targetId = inserted.lastInsertRowid;
+  }
   const row = db.get(
     `SELECT cb.*, c.name AS character_name
      FROM character_beliefs cb
      JOIN characters c ON c.id = cb.character_id
-     WHERE cb.book_id = ? AND cb.character_id = ? AND cb.fact_key = ?`,
-    [bid, char.id, factKey]
+     WHERE cb.id = ? AND cb.book_id = ?`,
+    [targetId, bid]
   );
   return decorateBelief(row);
 }
@@ -388,29 +499,38 @@ function getViewerEpistemicState(bookId, viewerCharacterId, options = {}) {
   const allowedSet = options.allowedIdSet instanceof Set
     ? options.allowedIdSet
     : (Array.isArray(options.allowedIds) ? new Set(options.allowedIds.map(Number)) : null);
+  const storyTimeOrder = options.storyTimeOrder !== undefined && options.storyTimeOrder !== null && options.storyTimeOrder !== ''
+    ? Number(options.storyTimeOrder)
+    : null;
+  const chapterPositions = listChapterPositions(bid);
+  const chapterRanks = new Map(chapterPositions.map((ch, idx) => [Number(ch.id), ch.global_ordinal ?? idx + 1]));
 
   const witnessRows = db.all(
-    `SELECT ew.event_id, ew.witness_role, ew.chapter_id, e.chapter_id AS event_chapter_id
+    `SELECT ew.event_id, ew.witness_role, ew.chapter_id, e.chapter_id AS event_chapter_id, e.story_time_order
      FROM event_witnesses ew
      JOIN story_events e ON e.id = ew.event_id
      WHERE ew.book_id = ? AND ew.character_id = ?`,
     [bid, viewer.id]
   ).filter(row => {
+    if (storyTimeOrder != null && row.story_time_order != null && Number(row.story_time_order) > storyTimeOrder) {
+      return false;
+    }
     if (!allowedSet) return true;
     const ch = row.chapter_id != null ? Number(row.chapter_id) : (row.event_chapter_id != null ? Number(row.event_chapter_id) : null);
     return ch == null || allowedSet.has(ch);
   });
 
-  const beliefRows = db.all(
+  const rawBeliefRows = db.all(
     `SELECT cb.*, c.name AS character_name
      FROM character_beliefs cb
      JOIN characters c ON c.id = cb.character_id
      WHERE cb.book_id = ? AND cb.character_id = ?
      ORDER BY cb.id`,
     [bid, viewer.id]
-  ).filter(row => {
-    if (!allowedSet || row.updated_chapter_id == null) return true;
-    return allowedSet.has(Number(row.updated_chapter_id));
+  );
+  const beliefRows = resolveActiveBeliefs(rawBeliefRows, chapterRanks, {
+    allowedSet,
+    storyTimeOrder,
   }).map(decorateBelief);
 
   const witnessedEventIds = new Set(witnessRows.map(r => Number(r.event_id)));
@@ -418,6 +538,7 @@ function getViewerEpistemicState(bookId, viewerCharacterId, options = {}) {
   const knownRelationIds = new Set();
   const hiddenRelationIds = new Set();
   const hiddenStateKeys = new Set();
+  const secretKeywordSet = new Set();
   const falseBeliefs = [];
   const suspectedBeliefs = [];
   const knownBeliefs = [];
@@ -428,6 +549,12 @@ function getViewerEpistemicState(bookId, viewerCharacterId, options = {}) {
     else if (b.status === 'suspected') suspectedBeliefs.push(b);
     else if (b.status === 'known') knownBeliefs.push(b);
     else if (b.status === 'unknown') unknownBeliefs.push(b);
+
+    if (b.status === 'unknown' || b.status === 'false_belief') {
+      for (const kw of (b.secret_keywords || [])) {
+        if (kw) secretKeywordSet.add(kw);
+      }
+    }
 
     if (b.subject_kind === 'event' && b.subject_ref) {
       const eid = Number(b.subject_ref);
@@ -454,6 +581,7 @@ function getViewerEpistemicState(bookId, viewerCharacterId, options = {}) {
     knownRelationIds,
     hiddenRelationIds,
     hiddenStateKeys,
+    secretKeywords: [...secretKeywordSet],
     falseBeliefs,
     suspectedBeliefs,
     knownBeliefs,
@@ -515,10 +643,14 @@ function getKnowledgeMatrix(bookId, options = {}) {
     [bid, eventLimit]
   ).reverse();
 
-  const allBeliefs = db.all(
+  const chapterRanks = new Map(
+    listChapterPositions(bid).map((ch, idx) => [Number(ch.id), ch.global_ordinal ?? idx + 1])
+  );
+  const rawAllBeliefs = db.all(
     'SELECT * FROM character_beliefs WHERE book_id = ? ORDER BY id',
     [bid]
-  ).map(decorateBelief);
+  );
+  const allBeliefs = resolveActiveBeliefs(rawAllBeliefs, chapterRanks).map(decorateBelief);
   const allWitnesses = db.all(
     'SELECT * FROM event_witnesses WHERE book_id = ? ORDER BY id',
     [bid]

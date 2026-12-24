@@ -52,6 +52,7 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
       { version: 'simulation_sessions_v1' },
       { version: 'style_packs_v1' },
       { version: 'style_rules_general_v1' },
+      { version: 'temporal_belief_versioning_v1' },
       { version: 'volume_summary_propagation_v1' },
       { version: 'writer_cards_v1' },
     ]
@@ -136,7 +137,7 @@ test('migration is idempotent and seedBook initializes books created later', asy
   db.close();
   await db.init({ filePath: location.filePath });
 
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 38);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 39);
   assert.equal(
     db.get('SELECT COUNT(*) AS n FROM state_field_definitions WHERE book_id = ?', [location.bookId]).n,
     8
@@ -844,6 +845,73 @@ test('simulation_sessions_v1：推演会话与回合持久化表、CHECK 约束�
 
   const m039 = require('../server/migrations/039-simulation-sessions');
   assert.doesNotThrow(() => m039.up(db));
+});
+
+test('temporal_belief_versioning_v1：角色认知表无损迁移、多版本时态存储、提案见证列与幂等性（迁移 040）', async t => {
+  const location = await createLegacySeed();
+  t.after(() => cleanup(location));
+  await db.init({ filePath: location.filePath });
+
+  assert.equal(
+    db.get("SELECT COUNT(*) AS n FROM schema_versions WHERE version = 'temporal_belief_versioning_v1'").n,
+    1
+  );
+
+  const beliefCols = new Set(db.all('PRAGMA table_info(character_beliefs)').map(c => c.name));
+  for (const col of ['effective_chapter_id', 'story_time_order', 'version']) {
+    assert.equal(beliefCols.has(col), true, `character_beliefs 缺列 ${col}`);
+  }
+  const proposalCols = new Set(db.all('PRAGMA table_info(event_proposals)').map(c => c.name));
+  assert.equal(proposalCols.has('witnesses_json'), true, 'event_proposals 缺列 witnesses_json');
+
+  const idx = db.get("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_character_beliefs_temporal'");
+  assert.ok(idx, 'idx_character_beliefs_temporal 索引应已创建');
+
+  // Same (book_id, character_id, fact_key) can now hold multiple temporal versions
+  const now = new Date().toISOString();
+  const ch1 = db.run(
+    "INSERT INTO chapters (book_id, title, content, sort_order) VALUES (?, '第一章', '正文一', 1)",
+    [location.bookId]
+  ).lastInsertRowid;
+  const ch2 = db.run(
+    "INSERT INTO chapters (book_id, title, content, sort_order) VALUES (?, '第二章', '正文二', 2)",
+    [location.bookId]
+  ).lastInsertRowid;
+
+  db.run(
+    `INSERT INTO character_beliefs
+     (book_id, character_id, subject_kind, subject_ref, fact_key, status, belief_claim,
+      updated_chapter_id, effective_chapter_id, story_time_order, version, created_at, updated_at)
+     VALUES (?, ?, 'fact', 'betrayal', 'fact:betrayal', 'false_belief', '盟友忠诚', ?, ?, 10, 1, ?, ?)`,
+    [location.bookId, location.characterId, ch1, ch1, now, now]
+  );
+  db.run(
+    `INSERT INTO character_beliefs
+     (book_id, character_id, subject_kind, subject_ref, fact_key, status, belief_claim,
+      updated_chapter_id, effective_chapter_id, story_time_order, version, created_at, updated_at)
+     VALUES (?, ?, 'fact', 'betrayal', 'fact:betrayal', 'known', '盟友已背叛', ?, ?, 20, 2, ?, ?)`,
+    [location.bookId, location.characterId, ch2, ch2, now, now]
+  );
+  assert.equal(
+    db.get(
+      "SELECT COUNT(*) AS n FROM character_beliefs WHERE book_id = ? AND character_id = ? AND fact_key = 'fact:betrayal'",
+      [location.bookId, location.characterId]
+    ).n,
+    2,
+    '同一 fact_key 应支持多版本历史快照共存'
+  );
+
+  // Idempotency: re-running migration 040 does not error or drop rows
+  const m040 = require('../server/migrations/040-temporal-belief-versioning');
+  assert.doesNotThrow(() => m040.up(db));
+  assert.equal(
+    db.get(
+      "SELECT COUNT(*) AS n FROM character_beliefs WHERE book_id = ? AND character_id = ? AND fact_key = 'fact:betrayal'",
+      [location.bookId, location.characterId]
+    ).n,
+    2
+  );
+  assert.equal(db.get('PRAGMA foreign_keys').foreign_keys, 1);
 });
 
 

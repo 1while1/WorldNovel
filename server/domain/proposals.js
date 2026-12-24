@@ -54,6 +54,25 @@ function parseJson(value) {
   try { return JSON.parse(value); } catch (_) { return null; }
 }
 
+function normalizeWitnesses(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const charId = Number(item.character_id);
+    if (!Number.isInteger(charId) || charId <= 0) continue;
+    out.push({
+      character_id: charId,
+      witness_role: text(item.witness_role) || 'direct',
+      ...(item.chapter_id !== undefined && item.chapter_id !== null && item.chapter_id !== ''
+        ? { chapter_id: Number(item.chapter_id) }
+        : {}),
+      ...(text(item.note) ? { note: text(item.note) } : {}),
+    });
+  }
+  return out;
+}
+
 function normalizeChange(bookId, raw) {
   if (!raw || typeof raw !== 'object') {
     throw new DomainError('VALIDATION_ERROR', '提案变化必须是对象', 400, { field: 'changes' });
@@ -241,6 +260,7 @@ function normalizeProposal(bookId, input = {}) {
     created_session_id: text(input.created_session_id),
     created_model: text(input.created_model),
     job_id: text(input.job_id),
+    witnesses: normalizeWitnesses(input.witnesses),
     changes,
   };
 }
@@ -267,7 +287,12 @@ function getProposal(bookId, proposalId) {
     [id, bid]
   );
   if (!proposal) throw new DomainError('PROPOSAL_NOT_FOUND', '事件提案不存在', 404);
-  return { ...proposal, changes: changesFor(id) };
+  const witnesses = parseJson(proposal.witnesses_json);
+  return {
+    ...proposal,
+    witnesses: Array.isArray(witnesses) ? witnesses : [],
+    changes: changesFor(id),
+  };
 }
 
 // 提案修订历史（评审 §6）：按 revision 升序返回快照，用于回溯编辑前的 changes。
@@ -404,8 +429,8 @@ function createProposalInTransaction(bookId, input = {}) {
       source_branch_id, source_branch_event_id, paragraph_index, narrative_sequence,
       importance, source_type, source_revision_hash, source_quote, confidence,
       extraction_model, status, dedupe_key, supersedes_event_id,
-      created_by, created_via, created_session_id, created_model, job_id, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      created_by, created_via, created_session_id, created_model, job_id, witnesses_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       proposal.book_id,
       proposal.title,
@@ -431,6 +456,7 @@ function createProposalInTransaction(bookId, input = {}) {
       proposal.created_session_id,
       proposal.created_model,
       proposal.job_id,
+      JSON.stringify(proposal.witnesses || []),
       createdAt,
     ]
   );
@@ -489,7 +515,14 @@ function attachChangesToProposals(rows) {
       metadata: parseJson(row.metadata_json) || {},
     });
   }
-  return rows.map(row => ({ ...row, changes: changesByProposalId.get(row.id) || [] }));
+  return rows.map(row => {
+    const witnesses = parseJson(row.witnesses_json);
+    return {
+      ...row,
+      witnesses: Array.isArray(witnesses) ? witnesses : [],
+      changes: changesByProposalId.get(row.id) || [],
+    };
+  });
 }
 
 function queryProposalRows(clauses, params, limit, offset) {
@@ -568,6 +601,10 @@ function updateProposal(bookId, proposalId, patch = {}, options = {}) {
     fields.push('chapter_id = ?');
     params.push(validateChapter(proposal.book_id, patch.chapter_id));
   }
+  if (patch.witnesses !== undefined) {
+    fields.push('witnesses_json = ?');
+    params.push(JSON.stringify(normalizeWitnesses(patch.witnesses)));
+  }
   const changes = patch.changes === undefined ? null : patch.changes.map(change => normalizeChange(proposal.book_id, change));
   if (changes && !changes.length) throw new DomainError('VALIDATION_ERROR', '提案至少需要一项变化', 400);
 
@@ -632,6 +669,9 @@ function acceptProposal(bookId, proposalId, options = {}) {
     }
     // 采纳即写正典：修正提案（带 supersedes_event_id）走修正事务生成替代事件并重建投影；
     // 普通提案走增量提交。历史回填按章节顺序重放，LLM 填的 old_value 与当前投影不一致是常态，不阻断采纳。
+    const witnesses = Array.isArray(options.witnesses) && options.witnesses.length
+      ? normalizeWitnesses(options.witnesses)
+      : (Array.isArray(proposal.witnesses) ? proposal.witnesses : []);
     const payload = {
       title: proposal.title,
       summary: proposal.summary,
@@ -646,6 +686,7 @@ function acceptProposal(bookId, proposalId, options = {}) {
       source_revision_hash: proposal.source_revision_hash,
       source_quote: proposal.source_quote,
       changes: proposal.changes,
+      witnesses,
     };
     const commitOptions = {
       ...((proposal.source_type === 'history_backfill' || proposal.source_branch_id != null) ? { checkOld: false } : {}),

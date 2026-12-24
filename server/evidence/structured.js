@@ -1,6 +1,7 @@
 const db = require('../db');
 const anchors = require('./anchors');
-const { chapterClause } = require('../domain/narrativeScope');
+const { chapterClause, containsSecretKeyword } = require('../domain/narrativeScope');
+const { isEventVisibleToViewer, isRelationVisibleToViewer } = require('../domain/epistemic');
 
 function includes(text, query) {
   return String(text || '').toLocaleLowerCase('zh-CN').includes(query);
@@ -30,18 +31,30 @@ function searchStructured(bookId, queryText, options = {}) {
                      WHERE x2.character_id = c.id AND lower(x2.alias) = ?))
     GROUP BY c.id
   `, [query, bookId, query, query, query]);
+  const scope = options.narrativeScope || null;
+  const isPov = scope?.epistemicMode === 'pov' && Boolean(scope?.viewerCharacterId);
+  const viewerId = isPov ? Number(scope.viewerCharacterId) : null;
+  const viewerState = isPov ? (scope.epistemic || null) : null;
+  const hiddenKeywords = isPov && Array.isArray(viewerState?.secretKeywords)
+    ? viewerState.secretKeywords.filter(Boolean)
+    : [];
+  const isHistorical = Boolean(scope && scope.historical);
+
   for (const character of characters) {
     const exactName = character.name.toLocaleLowerCase('zh-CN') === query;
     const exactAlias = Boolean(character.alias_exact);
     const fields = ['name', 'role', 'intro', 'appearance', 'personality', 'background', 'note'];
     for (const field of fields) {
+      if (isPov && field === 'note' && Number(character.id) !== viewerId) continue;
       if (!includes(character[field], query) && !(field === 'name' && (exactName || exactAlias))) continue;
+      const quoteText = String(character[field] || character.name);
+      if (hiddenKeywords.length && containsSecretKeyword(`${character.name} ${quoteText}`, hiddenKeywords)) continue;
       hits.push({
         anchor: anchors.character(character.id, field),
         sourceType: 'character',
         sourceId: String(character.id),
         title: `人物 · ${character.name} · ${field}`,
-        quote: String(character[field] || character.name),
+        quote: quoteText,
         context: character.aliases || '',
         trustClass: 'canon',
         canonicalStatus: 'canonical',
@@ -52,10 +65,6 @@ function searchStructured(bookId, queryText, options = {}) {
       });
     }
   }
-  const isPov = options.narrativeScope?.epistemicMode === 'pov' && Boolean(options.narrativeScope?.viewerCharacterId);
-  const viewerId = isPov ? Number(options.narrativeScope.viewerCharacterId) : null;
-  const scope = options.narrativeScope || null;
-  const isHistorical = Boolean(scope && scope.historical);
 
   if (isHistorical) {
     // Bi-temporal historical replay: resolve latest non-superseded relation snapshot per public_id within scope
@@ -89,6 +98,10 @@ function searchStructured(bookId, queryText, options = {}) {
         const label = typeMap.get(Number(v.relation_type_id)) || '';
         const haystack = `${aName} ${bName} ${label} ${v.note || ''}`;
         if (!includes(haystack, query)) continue;
+        if (isPov && viewerState && !isRelationVisibleToViewer({ public_id: publicId, secrecy: v.secrecy || 'public' }, viewerState)) {
+          continue;
+        }
+        if (hiddenKeywords.length && containsSecretKeyword(haystack, hiddenKeywords)) continue;
         hits.push({
           anchor: anchors.relation(publicId),
           sourceType: 'relation',
@@ -107,43 +120,20 @@ function searchStructured(bookId, queryText, options = {}) {
       }
     }
   } else {
-    const relRows = isPov
-      ? db.all(`
-        SELECT r.*, a.name AS a_name, b.name AS b_name, t.forward_label
-        FROM character_relations r
-        JOIN characters a ON a.id = r.endpoint_a
-        JOIN characters b ON b.id = r.endpoint_b
-        JOIN relation_type_definitions t ON t.id = r.relation_type_id
-        WHERE r.book_id = ? AND r.lifecycle != 'ended'
-          AND (
-            r.secrecy != 'secret'
-            OR EXISTS (
-              SELECT 1 FROM character_beliefs cb
-              WHERE cb.book_id = r.book_id AND cb.character_id = ?
-                AND cb.subject_kind = 'relation' AND cb.subject_ref = r.public_id
-                AND cb.status IN ('known', 'suspected')
-            )
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM character_beliefs cb
-            WHERE cb.book_id = r.book_id AND cb.character_id = ?
-              AND cb.subject_kind = 'relation' AND cb.subject_ref = r.public_id
-              AND cb.status IN ('unknown', 'false_belief')
-          )
-          AND instr(lower(a.name) || ' ' || lower(b.name) || ' ' || lower(t.forward_label) || ' ' || lower(r.note), ?) > 0
-      `, [bookId, viewerId, viewerId, query])
-      : db.all(`
-        SELECT r.*, a.name AS a_name, b.name AS b_name, t.forward_label
-        FROM character_relations r
-        JOIN characters a ON a.id = r.endpoint_a
-        JOIN characters b ON b.id = r.endpoint_b
-        JOIN relation_type_definitions t ON t.id = r.relation_type_id
-        WHERE r.book_id = ? AND r.lifecycle != 'ended'
-          AND instr(lower(a.name) || ' ' || lower(b.name) || ' ' || lower(t.forward_label) || ' ' || lower(r.note), ?) > 0
-      `, [bookId, query]);
+    const relRows = db.all(`
+      SELECT r.*, a.name AS a_name, b.name AS b_name, t.forward_label
+      FROM character_relations r
+      JOIN characters a ON a.id = r.endpoint_a
+      JOIN characters b ON b.id = r.endpoint_b
+      JOIN relation_type_definitions t ON t.id = r.relation_type_id
+      WHERE r.book_id = ? AND r.lifecycle != 'ended'
+        AND instr(lower(a.name) || ' ' || lower(b.name) || ' ' || lower(t.forward_label) || ' ' || lower(r.note), ?) > 0
+    `, [bookId, query]);
     for (const row of relRows) {
+      if (isPov && viewerState && !isRelationVisibleToViewer(row, viewerState)) continue;
       const haystack = `${row.a_name} ${row.b_name} ${row.forward_label} ${row.note}`;
       if (!includes(haystack, query)) continue;
+      if (hiddenKeywords.length && containsSecretKeyword(haystack, hiddenKeywords)) continue;
       hits.push({
         anchor: anchors.relation(row.public_id),
         sourceType: 'relation',
@@ -166,44 +156,21 @@ function searchStructured(bookId, queryText, options = {}) {
     SELECT 1 FROM story_events s
     WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL ${chapterClause(scope, 's.chapter_id')}
   )`;
-  const eventRows = isPov
-    ? db.all(
-      `SELECT e.* FROM story_events e
-       WHERE e.book_id = ? ${chapterClause(scope, 'e.chapter_id')} ${supersededClause}
-         AND (
-           EXISTS (
-             SELECT 1 FROM event_witnesses ew
-             WHERE ew.book_id = e.book_id AND ew.event_id = e.id AND ew.character_id = ?
-           )
-           OR EXISTS (
-             SELECT 1 FROM character_beliefs cb
-             WHERE cb.book_id = e.book_id AND cb.character_id = ?
-               AND cb.subject_kind = 'event' AND cb.subject_ref = CAST(e.id AS TEXT)
-               AND cb.status IN ('known', 'suspected')
-           )
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM character_beliefs cb
-           WHERE cb.book_id = e.book_id AND cb.character_id = ?
-             AND cb.subject_kind = 'event' AND cb.subject_ref = CAST(e.id AS TEXT)
-             AND cb.status IN ('unknown', 'false_belief')
-         )
-         AND instr(lower(e.title) || ' ' || lower(e.summary) || ' ' || lower(e.source_quote), ?) > 0
-       ORDER BY e.id DESC LIMIT ${EVENTS_PREFILTER_LIMIT}`,
-      [bookId, viewerId, viewerId, viewerId, query]
-    )
-    : db.all(
-      `SELECT e.* FROM story_events e
-       WHERE e.book_id = ? ${chapterClause(scope, 'e.chapter_id')} ${supersededClause}
-         AND instr(lower(e.title) || ' ' || lower(e.summary) || ' ' || lower(e.source_quote), ?) > 0
-       ORDER BY e.id DESC LIMIT ${EVENTS_PREFILTER_LIMIT}`,
-      [bookId, query]
-    );
+  const eventRows = db.all(
+    `SELECT e.* FROM story_events e
+     WHERE e.book_id = ? ${chapterClause(scope, 'e.chapter_id')} ${supersededClause}
+       AND instr(lower(e.title) || ' ' || lower(e.summary) || ' ' || lower(e.source_quote), ?) > 0
+     ORDER BY e.id DESC LIMIT ${EVENTS_PREFILTER_LIMIT}`,
+    [bookId, query]
+  );
   for (const event of eventRows) {
+    if (isPov && viewerState && !isEventVisibleToViewer(event.id, viewerState)) continue;
     if (scope?.storyTimeOrder != null && event.story_time_order != null && Number(event.story_time_order) > Number(scope.storyTimeOrder)) {
       continue;
     }
-    if (!includes(`${event.title} ${event.summary} ${event.source_quote}`, query)) continue;
+    const eventHay = `${event.title} ${event.summary} ${event.source_quote}`;
+    if (!includes(eventHay, query)) continue;
+    if (hiddenKeywords.length && containsSecretKeyword(eventHay, hiddenKeywords)) continue;
     hits.push({
       anchor: anchors.event(event.id),
       sourceType: 'event',
@@ -224,31 +191,28 @@ function searchStructured(bookId, queryText, options = {}) {
       stale: Boolean(event.source_stale),
     });
   }
-  if (isPov) {
-    for (const belief of db.all(
-      `SELECT cb.*, c.name AS character_name
-       FROM character_beliefs cb
-       JOIN characters c ON c.id = cb.character_id
-       WHERE cb.book_id = ? AND cb.character_id = ?
-         AND cb.status IN ('known', 'suspected', 'false_belief')
-         AND instr(lower(cb.belief_claim) || ' ' || lower(cb.fact_key) || ' ' || lower(cb.note), ?) > 0
-       ORDER BY cb.id DESC LIMIT 20`,
-      [bookId, viewerId, query]
-    )) {
+  if (isPov && viewerState) {
+    const activeBeliefs = (viewerState.allBeliefs || [])
+      .filter(b => b.status === 'known' || b.status === 'suspected' || b.status === 'false_belief')
+      .slice(-20)
+      .reverse();
+    for (const belief of activeBeliefs) {
       if (!includes(`${belief.belief_claim} ${belief.fact_key} ${belief.note}`, query)) continue;
       const statusLabel = belief.status === 'false_belief' ? '当前确信' : (belief.status === 'suspected' ? '怀疑' : '已知');
       hits.push({
         anchor: `belief:${belief.id}`,
         sourceType: 'belief',
         sourceId: String(belief.id),
-        title: `视角认知 · ${belief.character_name}（${statusLabel}）`,
+        title: `视角认知 · ${belief.character_name || viewerState.viewerName}（${statusLabel}）`,
         quote: belief.belief_claim || belief.fact_key,
         context: belief.note || belief.status,
         trustClass: 'epistemic_belief',
         canonicalStatus: 'subjective',
         relevance: 0.86,
         matchReason: '视角人物认知匹配',
-        location: belief.updated_chapter_id ? { chapterId: belief.updated_chapter_id } : null,
+        location: (belief.effective_chapter_id || belief.updated_chapter_id)
+          ? { chapterId: belief.effective_chapter_id || belief.updated_chapter_id }
+          : null,
         stale: false,
       });
     }
@@ -262,8 +226,12 @@ function searchStructured(bookId, queryText, options = {}) {
       if (!thread.opened_chapter_id || !scope.allowedIdSet || !scope.allowedIdSet.has(Number(thread.opened_chapter_id))) {
         continue;
       }
+    } else if (isPov && scope?.allowedIdSet && thread.opened_chapter_id && !scope.allowedIdSet.has(Number(thread.opened_chapter_id))) {
+      continue;
     }
-    if (!includes(`${thread.title} ${thread.summary}`, query)) continue;
+    const threadHay = `${thread.title} ${thread.summary}`;
+    if (!includes(threadHay, query)) continue;
+    if (hiddenKeywords.length && containsSecretKeyword(threadHay, hiddenKeywords)) continue;
     hits.push({
       anchor: anchors.thread(thread.id),
       sourceType: 'thread',
@@ -280,9 +248,6 @@ function searchStructured(bookId, queryText, options = {}) {
     });
   }
   // 世界观条目（world_entries）检索
-  const hiddenKeywords = isPov && Array.isArray(scope?.epistemic?.secretKeywords)
-    ? scope.epistemic.secretKeywords.filter(Boolean)
-    : [];
   for (const world of db.all(
     `SELECT * FROM world_entries WHERE book_id = ?
        AND instr(lower(title) || ' ' || lower(content), ?) > 0
@@ -291,7 +256,7 @@ function searchStructured(bookId, queryText, options = {}) {
   )) {
     const hay = `${world.title} ${world.content}`;
     if (!includes(hay, query)) continue;
-    if (hiddenKeywords.length && hiddenKeywords.some(kw => hay.includes(kw))) continue;
+    if (hiddenKeywords.length && containsSecretKeyword(hay, hiddenKeywords)) continue;
     const exactTitle = String(world.title || '').toLocaleLowerCase('zh-CN') === query;
     hits.push({
       anchor: anchors.world(world.id),

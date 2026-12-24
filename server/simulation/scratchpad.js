@@ -39,6 +39,7 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, in
       importance: delta.importance || 'normal',
       source_quote: String(delta.source_quote || '').trim(),
       changes: Array.isArray(delta.changes) ? delta.changes : [],
+      witnesses: Array.isArray(delta.witnesses) ? delta.witnesses : [],
       relation: delta.relation || null,
       model: delta.model || '',
       createdAt: new Date().toISOString(),
@@ -78,6 +79,7 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, in
         importance: entry.args.importance,
         source_quote: entry.args.source_quote,
         changes: entry.args.changes,
+        witnesses: entry.args.witnesses,
         model: entry.model,
       });
     } else if (entry.tool === 'propose_relation_change' && entry.args.relation) {
@@ -149,6 +151,7 @@ function createScratchpad({ simId, bookId, branchId = null, chapterId = null, in
           source_quote: delta.source_quote || `simulation:${simId || 'headless'}:turn:${delta.turn ?? 0}`,
           source_branch_id: branchId || null,
           changes,
+          witnesses: Array.isArray(delta.witnesses) ? delta.witnesses : [],
           created_by: 'agent',
           created_via: 'simulation_promote',
           created_session_id: sessionId,

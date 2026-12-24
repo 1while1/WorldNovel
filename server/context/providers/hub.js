@@ -7,73 +7,54 @@ module.exports = {
   priority: 22,
   budget: 2400,
   build({ book, db, query, chapterId, narrativeScope }) {
-    if (narrativeScope?.historical) return require('../../domain/narrativeScope').historicalStateText(book.id, narrativeScope);
+    const { historicalStateText, containsSecretKeyword } = require('../../domain/narrativeScope');
+    const { isRelationVisibleToViewer } = require('../../domain/epistemic');
+    if (narrativeScope?.historical) return historicalStateText(book.id, narrativeScope);
     const isPov = narrativeScope?.epistemicMode === 'pov' && Boolean(narrativeScope?.viewerCharacterId);
     const viewerId = isPov ? Number(narrativeScope.viewerCharacterId) : null;
+    const viewerState = isPov ? (narrativeScope.epistemic || null) : null;
+    const secretKeywords = isPov && Array.isArray(viewerState?.secretKeywords)
+      ? viewerState.secretKeywords
+      : [];
+    const rawStates = db.all(
+      `SELECT c.id AS character_id, c.name, v.field_key, v.value_json, v.updated_at, d.label
+       FROM character_state_values v
+       JOIN characters c ON c.id = v.character_id AND c.book_id = v.book_id
+       LEFT JOIN state_field_definitions d ON d.book_id = v.book_id AND d.field_key = v.field_key
+       WHERE v.book_id = ?
+       ORDER BY v.updated_at DESC, v.character_id`,
+      [book.id]
+    );
     const states = isPov
-      ? db.all(
-        `SELECT c.id AS character_id, c.name, v.field_key, v.value_json, v.updated_at, d.label
-         FROM character_state_values v
-         JOIN characters c ON c.id = v.character_id AND c.book_id = v.book_id
-         LEFT JOIN state_field_definitions d ON d.book_id = v.book_id AND d.field_key = v.field_key
-         WHERE v.book_id = ?
-           AND NOT EXISTS (
-             SELECT 1 FROM character_beliefs cb
-             WHERE cb.book_id = v.book_id AND cb.character_id = ?
-               AND cb.subject_kind = 'character_state'
-               AND cb.subject_ref = (CAST(v.character_id AS TEXT) || ':' || v.field_key)
-               AND cb.status IN ('unknown', 'false_belief')
-           )
-         ORDER BY v.updated_at DESC, v.character_id`,
-        [book.id, viewerId]
-      )
-      : db.all(
-        `SELECT c.id AS character_id, c.name, v.field_key, v.value_json, v.updated_at, d.label
-         FROM character_state_values v
-         JOIN characters c ON c.id = v.character_id AND c.book_id = v.book_id
-         LEFT JOIN state_field_definitions d ON d.book_id = v.book_id AND d.field_key = v.field_key
-         WHERE v.book_id = ?
-         ORDER BY v.updated_at DESC, v.character_id`,
-        [book.id]
-      );
-    const rels = isPov
-      ? db.all(
-        `SELECT r.endpoint_a, r.endpoint_b, a.name AS an, b.name AS bn, t.forward_label,
-                r.strength, r.polarity, r.secrecy, r.note
-         FROM character_relations r
-         JOIN characters a ON a.id = r.endpoint_a
-         JOIN characters b ON b.id = r.endpoint_b
-         JOIN relation_type_definitions t ON t.id = r.relation_type_id
-         WHERE r.book_id = ? AND r.lifecycle = 'active'
-           AND (
-             r.secrecy != 'secret'
-             OR EXISTS (
-               SELECT 1 FROM character_beliefs cb
-               WHERE cb.book_id = r.book_id AND cb.character_id = ?
-                 AND cb.subject_kind = 'relation' AND cb.subject_ref = r.public_id
-                 AND cb.status IN ('known', 'suspected')
-             )
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM character_beliefs cb
-             WHERE cb.book_id = r.book_id AND cb.character_id = ?
-               AND cb.subject_kind = 'relation' AND cb.subject_ref = r.public_id
-               AND cb.status IN ('unknown', 'false_belief')
-           )
-         ORDER BY r.strength DESC LIMIT 30`,
-        [book.id, viewerId, viewerId]
-      )
-      : db.all(
-        `SELECT r.endpoint_a, r.endpoint_b, a.name AS an, b.name AS bn, t.forward_label,
-                r.strength, r.polarity, r.secrecy, r.note
-         FROM character_relations r
-         JOIN characters a ON a.id = r.endpoint_a
-         JOIN characters b ON b.id = r.endpoint_b
-         JOIN relation_type_definitions t ON t.id = r.relation_type_id
-         WHERE r.book_id = ? AND r.lifecycle = 'active'
-         ORDER BY r.strength DESC LIMIT 30`,
-        [book.id]
-      );
+      ? rawStates.filter(row => {
+        const key = `${row.character_id}:${row.field_key}`;
+        if (viewerState?.hiddenStateKeys?.has(key)) return false;
+        if (secretKeywords.length && containsSecretKeyword(`${row.label || row.field_key} ${row.value_json || ''}`, secretKeywords)) {
+          return false;
+        }
+        return true;
+      })
+      : rawStates;
+    const rawRels = db.all(
+      `SELECT r.public_id, r.endpoint_a, r.endpoint_b, a.name AS an, b.name AS bn, t.forward_label,
+              r.strength, r.polarity, r.secrecy, r.note
+       FROM character_relations r
+       JOIN characters a ON a.id = r.endpoint_a
+       JOIN characters b ON b.id = r.endpoint_b
+       JOIN relation_type_definitions t ON t.id = r.relation_type_id
+       WHERE r.book_id = ? AND r.lifecycle = 'active'
+       ORDER BY r.strength DESC LIMIT 50`,
+      [book.id]
+    );
+    const rels = (isPov
+      ? rawRels.filter(r => {
+        if (viewerState && !isRelationVisibleToViewer(r, viewerState)) return false;
+        if (secretKeywords.length && containsSecretKeyword(`${r.an} ${r.bn} ${r.forward_label || ''} ${r.note || ''}`, secretKeywords)) {
+          return false;
+        }
+        return true;
+      })
+      : rawRels).slice(0, 30);
     const falseBeliefs = isPov ? (narrativeScope.epistemic?.falseBeliefs || []) : [];
     const suspectedBeliefs = isPov ? (narrativeScope.epistemic?.suspectedBeliefs || []) : [];
     const knownBeliefs = isPov ? (narrativeScope.epistemic?.knownBeliefs || []) : [];
