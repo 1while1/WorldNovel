@@ -36,6 +36,14 @@ function createScratchpad({
   const adjudicatedLocks = Array.isArray(initialState?.adjudicatedLocks)
     ? initialState.adjudicatedLocks.map(l => ({ ...l }))
     : [];
+  const rejectedDeltaIds = new Set(
+    Array.isArray(initialState?.rejectedDeltaIds)
+      ? initialState.rejectedDeltaIds.map(String)
+      : []
+  );
+  const rejectionReasons = initialState?.rejectionReasons && typeof initialState.rejectionReasons === 'object'
+    ? { ...initialState.rejectionReasons }
+    : {};
   let seq = 0;
   for (const list of [mutations, proposalDeltas, notes]) {
     for (const item of list) {
@@ -250,7 +258,31 @@ function createScratchpad({
     );
   }
 
+  function normalizeParticipants(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const item of raw) {
+      if (item === undefined || item === null || item === '') continue;
+      if (typeof item === 'object') {
+        out.push({ ...item });
+      } else {
+        out.push(item);
+      }
+    }
+    return out;
+  }
+
   function addProposalDelta(delta = {}) {
+    const occurredDayRaw = delta.occurred_day ?? delta.occurredDay ?? null;
+    const occurredDay = occurredDayRaw !== null && occurredDayRaw !== undefined && occurredDayRaw !== '' && Number.isFinite(Number(occurredDayRaw))
+      ? Number(occurredDayRaw)
+      : null;
+    const occurredMinuteRaw = delta.occurred_minute ?? delta.occurredMinute ?? null;
+    const occurredMinute = occurredMinuteRaw !== null && occurredMinuteRaw !== undefined && occurredMinuteRaw !== '' && Number.isFinite(Number(occurredMinuteRaw))
+      ? Number(occurredMinuteRaw)
+      : null;
+    const participants = normalizeParticipants(delta.participants);
+    const origin = delta.origin ? String(delta.origin).trim() : null;
     const entry = {
       id: nextId('prop'),
       mutationId: delta.mutationId || null,
@@ -261,8 +293,18 @@ function createScratchpad({
       title: String(delta.title || '').trim(),
       summary: String(delta.summary || '').trim(),
       chapter_id: delta.chapter_id ?? chapterId ?? null,
-      story_time_order: delta.story_time_order ?? effectiveStoryTimeOrder ?? null,
-      story_time_label: String(delta.story_time_label ?? delta.storyTimeLabel ?? effectiveStoryTimeLabel ?? '').trim(),
+      scene_id: delta.scene_id ?? delta.sceneId ?? effectiveSceneId ?? null,
+      story_time_order: delta.story_time_order ?? (occurredDay !== null ? occurredDay : effectiveStoryTimeOrder) ?? null,
+      story_time_label: String(
+        delta.story_time_label
+        ?? delta.storyTimeLabel
+        ?? (occurredDay !== null ? `第${occurredDay}日` : effectiveStoryTimeLabel)
+        ?? ''
+      ).trim(),
+      occurred_day: occurredDay,
+      occurred_minute: occurredMinute,
+      participants,
+      origin,
       importance: delta.importance || 'normal',
       source_quote: String(delta.source_quote || '').trim(),
       changes: Array.isArray(delta.changes) ? delta.changes : [],
@@ -295,6 +337,10 @@ function createScratchpad({
       sceneId: record.sceneId ?? effectiveSceneId ?? null,
       storyTimeOrder: record.storyTimeOrder ?? effectiveStoryTimeOrder ?? null,
       storyTimeLabel: String(record.storyTimeLabel ?? record.story_time_label ?? effectiveStoryTimeLabel ?? '').trim(),
+      occurredDay: record.occurredDay ?? record.occurred_day ?? record.args?.occurred_day ?? record.args?.occurredDay ?? null,
+      occurredMinute: record.occurredMinute ?? record.occurred_minute ?? record.args?.occurred_minute ?? record.args?.occurredMinute ?? null,
+      participants: normalizeParticipants(record.participants ?? record.args?.participants),
+      origin: record.origin ?? record.args?.origin ?? null,
       actor: record.actor || 'agent',
       source: record.source || 'simulation',
       sessionId: record.sessionId || (simId ? `sim:${simId}` : 'sim:anonymous'),
@@ -326,8 +372,13 @@ function createScratchpad({
         title: entry.args.title,
         summary: entry.args.summary,
         chapter_id: entry.args.chapter_id,
+        scene_id: entry.args.scene_id ?? entry.sceneId,
         story_time_order: entry.args.story_time_order ?? entry.storyTimeOrder,
         story_time_label: entry.args.story_time_label ?? entry.storyTimeLabel,
+        occurred_day: entry.args.occurred_day ?? entry.args.occurredDay ?? entry.occurredDay,
+        occurred_minute: entry.args.occurred_minute ?? entry.args.occurredMinute ?? entry.occurredMinute,
+        participants: normalizeParticipants(entry.args.participants ?? entry.participants),
+        origin: entry.args.origin ?? entry.origin ?? 'simulation',
         importance: entry.args.importance,
         source_quote: entry.args.source_quote,
         changes: [...enrichedChanges, ...extraMentalChanges],
@@ -418,18 +469,84 @@ function createScratchpad({
     return note;
   }
 
+  function rejectDelta(deltaId, reason = '') {
+    const id = String(deltaId || '').trim();
+    if (!id) {
+      throw new DomainError('VALIDATION_ERROR', 'deltaId 不能为空', 400, { field: 'deltaId' });
+    }
+    const target = proposalDeltas.find(p => String(p.id) === id);
+    if (target && target.promotedProposalId) {
+      throw new DomainError(
+        'DELTA_ALREADY_PROMOTED',
+        `增量 ${id} 已晋升为提案 #${target.promotedProposalId}，请在提案箱中拒绝`,
+        409,
+        { deltaId: id, promotedProposalId: target.promotedProposalId }
+      );
+    }
+    rejectedDeltaIds.add(id);
+    if (reason && String(reason).trim()) {
+      rejectionReasons[id] = String(reason).trim();
+    }
+    return {
+      deltaId: id,
+      rejected: true,
+      reason: rejectionReasons[id] || '',
+      rejectedDeltaIds: [...rejectedDeltaIds],
+    };
+  }
+
+  function isDeltaRejected(deltaId) {
+    return rejectedDeltaIds.has(String(deltaId || ''));
+  }
+
+  function collectRejectedDeltaIds() {
+    const merged = new Set([...rejectedDeltaIds].map(String));
+    if (simId) {
+      try {
+        const row = db.get('SELECT scratchpad_json FROM simulation_sessions WHERE id = ?', [String(simId)]);
+        if (row && row.scratchpad_json) {
+          const parsed = JSON.parse(row.scratchpad_json);
+          if (Array.isArray(parsed?.rejectedDeltaIds)) {
+            for (const id of parsed.rejectedDeltaIds) {
+              merged.add(String(id));
+              rejectedDeltaIds.add(String(id));
+            }
+          }
+          if (parsed?.rejectionReasons && typeof parsed.rejectionReasons === 'object') {
+            for (const [k, v] of Object.entries(parsed.rejectionReasons)) {
+              if (!rejectionReasons[k] && v) rejectionReasons[k] = String(v);
+            }
+          }
+        }
+      } catch (_) {
+        // Best-effort sync with DB
+      }
+    }
+    return merged;
+  }
+
   function promoteToEventProposals(options = {}) {
     const targetBookId = Number(options.bookId || bookId);
     const filterIds = Array.isArray(options.proposalIds) && options.proposalIds.length
       ? new Set(options.proposalIds.map(String))
       : null;
     const sessionId = options.sessionId || (simId ? `sim:${simId}` : 'sim:anonymous');
+    const rejectedSet = collectRejectedDeltaIds();
     const promoted = [];
     const skipped = [];
     const errors = [];
 
     for (const delta of proposalDeltas) {
       if (filterIds && !filterIds.has(delta.id)) continue;
+      if (rejectedSet.has(String(delta.id))) {
+        skipped.push({
+          scratchpadId: delta.id,
+          skipped: true,
+          reason: 'rejected',
+          rejectionReason: rejectionReasons[String(delta.id)] || '',
+        });
+        continue;
+      }
       if (delta.promotedProposalId) {
         try {
           const existing = proposals.getProposal(targetBookId, delta.promotedProposalId);
@@ -463,29 +580,80 @@ function createScratchpad({
             : ch
         ));
         const numericBranchId = branchId != null && /^\d+$/.test(String(branchId)) ? Number(branchId) : null;
+        const occurredDay = delta.occurred_day !== undefined && delta.occurred_day !== null && Number.isFinite(Number(delta.occurred_day))
+          ? Number(delta.occurred_day)
+          : null;
+        const occurredMinute = delta.occurred_minute !== undefined && delta.occurred_minute !== null && Number.isFinite(Number(delta.occurred_minute))
+          ? Number(delta.occurred_minute)
+          : null;
         const deltaStoryTime = delta.story_time_order !== undefined && delta.story_time_order !== null
           ? Number(delta.story_time_order)
-          : (effectiveStoryTimeOrder !== null && effectiveStoryTimeOrder !== undefined ? Number(effectiveStoryTimeOrder) : null);
-        const deltaStoryTimeLabel = String(delta.story_time_label ?? effectiveStoryTimeLabel ?? '').trim();
+          : (occurredDay !== null
+            ? occurredDay
+            : (effectiveStoryTimeOrder !== null && effectiveStoryTimeOrder !== undefined ? Number(effectiveStoryTimeOrder) : null));
+        const deltaStoryTimeLabel = String(
+          delta.story_time_label
+          || (occurredDay !== null
+            ? (occurredMinute !== null ? `第${occurredDay}日 ${String(Math.floor(occurredMinute / 60)).padStart(2, '0')}:${String(occurredMinute % 60).padStart(2, '0')}` : `第${occurredDay}日`)
+            : effectiveStoryTimeLabel)
+          || ''
+        ).trim();
+        const participants = normalizeParticipants(delta.participants);
+        const origin = delta.origin ? String(delta.origin).trim() : 'simulation';
+        const baseQuote = delta.source_quote || `simulation:${simId || 'headless'}:turn:${delta.turn ?? 0}`;
+        const metaParts = [];
+        if (occurredDay !== null) metaParts.push(`day=${occurredDay}`);
+        if (occurredMinute !== null) metaParts.push(`minute=${occurredMinute}`);
+        if (origin) metaParts.push(`origin=${origin}`);
+        if (participants.length) {
+          metaParts.push(`participants=${participants.map(p => (typeof p === 'object' ? (p.name || p.id || JSON.stringify(p)) : String(p))).join(',')}`);
+        }
+        const enrichedQuote = metaParts.length && !baseQuote.includes('origin=')
+          ? `${baseQuote} [${metaParts.join('; ')}]`
+          : baseQuote;
+        const explicitWitnesses = Array.isArray(delta.witnesses) ? delta.witnesses : [];
+        const derivedWitnesses = explicitWitnesses.length > 0
+          ? explicitWitnesses
+          : participants
+            .map(p => {
+              const cid = typeof p === 'object' ? Number(p.character_id ?? p.characterId ?? p.id) : Number(p);
+              return Number.isInteger(cid) && cid > 0 ? { character_id: cid, witness_role: 'direct' } : null;
+            })
+            .filter(Boolean);
         const created = proposals.createProposal(targetBookId, {
           title: delta.title,
           summary: delta.summary,
           chapter_id: delta.chapter_id,
+          ...(delta.scene_id != null ? { scene_id: delta.scene_id } : {}),
           ...(deltaStoryTime !== null && Number.isFinite(deltaStoryTime) ? { story_time_order: deltaStoryTime } : {}),
           ...(deltaStoryTimeLabel ? { story_time_label: deltaStoryTimeLabel } : {}),
           importance: delta.importance || 'normal',
           source_type: 'advisor',
-          source_quote: delta.source_quote || `simulation:${simId || 'headless'}:turn:${delta.turn ?? 0}`,
+          source_quote: enrichedQuote,
           source_branch_id: numericBranchId,
           changes,
-          witnesses: Array.isArray(delta.witnesses) ? delta.witnesses : [],
+          witnesses: derivedWitnesses,
           created_by: 'agent',
-          created_via: 'simulation_promote',
+          created_via: origin === 'offscreen' ? 'offscreen_simulation_promote' : 'simulation_promote',
           created_session_id: sessionId,
           created_model: options.model || delta.model || '',
         });
         delta.promotedProposalId = created.id;
-        promoted.push({ scratchpadId: delta.id, proposalId: created.id, proposal: created });
+        promoted.push({
+          scratchpadId: delta.id,
+          proposalId: created.id,
+          occurred_day: occurredDay,
+          occurred_minute: occurredMinute,
+          participants,
+          origin,
+          proposal: {
+            ...created,
+            occurred_day: occurredDay,
+            occurred_minute: occurredMinute,
+            participants,
+            origin,
+          },
+        });
       } catch (err) {
         errors.push({
           scratchpadId: delta.id,
@@ -621,6 +789,8 @@ function createScratchpad({
       proposals: proposalDeltas.map(p => ({ ...p })),
       notes: notes.map(n => ({ ...n })),
       adjudicatedLocks: adjudicatedLocks.map(l => ({ ...l })),
+      rejectedDeltaIds: [...rejectedDeltaIds],
+      rejectionReasons: { ...rejectionReasons },
     };
   }
 
@@ -629,6 +799,8 @@ function createScratchpad({
     addProposalDelta,
     addNote,
     registerAdjudicatedTurn,
+    rejectDelta,
+    isDeltaRejected,
     rollbackTurn,
     rollbackAction,
     stageAction,

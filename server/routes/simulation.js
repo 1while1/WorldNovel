@@ -135,6 +135,22 @@ router.post('/:bookId/simulations', async (req, res, next) => {
       premise: body.premise,
       characterIds: body.characterIds || body.character_ids || body.participantIds || body.participant_ids,
       turns: body.turns,
+      maxTurns: body.maxTurns ?? body.max_turns,
+      horizonDays: body.horizonDays ?? body.horizon_days,
+      daysPerTurn: body.daysPerTurn ?? body.days_per_turn,
+      worldClockDay: body.worldClockDay ?? body.world_clock_day,
+      worldClockMinute: body.worldClockMinute ?? body.world_clock_minute,
+      maxLlmCalls: body.maxLlmCalls ?? body.max_llm_calls,
+      maxTokens: body.maxTokens ?? body.max_tokens,
+      maxCostUsd: body.maxCostUsd ?? body.max_cost_usd,
+      replayMode: body.replayMode ?? body.replay_mode,
+      replaySourceSessionId: body.replaySourceSessionId ?? body.replay_source_session_id,
+      offscreenEnabled: body.offscreenEnabled !== undefined
+        ? body.offscreenEnabled
+        : body.offscreen_enabled,
+      protagonistId: body.protagonistId ?? body.protagonist_id,
+      protagonistLocationId: body.protagonistLocationId ?? body.protagonist_location_id,
+      presentCharacterIds: body.presentCharacterIds ?? body.present_character_ids,
       chapterId: body.chapterId ?? body.chapter_id,
       branchId: body.branchId ?? body.branch_id,
       sceneId: body.sceneId ?? body.scene_id,
@@ -290,6 +306,91 @@ router.post('/:bookId/simulations/:simId/promote', (req, res, next) => {
   }
 });
 
+router.get('/:bookId/simulations/:simId/checkpoints', (req, res, next) => {
+  try {
+    assertSimulationBook(req.params.bookId, req.params.simId);
+    const checkpoints = sim.listSimulationCheckpoints(req.params.simId);
+    return res.json({ checkpoints });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/:bookId/simulations/:simId/diff', (req, res, next) => {
+  try {
+    assertSimulationBook(req.params.bookId, req.params.simId);
+    const diff = sim.getSimulationDiff(req.params.simId, {
+      checkpointId: req.query.checkpointId ?? req.query.checkpoint_id,
+    });
+    return res.json({ diff, ...diff });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:bookId/simulations/:simId/reject', (req, res, next) => {
+  try {
+    assertSimulationBook(req.params.bookId, req.params.simId);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = sim.rejectSimulationDeltas(req.params.simId, {
+      deltaId: body.deltaId ?? body.delta_id ?? body.id,
+      deltaIds: body.deltaIds ?? body.delta_ids,
+      reason: body.reason,
+    });
+    return res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:bookId/simulations/:simId/branch', (req, res, next) => {
+  try {
+    assertSimulationBook(req.params.bookId, req.params.simId);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = sim.branchSimulationFromCheckpoint(req.params.simId, {
+      checkpointId: body.checkpointId ?? body.checkpoint_id,
+      name: body.name,
+      description: body.description,
+      forkChapterId: body.forkChapterId ?? body.fork_chapter_id,
+      forkSceneId: body.forkSceneId ?? body.fork_scene_id,
+      forkStoryTimeOrder: body.forkStoryTimeOrder ?? body.fork_story_time_order,
+      forkEventId: body.forkEventId ?? body.fork_event_id,
+      createdBy: body.createdBy ?? body.created_by ?? body.actor,
+    });
+    return res.status(201).json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:bookId/simulations/:simId/replay', async (req, res, next) => {
+  try {
+    assertSimulationBook(req.params.bookId, req.params.simId);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const waitFlag = body.wait === false || req.query.wait === 'false' ? false : true;
+    const result = await sim.replaySimulationFromCassette(req.params.simId, {
+      turns: body.turns,
+      maxTurns: body.maxTurns ?? body.max_turns,
+      horizonDays: body.horizonDays ?? body.horizon_days,
+      daysPerTurn: body.daysPerTurn ?? body.days_per_turn,
+      budgets: body.budgets,
+      offscreenEnabled: body.offscreenEnabled !== undefined
+        ? body.offscreenEnabled
+        : body.offscreen_enabled,
+      wait: waitFlag,
+    });
+    if (!waitFlag) {
+      return res.status(202).json({
+        simulation: result.simulation,
+        sourceSessionId: result.sourceSessionId,
+      });
+    }
+    return res.status(200).json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.get('/:bookId/simulations/:simId/characters/:characterId/states', (req, res, next) => {
   try {
     assertSimulationBook(req.params.bookId, req.params.simId);
@@ -327,6 +428,20 @@ router.post('/:bookId/simulations/:simId/resume', async (req, res, next) => {
       directorNote: body.directorNote ?? body.director_note,
       additionalTurns: body.additionalTurns ?? body.additional_turns,
       turns: body.turns,
+      maxTurns: body.maxTurns ?? body.max_turns,
+      horizonDays: body.horizonDays ?? body.horizon_days,
+      daysPerTurn: body.daysPerTurn ?? body.days_per_turn,
+      maxLlmCalls: body.maxLlmCalls ?? body.max_llm_calls,
+      maxTokens: body.maxTokens ?? body.max_tokens,
+      maxCostUsd: body.maxCostUsd ?? body.max_cost_usd,
+      replayMode: body.replayMode ?? body.replay_mode,
+      replaySourceSessionId: body.replaySourceSessionId ?? body.replay_source_session_id,
+      offscreenEnabled: body.offscreenEnabled !== undefined
+        ? body.offscreenEnabled
+        : body.offscreen_enabled,
+      protagonistId: body.protagonistId ?? body.protagonist_id,
+      protagonistLocationId: body.protagonistLocationId ?? body.protagonist_location_id,
+      presentCharacterIds: body.presentCharacterIds ?? body.present_character_ids,
       storyTimeOrder: body.storyTimeOrder ?? body.story_time_order,
       storyTimeLabel: body.storyTimeLabel ?? body.story_time_label,
       maxTurnRetries: body.maxTurnRetries ?? body.max_turn_retries,
