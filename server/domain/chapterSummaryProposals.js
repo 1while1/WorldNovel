@@ -6,6 +6,34 @@ const { chapterAnchor } = require('../evidence/anchors');
 
 const VALID_IMPORTANCE = new Set(['low', 'normal', 'high', 'critical']);
 const PROPOSAL_INDEX_REF_RE = /^(?:proposal_index|event_index):(\d+)$/;
+// 推理模型（开启思考时）的 reasoning_tokens 计入 max_tokens：长章（如 30 章评测第 30 章）
+// 思考本身可占用近 8000 token，因此一阶段初始预算提升至 8000、重试提升至 16000（网关安全上限），
+// 若仍因空输出或截断 JSON 失败则追加一次精简 JSON 兜底重试。
+const STAGE1_INITIAL_MAX_TOKENS = 8000;
+const STAGE1_RETRY_MAX_TOKENS = 16000;
+const STAGE1_FALLBACK_MAX_TOKENS = 16000;
+
+function isEmptyOrTruncatedJsonError(err) {
+  if (!err) return false;
+  if (err.code === 'LLM_EMPTY_OUTPUT') return true;
+  if (err instanceof SyntaxError || err.name === 'SyntaxError') return true;
+  const msg = String(err.message || '').toLowerCase();
+  return msg.includes('unexpected end of json')
+    || msg.includes('unterminated string')
+    || (msg.includes('expected') && msg.includes('json'))
+    || msg.includes('llm_empty_output');
+}
+
+function buildCompactStage1Messages(stage1Messages) {
+  return stage1Messages.map((msg, idx) => (
+    idx === 0 && msg.role === 'system'
+      ? {
+          ...msg,
+          content: `${msg.content}\n补充约束：上一次输出因长度受限未能完成，请直接输出精简且完整的合法 JSON（保留最核心的 1-6 条事实提案，summary 与 source_quote 控制在 25 字以内，禁止输出任何解释性文字或多余字段）。`,
+        }
+      : msg
+  ));
+}
 
 function text(value) { return value == null ? '' : String(value).trim(); }
 
@@ -513,21 +541,38 @@ async function extractChapterProposals(book, chapter, summary, modelClient, opts
     },
   ];
 
-  const callStage1 = async (maxTokens, temperature) => {
+  const callStage1 = async (maxTokens, temperature, { messages = stage1Messages, attempt = 1, compact = false } = {}) => {
     const result = modelClient
-      ? await modelClient(stage1Messages)
-      : await callLLMFull(stage1Messages, { maxTokens, temperature, meta: { bookId: book.id, scope: 'chapter-extract-stage1' } });
+      ? await modelClient(messages, { maxTokens, temperature, attempt, compact })
+      : await callLLMFull(messages, {
+          maxTokens,
+          temperature,
+          ...(opts.disableThinking === true ? { disableThinking: true } : {}),
+          meta: { bookId: book.id, scope: 'chapter-extract-stage1' },
+        });
     return parse(typeof result === 'string' ? result : result.content);
   };
 
   let rawCandidates;
   try {
-    rawCandidates = await callStage1(5000, 0.15);
+    rawCandidates = await callStage1(STAGE1_INITIAL_MAX_TOKENS, 0.15, { attempt: 1, compact: false });
   } catch (_) {
     try {
-      rawCandidates = await callStage1(8000, 0.35);
+      rawCandidates = await callStage1(STAGE1_RETRY_MAX_TOKENS, 0.25, { attempt: 2, compact: false });
     } catch (secondErr) {
-      return { proposals: [], warning: `状态变化提取失败：${secondErr.message}`, skippedChanges: 0, discarded: [] };
+      if (isEmptyOrTruncatedJsonError(secondErr)) {
+        try {
+          rawCandidates = await callStage1(STAGE1_FALLBACK_MAX_TOKENS, 0.1, {
+            messages: buildCompactStage1Messages(stage1Messages),
+            attempt: 3,
+            compact: true,
+          });
+        } catch (thirdErr) {
+          return { proposals: [], warning: `状态变化提取失败：${thirdErr.message}`, skippedChanges: 0, discarded: [] };
+        }
+      } else {
+        return { proposals: [], warning: `状态变化提取失败：${secondErr.message}`, skippedChanges: 0, discarded: [] };
+      }
     }
   }
 
@@ -956,4 +1001,8 @@ module.exports = {
   discardNote,
   snapQuoteToParagraph,
   formatNumberedChapterContent,
+  STAGE1_INITIAL_MAX_TOKENS,
+  STAGE1_RETRY_MAX_TOKENS,
+  STAGE1_FALLBACK_MAX_TOKENS,
+  isEmptyOrTruncatedJsonError,
 };

@@ -47,7 +47,14 @@ function llmConfig() {
 //
 // 实现已收敛到 server/runtime/thinking-mode.js（G2 审查 P2-3：与 model-options
 // 不再各写一份名单匹配——两份漂移时两个入口会打出不同请求体）。
-const { THINKING_OFF_FIELD, THINKING_OFF_SETTING, thinkingDisabledModel, applyThinkingMode } = require('./runtime/thinking-mode');
+const {
+  THINKING_OFF_FIELD,
+  THINKING_OFF_OBJECT_FIELD,
+  THINKING_OFF_SETTING,
+  buildThinkingOffOverrides,
+  thinkingDisabledModel,
+  applyThinkingMode,
+} = require('./runtime/thinking-mode');
 
 // ---------------- 韧性网关（重试 + 超时 + 退避） ----------------
 // 对齐 pi：在 provider 层统一兜底传输抖动，所有 LLM 调用方（写作/润色/咨询/advisor/提案/压缩）共享。
@@ -202,11 +209,11 @@ function buildUpstreamStatusError(res, text) {
 }
 
 // 统一构造发往上游 chat/completions 的请求体：
-//   1. 按 settings.disable_thinking_models 决定是否注入 enable_thinking:false；
+//   1. 按 settings.disable_thinking_models（或显式 disableThinking）决定是否注入关思考字段；
 //   2. 按模型能力归一化推理模型参数（移除 temperature、max_tokens → max_completion_tokens）。
 // 延迟 require ./runtime/model-options 避免与 model-options.js 顶层 require('../llm') 形成循环依赖。
-function prepareChatRequestBody(body) {
-  const withThinking = applyThinkingMode(body);
+function prepareChatRequestBody(body, options = {}) {
+  const withThinking = applyThinkingMode(body, options);
   if (!withThinking || typeof withThinking !== 'object') return withThinking;
   const { detectModelCapabilities, applyModelCapabilitiesToBody } = require('./runtime/model-options');
   return applyModelCapabilitiesToBody(withThinking, detectModelCapabilities(withThinking.model));
@@ -214,7 +221,7 @@ function prepareChatRequestBody(body) {
 
 // 带重试+超时的 chat/completions 请求：返回原始 Response（供流式读 res.body）
 // 超时只覆盖到「响应头到达」，拿到 res 即清除定时器；外部 signal（如流式 stall 检测）合并进内部 AbortController
-async function fetchChatCompletion({ baseUrl, apiKey, body, signal, timeoutMs = REQUEST_TIMEOUT_MS }) {
+async function fetchChatCompletion({ baseUrl, apiKey, body, signal, timeoutMs = REQUEST_TIMEOUT_MS, disableThinking = false }) {
   urlGuard.assertPublicBaseUrl(baseUrl, { label: 'base_url' });
   const headers = { 'Content-Type': 'application/json' };
   if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`; // 免费渠道（无 Key）不携带 Authorization 头
@@ -230,7 +237,7 @@ async function fetchChatCompletion({ baseUrl, apiKey, body, signal, timeoutMs = 
     }
     try {
       const res = await urlGuard.guardedFetch(`${baseUrl}/chat/completions`, {
-        method: 'POST', headers, body: JSON.stringify(prepareChatRequestBody(body)), signal: ac.signal,
+        method: 'POST', headers, body: JSON.stringify(prepareChatRequestBody(body, { disableThinking })), signal: ac.signal,
       }, { label: 'base_url' });
       clearTimeout(timer); // 响应头到达：清除超时（流式随后由 stall 接管）；外部 signal 桥接保留
       if (!res.ok) {
@@ -255,7 +262,7 @@ async function fetchChatCompletion({ baseUrl, apiKey, body, signal, timeoutMs = 
 // 且这次失败不享受任何重试。本函数：非 2xx 处理沿用 fetchChatCompletion 的 !res.ok 分支（安全状态错误、
 // status、retryAfter）；res.json() 抛错（下载中断）打 e.__transport = true 再抛，
 // 由 isRetryableError 的 __transport 分支判可重试。台账语义不变：网关内重试不加行（每次逻辑调用一行）。
-async function postChatJson({ baseUrl, apiKey, body, signal, timeoutMs = REQUEST_TIMEOUT_MS }) {
+async function postChatJson({ baseUrl, apiKey, body, signal, timeoutMs = REQUEST_TIMEOUT_MS, disableThinking = false }) {
   urlGuard.assertPublicBaseUrl(baseUrl, { label: 'base_url' });
   const headers = { 'Content-Type': 'application/json' };
   if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`; // 免费渠道（无 Key）不携带 Authorization 头
@@ -271,7 +278,7 @@ async function postChatJson({ baseUrl, apiKey, body, signal, timeoutMs = REQUEST
     }
     try {
       const res = await urlGuard.guardedFetch(`${baseUrl}/chat/completions`, {
-        method: 'POST', headers, body: JSON.stringify(prepareChatRequestBody(body)), signal: ac.signal,
+        method: 'POST', headers, body: JSON.stringify(prepareChatRequestBody(body, { disableThinking })), signal: ac.signal,
       }, { label: 'base_url' });
       clearTimeout(timer); // 响应头到达：清除超时
       if (!res.ok) {
@@ -445,7 +452,7 @@ function sessionUsageEstimate(bookId, messages) {
 }
 
 // 完整调用：返回 { content, reasoning }；opts.meta = { bookId, scope } 供调用台账落库（对齐 Codex CLI 每次调用记 token_count 事件）
-async function callLLMFull(messages, { maxTokens = 4000, temperature = 0.7, signal, meta } = {}) {
+async function callLLMFull(messages, { maxTokens = 4000, temperature = 0.7, signal, meta, disableThinking = false } = {}) {
   const { baseUrl, apiKey, model } = llmConfig();
   const t0 = Date.now();
   const logBase = { bookId: meta && meta.bookId, conversationId: meta && meta.conversationId, scope: (meta && meta.scope) || 'llm', model, baseUrl, outputReserve: maxTokens };
@@ -453,7 +460,7 @@ async function callLLMFull(messages, { maxTokens = 4000, temperature = 0.7, sign
     // 传输抖动/超时由 postChatJson 统一重试（2026-09-30 抗短连：res.json() 响应体读取一并入圈）；
     // 空正文按 R02 空输出契约显式失败（不在这里重发）
     const data = await postChatJson({
-      baseUrl, apiKey, signal, timeoutMs: REQUEST_TIMEOUT_MS,
+      baseUrl, apiKey, signal, timeoutMs: REQUEST_TIMEOUT_MS, disableThinking,
       body: { model, messages, max_tokens: maxTokens, temperature },
     });
     const choice = (data.choices && data.choices[0]) || {};
@@ -905,7 +912,7 @@ module.exports = {
   // A7：窗口钳制
   clampContextWindow, CONTEXT_WINDOW_MIN, CONTEXT_WINDOW_MAX,
   // 深度思考开关（默认关闭；单测与设置页共用同一实现）
-  applyThinkingMode, thinkingDisabledModel, THINKING_OFF_FIELD, THINKING_OFF_SETTING,
+  applyThinkingMode, thinkingDisabledModel, THINKING_OFF_FIELD, THINKING_OFF_OBJECT_FIELD, THINKING_OFF_SETTING, buildThinkingOffOverrides,
   // finish_reason 清洗（CWE-79 防护）
   sanitizeFinishReason: llmCallLog.sanitizeFinishReason,
   FINISH_REASON_MAX_LEN: llmCallLog.FINISH_REASON_MAX_LEN,

@@ -4,15 +4,24 @@
 //   · llm.js 的 applyThinkingMode（网关就地补字段）
 //   · runtime/model-options.js 的 buildModelOptions（requestOverrides）
 //
-// 渠道参数实测结论（报告 21-写文章卡死诊断.md）：enable_thinking:false 是唯一
-// 被实测生效的关思考字段（reasoning_effort/chat_template_kwargs 被静默忽略或 400）。
-// 不同网关对未知字段容忍度不同，故默认关闭：只有点名的模型才带该字段，
-// `*` 对所有模型生效，空值 = 与历史行为逐位一致。
+// 渠道参数实测结论（报告 21-写文章卡死诊断.md + 真实推理网关复测）：
+//   · enable_thinking:false 在部分 OpenAI 兼容网关生效，但另一些兼容网关会静默忽略它而只认
+//     thinking:{type:'disabled'}；两者同时下发在两类兼容网关上均生效。
+// 不同网关对未知字段容忍度不同，故默认关闭：只有点名的模型（或显式传入 disableThinking:true）
+// 才带关思考字段，`*` 对所有模型生效，空值 = 与历史行为逐位一致。
 //
 // 读设置失败（库未初始化/纯网关单测不建库）一律按「不干预」处理：可选增强绝不能
 // 把正常 LLM 请求打死。
 const THINKING_OFF_FIELD = 'enable_thinking';
+const THINKING_OFF_OBJECT_FIELD = 'thinking';
 const THINKING_OFF_SETTING = 'disable_thinking_models';
+
+function buildThinkingOffOverrides() {
+  return {
+    [THINKING_OFF_FIELD]: false,
+    [THINKING_OFF_OBJECT_FIELD]: { type: 'disabled' },
+  };
+}
 
 function listFromRaw(raw) {
   return String(raw || '').split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
@@ -36,10 +45,22 @@ function thinkingDisabledModel(model) {
   return matchesList(model, listFromRaw(raw));
 }
 
-// 就地补字段：调用方无需改写法（所有请求体都带 model 字段）
-function applyThinkingMode(body) {
-  if (body && typeof body === 'object' && thinkingDisabledModel(body.model)) body[THINKING_OFF_FIELD] = false;
+// 就地补字段：调用方无需改写法（所有请求体都带 model 字段；也可通过 options.disableThinking 显式关闭）
+function applyThinkingMode(body, options = {}) {
+  const forceDisable = Boolean(options && options.disableThinking === true);
+  if (body && typeof body === 'object' && (forceDisable || thinkingDisabledModel(body.model))) {
+    Object.assign(body, buildThinkingOffOverrides());
+  }
   return body;
 }
 
-module.exports = { THINKING_OFF_FIELD, THINKING_OFF_SETTING, listFromRaw, matchesList, thinkingDisabledModel, applyThinkingMode };
+module.exports = {
+  THINKING_OFF_FIELD,
+  THINKING_OFF_OBJECT_FIELD,
+  THINKING_OFF_SETTING,
+  buildThinkingOffOverrides,
+  listFromRaw,
+  matchesList,
+  thinkingDisabledModel,
+  applyThinkingMode,
+};

@@ -36,6 +36,13 @@ const DEFAULT_TURNS = 3;
 const MAX_TURNS = 365;
 const MAX_HORIZON_DAYS = 365;
 const DEFAULT_SIM_MAX_RESULT_CHARS = 64000;
+const DEFAULT_SIM_TURN_DURATION_MS = runPolicy.DEFAULT_MAX_DURATION_MS;
+const MAX_SIM_DURATION_CAP_MS = 30 * 60 * 1000;
+
+function computeDefaultSimMaxDurationMs(turns) {
+  const safeTurns = Math.max(1, Math.floor(Number(turns) || 1));
+  return Math.min(MAX_SIM_DURATION_CAP_MS, safeTurns * DEFAULT_SIM_TURN_DURATION_MS);
+}
 const VALID_REPLAY_MODES = new Set(['live', 'record', 'replay']);
 const DEFAULT_MAX_TURN_RETRIES = 1;
 const MAX_TURN_RETRIES_CAP = 3;
@@ -2541,8 +2548,8 @@ function executeSimulationLoop(session, {
   const budgets = session.budgets || {
     maxSteps: runPolicy.DEFAULT_MAX_STEPS,
     maxResultChars: DEFAULT_SIM_MAX_RESULT_CHARS,
-    maxDurationMs: runPolicy.DEFAULT_MAX_DURATION_MS,
-    turnMaxDurationMs: runPolicy.DEFAULT_MAX_DURATION_MS,
+    maxDurationMs: computeDefaultSimMaxDurationMs(session.turns),
+    turnMaxDurationMs: DEFAULT_SIM_TURN_DURATION_MS,
   };
   const maxDisclosureRetries = Number.isInteger(gateConfig.maxRetries) && gateConfig.maxRetries >= 0
     ? gateConfig.maxRetries
@@ -4572,8 +4579,8 @@ function startSimulation(options = {}) {
   const budgets = {
     maxSteps: rawBudgets.maxSteps ?? runPolicy.DEFAULT_MAX_STEPS,
     maxResultChars: rawBudgets.maxResultChars ?? DEFAULT_SIM_MAX_RESULT_CHARS,
-    maxDurationMs: rawBudgets.maxDurationMs ?? runPolicy.DEFAULT_MAX_DURATION_MS,
-    turnMaxDurationMs: rawBudgets.turnMaxDurationMs ?? rawBudgets.maxDurationMs ?? runPolicy.DEFAULT_MAX_DURATION_MS,
+    maxDurationMs: rawBudgets.maxDurationMs ?? computeDefaultSimMaxDurationMs(turns),
+    turnMaxDurationMs: rawBudgets.turnMaxDurationMs ?? rawBudgets.maxDurationMs ?? DEFAULT_SIM_TURN_DURATION_MS,
     elapsedDurationMs: 0,
   };
 
@@ -5285,4 +5292,7 @@ module.exports = {
   REDACTED_OBSERVATION_TEXT,
   GM_SYSTEM_PROMPT,
   CRITIC_SYSTEM_PROMPT,
+  DEFAULT_SIM_TURN_DURATION_MS,
+  MAX_SIM_DURATION_CAP_MS,
+  computeDefaultSimMaxDurationMs,
 };
