@@ -126,7 +126,7 @@ function estimateContextUsage(messages, lastUsage) {
   }
   if (anchorIndex < 0) return { tokens: estimateMessagesTokens(messages), usageTokens: 0, trailingTokens: 0, anchored: false, anchorIndex: -1 };
   const usageTokens = Math.ceil(promptTokens) + (Number.isFinite(completionTokens) && completionTokens > 0 ? Math.ceil(completionTokens) : 0);
-  const trailingTokens = estimateMessages(messages.slice(anchorIndex + 1)); // 尾部增量：chars/4（对齐 pi）
+  const trailingTokens = estimateMessagesTokens(messages.slice(anchorIndex + 1)); // 尾部增量：CJK 感知估算
   return { tokens: usageTokens + trailingTokens, usageTokens, trailingTokens, anchored: true, anchorIndex };
 }
 

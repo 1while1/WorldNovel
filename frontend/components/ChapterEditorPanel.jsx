@@ -707,7 +707,41 @@ function createChapterEditorController({ listEl }) {
 		return ok;
 	}
 
-	async function _doSaveChapter(quiet) {
+	function showRetconOverrideDialog(err, { actionLabel, onConfirm }) {
+		const findings = Array.isArray(err?.details?.findings)
+			? err.details.findings
+			: [];
+		const listHtml = findings.length
+			? `<ul class="retcon-findings-list">${findings
+					.map((f) => {
+						const tag = f.blocking ? "阻断" : "提示";
+						const quote = f.conflicting_quote
+							? `<div class="muted">摘录：${App.escapeHtml(f.conflicting_quote)}</div>`
+							: "";
+						return `<li><strong>[${tag}]</strong> ${App.escapeHtml(f.message || "")}${quote}</li>`;
+					})
+					.join("")}</ul>`
+			: `<p>${App.escapeHtml(err?.message || "正典一致性校验未通过")}</p>`;
+		App.openModal({
+			title: "正典一致性校验未通过",
+			bodyHTML:
+				`<div class="retcon-override-box">` +
+				`<p class="muted">检测到以下与正典台账冲突的内容。若本次为刻意改写设定（吃书），请填写原因并确认覆写。</p>` +
+				`${listHtml}` +
+				`<label class="field"><span>覆写/吃书原因（可选）</span>` +
+				`<input id="retcon-reason-input" placeholder="例如：刻意吃书，该角色此前系假死脱身"></label>` +
+				`</div>`,
+			okText: actionLabel || "确认覆写（吃书）",
+			danger: true,
+			onOk: async (body) => {
+				const reasonInput = body.querySelector("#retcon-reason-input");
+				const reason = reasonInput ? reasonInput.value.trim() : "";
+				return await onConfirm(reason);
+			},
+		});
+	}
+
+	async function _doSaveChapter(quiet, extraPatch = null) {
 		if (!App.state.currentChapterId) return false;
 		// legacy :655 `var cid` 在 try 内声明但 hoist 到函数作用域（catch 分支 :690-697 也读它）——
 		// ES module 里必须显式提到 try 之前，否则 catch 引用未定义
@@ -718,11 +752,13 @@ function createChapterEditorController({ listEl }) {
 			const title = $("chapter-title-input").value.trim() || "未命名";
 			const content = $("chapter-content").value;
 			const beat = $("chapter-beat").value.trim();
-			const res = await putChapterWithRevision(cid, {
+			const payload = {
 				title: title,
 				content: content,
 				beat: beat,
-			});
+				...(extraPatch || {}),
+			};
+			const res = await putChapterWithRevision(cid, payload);
 			// biome-ignore lint/complexity/useOptionalChain: 逐字移植 legacy :662 守卫形态
 			if (res && res.autoUnlocked) {
 				updateLockBtn(false);
@@ -763,6 +799,23 @@ function createChapterEditorController({ listEl }) {
 					title: $("chapter-title-input").value,
 					content: $("chapter-content").value,
 					beat: $("chapter-beat").value,
+				});
+				return false;
+			}
+			if (
+				e &&
+				e.code === "CONSISTENCY_VIOLATION" &&
+				!extraPatch?.allow_retcon
+			) {
+				showRetconOverrideDialog(e, {
+					actionLabel: "确认覆写并保存",
+					onConfirm: async (reason) => {
+						await _doSaveChapter(false, {
+							allow_retcon: true,
+							retcon_reason: reason,
+						});
+						return true;
+					},
 				});
 				return false;
 			}
@@ -808,18 +861,41 @@ function createChapterEditorController({ listEl }) {
 	}
 
 	// 保存最新内容后定稿并重建语义索引（:735-748）
-	async function doRelock(toastText) {
+	async function doRelock(toastText, lockPayload = null) {
 		const cid = App.state.currentChapterId;
 		if (!cid) return;
-		await chapterEditorApi().saveChapter(true);
+		if (!lockPayload?.allow_retcon) {
+			await chapterEditorApi().saveChapter(true);
+		}
 		try {
-			await App.api("POST", `${basePath()}/${cid}/lock`);
+			await App.api(
+				"POST",
+				`${basePath()}/${cid}/lock`,
+				lockPayload || undefined,
+			);
 			updateLockBtn(true);
 			updateRelockBanner(false);
 			App.toast(toastText);
 			await refreshChapterRevision(cid); // 重新定稿会递增 revision，刷新快照
 			await chapterEditorApi().loadChapters();
 		} catch (e) {
+			if (
+				e &&
+				e.code === "CONSISTENCY_VIOLATION" &&
+				!lockPayload?.allow_retcon
+			) {
+				showRetconOverrideDialog(e, {
+					actionLabel: "确认覆写并定稿",
+					onConfirm: async (reason) => {
+						await doRelock(toastText, {
+							allow_retcon: true,
+							retcon_reason: reason,
+						});
+						return true;
+					},
+				});
+				return;
+			}
 			App.toast(e.message);
 		}
 	}
@@ -900,6 +976,63 @@ function createChapterEditorController({ listEl }) {
 			doRelock("已重新定稿，后台重建语义索引中");
 		};
 		$("btn-lock-chapter").onclick = toggleLock;
+
+		const verifyBtn = $("btn-verify-consistency");
+		if (verifyBtn) {
+			verifyBtn.onclick = async function () {
+				const cid = App.state.currentChapterId;
+				if (!cid) {
+					App.toast("请先选择章节");
+					return;
+				}
+				this.disabled = true;
+				this.textContent = "校验中…";
+				try {
+					const res = await App.api(
+						"POST",
+						`${basePath()}/${cid}/verify-consistency`,
+						{
+							title: $("chapter-title-input").value.trim() || "未命名",
+							content: $("chapter-content").value,
+							run_tier1: true,
+							run_tier2: true,
+						},
+					);
+					const findings = Array.isArray(res?.findings) ? res.findings : [];
+					const summary = res?.summary || {
+						total: findings.length,
+						blocking: findings.filter((f) => f.blocking).length,
+					};
+					const bodyHTML = findings.length
+						? `<div class="consistency-report">` +
+							`<p class="muted">共发现 ${summary.total} 项问题（阻断 ${summary.blocking} 项）。</p>` +
+							`<ul>${findings
+								.map((f) => {
+									const badge = f.blocking ? "阻断" : "警告";
+									const anchor = f.source_anchor
+										? ` <span class="muted">[${App.escapeHtml(f.source_anchor)}]</span>`
+										: "";
+									const suggestion = f.suggestion
+										? `<div class="muted">建议：${App.escapeHtml(f.suggestion)}</div>`
+										: "";
+									return `<li><strong>[Tier ${App.escapeHtml(String(f.tier || 1))} · ${badge}]</strong> ${App.escapeHtml(f.message || "")}${anchor}${suggestion}</li>`;
+								})
+								.join("")}</ul>` +
+							`</div>`
+						: "<p>未发现正典一致性冲突。</p>";
+					App.openModal({
+						title: "一致性校验报告",
+						bodyHTML,
+						okText: "知道了",
+					});
+				} catch (e) {
+					App.toast(e.message);
+				} finally {
+					this.disabled = false;
+					this.textContent = "一致性校验";
+				}
+			};
+		}
 
 		const contentEl = $("chapter-content");
 		if (!contentEl.dataset.bound) {
@@ -1414,6 +1547,14 @@ function EditorShell({ controller }) {
 						type="button"
 					>
 						润色本章
+					</button>
+					<button
+						id="btn-verify-consistency"
+						className="btn btn-small btn-outline"
+						type="button"
+						title="运行双层一致性核验（Tier 1 正典不变量 + Tier 2 证据锚定校验）"
+					>
+						一致性校验
 					</button>
 					<button
 						id="btn-gen-summary"

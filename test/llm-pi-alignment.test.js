@@ -44,18 +44,18 @@ function hangingRes(firstChunk) {
 }
 
 // ---------------- ① usage 锚点估算 ----------------
-test('① estimateContextUsage：锚点前用真实计费，锚点后增量 chars/4', () => {
+test('① estimateContextUsage：锚点前用真实计费，锚点后增量 CJK 感知估算', () => {
   const messages = [
     { role: 'system', content: '世界观设定'.repeat(400) },
     { role: 'user', content: '写第一章' },
     { role: 'assistant', content: '第一章正文……' },
-    { role: 'user', content: '继续' }, // 尾部增量：2 字 → ceil(2/4) = 1
+    { role: 'user', content: '继续' }, // 尾部增量：2 CJK → ceil(2*0.7) = 2
   ];
   const est = estimateContextUsage(messages, { promptTokens: 8000, completionTokens: 500 });
   assert.equal(est.anchored, true);
   assert.equal(est.anchorIndex, 2); // 锚点 = 最后一条 assistant
   assert.equal(est.usageTokens, 8500); // 8000 prompt + 500 completion（前段真实计费）
-  assert.equal(est.trailingTokens, estimateMessages([{ role: 'user', content: '继续' }])); // 尾部 chars/4
+  assert.equal(est.trailingTokens, estimateMessagesTokens([{ role: 'user', content: '继续' }])); // 尾部 CJK 感知估算
   assert.equal(est.tokens, 8500 + est.trailingTokens);
 });
 

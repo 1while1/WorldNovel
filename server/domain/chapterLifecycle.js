@@ -116,11 +116,50 @@ function unlockChapter(bookId, chapterId, reason = '章节已解锁') {
   return { ok: true, chapterId: Number(chapterId), locked: false, invalidated };
 }
 
-// 定稿：锁定章节并异步重建向量索引（作者点「定稿」或确认卡勾选「写入后自动重新定稿」都走这里）
+// 定稿：锁定章节并异步重建向量索引（作者点「定稿」、Agent lock_chapter 或确认卡「写入后自动重新定稿」都走这里）
+// 定稿前统一执行 Tier 1 确定性正典不变量校验，支持显式 allow_retcon / retcon_reason 覆写并留存审计快照。
 // 定稿也是事实抽取的唯一自动触发点：作者宣布本章完成 → 后台抽取人物状态/关系变化为待审提案（不直接改正典）
-function relockChapter(bookId, chapterId) {
+function relockChapter(bookId, chapterId, opts = {}) {
   const row = chapter(bookId, chapterId);
   if (!row.content) throw new DomainError('CHAPTER_EMPTY', '章节内容为空，无法定稿', 400);
+  const allowRetcon = opts.allowRetcon === true || opts.allow_retcon === true;
+  const retconReason = String(opts.retconReason ?? opts.retcon_reason ?? '').trim();
+  const branchId = opts.branchId ?? opts.branch_id ?? null;
+
+  const { checkChapterInvariants } = require('./consistencyInvariants');
+  const tier1 = checkChapterInvariants(Number(bookId), {
+    chapterId: Number(row.id),
+    content: row.content,
+    branchId,
+  });
+  if (tier1.blocked && !allowRetcon) {
+    const firstBlocking = tier1.findings.find(f => f.blocking) || tier1.findings[0];
+    throw new DomainError(
+      'CONSISTENCY_VIOLATION',
+      firstBlocking ? firstBlocking.message : '定稿前正典一致性校验未通过',
+      409,
+      {
+        findings: tier1.findings,
+        tier1,
+        can_override: true,
+        override_hint: '传入 allow_retcon: true 可显式覆写（刻意吃书/改写设定）',
+      }
+    );
+  }
+
+  const overridden = Boolean(tier1.blocked && allowRetcon);
+  const verification = {
+    tier1,
+    overridden,
+    ...(allowRetcon && retconReason ? { retcon_reason: retconReason } : {}),
+  };
+  if (overridden) {
+    require('../versions').snapshot(
+      row.id,
+      retconReason ? `retcon-lock: ${retconReason}` : 'retcon-lock'
+    );
+  }
+
   db.run(
     "UPDATE chapters SET locked = 1, locked_at = datetime('now','localtime'), relock_pending = 0, revision = revision + 1 WHERE id = ?",
     [row.id]
@@ -138,7 +177,7 @@ function relockChapter(bookId, chapterId) {
   // 作家仓库 · 体检层：定稿后自动送检（可选旁路，默认手动，见 settings.style_healthcheck_mode）。
   // 不 await、不感知失败——maybeAutoCheck 内部吞掉全部异常，体检永远不会拖慢或搞挂定稿。
   require('../style/autoHealthcheck').maybeAutoCheck(Number(bookId), Number(row.id)).catch(() => {});
-  return { ok: true, chapterId: Number(row.id), locked: true, indexing: true, extraction };
+  return { ok: true, chapterId: Number(row.id), locked: true, indexing: true, extraction, verification };
 }
 
 module.exports = {

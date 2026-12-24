@@ -2,6 +2,7 @@
 // 新增信息来源 = 在 providers/ 加一个文件并在这里注册一行
 const identity = require('./providers/identity');
 const worldview = require('./providers/worldview');
+const scene = require('./providers/scene');
 const characters = require('./providers/characters');
 const outline = require('./providers/outline');
 const memory = require('./providers/memory');
@@ -16,11 +17,14 @@ const writingTarget = require('./writing-target');
 const { truncateChars } = require('../utils/truncate');
 const { estimateTokens } = require('../contextBudget');
 
-const PROVIDERS = [identity, writingTarget, style, worldview, characters, hub, threads, outline, memory, storyState, retrieval];
+const PROVIDERS = [identity, writingTarget, style, worldview, scene, characters, hub, threads, outline, memory, storyState, retrieval];
 
-// 第一遍保底 token 配额：防止高优先级长节（如满载文风包）饿死正典投影、线索、世界观、前情记忆与检索证据
+// 第一遍保底 token 配额：防止高优先级长节（如满载文风包）饿死写作定位、场景、人物、正典投影、线索、世界观、前情记忆与检索证据
 const PROVIDER_FLOORS = {
+  writingTarget: 200,
+  scene: 200,
   worldview: 300,
+  characters: 400,
   hub: 500,
   threads: 300,
   memory: 800,
@@ -29,19 +33,39 @@ const PROVIDER_FLOORS = {
 
 // 全局系统提示 token 上限的兜底默认（正常由调用方按「模型窗口−预留」传入更大值）
 const DEFAULT_SYSTEM_TOKEN_BUDGET = 8000;
+const BUDGET_TRUNCATE_SUFFIX = '\n……（受整体预算限制已截断）';
+const SECTION_SEP = '\n\n';
+const SECTION_SEP_TOKENS = Math.max(1, estimateTokens(SECTION_SEP));
 
 // 码点安全截断（统一 util，避免截到半个汉字/代理对）
 function truncate(text, max) {
-  return truncateChars(text, max, { suffix: '\n……（内容过长已截断）' }).content;
+  return truncateChars(text, max, { suffix: '\n……（内容过长已截断）', reserveSuffix: true }).content;
 }
 
-// 按 token 额度反推保留字符数并码点安全裁剪（全局预算兜底用）
+// 按 token 额度码点安全裁剪并保证保留后缀后总 token 严格不超过 maxTokens
 function truncateToTokens(text, maxTokens) {
-  const est = estimateTokens(text);
-  if (est <= maxTokens) return text;
+  const limit = Math.floor(Number(maxTokens) || 0);
+  if (limit <= 0 || !text) return '';
+  if (estimateTokens(text) <= limit) return text;
+  const suffix = estimateTokens(BUDGET_TRUNCATE_SUFFIX) < limit
+    ? BUDGET_TRUNCATE_SUFFIX
+    : (estimateTokens('…') <= limit ? '…' : '');
   const chars = Array.from(text);
-  const keep = Math.max(0, Math.floor(chars.length * (maxTokens / est)) - 8);
-  return truncateChars(text, keep, { suffix: '\n……（受整体预算限制已截断）' }).content;
+  const suffixLen = Array.from(suffix).length;
+  let lo = 0;
+  let hi = chars.length;
+  let best = '';
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = truncateChars(text, mid + suffixLen, { suffix, reserveSuffix: true }).content;
+    if (estimateTokens(candidate) <= limit) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
 }
 
 // XML 转义（对齐 pi system-prompt）：仅转义 & < > " '，对中文正文透明
@@ -53,6 +77,46 @@ function escapeXml(s) {
 
 function formatSection(p, content) {
   return `<ctx name="${escapeXml(p.title)}" priority="${p.priority}">\n${escapeXml(content)}\n</ctx>`;
+}
+
+function truncateToXmlSectionTokens(p, text, maxSectionTokens) {
+  const limit = Math.floor(Number(maxSectionTokens) || 0);
+  const emptySection = formatSection(p, '');
+  const wrapTokens = estimateTokens(emptySection);
+  if (limit <= wrapTokens) {
+    return { body: '', section: emptySection, tokens: wrapTokens, truncated: Boolean(text) };
+  }
+  const fullSection = formatSection(p, text);
+  const fullTokens = estimateTokens(fullSection);
+  if (fullTokens <= limit) {
+    return { body: text, section: fullSection, tokens: fullTokens, truncated: false };
+  }
+  const bodyBudget = limit - wrapTokens;
+  const suffix = estimateTokens(BUDGET_TRUNCATE_SUFFIX) < bodyBudget
+    ? BUDGET_TRUNCATE_SUFFIX
+    : (estimateTokens('…') <= bodyBudget ? '…' : '');
+  const chars = Array.from(text);
+  const suffixLen = Array.from(suffix).length;
+  let lo = 0;
+  let hi = chars.length;
+  let bestBody = '';
+  let bestSection = emptySection;
+  let bestTokens = wrapTokens;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidateBody = truncateChars(text, mid + suffixLen, { suffix, reserveSuffix: true }).content;
+    const candidateSection = formatSection(p, candidateBody);
+    const tok = estimateTokens(candidateSection);
+    if (tok <= limit) {
+      bestBody = candidateBody;
+      bestSection = candidateSection;
+      bestTokens = tok;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return { body: bestBody, section: bestSection, tokens: bestTokens, truncated: true };
 }
 
 // ctx = { book, chapterId, db, query, systemTokenBudget? }
@@ -79,47 +143,57 @@ async function assembleDetailed(ctx) {
   const sections = [];
   const parts = [];
 
-  // 极小预算（如单测 systemTokenBudget=1）退化为按优先级单节截断，保证最高优先级（identity）优先存活
+  // 极小预算（如单测 systemTokenBudget=1 或 <=100）退化为按优先级单节截断，保证最高优先级（identity）优先存活
   if (budget <= 100) {
     let used = 0;
     for (const p of sorted) {
       const content = await p.build(ctx);
       if (!content || !content.trim()) continue;
       const text = truncate(content.trim(), p.budget);
-      const est = estimateTokens(text);
-      if (used + est > budget) {
-        const remaining = budget - used;
-        if (remaining > 0) {
-          const trimmed = truncateToTokens(text, remaining);
-          sections.push(formatSection(p, trimmed));
-          parts.push({ name: p.title, tokens: estimateTokens(trimmed), truncated: true });
+      const sepCost = sections.length > 0 ? SECTION_SEP_TOKENS : 0;
+      const wrapCost = estimateTokens(formatSection(p, ''));
+      const fullSection = formatSection(p, text);
+      const fullTokens = estimateTokens(fullSection);
+      if (used + sepCost + fullTokens > budget) {
+        const remaining = budget - used - sepCost;
+        if (sections.length === 0 || remaining > wrapCost) {
+          const fit = truncateToXmlSectionTokens(p, text, Math.max(0, remaining));
+          sections.push(fit.section);
+          parts.push({ name: p.title, tokens: fit.tokens, truncated: true });
         }
         break;
       }
-      used += est;
-      sections.push(formatSection(p, text));
-      parts.push({ name: p.title, tokens: est, truncated: false });
+      used += sepCost + fullTokens;
+      sections.push(fullSection);
+      parts.push({ name: p.title, tokens: fullTokens, truncated: false });
     }
-    return { text: sections.join('\n\n'), parts, budget };
+    return { text: sections.join(SECTION_SEP), parts, budget };
   }
 
-  // 构建非风格层 Provider，计算实际活跃节与各自满载 token 需求
+  // 构建非风格层 Provider，计算实际活跃节与各自含 XML 包装的满载 token 需求
   const built = new Map();
   for (const p of sorted) {
     if (p.name === 'style') continue;
     const content = await p.build(ctx);
     if (!content || !content.trim()) continue;
     const text = truncate(content.trim(), p.budget);
-    built.set(p.name, { provider: p, text, fullTokens: estimateTokens(text) });
+    const wrapTokens = estimateTokens(formatSection(p, ''));
+    const fullTokens = estimateTokens(formatSection(p, text));
+    built.set(p.name, { provider: p, text, wrapTokens, fullTokens });
   }
 
-  // 第一遍（Pass 1）：为活跃的保底节（worldview / hub / threads / memory / retrieval）预留最低 token 下限
+  // 为节间分隔符预留预算（含可能的 style 节）
+  const maxSectionCount = built.size + 1;
+  const sepReserve = Math.max(0, maxSectionCount - 1) * SECTION_SEP_TOKENS;
+  const sectionBudget = Math.max(0, budget - sepReserve);
+
+  // 第一遍（Pass 1）：为活跃的保底节预留最低 token 下限（含 XML 包装开销）
   const allocations = new Map();
   const identityEntry = built.get('identity');
   const identityMin = identityEntry
-    ? Math.min(identityEntry.fullTokens, Math.max(100, Math.floor(budget * 0.25)))
+    ? Math.min(identityEntry.fullTokens, Math.max(identityEntry.wrapTokens + 20, Math.floor(sectionBudget * 0.25)))
     : 0;
-  const floorBudgetAvailable = Math.max(0, budget - identityMin);
+  const floorBudgetAvailable = Math.max(0, sectionBudget - identityMin);
 
   const floorNeeds = [];
   let totalFloorWant = 0;
@@ -128,8 +202,8 @@ async function assembleDetailed(ctx) {
     if (!floor) continue;
     const entry = built.get(p.name);
     if (!entry) continue;
-    const want = Math.min(entry.fullTokens, floor);
-    floorNeeds.push({ name: p.name, want });
+    const want = Math.min(entry.fullTokens, Math.max(entry.wrapTokens + 1, floor));
+    floorNeeds.push({ name: p.name, want, wrapTokens: entry.wrapTokens });
     totalFloorWant += want;
   }
 
@@ -142,8 +216,8 @@ async function assembleDetailed(ctx) {
   } else if (floorBudgetAvailable > 0 && totalFloorWant > 0) {
     let left = floorBudgetAvailable;
     for (const item of floorNeeds) {
-      if (left <= 0) break;
-      const scaled = Math.min(left, Math.max(1, Math.floor((item.want * floorBudgetAvailable) / totalFloorWant)));
+      if (left <= item.wrapTokens) continue;
+      const scaled = Math.min(left, Math.max(item.wrapTokens + 1, Math.floor((item.want * floorBudgetAvailable) / totalFloorWant)));
       allocations.set(item.name, scaled);
       reservedFloorTokens += scaled;
       left -= scaled;
@@ -154,34 +228,38 @@ async function assembleDetailed(ctx) {
   const styleProvider = sorted.find(p => p.name === 'style');
   if (styleProvider) {
     const identityReserved = identityEntry
-      ? Math.min(identityEntry.fullTokens, Math.max(0, budget - reservedFloorTokens))
+      ? Math.min(identityEntry.fullTokens, Math.max(0, sectionBudget - reservedFloorTokens))
       : 0;
     const styleReserved = reservedFloorTokens + identityReserved;
     const styleTokenCap = Math.max(
       0,
       Math.min(
-        Math.floor(budget * style.STYLE_MAX_TOKEN_SHARE),
-        budget - styleReserved
+        Math.floor(sectionBudget * style.STYLE_MAX_TOKEN_SHARE),
+        sectionBudget - styleReserved
       )
     );
     ctx.reservedFloorTokens = styleReserved;
-    ctx.styleBudgetChars = style.computeDynamicStyleBudgetChars(budget, styleReserved);
+    ctx.styleBudgetChars = style.computeDynamicStyleBudgetChars(sectionBudget, styleReserved);
     ctx.styleDegraded = false;
     const content = await styleProvider.build(ctx);
     if (content && content.trim() && styleTokenCap > 0) {
       const text = truncate(content.trim(), styleProvider.budget);
-      const fullTokens = estimateTokens(text);
-      built.set('style', {
-        provider: styleProvider,
-        text,
-        fullTokens,
-        ceilingTokens: Math.min(fullTokens, styleTokenCap),
-      });
+      const wrapTokens = estimateTokens(formatSection(styleProvider, ''));
+      const fullTokens = estimateTokens(formatSection(styleProvider, text));
+      if (styleTokenCap > wrapTokens) {
+        built.set('style', {
+          provider: styleProvider,
+          text,
+          wrapTokens,
+          fullTokens,
+          ceilingTokens: Math.min(fullTokens, styleTokenCap),
+        });
+      }
     }
   }
 
   // 第二遍（Pass 2）：将剩余 token 按优先级依次补足到各节上限（不因单节触顶而丢弃后续已保底的节）
-  let remaining = Math.max(0, budget - reservedFloorTokens);
+  let remaining = Math.max(0, sectionBudget - reservedFloorTokens);
   for (const p of sorted) {
     const entry = built.get(p.name);
     if (!entry) continue;
@@ -189,6 +267,7 @@ async function assembleDetailed(ctx) {
     const ceiling = entry.ceilingTokens !== undefined ? entry.ceilingTokens : entry.fullTokens;
     const need = Math.max(0, ceiling - already);
     if (need > 0 && remaining > 0) {
+      if (already === 0 && remaining <= entry.wrapTokens) continue;
       const grant = Math.min(need, remaining);
       allocations.set(p.name, already + grant);
       remaining -= grant;
@@ -198,19 +277,39 @@ async function assembleDetailed(ctx) {
   for (const p of sorted) {
     const entry = built.get(p.name);
     const alloc = allocations.get(p.name) || 0;
-    if (!entry || alloc <= 0) continue;
+    if (!entry || alloc <= entry.wrapTokens) continue;
     const floorMeta = PROVIDER_FLOORS[p.name] ? { floor: PROVIDER_FLOORS[p.name] } : {};
     if (alloc < entry.fullTokens) {
-      const trimmed = truncateToTokens(entry.text, alloc);
-      sections.push(formatSection(p, trimmed));
-      parts.push({ name: p.title, tokens: estimateTokens(trimmed), truncated: true, ...floorMeta });
+      const fit = truncateToXmlSectionTokens(p, entry.text, alloc);
+      sections.push(fit.section);
+      parts.push({ name: p.title, tokens: fit.tokens, truncated: true, ...floorMeta, _provider: p, _text: entry.text });
     } else {
       const degraded = p.name === 'style' && Boolean(ctx.styleDegraded);
       sections.push(formatSection(p, entry.text));
-      parts.push({ name: p.title, tokens: entry.fullTokens, truncated: degraded, ...floorMeta });
+      parts.push({ name: p.title, tokens: entry.fullTokens, truncated: degraded, ...floorMeta, _provider: p, _text: entry.text });
     }
   }
-  return { text: sections.join('\n\n'), parts, budget };
+
+  // 最终硬上限校验：确保 XML 包装与节间分隔符拼装后的整体输出严格不超过 budget
+  while (sections.length > 0 && estimateTokens(sections.join(SECTION_SEP)) > budget) {
+    const excess = estimateTokens(sections.join(SECTION_SEP)) - budget;
+    const lastIdx = sections.length - 1;
+    const lastPart = parts[lastIdx];
+    const targetTokens = lastPart.tokens - excess;
+    const wrapTokens = estimateTokens(formatSection(lastPart._provider, ''));
+    if (targetTokens <= wrapTokens) {
+      sections.pop();
+      parts.pop();
+    } else {
+      const fit = truncateToXmlSectionTokens(lastPart._provider, lastPart._text, targetTokens);
+      sections[lastIdx] = fit.section;
+      lastPart.tokens = fit.tokens;
+      lastPart.truncated = true;
+    }
+  }
+
+  const cleanParts = parts.map(({ _provider, _text, ...rest }) => rest);
+  return { text: sections.join(SECTION_SEP), parts: cleanParts, budget };
 }
 
 async function assemble(ctx) {

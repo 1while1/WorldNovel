@@ -216,6 +216,8 @@ let reindexResult;
 let summaryResponder;
 let restoreResponder;
 let postChapterResponder;
+let lockResponder;
+let verifyResponder;
 let recycleGetFails;
 
 function jsonResponse(data) {
@@ -291,7 +293,19 @@ async function mockApi(method, url, body) {
 		method === "POST" &&
 		/^\/api\/books\/B1\/chapters\/\d+\/(lock|unlock)$/.test(url)
 	) {
+		if (lockResponder) return lockResponder(url, body);
 		return {};
+	}
+	if (
+		method === "POST" &&
+		/^\/api\/books\/B1\/chapters\/\d+\/verify-consistency$/.test(url)
+	) {
+		if (verifyResponder) return verifyResponder(url, body);
+		return {
+			ok: true,
+			tier1: { ok: true, violations: [] },
+			tier2: { ok: true, findings: [], summary: "未发现冲突" },
+		};
 	}
 	if (
 		method === "POST" &&
@@ -394,6 +408,8 @@ beforeEach(() => {
 	summaryResponder = null;
 	restoreResponder = null;
 	postChapterResponder = null;
+	lockResponder = null;
+	verifyResponder = null;
 	recycleGetFails = false;
 	localStorage.clear();
 
@@ -1699,5 +1715,100 @@ describe("ChapterEditorPanel 组件（范式 A·判定 C 旧名桥＋死锚点�
 		expect(contentLabel).toBeTruthy();
 		expect(contentLabel.className).toContain("sr-only");
 		expect(contentLabel.textContent).toBe("章节正文");
+	});
+
+	it("C21 409 CONSISTENCY_VIOLATION 改写确认弹窗：仅在用户显式确认后才携带 allow_retcon 与 retcon_reason 重试", async () => {
+		await loadEditor();
+		await selectEditorChapter(101);
+		setInputValue(
+			byId("chapter-content"),
+			"李四缓缓起身，冷笑道：“我回来了。”",
+		);
+
+		let attempts = 0;
+		putResponder = async (id, body) => {
+			attempts += 1;
+			if (!body.allow_retcon) {
+				const err = new Error("正典一致性拦截：已故角色再次行动");
+				err.status = 409;
+				err.code = "CONSISTENCY_VIOLATION";
+				err.details = {
+					violations: [
+						{
+							code: "dead_character_acting",
+							message: "已故角色「李四」在本章中仍有行动描写",
+						},
+					],
+				};
+				throw err;
+			}
+			return defaultPut(id, body);
+		};
+
+		await act(async () => {
+			await chapterEditorApi().saveChapter();
+		});
+
+		// 未自动重试 allow_retcon，仅触发 1 次 PUT 并弹出改写确认弹窗
+		expect(attempts).toBe(1);
+		expect(puts).toHaveLength(1);
+		expect(puts[0].body.allow_retcon).toBeUndefined();
+		expect(lastModal).toBeTruthy();
+		expect(lastModal.title).toContain("正典一致性校验未通过");
+
+		const reasonInput = modalBody().querySelector("#retcon-reason-input");
+		expect(reasonInput).toBeTruthy();
+		setInputValue(reasonInput, "作者设定：此为李四假死伏笔");
+
+		await act(async () => {
+			await lastModal.onOk(modalBody());
+		});
+
+		expect(attempts).toBe(2);
+		expect(puts).toHaveLength(2);
+		expect(puts[1].body.allow_retcon).toBe(true);
+		expect(puts[1].body.retcon_reason).toBe("作者设定：此为李四假死伏笔");
+	});
+
+	it("C22 一致性校验按钮 (#btn-verify-consistency) 调用双层核验接口并展示结果弹窗", async () => {
+		await loadEditor();
+		await selectEditorChapter(101);
+
+		verifyResponder = async () => ({
+			ok: false,
+			summary: { total: 2, blocking: 1 },
+			findings: [
+				{
+					tier: 1,
+					blocking: true,
+					code: "dead_character_acting",
+					message: "已故角色「李四」在本章中仍有行动描写",
+				},
+				{
+					tier: 2,
+					blocking: false,
+					message: "时间线轻微偏差",
+					source_anchor: "ch:1#p1",
+				},
+			],
+		});
+
+		await act(async () => {
+			byId("btn-verify-consistency").click();
+			await new Promise((r) => setTimeout(r, 15));
+		});
+
+		const verifyCall = apiCalls.find(
+			(c) =>
+				c.method === "POST" &&
+				c.path === `${BASE}/chapters/101/verify-consistency`,
+		);
+		expect(verifyCall).toBeTruthy();
+		expect(verifyCall.body.run_tier1).toBe(true);
+		expect(verifyCall.body.run_tier2).toBe(true);
+		expect(lastModal).toBeTruthy();
+		expect(lastModal.title).toContain("一致性校验报告");
+		expect(modalBody().textContent).toContain("已故角色「李四」");
+		expect(modalBody().textContent).toContain("时间线轻微偏差");
 	});
 });

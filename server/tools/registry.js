@@ -717,19 +717,24 @@ agentWrite({
 agentWrite({
   name: 'lock_chapter',
   title: '定稿章节',
-  description: '将作者明确指定的章节定稿并建立长期语义索引。',
+  description: '将作者明确指定的章节定稿并建立长期语义索引。定稿前自动执行 Tier 1 正典一致性校验；仅在作者明确确认刻意吃书时可传 allow_retcon: true。',
   capability: 'chapters.lock',
-  inputSchema: objectSchema({ chapter_id: integer }, ['chapter_id']),
+  inputSchema: objectSchema({
+    chapter_id: integer,
+    allow_retcon: { type: 'boolean', description: '可选：仅在作者明确要求刻意吃书/覆写正典冲突时传 true，切勿自动开启' },
+    retcon_reason: { type: 'string', description: '可选：开启 allow_retcon 时的覆写/吃书原因说明' },
+  }, ['chapter_id']),
   execute: async context => {
     const chapter = db.get('SELECT id FROM chapters WHERE id = ? AND book_id = ?', [
       context.args.chapter_id, context.bookId,
     ]);
     if (!chapter) throw new DomainError('CHAPTER_NOT_FOUND', '章节不存在', 404, { chapter_id: context.args.chapter_id });
     // 走统一定稿服务（与页面「定稿」、确认卡「写入后自动重新定稿」同一入口）：
-    // 空章拒绝、清除 relock_pending、异步建索引并调度人物事实抽取。
-    // 此前直接 UPDATE locked=1 + 建索引，绕过生命周期——不清待重新定稿标志、
-    // 不查空章、不定稿不抽取，同一业务动作三个入口三种后果（全景报告§11.2）。
-    return require('../domain/chapterLifecycle').relockChapter(context.bookId, chapter.id);
+    // 空章拒绝、Tier 1 正典一致性校验、清除 relock_pending、异步建索引并调度人物事实抽取。
+    return require('../domain/chapterLifecycle').relockChapter(context.bookId, chapter.id, {
+      allowRetcon: context.args.allow_retcon === true,
+      retconReason: context.args.retcon_reason || '',
+    });
   },
 });
 
