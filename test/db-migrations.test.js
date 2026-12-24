@@ -34,6 +34,7 @@ test('character_hub_v1 migrates legacy data, seeds definitions, and creates one 
       { version: 'embedding_runtime_q8_v1' },
       { version: 'entity_event_ontology_v1' },
       { version: 'epistemic_beliefs_v1' },
+      { version: 'epistemic_ledger_and_tom_v1' },
       { version: 'hybrid_rag_fts5_v1' },
       { version: 'ledger_repair_v1' },
       { version: 'llm_call_conversations_v1' },
@@ -140,7 +141,7 @@ test('migration is idempotent and seedBook initializes books created later', asy
   db.close();
   await db.init({ filePath: location.filePath });
 
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 41);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM schema_versions').n, 42);
   assert.equal(
     db.get('SELECT COUNT(*) AS n FROM state_field_definitions WHERE book_id = ?', [location.bookId]).n,
     8

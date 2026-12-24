@@ -173,6 +173,18 @@ function formatSigRow(row) {
   return Object.values(row).map(v => (v == null ? '' : String(v))).join(',');
 }
 
+const NON_EPISTEMIC_AUDIT_EVENT_CLAUSE = `NOT (
+  EXISTS (SELECT 1 FROM story_event_changes ec_a WHERE ec_a.event_id = e.id)
+  AND NOT EXISTS (
+    SELECT 1 FROM story_event_changes ec_b
+    WHERE ec_b.event_id = e.id
+      AND NOT (
+        ec_b.change_kind = 'belief_update'
+        OR (ec_b.change_kind = 'plot_event' AND ec_b.field_key IN ('witness_upsert', 'witness_delete'))
+      )
+  )
+)`;
+
 function computeBookGroupSignatures(bookId, branchId = null) {
   const sigs = {};
   sigs.chapters = formatSigRow(db.get(
@@ -208,7 +220,7 @@ function computeBookGroupSignatures(bookId, branchId = null) {
   if (branchId != null) {
     sigs.events = [
       formatSigRow(db.get(
-        'SELECT COUNT(*) AS n, MAX(id) AS mx, SUM(length(CAST(title AS BLOB)) + length(CAST(summary AS BLOB))) AS bl FROM story_events WHERE book_id = ? AND (branch_id IS NULL OR branch_id = ?)',
+        `SELECT COUNT(*) AS n, MAX(e.id) AS mx, SUM(length(CAST(e.title AS BLOB)) + length(CAST(e.summary AS BLOB))) AS bl FROM story_events e WHERE e.book_id = ? AND (e.branch_id IS NULL OR e.branch_id = ?) AND ${NON_EPISTEMIC_AUDIT_EVENT_CLAUSE}`,
         [bookId, branchId]
       )),
       hasTable('branch_event_tombstones')
@@ -220,7 +232,7 @@ function computeBookGroupSignatures(bookId, branchId = null) {
     ].join(';');
   } else {
     sigs.events = formatSigRow(db.get(
-      'SELECT COUNT(*) AS n, MAX(id) AS mx, SUM(length(CAST(title AS BLOB)) + length(CAST(summary AS BLOB))) AS bl FROM story_events WHERE book_id = ? AND branch_id IS NULL',
+      `SELECT COUNT(*) AS n, MAX(e.id) AS mx, SUM(length(CAST(e.title AS BLOB)) + length(CAST(e.summary AS BLOB))) AS bl FROM story_events e WHERE e.book_id = ? AND e.branch_id IS NULL AND ${NON_EPISTEMIC_AUDIT_EVENT_CLAUSE}`,
       [bookId]
     ));
   }
@@ -355,6 +367,7 @@ function collectScopedEvents(bookId, branchId = null) {
     return db.all(
       `SELECT e.* FROM story_events e
        WHERE e.book_id = ? AND e.branch_id IS NULL
+         AND ${NON_EPISTEMIC_AUDIT_EVENT_CLAUSE}
          AND NOT EXISTS (
            SELECT 1 FROM story_events s
            WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL
@@ -372,6 +385,7 @@ function collectScopedEvents(bookId, branchId = null) {
        LEFT JOIN scenes sc ON sc.id = e.scene_id
        WHERE e.book_id = ?
          AND (e.branch_id IS NULL OR e.branch_id = ?)
+         AND ${NON_EPISTEMIC_AUDIT_EVENT_CLAUSE}
          AND NOT EXISTS (
            SELECT 1 FROM story_events s
            WHERE s.supersedes_event_id = e.id
@@ -383,6 +397,7 @@ function collectScopedEvents(bookId, branchId = null) {
       `SELECT e.* FROM story_events e
        WHERE e.book_id = ?
          AND (e.branch_id IS NULL OR e.branch_id = ?)
+         AND ${NON_EPISTEMIC_AUDIT_EVENT_CLAUSE}
          AND NOT EXISTS (
            SELECT 1 FROM story_events s
            WHERE s.supersedes_event_id = e.id

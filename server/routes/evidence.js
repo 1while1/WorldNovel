@@ -412,7 +412,7 @@ router.get('/:bookId/evidence/anchors/:anchor', (req, res, next) => {
         [value.id, bookId]
       );
       if (!belief) return notFound(res);
-      const effectiveChapterId = belief.updated_chapter_id || belief.source_event_chapter_id || null;
+      const effectiveChapterId = belief.effective_chapter_id || belief.updated_chapter_id || belief.source_event_chapter_id || null;
       if (isPov && Number(belief.character_id) !== Number(scope.viewerCharacterId)) {
         return notFound(res);
       }
@@ -437,7 +437,13 @@ router.get('/:bookId/evidence/anchors/:anchor', (req, res, next) => {
           factKey: belief.fact_key,
           status: belief.status,
           confidence: belief.confidence,
+          version: Number(belief.version || 1),
+          beliefOrder: Number(belief.belief_order || 1),
+          aboutCharacterId: belief.about_character_id != null ? Number(belief.about_character_id) : null,
+          attributedStatus: belief.attributed_status || null,
+          revisionReason: belief.revision_reason || '',
           sourceEventId: belief.source_event_id || null,
+          effectiveChapterId,
           updatedChapterId: belief.updated_chapter_id || null,
           updatedAt: belief.updated_at || null,
         },

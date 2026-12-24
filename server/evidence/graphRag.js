@@ -188,7 +188,18 @@ function computeBackboneFingerprint(bookId, branchId = null) {
     parts.push(formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u, SUM(enabled) AS en FROM world_rules WHERE book_id = ?', [bookId])));
   }
   if (hasTable('event_witnesses')) {
-    parts.push(formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx FROM event_witnesses WHERE book_id = ?', [bookId])));
+    parts.push(
+      branchId != null
+        ? formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u FROM event_witnesses WHERE book_id = ? AND (branch_id IS NULL OR branch_id = ?)', [bookId, branchId]))
+        : formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u FROM event_witnesses WHERE book_id = ? AND branch_id IS NULL', [bookId]))
+    );
+  }
+  if (hasTable('character_beliefs')) {
+    parts.push(
+      branchId != null
+        ? formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u FROM character_beliefs WHERE book_id = ? AND (branch_id IS NULL OR branch_id = ?)', [bookId, branchId]))
+        : formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(updated_at) AS u FROM character_beliefs WHERE book_id = ? AND branch_id IS NULL', [bookId]))
+    );
   }
   if (hasTable('event_causal_edges')) {
     parts.push(formatFpRow(db.get('SELECT COUNT(*) AS n, MAX(id) AS mx FROM event_causal_edges WHERE book_id = ?', [bookId])));
@@ -731,7 +742,34 @@ function buildEntityBackbone(bookId, scope, branchId, maxNodes) {
       }
     }
     try {
-      for (const w of db.all('SELECT event_id, character_id FROM event_witnesses WHERE book_id = ?', [bookId])) {
+      const witnessRows = activeBranchId != null
+        ? db.all(
+          `SELECT ew.event_id, ew.character_id
+           FROM event_witnesses ew
+           JOIN story_events e ON e.id = ew.event_id
+           WHERE ew.book_id = ?
+             AND (ew.branch_id IS NULL OR ew.branch_id = ?)
+             AND (e.branch_id IS NULL OR e.branch_id = ?)
+             AND NOT EXISTS (
+               SELECT 1 FROM story_events s
+               WHERE s.supersedes_event_id = e.id AND (s.branch_id IS NULL OR s.branch_id = ?)
+             )`,
+          [bookId, activeBranchId, activeBranchId, activeBranchId]
+        )
+        : db.all(
+          `SELECT ew.event_id, ew.character_id
+           FROM event_witnesses ew
+           JOIN story_events e ON e.id = ew.event_id
+           WHERE ew.book_id = ?
+             AND ew.branch_id IS NULL
+             AND e.branch_id IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM story_events s
+               WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL
+             )`,
+          [bookId]
+        );
+      for (const w of witnessRows) {
         const evKey = eventAnchorById.get(Number(w.event_id));
         const cKey = charAnchorById.get(Number(w.character_id));
         if (evKey && cKey) addEdge(graph, evKey, cKey, 0.9);

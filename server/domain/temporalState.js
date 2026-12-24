@@ -295,6 +295,8 @@ function getAsOfState(bookId, query = {}) {
   const relationStates = new Map(); // publicId -> snapshot
   const entityStates = new Map(); // entityId -> Map(fieldKey -> entry)
   const threadMutations = new Map(); // threadId -> patches applied
+  const beliefStates = new Map(); // compositeKey -> latest belief snapshot
+  const beliefVersions = new Map(); // compositeKey -> version counter
 
   let lastEventId = 0;
   for (const ev of filteredEvents) {
@@ -360,6 +362,58 @@ function getAsOfState(bookId, query = {}) {
         const tid = Number(ch.subject_ref);
         if (!threadMutations.has(tid)) threadMutations.set(tid, []);
         threadMutations.get(tid).push({ field_key: ch.field_key, value, event_id: Number(ev.id) });
+      } else if (ch.change_kind === 'belief_update' && value && typeof value === 'object') {
+        const op = String(value.op || 'upsert').trim();
+        const cid = Number(value.character_id ?? ch.subject_ref);
+        const beliefOrder = Number(value.belief_order || 1);
+        const aboutCharId = beliefOrder === 2 && value.about_character_id != null
+          ? Number(value.about_character_id)
+          : null;
+        const factKey = String(value.fact_key ?? ch.field_key);
+        const bKey = `${cid}:${beliefOrder}:${aboutCharId ?? ''}:${factKey}`;
+        if (op === 'delete') {
+          beliefStates.delete(bKey);
+        } else {
+          const prev = beliefStates.get(bKey);
+          const effCh = value.effective_chapter_id != null
+            ? Number(value.effective_chapter_id)
+            : (ev.chapter_id != null ? Number(ev.chapter_id) : null);
+          const effSto = value.story_time_order != null
+            ? Number(value.story_time_order)
+            : (ev.effective_story_time_order !== null && ev.effective_story_time_order !== undefined
+              ? Number(ev.effective_story_time_order)
+              : null);
+          const sameAnchor = prev && prev.effective_chapter_id === effCh && prev.story_time_order === effSto;
+          const nextVer = sameAnchor ? prev.version : (beliefVersions.get(bKey) || 0) + 1;
+          beliefVersions.set(bKey, nextVer);
+          beliefStates.set(bKey, {
+            id: prev && sameAnchor ? prev.id : Number(ch.id),
+            book_id: bid,
+            character_id: cid,
+            belief_order: beliefOrder,
+            about_character_id: aboutCharId,
+            attributed_status: beliefOrder === 2 ? (value.attributed_status || null) : null,
+            subject_kind: value.subject_kind || 'fact',
+            subject_ref: value.subject_ref || '',
+            fact_key: factKey,
+            status: value.status,
+            belief_claim: value.belief_claim || '',
+            secret_keywords: Array.isArray(value.secret_keywords) ? value.secret_keywords : [],
+            secret_keywords_json: JSON.stringify(Array.isArray(value.secret_keywords) ? value.secret_keywords : []),
+            source_event_id: value.source_event_id != null ? Number(value.source_event_id) : Number(ev.id),
+            updated_chapter_id: effCh,
+            effective_chapter_id: effCh,
+            story_time_order: effSto,
+            version: nextVer,
+            confidence: value.confidence !== undefined && value.confidence !== null ? Number(value.confidence) : 1.0,
+            note: value.note || '',
+            revision_reason: value.revision_reason || '',
+            source_character_id: value.source_character_id != null ? Number(value.source_character_id) : null,
+            supersedes_belief_id: prev && !sameAnchor ? prev.id : (prev ? prev.supersedes_belief_id : null),
+            last_event_id: Number(ev.id),
+            branch_id: ev.branch_id != null ? Number(ev.branch_id) : null,
+          });
+        }
       }
     }
   }
@@ -586,6 +640,52 @@ function getAsOfState(bookId, query = {}) {
     );
   }
 
+  const beliefs = [...beliefStates.values()]
+    .sort((a, b) => (
+      Number(a.character_id) - Number(b.character_id)
+      || Number(a.belief_order) - Number(b.belief_order)
+      || Number(a.about_character_id || 0) - Number(b.about_character_id || 0)
+      || String(a.fact_key).localeCompare(String(b.fact_key))
+    ))
+    .map(b => ({
+      ...b,
+      character_name: charNameById.get(Number(b.character_id)) || '',
+      about_character_name: b.about_character_id != null ? (charNameById.get(Number(b.about_character_id)) || '') : null,
+    }));
+
+  let witnesses = [];
+  if (filteredEvents.length > 0) {
+    const eventIds = filteredEvents.map(ev => Number(ev.id));
+    const witnessRows = queryInChunks(eventIds, (chunk, placeholders) => (
+      branchId !== null
+        ? db.all(
+          `SELECT ew.*, c.name AS character_name, e.title AS event_title,
+                  COALESCE(e.story_time_order, sc.story_time_order) AS effective_story_time_order
+           FROM event_witnesses ew
+           JOIN characters c ON c.id = ew.character_id
+           JOIN story_events e ON e.id = ew.event_id
+           LEFT JOIN scenes sc ON sc.id = e.scene_id
+           WHERE ew.book_id = ? AND ew.event_id IN (${placeholders})
+             AND (ew.branch_id IS NULL OR ew.branch_id = ?)
+           ORDER BY ew.event_id, ew.id`,
+          [bid, ...chunk, branchId]
+        )
+        : db.all(
+          `SELECT ew.*, c.name AS character_name, e.title AS event_title,
+                  COALESCE(e.story_time_order, sc.story_time_order) AS effective_story_time_order
+           FROM event_witnesses ew
+           JOIN characters c ON c.id = ew.character_id
+           JOIN story_events e ON e.id = ew.event_id
+           LEFT JOIN scenes sc ON sc.id = e.scene_id
+           WHERE ew.book_id = ? AND ew.event_id IN (${placeholders})
+             AND ew.branch_id IS NULL
+           ORDER BY ew.event_id, ew.id`,
+          [bid, ...chunk]
+        )
+    ));
+    witnesses = witnessRows;
+  }
+
   return {
     book_id: bid,
     mode,
@@ -600,6 +700,8 @@ function getAsOfState(bookId, query = {}) {
     relations,
     world_entities: worldEntities,
     threads,
+    beliefs,
+    witnesses,
     event_count: filteredEvents.length,
     last_event_id: lastEventId,
   };

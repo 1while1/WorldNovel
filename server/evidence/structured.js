@@ -245,6 +245,17 @@ function searchStructured(bookId, queryText, options = {}) {
      FROM story_events e
      LEFT JOIN scenes sc ON sc.id = e.scene_id
      WHERE e.book_id = ? ${chapterClause(scope, 'e.chapter_id')} ${evBranchSql}
+       AND NOT (
+         EXISTS (SELECT 1 FROM story_event_changes ec_a WHERE ec_a.event_id = e.id)
+         AND NOT EXISTS (
+           SELECT 1 FROM story_event_changes ec_b
+           WHERE ec_b.event_id = e.id
+             AND NOT (
+               ec_b.change_kind = 'belief_update'
+               OR (ec_b.change_kind = 'plot_event' AND ec_b.field_key IN ('witness_upsert', 'witness_delete'))
+             )
+         )
+       )
        AND NOT EXISTS (
          SELECT 1 FROM story_events s
          LEFT JOIN scenes sc2 ON sc2.id = s.scene_id

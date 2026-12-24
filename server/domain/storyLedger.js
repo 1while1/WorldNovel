@@ -227,6 +227,9 @@ function normalizeChange(bookId, raw, options = {}) {
   if (kind === 'plot_event') {
     return normalizePlotEventChange(bookId, raw);
   }
+  if (kind === 'belief_update') {
+    return require('./epistemic').normalizeBeliefChange(bookId, raw, options);
+  }
   throw new DomainError('VALIDATION_ERROR', 'change_kind 无效', 400, { field: 'change_kind' });
 }
 
@@ -341,7 +344,7 @@ function applyStateProjection(bookId, eventId, change) {
   );
 }
 
-function applyProjection(bookId, eventId, change) {
+function applyProjection(bookId, eventId, change, eventContext = {}) {
   if (change.change_kind === 'character_state') {
     return applyStateProjection(bookId, eventId, change);
   }
@@ -356,6 +359,9 @@ function applyProjection(bookId, eventId, change) {
   }
   if (change.change_kind === 'plot_event') {
     return null;
+  }
+  if (change.change_kind === 'belief_update') {
+    return require('./epistemic').applyBeliefProjectionInTransaction(bookId, eventId, change, eventContext);
   }
   throw new DomainError('VALIDATION_ERROR', '未知变化类型', 400);
 }
@@ -435,7 +441,13 @@ function insertEventRows(event, actor, applyProjection) {
         index,
       ]
     );
-    if (shouldProject) applyProjectionChange(event.book_id, eventId, change);
+    if (shouldProject) {
+      applyProjectionChange(event.book_id, eventId, change, {
+        chapter_id: event.chapter_id,
+        story_time_order: event.story_time_order,
+        branch_id: null,
+      });
+    }
   });
   if (Array.isArray(event.causal_edges) && event.causal_edges.length > 0) {
     const causalGraph = require('./causalGraph');
@@ -450,7 +462,24 @@ function insertEventRows(event, actor, applyProjection) {
     }
   }
   if (Array.isArray(event.witnesses) && event.witnesses.length > 0) {
-    require('./epistemic').recordWitnessesInTransaction(event.book_id, eventId, event.chapter_id, event.witnesses);
+    if (shouldProject) {
+      require('./epistemic').recordWitnessesInTransaction(
+        event.book_id,
+        eventId,
+        event.chapter_id,
+        event.witnesses,
+        { branchId: null }
+      );
+      require('./epistemic').updateWitnessWatermark(event.book_id, eventId);
+    } else if (event.branch_id !== null && event.branch_id !== undefined) {
+      require('./epistemic').recordWitnessesInTransaction(
+        event.book_id,
+        eventId,
+        event.chapter_id,
+        event.witnesses,
+        { branchId: event.branch_id }
+      );
+    }
   }
   if (shouldProject) {
     if (event.changes.some(change => change.change_kind === 'character_state')) {
@@ -464,6 +493,9 @@ function insertEventRows(event, actor, applyProjection) {
     }
     if (event.changes.some(change => change.change_kind === 'thread_transition')) {
       require('./threads').updateThreadWatermark(event.book_id, eventId);
+    }
+    if (event.changes.some(change => change.change_kind === 'belief_update')) {
+      require('./epistemic').updateBeliefWatermark(event.book_id, eventId);
     }
   }
   return eventId;
@@ -575,6 +607,28 @@ function latestThreadEventId(bookId, threadId) {
   return rows.length ? rows[rows.length - 1].id : null;
 }
 
+function latestBeliefEventId(bookId, characterId, factKey) {
+  const epistemic = require('./epistemic');
+  const chapterRanks = epistemic.buildChapterRankMap(bookId);
+  const rows = db.all(
+    `SELECT e.id AS event_id, e.chapter_id, e.narrative_sequence,
+            COALESCE(e.story_time_order, sc.story_time_order) AS effective_story_time_order,
+            COALESCE(sc.scene_order, 0) AS scene_order
+     FROM story_events e
+     LEFT JOIN scenes sc ON sc.id = e.scene_id
+     WHERE e.book_id = ?
+       AND e.branch_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL)
+       AND EXISTS (SELECT 1 FROM story_event_changes ec
+         WHERE ec.event_id = e.id AND ec.change_kind = 'belief_update'
+           AND ec.subject_ref = ? AND ec.field_key = ?)`,
+    [bookId, String(characterId), String(factKey)]
+  );
+  if (!rows.length) return null;
+  rows.sort((a, b) => epistemic.compareBeliefReplayRows(a, b, chapterRanks));
+  return rows[rows.length - 1].event_id;
+}
+
 function commitEventInTransaction(bookId, input, actor = 'author', options = {}) {
   const checkOld = options.checkOld !== false;
   const allowRetcon = Boolean(options.allow_retcon || options.allowRetcon);
@@ -601,6 +655,7 @@ function commitEventInTransaction(bookId, input, actor = 'author', options = {})
     let relationRebuilt = false;
     let entityRebuilt = false;
     let threadRebuilt = false;
+    let beliefRebuilt = false;
     for (const change of event.changes) {
       if (change.change_kind === 'character_state') {
         if (!stateRebuilt && latestStateEventId(event.book_id, Number(change.subject_ref), change.field_key) !== eventId) {
@@ -621,6 +676,11 @@ function commitEventInTransaction(bookId, input, actor = 'author', options = {})
         if (!threadRebuilt && latestThreadEventId(event.book_id, change.subject_ref) !== eventId) {
           require('./threads').rebuildThreadProjectionInternal(event.book_id);
           threadRebuilt = true;
+        }
+      } else if (change.change_kind === 'belief_update') {
+        if (!beliefRebuilt && latestBeliefEventId(event.book_id, Number(change.subject_ref), change.field_key) !== eventId) {
+          require('./epistemic').rebuildBeliefProjectionInternal(event.book_id);
+          beliefRebuilt = true;
         }
       }
     }
@@ -736,16 +796,21 @@ function computeExpectedStates(bookId) {
 
 function rebuildProjectionsInTransaction(bookId) {
   const bid = ensureBook(bookId);
+  const epistemic = require('./epistemic');
   const characterState = rebuildStateProjectionInternal(bid);
   const relationProjection = require('./relations').rebuildRelationProjectionInternal(bid);
   const worldEntitiesProjection = require('./worldEntities').rebuildEntityStateProjectionInternal(bid);
   const storyThreadsProjection = require('./threads').rebuildThreadProjectionInternal(bid);
+  const characterBeliefsProjection = epistemic.rebuildBeliefProjectionInternal(bid);
+  const eventWitnessesProjection = epistemic.rebuildWitnessProjectionInternal(bid);
   return {
     ...characterState,
     character_state: characterState,
     relations: relationProjection,
     world_entities: worldEntitiesProjection,
     story_threads: storyThreadsProjection,
+    character_beliefs: characterBeliefsProjection,
+    event_witnesses: eventWitnessesProjection,
   };
 }
 
@@ -798,6 +863,12 @@ function correctEventInTransaction(bookId, eventId, replacement, actor = 'author
     }) || [];
   }
   const replacementId = insertEventRows(event, actor, false);
+  const epistemic = require('./epistemic');
+  if (!isBranch && Array.isArray(event.witnesses) && event.witnesses.length > 0) {
+    epistemic.recordWitnessesInTransaction(bid, replacementId, event.chapter_id, event.witnesses, { branchId: null });
+  } else if (isBranch) {
+    db.run('DELETE FROM event_witnesses WHERE book_id = ? AND event_id = ? AND branch_id = ?', [bid, original.id, original.branch_id]);
+  }
   const flaggedDownstream = require('./causalGraph').flagDownstreamEvents(
     bid,
     original.id,
@@ -811,6 +882,8 @@ function correctEventInTransaction(bookId, eventId, replacement, actor = 'author
       relations: require('./relations').rebuildRelationProjectionInternal(bid),
       world_entities: require('./worldEntities').rebuildEntityStateProjectionInternal(bid),
       story_threads: require('./threads').rebuildThreadProjectionInternal(bid),
+      character_beliefs: epistemic.rebuildBeliefProjectionInternal(bid),
+      event_witnesses: epistemic.rebuildWitnessProjectionInternal(bid),
     };
   return {
     event: getEvent(bid, replacementId),
@@ -859,6 +932,10 @@ function retractEventInTransaction(bookId, eventId, options = {}, actor = 'autho
   };
   const isBranch = original.branch_id !== null && original.branch_id !== undefined;
   const retractionId = insertEventRows(retraction, actor, false); // 不做增量投影，改由全量重建
+  const epistemic = require('./epistemic');
+  if (isBranch) {
+    db.run('DELETE FROM event_witnesses WHERE book_id = ? AND event_id = ? AND branch_id = ?', [bid, original.id, original.branch_id]);
+  }
   const flaggedDownstream = require('./causalGraph').flagDownstreamEvents(
     bid,
     original.id,
@@ -872,6 +949,8 @@ function retractEventInTransaction(bookId, eventId, options = {}, actor = 'autho
       relations: require('./relations').rebuildRelationProjectionInternal(bid),
       world_entities: require('./worldEntities').rebuildEntityStateProjectionInternal(bid),
       story_threads: require('./threads').rebuildThreadProjectionInternal(bid),
+      character_beliefs: epistemic.rebuildBeliefProjectionInternal(bid),
+      event_witnesses: epistemic.rebuildWitnessProjectionInternal(bid),
     };
   return {
     event: getEvent(bid, retractionId),

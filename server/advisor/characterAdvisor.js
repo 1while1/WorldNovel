@@ -311,7 +311,13 @@ async function generate(bookId, context, input, modelClient) {
           renderSuggestionsForGate(parsed),
           {
             viewerState: context.scope?.epistemic,
+            chapterId: context.scope?.chapterId,
+            storyTimeOrder: context.scope?.storyTimeOrder,
+            branchId: context.scope?.branchId,
             allowedIdSet: context.scope?.allowedIdSet,
+            listenerCharacterIds: input.listenerCharacterIds || input.audienceCharacterIds,
+            targetCharacterId: input.targetCharacterId,
+            concealedFactIds: input.concealedFactIds,
             enableLlmCheck: Boolean(input.enableLlmDisclosureCheck),
             llmVerifier: input.disclosureLlmVerifier,
           }

@@ -12,7 +12,7 @@ const { revision } = require('../evidence/draftLexical');
 const STATUSES = new Set(['pending', 'accepted', 'rejected', 'merged', 'stale']);
 const SOURCES = new Set(['chapter_summary', 'advisor', 'history_backfill', 'manual']);
 const IMPORTANCE = new Set(['low', 'normal', 'high', 'critical']);
-const CHANGE_KINDS = new Set(['character_state', 'relation', 'world_entity_state', 'thread_transition', 'plot_event']);
+const CHANGE_KINDS = new Set(['character_state', 'relation', 'world_entity_state', 'thread_transition', 'plot_event', 'belief_update']);
 // 创建者身份（评审 §3）：区分作者/Agent/抽取器/顾问。003 迁移因 ALTER 不支持 CHECK，枚举在此校验。
 const CREATED_BY = new Set(['author', 'agent', 'extractor', 'advisor']);
 const PROPOSAL_REF_RE = /^proposal:(\d+)$/;
@@ -98,6 +98,13 @@ function normalizeWitnesses(bookId, raw) {
         witness_role: role,
       });
     }
+    const visibility = text(item.visibility) || 'public';
+    if (!epistemic.WITNESS_VISIBILITIES.has(visibility)) {
+      throw new DomainError('VALIDATION_ERROR', `visibility 无效：${visibility}`, 400, {
+        field: 'visibility',
+        visibility,
+      });
+    }
     let chapterId = null;
     if (item.chapter_id !== undefined && item.chapter_id !== null && item.chapter_id !== '') {
       chapterId = positiveId(item.chapter_id, 'chapter_id');
@@ -113,6 +120,7 @@ function normalizeWitnesses(bookId, raw) {
     out.push({
       character_id: charId,
       witness_role: role,
+      ...(visibility !== 'public' ? { visibility } : {}),
       ...(chapterId !== null ? { chapter_id: chapterId } : {}),
       ...(text(item.note) ? { note: text(item.note) } : {}),
     });
@@ -329,11 +337,18 @@ function normalizeChange(bookId, raw) {
     throw new DomainError('VALIDATION_ERROR', '提案变化必须是对象', 400, { field: 'changes' });
   }
   const kind = text(raw.change_kind);
-  if (!['character_state', 'relation', 'world_entity_state', 'thread_transition', 'plot_event'].includes(kind)) {
+  if (!CHANGE_KINDS.has(kind)) {
     throw new DomainError('VALIDATION_ERROR', 'change_kind 无效', 400, { field: 'change_kind' });
   }
   const subjectRef = text(raw.subject_ref);
   const fieldKey = text(raw.field_key);
+  if (kind === 'belief_update') {
+    return require('./epistemic').normalizeBeliefChange(bookId, {
+      ...raw,
+      subject_ref: subjectRef,
+      field_key: fieldKey,
+    }, { checkOld: false });
+  }
   if (kind === 'relation') {
     if (!fieldKey) {
       throw new DomainError('VALIDATION_ERROR', '提案变化的对象或字段无效', 400);
@@ -485,6 +500,7 @@ function normalizeProposal(bookId, input = {}) {
     || text(input.change_kind) === 'plot_event'
     || sceneId !== null
     || suggestedScene !== null
+    || witnesses.length > 0
     || beliefChanges.length > 0
     || causalEdges.length > 0;
   if (!Array.isArray(rawChanges) || (!rawChanges.length && !allowsEmptyChanges)) {
@@ -1038,9 +1054,12 @@ function updateProposal(bookId, proposalId, patch = {}, options = {}) {
     fields.push('story_time_label = ?');
     params.push(text(patch.story_time_label));
   }
+  const nextWitnesses = patch.witnesses !== undefined
+    ? normalizeWitnesses(proposal.book_id, patch.witnesses)
+    : proposal.witnesses;
   if (patch.witnesses !== undefined) {
     fields.push('witnesses_json = ?');
-    params.push(JSON.stringify(normalizeWitnesses(proposal.book_id, patch.witnesses)));
+    params.push(JSON.stringify(nextWitnesses));
   }
   let nextBeliefChanges = proposal.belief_changes;
   if (patch.belief_changes !== undefined) {
@@ -1057,6 +1076,7 @@ function updateProposal(bookId, proposalId, patch = {}, options = {}) {
   const changes = patch.changes === undefined ? null : patch.changes.map(change => normalizeChange(proposal.book_id, change));
   const allowsEmptyChanges = nextSceneId !== null
     || nextSuggestedScene !== null
+    || (Array.isArray(nextWitnesses) && nextWitnesses.length > 0)
     || nextBeliefChanges.length > 0
     || nextCausalEdges.length > 0;
   if (changes && !changes.length && !allowsEmptyChanges) {
@@ -1173,10 +1193,42 @@ function acceptProposal(bookId, proposalId, options = {}) {
     const witnesses = Array.isArray(options.witnesses) && options.witnesses.length
       ? normalizeWitnesses(bid, options.witnesses)
       : (Array.isArray(proposal.witnesses) ? proposal.witnesses : []);
+    const epistemic = require('./epistemic');
+    const resolvedChapterId = proposal.chapter_id || (createdScene ? createdScene.chapter_id : null);
+    const mergedChanges = [...(proposal.changes || [])];
+    if (Array.isArray(proposal.belief_changes) && proposal.belief_changes.length > 0) {
+      const existingBeliefKeys = new Set(
+        mergedChanges
+          .filter(c => c.change_kind === 'belief_update')
+          .map(c => {
+            const nv = c.new_value && typeof c.new_value === 'object' ? c.new_value : {};
+            return `${Number(nv.character_id ?? c.subject_ref)}:${Number(nv.belief_order || 1)}:${nv.about_character_id ?? ''}:${String(nv.fact_key ?? c.field_key)}`;
+          })
+      );
+      for (const bc of proposal.belief_changes) {
+        const normalized = epistemic.normalizeBeliefChange(bid, {
+          change_kind: 'belief_update',
+          ...bc,
+          link_source_event: bc.source_event_id === undefined || bc.source_event_id === null || bc.source_event_id === '',
+          effective_chapter_id: bc.effective_chapter_id !== undefined && bc.effective_chapter_id !== null
+            ? bc.effective_chapter_id
+            : resolvedChapterId,
+          story_time_order: bc.story_time_order !== undefined && bc.story_time_order !== null
+            ? bc.story_time_order
+            : proposal.story_time_order,
+        });
+        const nv = normalized.new_value;
+        const bKey = `${Number(nv.character_id)}:${Number(nv.belief_order || 1)}:${nv.about_character_id ?? ''}:${String(nv.fact_key)}`;
+        if (!existingBeliefKeys.has(bKey)) {
+          existingBeliefKeys.add(bKey);
+          mergedChanges.push(normalized);
+        }
+      }
+    }
     const payload = {
       title: proposal.title,
       summary: proposal.summary,
-      chapter_id: proposal.chapter_id || (createdScene ? createdScene.chapter_id : null),
+      chapter_id: resolvedChapterId,
       scene_id: resolvedSceneId,
       story_time_order: proposal.story_time_order,
       story_time_label: proposal.story_time_label,
@@ -1186,7 +1238,7 @@ function acceptProposal(bookId, proposalId, options = {}) {
       origin: 'proposal',
       source_revision_hash: proposal.source_revision_hash,
       source_quote: proposal.source_quote,
-      changes: proposal.changes,
+      changes: mergedChanges,
       witnesses,
       causal_edges: resolvedCausalEdges,
     };
@@ -1198,22 +1250,17 @@ function acceptProposal(bookId, proposalId, options = {}) {
       ? ledger.correctEventInTransaction(bid, proposal.supersedes_event_id, payload, options.actor || 'author', commitOptions)
       : ledger.commitEventInTransaction(bid, payload, options.actor || 'author', commitOptions);
 
-    const materializedBeliefs = [];
-    if (Array.isArray(proposal.belief_changes) && proposal.belief_changes.length > 0) {
-      const epistemic = require('./epistemic');
-      for (const bc of proposal.belief_changes) {
-        materializedBeliefs.push(epistemic.upsertBelief(bid, {
-          ...bc,
-          source_event_id: result.event.id,
-          effective_chapter_id: bc.effective_chapter_id !== undefined && bc.effective_chapter_id !== null
-            ? bc.effective_chapter_id
-            : payload.chapter_id,
-          story_time_order: bc.story_time_order !== undefined && bc.story_time_order !== null
-            ? bc.story_time_order
-            : payload.story_time_order,
-        }));
-      }
-    }
+    const materializedBeliefs = mergedChanges.some(c => c.change_kind === 'belief_update')
+      ? db.all(
+        `SELECT cb.*, c.name AS character_name, ac.name AS about_character_name
+         FROM character_beliefs cb
+         JOIN characters c ON c.id = cb.character_id
+         LEFT JOIN characters ac ON ac.id = cb.about_character_id
+         WHERE cb.book_id = ? AND cb.last_event_id = ? AND cb.branch_id IS NULL
+         ORDER BY cb.id`,
+        [bid, result.event.id]
+      ).map(epistemic.decorateBelief)
+      : [];
 
     db.run(
       `UPDATE event_proposals

@@ -17,6 +17,7 @@ const { DomainError } = require('./errors');
 const SEVERITY_RANK = { high: 3, medium: 2, low: 1 };
 const SEVERITY_OF = {
   projection_mismatch: 'high',
+  belief_projection_mismatch: 'high',
   invalid_ref: 'high',
   stale_last_event: 'high',
   entity_projection_mismatch: 'high',
@@ -124,6 +125,77 @@ function collectProjectionIntegrity(bid, issues) {
       message: `投影存在残留值，但叙事重放应为空（字段 ${proj.field_key}）`,
       details: { reason: 'orphan_value', expected: null, actual: parse(proj.value_json), actual_event_id: proj.last_event_id },
     }));
+  }
+
+  // character_beliefs 投影一致性与水位校验
+  if (hasTable('character_beliefs')) {
+    const epistemic = require('./epistemic');
+    const expectedBeliefs = epistemic.computeExpectedBeliefs(bid);
+    const rawBeliefRows = db.all(
+      `SELECT id, character_id, belief_order, about_character_id, attributed_status,
+              fact_key, status, belief_claim, effective_chapter_id, updated_chapter_id,
+              story_time_order, version, last_event_id
+       FROM character_beliefs
+       WHERE book_id = ? AND branch_id IS NULL
+       ORDER BY id`,
+      [bid]
+    );
+    const { listChapterPositions } = require('./chapterNavigation');
+    const chapterRanks = new Map(
+      listChapterPositions(bid).map((ch, idx) => [Number(ch.id), ch.global_ordinal ?? idx + 1])
+    );
+    const activeBeliefs = epistemic.resolveActiveBeliefs(rawBeliefRows, chapterRanks);
+    const activeMap = new Map(activeBeliefs.map(row => [epistemic.beliefCompositeKey(row), row]));
+
+    for (const [key, exp] of expectedBeliefs) {
+      if (!characterIds.has(exp.character_id)) continue;
+      const proj = activeMap.get(key);
+      if (!proj) {
+        issues.push(mk('belief_projection_mismatch', {
+          character_id: exp.character_id,
+          field_key: exp.fact_key,
+          event_id: exp.last_event_id,
+          message: `角色认知重放应存在但投影缺失（${exp.fact_key}）`,
+          details: { reason: 'missing', expected: exp, actual: null },
+        }));
+        continue;
+      }
+      if (proj.status !== exp.status || (proj.attributed_status || null) !== (exp.attributed_status || null)) {
+        issues.push(mk('belief_projection_mismatch', {
+          character_id: exp.character_id,
+          field_key: exp.fact_key,
+          event_id: proj.last_event_id,
+          message: `角色认知投影状态与叙事重放不一致（${exp.fact_key}）`,
+          details: {
+            reason: 'status_mismatch',
+            expected_status: exp.status,
+            actual_status: proj.status,
+            expected_attributed_status: exp.attributed_status,
+            actual_attributed_status: proj.attributed_status || null,
+          },
+        }));
+      } else if (Number(proj.last_event_id || 0) !== Number(exp.last_event_id || 0)) {
+        issues.push(mk('stale_last_event', {
+          character_id: exp.character_id,
+          field_key: exp.fact_key,
+          event_id: proj.last_event_id,
+          message: `角色认知投影 last_event_id 非叙事序最后有效事件（${exp.fact_key}）`,
+          details: { projection: 'character_beliefs', expected_event_id: exp.last_event_id, actual_event_id: proj.last_event_id },
+        }));
+      }
+    }
+
+    for (const [key, proj] of activeMap) {
+      if (expectedBeliefs.has(key)) continue;
+      if (!characterIds.has(proj.character_id)) continue;
+      issues.push(mk('belief_projection_mismatch', {
+        character_id: proj.character_id,
+        field_key: proj.fact_key,
+        event_id: proj.last_event_id,
+        message: `角色认知投影存在残留记录，但叙事重放应为空（${proj.fact_key}）`,
+        details: { reason: 'orphan_belief', belief_id: proj.id, status: proj.status },
+      }));
+    }
   }
 }
 
@@ -444,6 +516,12 @@ function auditFingerprint(bid) {
     db.get("SELECT COUNT(*) AS n, COALESCE(SUM(last_event_id),0) AS s, COALESCE(SUM(LENGTH(value_json)),0) AS l FROM entity_state_values WHERE book_id = ?", [bid]),
     db.get("SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m, COALESCE(MAX(updated_at),'') AS u FROM world_rules WHERE book_id = ?", [bid]),
     db.get("SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m, COALESCE(MAX(updated_at),'') AS u FROM story_threads WHERE book_id = ?", [bid]),
+    hasTable('character_beliefs')
+      ? db.get("SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m, COALESCE(SUM(last_event_id),0) AS s, COALESCE(SUM(LENGTH(status) + LENGTH(COALESCE(attributed_status,'')) + LENGTH(belief_claim)),0) AS l, COALESCE(MAX(updated_at),'') AS u FROM character_beliefs WHERE book_id = ? AND branch_id IS NULL", [bid])
+      : null,
+    hasTable('event_witnesses')
+      ? db.get("SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS m, COALESCE(MAX(created_at),'') AS u FROM event_witnesses WHERE book_id = ? AND branch_id IS NULL", [bid])
+      : null,
   ].map(r => JSON.stringify(r)).join('|');
 }
 
