@@ -44,13 +44,27 @@ function hydrateRule(row) {
   };
 }
 
+function parseOptionalBoolean(value, field = 'enabled') {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    if (value === 0) return false;
+    if (value === 1) return true;
+  }
+  const normalized = String(value).trim().toLowerCase();
+  if (normalized === 'false' || normalized === '0') return false;
+  if (normalized === 'true' || normalized === '1') return true;
+  throw new DomainError('VALIDATION_ERROR', `${field} 必须是布尔值`, 400, { field });
+}
+
 function listRules(bookId, filters = {}) {
   const bid = ensureBook(bookId);
   const clauses = ['book_id = ?'];
   const params = [bid];
-  if (filters.enabled !== undefined) {
+  const enabled = parseOptionalBoolean(filters.enabled, 'enabled');
+  if (enabled !== undefined) {
     clauses.push('enabled = ?');
-    params.push(filters.enabled ? 1 : 0);
+    params.push(enabled ? 1 : 0);
   }
   if (filters.rule_type) {
     clauses.push('rule_type = ?');

@@ -517,6 +517,7 @@ function rebuildEntityStateProjectionInternal(bookId) {
 }
 
 function computeExpectedEntityStates(bookId) {
+  const { CHRONOLOGICAL_ORDER_SQL } = require('./storyLedger');
   const bid = ensureBook(bookId);
   const expected = new Map();
   const rows = db.all(
@@ -524,16 +525,14 @@ function computeExpectedEntityStates(bookId) {
      FROM story_events e
      LEFT JOIN chapters c ON c.id = e.chapter_id
      LEFT JOIN volumes v ON v.id = c.volume_id
+     LEFT JOIN scenes sc ON sc.id = e.scene_id
      JOIN story_event_changes ec
        ON ec.event_id = e.id AND ec.change_kind = 'world_entity_state'
      WHERE e.book_id = ?
-       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id)
+       AND e.branch_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL)
      ORDER BY
-       CASE WHEN e.chapter_id IS NULL THEN 1 ELSE 0 END,
-       COALESCE(v.sort_order, 2147483647),
-       COALESCE(c.sort_order, 2147483647),
-       e.narrative_sequence,
-       e.id,
+       ${CHRONOLOGICAL_ORDER_SQL},
        ec.sort_order,
        ec.id`,
     [bid]

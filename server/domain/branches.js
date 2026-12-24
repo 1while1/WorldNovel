@@ -186,6 +186,22 @@ function commitBranchEvent(bookId, branchId, input = {}, actor = 'author') {
   );
 }
 
+function getAllBranchDeltaEvents(bookId, branchId) {
+  const all = [];
+  let offset = 0;
+  while (true) {
+    const page = ledger.getTimelinePage(bookId, {
+      branch_id: branchId,
+      limit: 200,
+      offset,
+    });
+    all.push(...page.items);
+    if (!page.truncated || page.next_cursor === null || page.items.length === 0) break;
+    offset = page.next_cursor;
+  }
+  return all;
+}
+
 function listBranchEvents(bookId, branchId, filters = {}) {
   const branch = getBranch(bookId, branchId);
   return ledger.getTimelinePage(branch.book_id, { ...filters, branch_id: branch.id });
@@ -360,7 +376,7 @@ function diffBranchAgainstCanon(bookId, branchId, options = {}) {
     });
   }
 
-  const deltaEvents = ledger.getTimeline(branch.book_id, { branch_id: branch.id, limit: 200 });
+  const deltaEvents = getAllBranchDeltaEvents(branch.book_id, branch.id);
   const tombstonedEventIds = db.all(
     'SELECT canonical_event_id FROM branch_event_tombstones WHERE branch_id = ? ORDER BY canonical_event_id',
     [branch.id]
@@ -383,18 +399,54 @@ function diffBranchAgainstCanon(bookId, branchId, options = {}) {
 // 绝不直接写入正典 story_events 或修改 projection_watermarks，须由作者经标准提案流程采纳。
 function promoteBranchEvents(bookId, branchId, options = {}, actor = 'author') {
   const branch = getBranch(bookId, branchId);
-  const deltaEvents = ledger.getTimeline(branch.book_id, { branch_id: branch.id, limit: 200 });
+  const deltaEvents = getAllBranchDeltaEvents(branch.book_id, branch.id);
   const selectedIdSet = Array.isArray(options.event_ids) && options.event_ids.length > 0
     ? new Set(options.event_ids.map(id => positiveId(id, 'event_ids')))
     : null;
   const targets = selectedIdSet
     ? deltaEvents.filter(ev => selectedIdSet.has(Number(ev.id)))
     : deltaEvents;
-  if (!targets.length) {
+
+  const replacedCanonicalIds = new Set(
+    targets
+      .map(ev => ev.replaces_canonical_event_id)
+      .filter(id => id !== null && id !== undefined)
+      .map(Number)
+  );
+  const selectedTombstoneIdSet = Array.isArray(options.tombstone_event_ids) && options.tombstone_event_ids.length > 0
+    ? new Set(options.tombstone_event_ids.map(id => positiveId(id, 'tombstone_event_ids')))
+    : null;
+  const includeTombstones = options.include_tombstones !== false
+    && (!selectedIdSet || selectedTombstoneIdSet !== null || options.include_tombstones === true);
+  const tombstoneRows = includeTombstones
+    ? db.all(
+      `SELECT t.canonical_event_id, t.reason, e.title, e.summary, e.chapter_id, e.scene_id,
+              e.story_time_order, e.story_time_label, e.paragraph_index, e.narrative_sequence, e.importance
+       FROM branch_event_tombstones t
+       JOIN story_events e ON e.id = t.canonical_event_id AND e.book_id = t.book_id
+       WHERE t.book_id = ? AND t.branch_id = ?
+         AND e.branch_id IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM story_events s
+           WHERE s.supersedes_event_id = e.id AND s.branch_id IS NULL
+         )
+       ORDER BY t.canonical_event_id`,
+      [branch.book_id, branch.id]
+    ).filter(row => {
+      const cid = Number(row.canonical_event_id);
+      if (replacedCanonicalIds.has(cid)) return false;
+      if (selectedTombstoneIdSet && !selectedTombstoneIdSet.has(cid)) return false;
+      return true;
+    })
+    : [];
+
+  if (!targets.length && !tombstoneRows.length) {
     throw new DomainError('VALIDATION_ERROR', '没有可提升的分支增量事件', 400);
   }
   return db.transaction(() => {
     const createdProposals = [];
+    const createdBy = text(actor) || 'author';
+    const createdVia = `branch_promote:${branch.id}`;
     for (const ev of targets) {
       const prop = proposals.createProposalInTransaction(branch.book_id, {
         title: ev.title,
@@ -412,8 +464,8 @@ function promoteBranchEvents(bookId, branchId, options = {}, actor = 'author') {
         source_branch_id: branch.id,
         source_branch_event_id: ev.id,
         event_kind: ev.changes.length === 0 ? 'plot_event' : undefined,
-        created_by: text(actor) || 'author',
-        created_via: `branch_promote:${branch.id}`,
+        created_by: createdBy,
+        created_via: createdVia,
         changes: ev.changes.map(ch => ({
           change_kind: ch.change_kind,
           subject_ref: ch.subject_ref,
@@ -425,6 +477,32 @@ function promoteBranchEvents(bookId, branchId, options = {}, actor = 'author') {
       });
       createdProposals.push(prop);
     }
+    const retractionProposals = [];
+    for (const tomb of tombstoneRows) {
+      const cid = Number(tomb.canonical_event_id);
+      const prop = proposals.createProposalInTransaction(branch.book_id, {
+        title: `撤销：${tomb.title}`,
+        summary: text(tomb.reason)
+          || `由分支「${branch.name}」提升：撤销正典事件 #${cid}「${tomb.title}」，其状态变化不再生效。`,
+        chapter_id: tomb.chapter_id,
+        scene_id: tomb.scene_id,
+        story_time_order: tomb.story_time_order,
+        story_time_label: tomb.story_time_label || '',
+        paragraph_index: tomb.paragraph_index,
+        narrative_sequence: tomb.narrative_sequence,
+        importance: tomb.importance || 'normal',
+        source_type: 'manual',
+        supersedes_event_id: cid,
+        source_branch_id: branch.id,
+        event_kind: 'plot_event',
+        dedupe_key: `branch_tombstone:${branch.id}:${cid}`,
+        created_by: createdBy,
+        created_via: createdVia,
+        changes: [],
+      });
+      createdProposals.push(prop);
+      retractionProposals.push(prop);
+    }
     if (options.mark_promoted === true) {
       db.run(
         "UPDATE timeline_branches SET status = 'promoted', updated_at = ? WHERE id = ? AND book_id = ?",
@@ -434,6 +512,7 @@ function promoteBranchEvents(bookId, branchId, options = {}, actor = 'author') {
     return {
       branch: getBranch(branch.book_id, branch.id),
       proposals: createdProposals,
+      retraction_proposals: retractionProposals,
     };
   });
 }

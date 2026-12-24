@@ -115,7 +115,7 @@ router.delete('/:bookId/ledger/causal-edges/:edgeId', (req, res, next) => {
 
 router.get('/:bookId/ledger/events/:eventId/impact', (req, res, next) => {
   handle(res, next, () => ({
-    impact: causalGraph.getDownstreamImpact(req.params.bookId, req.params.eventId),
+    impact: causalGraph.getDownstreamImpact(req.params.bookId, req.params.eventId, req.query),
   }));
 });
 

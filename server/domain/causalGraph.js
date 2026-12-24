@@ -33,12 +33,47 @@ function ensureEventInBook(bookId, eventId, field) {
   return row;
 }
 
-function createsCycle(bookId, sourceEventId, targetEventId) {
-  // Adding edge source -> target creates a cycle iff source is reachable from target.
-  const allEdges = db.all(
-    'SELECT source_event_id, target_event_id FROM event_causal_edges WHERE book_id = ?',
-    [bookId]
+function loadScopedCausalEdges(bookId, branchId = null) {
+  if (branchId === null || branchId === undefined) {
+    return db.all(
+      `SELECT id, source_event_id, target_event_id, edge_type, branch_id, note
+       FROM event_causal_edges
+       WHERE book_id = ? AND branch_id IS NULL
+       ORDER BY id`,
+      [bookId]
+    );
+  }
+  return db.all(
+    `SELECT id, source_event_id, target_event_id, edge_type, branch_id, note
+     FROM event_causal_edges
+     WHERE book_id = ?
+       AND (branch_id IS NULL OR branch_id = ?)
+       AND source_event_id NOT IN (
+         SELECT canonical_event_id FROM branch_event_tombstones WHERE book_id = ? AND branch_id = ?
+       )
+       AND target_event_id NOT IN (
+         SELECT canonical_event_id FROM branch_event_tombstones WHERE book_id = ? AND branch_id = ?
+       )
+     ORDER BY id`,
+    [bookId, branchId, bookId, branchId, bookId, branchId]
   );
+}
+
+function resolveBranchScope(rootEvent, options = {}) {
+  if (options && options.branchId !== undefined) {
+    return positiveId(options.branchId, 'branch_id', true);
+  }
+  if (options && options.branch_id !== undefined) {
+    return positiveId(options.branch_id, 'branch_id', true);
+  }
+  return rootEvent && rootEvent.branch_id !== null && rootEvent.branch_id !== undefined
+    ? Number(rootEvent.branch_id)
+    : null;
+}
+
+function createsCycle(bookId, sourceEventId, targetEventId, branchId = null) {
+  // Adding edge source -> target creates a cycle iff source is reachable from target.
+  const allEdges = loadScopedCausalEdges(bookId, branchId);
   const adj = new Map();
   for (const edge of allEdges) {
     const s = Number(edge.source_event_id);
@@ -78,7 +113,7 @@ function createCausalEdgeInTransaction(bookId, input = {}) {
   if (branchId !== null && !db.get('SELECT id FROM timeline_branches WHERE id = ? AND book_id = ?', [branchId, bid])) {
     throw new DomainError('BRANCH_NOT_FOUND', '所属分支不存在', 404, { field: 'branch_id' });
   }
-  if (createsCycle(bid, source.id, target.id)) {
+  if (createsCycle(bid, source.id, target.id, branchId)) {
     throw new DomainError('CAUSAL_CYCLE_DETECTED', '添加该因果边会形成循环依赖', 409, {
       source_event_id: source.id,
       target_event_id: target.id,
@@ -159,14 +194,12 @@ function deleteCausalEdge(bookId, edgeId) {
   return { deleted: true, edge_id: id };
 }
 
-function getDownstreamImpact(bookId, eventId) {
+function getDownstreamImpact(bookId, eventId, options = {}) {
   const bid = ensureBook(bookId);
-  const rootId = ensureEventInBook(bid, eventId, 'event_id').id;
-  const allEdges = db.all(
-    `SELECT id, source_event_id, target_event_id, edge_type, branch_id, note
-     FROM event_causal_edges WHERE book_id = ? ORDER BY id`,
-    [bid]
-  );
+  const root = ensureEventInBook(bid, eventId, 'event_id');
+  const rootId = root.id;
+  const branchId = resolveBranchScope(root, options);
+  const allEdges = loadScopedCausalEdges(bid, branchId);
   const adj = new Map();
   for (const edge of allEdges) {
     const s = Number(edge.source_event_id);
@@ -206,32 +239,63 @@ function getDownstreamImpact(bookId, eventId) {
   }
   return {
     root_event_id: rootId,
+    branch_id: branchId,
     downstream_event_ids: downstreamIds,
     events,
     edges: traversedEdges,
   };
 }
 
-function flagDownstreamEvents(bookId, parentEventId, reason) {
+function flagDownstreamEvents(bookId, parentEventId, reason, options = {}) {
   const bid = ensureBook(bookId);
-  const impact = getDownstreamImpact(bid, parentEventId);
-  if (!impact.downstream_event_ids.length) return [];
-  const placeholders = impact.downstream_event_ids.map(() => '?').join(',');
+  const root = ensureEventInBook(bid, parentEventId, 'event_id');
+  const branchId = resolveBranchScope(root, options);
+  const impact = getDownstreamImpact(bid, parentEventId, { branchId });
+  const targetIds = branchId !== null
+    ? impact.events.filter(ev => Number(ev.branch_id) === branchId).map(ev => Number(ev.id))
+    : impact.events.filter(ev => ev.branch_id === null || ev.branch_id === undefined).map(ev => Number(ev.id));
+  if (!targetIds.length) return [];
+  const placeholders = targetIds.map(() => '?').join(',');
   const note = text(reason) || `因果前置事件 #${parentEventId} 已被修改或撤销`;
-  db.run(
-    `UPDATE story_events
-     SET causal_review_needed = 1,
-         causal_review_reason = CASE
-           WHEN causal_review_reason = '' THEN ?
-           WHEN instr(causal_review_reason, ?) > 0 THEN causal_review_reason
-           ELSE causal_review_reason || '; ' || ?
-         END
-     WHERE book_id = ?
-       AND id IN (${placeholders})
-       AND NOT EXISTS (SELECT 1 FROM story_events s WHERE s.supersedes_event_id = story_events.id)`,
-    [note, note, note, bid, ...impact.downstream_event_ids]
-  );
-  return impact.downstream_event_ids;
+  if (branchId !== null) {
+    db.run(
+      `UPDATE story_events
+       SET causal_review_needed = 1,
+           causal_review_reason = CASE
+             WHEN causal_review_reason = '' THEN ?
+             WHEN instr(causal_review_reason, ?) > 0 THEN causal_review_reason
+             ELSE causal_review_reason || '; ' || ?
+           END
+       WHERE book_id = ?
+         AND branch_id = ?
+         AND id IN (${placeholders})
+         AND NOT EXISTS (
+           SELECT 1 FROM story_events s
+           WHERE s.supersedes_event_id = story_events.id
+             AND (s.branch_id IS NULL OR s.branch_id = ?)
+         )`,
+      [note, note, note, bid, branchId, ...targetIds, branchId]
+    );
+  } else {
+    db.run(
+      `UPDATE story_events
+       SET causal_review_needed = 1,
+           causal_review_reason = CASE
+             WHEN causal_review_reason = '' THEN ?
+             WHEN instr(causal_review_reason, ?) > 0 THEN causal_review_reason
+             ELSE causal_review_reason || '; ' || ?
+           END
+       WHERE book_id = ?
+         AND branch_id IS NULL
+         AND id IN (${placeholders})
+         AND NOT EXISTS (
+           SELECT 1 FROM story_events s
+           WHERE s.supersedes_event_id = story_events.id AND s.branch_id IS NULL
+         )`,
+      [note, note, note, bid, ...targetIds]
+    );
+  }
+  return targetIds;
 }
 
 function clearCausalReviewFlag(bookId, eventId) {
