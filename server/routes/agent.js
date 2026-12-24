@@ -24,6 +24,12 @@ const {
   SNAPSHOT_BUDGET_ENV,
 } = require('../agent/token-budget');
 const { compressConversation, getCompressionRatio } = require('../conversations/compression');
+const {
+  narrativeScope,
+  extractScopeOptions,
+  hasScopeOptions,
+  parseAndValidateScopeParams,
+} = require('../domain/narrativeScope');
 
 const compactingConversations = new Set();
 
@@ -37,6 +43,60 @@ function parsePositiveInt(value) {
     const n = Number(trimmed);
     return Number.isInteger(n) && n > 0 ? n : null;
   }
+  return null;
+}
+
+function extractChapterId(input) {
+  if (!input || typeof input !== 'object') return null;
+  const nestedScope = input.scope && typeof input.scope === 'object' ? input.scope : null;
+  const nestedNarrative = input.narrativeScope && typeof input.narrativeScope === 'object'
+    ? input.narrativeScope
+    : (input.narrative_scope && typeof input.narrative_scope === 'object' ? input.narrative_scope : null);
+  const candidates = [
+    input.chapterId,
+    input.chapter_id,
+    nestedScope && nestedScope.chapterId,
+    nestedScope && nestedScope.chapter_id,
+    nestedNarrative && nestedNarrative.chapterId,
+    nestedNarrative && nestedNarrative.chapter_id,
+  ];
+  for (const c of candidates) {
+    const id = parsePositiveInt(c);
+    if (id != null) return id;
+  }
+  return null;
+}
+
+function persistRunScope(runId, { chapterId = null, scopeOptions = {} } = {}) {
+  if (!runId) return;
+  const clean = { ...extractScopeOptions(scopeOptions) };
+  const ch = parsePositiveInt(chapterId);
+  if (ch) clean.chapterId = ch;
+  if (!ch && !hasScopeOptions(clean)) return;
+  try {
+    runSvc.appendRunEvent(runId, {
+      type: 'phase',
+      payload: { kind: 'narrative_scope', scope: clean },
+    });
+  } catch (_) { /* scope persistence failure must not block run */ }
+}
+
+function loadPersistedRunScope(runId) {
+  if (!runId) return null;
+  try {
+    const rows = db.all(
+      "SELECT payload_json FROM agent_run_events WHERE run_id = ? AND type = 'phase' ORDER BY seq DESC",
+      [String(runId)]
+    );
+    for (const row of rows) {
+      try {
+        const payload = JSON.parse(row.payload_json || '{}');
+        if (payload && payload.kind === 'narrative_scope' && payload.scope && typeof payload.scope === 'object') {
+          return payload.scope;
+        }
+      } catch (_) { /* ignore malformed */ }
+    }
+  } catch (_) { /* ignore */ }
   return null;
 }
 
@@ -69,7 +129,9 @@ function agentSnapshotTokenBudget(options = {}) {
   }).snapshotBudget;
 }
 
-async function buildBookSnapshotText(bookId, query, { chapterId, snapshotTokenBudget, maxSnapshotTokens } = {}) {
+async function buildBookSnapshotText(bookId, query, options = {}) {
+  const { chapterId, snapshotTokenBudget, maxSnapshotTokens, onScopeResolved } = options || {};
+  const scopeOpts = extractScopeOptions(options);
   const numericBookId = Number(bookId);
   if (!Number.isInteger(numericBookId) || numericBookId <= 0) return null;
   const effectiveBudget = snapshotTokenBudget !== undefined ? Math.floor(Number(snapshotTokenBudget)) : agentSnapshotTokenBudget();
@@ -83,10 +145,18 @@ async function buildBookSnapshotText(bookId, query, { chapterId, snapshotTokenBu
   const headerTokens = estimateTokens(header);
   if (effectiveBudget <= headerTokens) return null;
   const context = require('../context');
-  const assembled = await context.assembleDetailed({
-    book, chapterId: Number(chapterId) > 0 ? Number(chapterId) : null, db,
-    query: query || '', systemTokenBudget: Math.max(1, effectiveBudget - headerTokens),
-  });
+  const ctx = {
+    book,
+    chapterId: Number(chapterId) > 0 ? Number(chapterId) : null,
+    db,
+    query: query || '',
+    systemTokenBudget: Math.max(1, effectiveBudget - headerTokens),
+    ...scopeOpts,
+  };
+  const assembled = await context.assembleDetailed(ctx);
+  if (typeof onScopeResolved === 'function') {
+    onScopeResolved(ctx.narrativeScope || null);
+  }
   let snapshot = `${header}${assembled.text}`;
   const hardCap = maxSnapshotTokens !== undefined ? Math.floor(Number(maxSnapshotTokens)) : effectiveBudget;
   if (Number.isFinite(hardCap) && hardCap > 0 && estimateTokens(snapshot) > hardCap) {
@@ -95,24 +165,37 @@ async function buildBookSnapshotText(bookId, query, { chapterId, snapshotTokenBu
   return snapshot;
 }
 
-async function assembleAgentModelMessages(ctx, newContent, {
-  chapterId,
-  mode = 'discuss',
-  bookId = null,
-  isResumeEvent = false,
-  snapshotQuery = null,
-  model = null,
-  contextWindow = null,
-} = {}) {
+async function assembleAgentModelMessages(ctx, newContent, options = {}) {
+  const {
+    chapterId,
+    mode = 'discuss',
+    bookId = null,
+    isResumeEvent = false,
+    snapshotQuery = null,
+    model = null,
+    contextWindow = null,
+  } = options || {};
+  const scopeOpts = extractScopeOptions(options);
   const snapshotBookId = ctx.conversation.scope === 'book' && Number(ctx.conversation.book_id) > 0
     ? Number(ctx.conversation.book_id)
     : (isResumeEvent && Number(bookId) > 0 ? Number(bookId) : 0);
+
+  const effectiveBookId = snapshotBookId || parsePositiveInt(bookId);
+  const effectiveChapterId = parsePositiveInt(chapterId);
+  let resolvedScope = null;
+  if (effectiveBookId && (effectiveChapterId || hasScopeOptions(scopeOpts))) {
+    try {
+      resolvedScope = narrativeScope(effectiveBookId, effectiveChapterId, null, scopeOpts);
+    } catch (_) {
+      resolvedScope = null;
+    }
+  }
 
   const factRows = ctx.messages.filter(m => m.tools_json);
   let factText = '';
   if (factRows.length) {
     const factBookId = ctx.conversation.scope === 'book' ? Number(ctx.conversation.book_id) : 0;
-    factText = historyFacts(factRows, factBookId, null) || '';
+    factText = historyFacts(factRows, factBookId, resolvedScope) || '';
   }
   const summaries = extractHistorySummaries(ctx.messages);
 
@@ -143,6 +226,8 @@ async function assembleAgentModelMessages(ctx, newContent, {
       chapterId,
       snapshotTokenBudget: budget.snapshotBudget,
       maxSnapshotTokens: budget.remainingBudget,
+      ...scopeOpts,
+      onScopeResolved: (scope) => { if (scope) resolvedScope = scope; },
     });
     if (snapshot) {
       systemBlocks.push(snapshot);
@@ -158,6 +243,7 @@ async function assembleAgentModelMessages(ctx, newContent, {
   return {
     systemBlocks,
     messages,
+    narrativeScope: resolvedScope,
     budget: {
       ...budget,
       actualSnapshotTokens,
@@ -252,7 +338,7 @@ function rejectClientHistory(body) {
 // agent_run_events（运行行+终态已可追溯；事件表先服务写作入口，见台账口径说明）。
 // S3-02：conversationId 落 agent_runs.conversation_id；onRunStart 在占位成功后回调
 // （幂等/忙时不回调——用户消息与系统事件只在真实新运行时落会话，重放不重复写入）。
-async function runAgentCoordinated(messages, res, { conversationId, sessionKey, mode, bookId, resumeActionId, requestId, settledAction, verifiedWrite, onRunStart, readBookId, readChapterId, systemBlocks, historyBudget }) {
+async function runAgentCoordinated(messages, res, { conversationId, sessionKey, mode, bookId, resumeActionId, requestId, settledAction, verifiedWrite, onRunStart, readBookId, readChapterId, systemBlocks, historyBudget, narrativeScope: activeNarrativeScope, scopeOptions }) {
   const existing = runSvc.findRunByRequest(sessionKey, requestId);
   if (existing) {
     return res.status(runSvc.ACTIVE_STATUSES.includes(existing.status) ? 202 : 200)
@@ -279,6 +365,7 @@ async function runAgentCoordinated(messages, res, { conversationId, sessionKey, 
       return res.status(runSvc.ACTIVE_STATUSES.includes(started.run.status) ? 202 : 200)
         .json({ runId: started.run.id, status: started.run.status, duplicate: true, sessionKey });
     }
+    persistRunScope(runId, { chapterId: readChapterId, scopeOptions });
     // 占位成功（新运行）：落会话消息（用户输入 / 系统事件）。失败则放锁报错，不跑模型。
     if (typeof onRunStart === 'function') {
       try {
@@ -342,6 +429,13 @@ async function runAgentCoordinated(messages, res, { conversationId, sessionKey, 
       // 只在作者明确要求本轮实际重读时用得上；global 会话无书归属 → 由核验给出范围歧义状态。
       bookId: effectiveBookId,
       chapterId: parsePositiveInt(readChapterId),
+      narrativeScope: activeNarrativeScope || null,
+      branchId: scopeOptions?.branchId ?? activeNarrativeScope?.branchId ?? null,
+      sceneId: scopeOptions?.sceneId ?? activeNarrativeScope?.sceneId ?? null,
+      viewerCharacterId: activeNarrativeScope?.viewerCharacterId ?? scopeOptions?.viewerCharacterId ?? scopeOptions?.povCharacterId ?? null,
+      povCharacterId: scopeOptions?.povCharacterId ?? null,
+      epistemicMode: activeNarrativeScope?.epistemicMode ?? scopeOptions?.epistemicMode ?? null,
+      storyTimeOrder: activeNarrativeScope?.storyTimeOrder ?? scopeOptions?.storyTimeOrder ?? null,
       systemBlocks,
       // 控制态裁决（watchdog 到期/截断/失败）即刻落 run 行——不依赖 pipe 返回（abort 后
       // SDK 的 pipe 可能整体悬挂，HTTP 实测）也不依赖连接关闭（G2 审查 P2-2）；
@@ -407,10 +501,14 @@ router.post('/chat', async (req, res, next) => {
     // 服务端历史组装：统一预算分配 + 书资料快照（时序边界）+ 可信工具证据 + 预算裁剪历史
     const ctx = conversationSvc.getConversationContext({ conversationId: conv.id });
     const convBookId = conv.scope === 'book' ? parsePositiveInt(conv.book_id) : null;
-    const { systemBlocks, messages, budget } = await assembleAgentModelMessages(ctx, content, {
-      chapterId: req.body.chapterId,
+    const effectiveBookId = convBookId || bookId;
+    const effectiveChapterId = extractChapterId(req.body);
+    const scopeOptions = parseAndValidateScopeParams(effectiveBookId, req.body, { chapterId: effectiveChapterId });
+    const { systemBlocks, messages, budget, narrativeScope: resolvedScope } = await assembleAgentModelMessages(ctx, content, {
+      chapterId: effectiveChapterId,
       mode,
-      bookId: convBookId || bookId,
+      bookId: effectiveBookId,
+      ...scopeOptions,
     });
     await runAgentCoordinated(messages, res, {
       conversationId: conv.id,
@@ -419,9 +517,11 @@ router.post('/chat', async (req, res, next) => {
       bookId,
       systemBlocks,
       historyBudget: budget.effectiveHistoryBudget,
+      narrativeScope: resolvedScope,
+      scopeOptions,
       // S5-02 / R01：重读要求的解析范围＝会话书归属（book 会话）或本轮执行绑定书 + 时序边界章
-      readBookId: convBookId || bookId,
-      readChapterId: req.body.chapterId,
+      readBookId: effectiveBookId,
+      readChapterId: effectiveChapterId,
       requestId: req.body.request_id ? String(req.body.request_id).slice(0, 128) : runSvc.newRunId(),
       onRunStart: (runId) => {
         conversationSvc.appendMessage({ conversationId: conv.id, role: 'user', content, source: 'agent', runId });
@@ -608,12 +708,24 @@ router.post('/actions/:confirmationId/resume', async (req, res, next) => {
     const snapshotQuery = (lastUserMsg && typeof lastUserMsg.content === 'string' && lastUserMsg.content) || action.name || '';
     const resumeActionBookId = parsePositiveInt(action.bookId);
     const resumeConvBookId = conv.scope === 'book' ? parsePositiveInt(conv.book_id) : null;
-    const { systemBlocks, messages: resumeMessages, budget } = await assembleAgentModelMessages(ctx, resumeEnvelope, {
-      chapterId: req.body.chapterId,
+    const effectiveResumeBookId = resumeActionBookId || resumeConvBookId;
+    const persistedScope = loadPersistedRunScope(action.runId) || {};
+    const explicitResumeChapterId = extractChapterId(req.body);
+    const effectiveResumeChapterId = explicitResumeChapterId ?? parsePositiveInt(persistedScope.chapterId) ?? null;
+    const mergedRawResumeScope = {
+      ...extractScopeOptions(persistedScope),
+      ...extractScopeOptions(req.body),
+    };
+    const scopeOptions = parseAndValidateScopeParams(effectiveResumeBookId, mergedRawResumeScope, {
+      chapterId: effectiveResumeChapterId,
+    });
+    const { systemBlocks, messages: resumeMessages, budget, narrativeScope: resolvedScope } = await assembleAgentModelMessages(ctx, resumeEnvelope, {
+      chapterId: effectiveResumeChapterId,
       mode: 'execute',
-      bookId: resumeActionBookId || resumeConvBookId,
+      bookId: effectiveResumeBookId,
       isResumeEvent: true,
       snapshotQuery,
+      ...scopeOptions,
     });
     // 续跑可再发起写工具（走确认），按执行类运行绑定该书写锁
     await runAgentCoordinated(resumeMessages, res, {
@@ -623,8 +735,11 @@ router.post('/actions/:confirmationId/resume', async (req, res, next) => {
       bookId: resumeActionBookId,
       systemBlocks,
       historyBudget: budget.effectiveHistoryBudget,
+      narrativeScope: resolvedScope,
+      scopeOptions,
       // S5-02 / R01：续跑同口径提供解析范围（续跑输入是系统事件信封，不会生成重读要求）
-      readBookId: resumeActionBookId || resumeConvBookId,
+      readBookId: effectiveResumeBookId,
+      readChapterId: effectiveResumeChapterId,
       resumeActionId: action.id,
       requestId: req.body.request_id ? String(req.body.request_id).slice(0, 128) : runSvc.newRunId(),
       settledAction: { id: action.id, name: action.name, status: action.status },

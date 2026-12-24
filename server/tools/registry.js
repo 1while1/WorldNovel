@@ -8,7 +8,13 @@ const threads = require('../domain/threads');
 const backfill = require('../domain/backfill');
 const stateAudit = require('../domain/stateAudit');
 const { searchEvidence } = require('../evidence/search');
-const { narrativeScope } = require('../domain/narrativeScope');
+const {
+  narrativeScope,
+  isCanonicalEventIncludedInBranch,
+  extractScopeOptions,
+  hasScopeOptions,
+} = require('../domain/narrativeScope');
+const { listChapterPositions } = require('../domain/chapterNavigation');
 const { isEventVisibleToViewer, isRelationVisibleToViewer } = require('../domain/epistemic');
 const disclosureGate = require('../domain/disclosureGate');
 const llm = require('../llm');
@@ -57,28 +63,121 @@ function normalizeToolChanges(changes) {
 }
 
 function resolveToolScope(context, overrideChapterId = undefined) {
-  if (context.narrativeScope) return context.narrativeScope;
+  if (context.narrativeScope) {
+    if (overrideChapterId === undefined || overrideChapterId === null) {
+      return context.narrativeScope;
+    }
+    const targetChapterId = Number(overrideChapterId);
+    if (context.narrativeScope.chapterId != null && targetChapterId === Number(context.narrativeScope.chapterId)) {
+      return context.narrativeScope;
+    }
+    // 禁止工具参数突破当前活跃叙事边界（不允许向后窥视未来章节）
+    if (context.narrativeScope.allowedIdSet && !context.narrativeScope.allowedIdSet.has(targetChapterId)) {
+      return context.narrativeScope;
+    }
+    return narrativeScope(context.bookId, targetChapterId, null, {
+      branchId: context.narrativeScope.branchId ?? undefined,
+      viewerCharacterId: context.narrativeScope.viewerCharacterId ?? undefined,
+      epistemicMode: context.narrativeScope.epistemicMode ?? undefined,
+      storyTimeOrder: context.narrativeScope.storyTimeOrder ?? undefined,
+    });
+  }
+  const scopeOpts = extractScopeOptions(context);
   const chapterId = overrideChapterId !== undefined
     ? overrideChapterId
     : (context.chapterId ?? null);
-  const viewerCharacterId = context.viewerCharacterId ?? null;
-  const epistemicMode = context.epistemicMode || (viewerCharacterId != null ? 'pov' : undefined);
-  if (chapterId == null && viewerCharacterId == null) return null;
-  return narrativeScope(context.bookId, chapterId, null, {
-    viewerCharacterId,
-    epistemicMode,
-  });
+  if (chapterId == null && !hasScopeOptions(scopeOpts)) return null;
+  return narrativeScope(context.bookId, chapterId, null, scopeOpts);
 }
 
-function isEventInScope(event, scope) {
+function createScopeCheckHelpers(bookId) {
+  let chapterRankById = null;
+  const sceneTimeCache = new Map();
+  return {
+    getChapterRankById() {
+      if (!chapterRankById) {
+        const positions = listChapterPositions(bookId);
+        chapterRankById = new Map(positions.map((ch, idx) => [Number(ch.id), ch.global_ordinal ?? idx + 1]));
+      }
+      return chapterRankById;
+    },
+    getSceneStoryTimeOrder(sceneId) {
+      if (sceneId == null) return null;
+      const key = Number(sceneId);
+      if (sceneTimeCache.has(key)) return sceneTimeCache.get(key);
+      const row = db.get('SELECT story_time_order FROM scenes WHERE id = ? AND book_id = ?', [key, bookId]);
+      const val = row && row.story_time_order !== undefined && row.story_time_order !== null
+        ? Number(row.story_time_order)
+        : null;
+      sceneTimeCache.set(key, val);
+      return val;
+    },
+  };
+}
+
+function isEventInScope(event, scope, helpers = null) {
   if (!scope) return true;
   if (scope.allowedIdSet && event.chapter_id != null && !scope.allowedIdSet.has(Number(event.chapter_id))) {
     return false;
+  }
+  const evtBranchId = event.branch_id != null ? Number(event.branch_id) : null;
+  if (scope.branchId != null) {
+    if (evtBranchId != null && evtBranchId !== Number(scope.branchId)) {
+      return false;
+    }
+    if (evtBranchId == null && scope.branchOverlay) {
+      const rankMap = helpers
+        ? helpers.getChapterRankById()
+        : createScopeCheckHelpers(scope.bookId).getChapterRankById();
+      if (!isCanonicalEventIncludedInBranch(event, scope.branchOverlay, rankMap)) {
+        return false;
+      }
+    }
+  } else if (evtBranchId != null) {
+    return false;
+  }
+  if (scope.storyTimeOrder !== undefined && scope.storyTimeOrder !== null) {
+    let effTime = event.story_time_order !== undefined && event.story_time_order !== null
+      ? Number(event.story_time_order)
+      : null;
+    if (effTime == null && event.scene_id != null) {
+      const h = helpers || createScopeCheckHelpers(scope.bookId);
+      effTime = h.getSceneStoryTimeOrder(event.scene_id);
+    }
+    if (effTime != null && effTime > Number(scope.storyTimeOrder)) {
+      return false;
+    }
   }
   if (scope.epistemicMode === 'pov' && scope.epistemic) {
     return isEventVisibleToViewer(event.id, scope.epistemic);
   }
   return true;
+}
+
+function getScopedTimelineEvents(bookId, args, scope) {
+  const helpers = createScopeCheckHelpers(bookId);
+  const baseArgs = { ...args, limit: 200, offset: 0 };
+  delete baseArgs.branch_id;
+  let combined = ledger.getTimeline(bookId, baseArgs);
+  if (scope && scope.branchId != null) {
+    const branchEvents = ledger.getTimeline(bookId, { ...baseArgs, branch_id: scope.branchId });
+    if (branchEvents.length) {
+      const byId = new Map();
+      for (const evt of combined) byId.set(Number(evt.id), evt);
+      for (const evt of branchEvents) byId.set(Number(evt.id), evt);
+      const rankMap = helpers.getChapterRankById();
+      combined = [...byId.values()].sort((a, b) => {
+        const ra = a.chapter_id != null ? (rankMap.get(Number(a.chapter_id)) ?? 2147483647) : 2147483647;
+        const rb = b.chapter_id != null ? (rankMap.get(Number(b.chapter_id)) ?? 2147483647) : 2147483647;
+        if (ra !== rb) return ra - rb;
+        const na = Number(a.narrative_order || 0);
+        const nb = Number(b.narrative_order || 0);
+        if (na !== nb) return na - nb;
+        return Number(a.id) - Number(b.id);
+      });
+    }
+  }
+  return combined.filter(evt => isEventInScope(evt, scope, helpers));
 }
 
 function filterEventChangesForScope(changes, scope) {
@@ -211,9 +310,10 @@ for (const schema of bookTools.SCHEMAS) {
     inputSchema: fn.parameters || objectSchema(),
     profiles: ['writing', 'agent'],
     execute: async context => {
+      const readChapterId = context.chapterId ?? context.args?.chapterId ?? context.args?.chapter_id ?? null;
       const readOptions = {
-        chapterId: context.chapterId ?? context.args?.chapterId ?? context.args?.chapter_id ?? null,
-        narrativeScope: context.narrativeScope || null,
+        chapterId: readChapterId,
+        narrativeScope: mutation === 'read' ? resolveToolScope(context, readChapterId) : (context.narrativeScope || null),
       };
       const result = mutation === 'read'
         ? bookTools.executeRead(context.bookId, fn.name, context.args, readOptions)
@@ -257,8 +357,11 @@ native({
       topK: context.args.top_k,
       excludeChapterId: context.args.exclude_chapter_id,
       chapterId,
-      viewerCharacterId: context.viewerCharacterId,
-      epistemicMode: context.epistemicMode,
+      branchId: scope?.branchId ?? context.branchId,
+      sceneId: scope?.sceneId ?? context.sceneId,
+      storyTimeOrder: scope?.storyTimeOrder ?? context.storyTimeOrder,
+      viewerCharacterId: scope?.viewerCharacterId ?? context.viewerCharacterId,
+      epistemicMode: scope?.epistemicMode ?? context.epistemicMode,
       narrativeScope: scope,
     });
     if (scope && scope.epistemicMode === 'pov' && scope.epistemic && result && Array.isArray(result.hits)) {
@@ -319,8 +422,7 @@ native({
       return true;
     });
     const visibleRelations = getScopedRelations(context.bookId, targetId, {}, scope);
-    const visibleEvents = ledger.getTimeline(context.bookId, { character_id: targetId, limit: 200, offset: 0 })
-      .filter(evt => isEventInScope(evt, scope));
+    const visibleEvents = getScopedTimelineEvents(context.bookId, { character_id: targetId }, scope);
     const visibleThreads = filterThreadsForScope(
       context.bookId,
       threads.listThreads(context.bookId, { character_id: targetId }),
@@ -374,9 +476,7 @@ native({
     if (!scope) return ledger.getTimelinePage(context.bookId, context.args);
     const limit = Math.max(1, Math.min(200, Number(context.args.limit) || 50));
     const offset = Math.max(0, Math.floor(Number(context.args.offset) || 0));
-    const all = ledger.getTimeline(context.bookId, { ...context.args, limit: 200, offset: 0 });
-    const visible = all
-      .filter(evt => isEventInScope(evt, scope))
+    const visible = getScopedTimelineEvents(context.bookId, context.args, scope)
       .map(evt => ({ ...evt, changes: filterEventChangesForScope(evt.changes, scope) }));
     const items = visible.slice(offset, offset + limit);
     const consumed = offset + items.length;
@@ -966,7 +1066,16 @@ agentRead({
   inputSchema: objectSchema({ question: string, chapter_id: integer }, ['question']),
   execute: async context => {
     const book = db.get('SELECT * FROM books WHERE id = ?', [context.bookId]);
-    return llm.consult(book, context.args.question, context.args.chapter_id || null);
+    const chapterId = context.args.chapter_id || context.chapterId || null;
+    const scope = resolveToolScope(context, chapterId ?? undefined);
+    const consultOptions = scope ? {
+      branchId: scope.branchId ?? undefined,
+      sceneId: scope.sceneId ?? undefined,
+      viewerCharacterId: scope.viewerCharacterId ?? undefined,
+      epistemicMode: scope.epistemicMode ?? undefined,
+      storyTimeOrder: scope.storyTimeOrder ?? undefined,
+    } : extractScopeOptions(context);
+    return llm.consult(book, context.args.question, chapterId, consultOptions);
   },
 });
 

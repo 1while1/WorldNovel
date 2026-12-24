@@ -53,9 +53,9 @@
   2. **路由与工具贯通**：`server/routes/chat.js`（`/chat`、`/chat/stream`、`/context-breakdown`）与 `server/routes/agent.js`（`/chat`、`buildBookSnapshotText`）统一校验并透传 `{ sceneId, povCharacterId, viewerCharacterId, epistemicMode, branchId }`，并在 `executeTool` 上下文中继承同一 `narrativeScope`。
   3. **前端写作/Agent 控件**：在写作对话栏（`ChatWorkspace.jsx` / `ChatPanel.jsx` + `frontend/lib/chat-transport.js`）与 `AgentScopeBar.jsx` 增加可选的「场景 / 视角（全知或指定 POV 人物）/ 分支」选择器，默认保持「全知 + 主干」以保证向后兼容。
 - **验收标准**：
-  - [ ] 向 `POST /api/books/:bookId/chat/stream` 与 `POST /api/agent/chat` 传入 `epistemicMode: 'pov'` + `viewerCharacterId`（或绑定含 `pov_character_id` 的 `sceneId`）时，`context-breakdown` 与实际系统提示词中**0 条**该角色未知的受控秘密或未目击事件泄漏；
-  - [ ] 传入 `branchId` 时，主写作检索与上下文注入反映该分支的事件与 `branch_event_tombstones` 墓碑屏蔽效果，且不污染主干；
-  - [ ] 未传上述字段的旧请求与前端默认状态保持 100% 行为兼容，所有既有聊天与 Agent 集成测试通过。
+  - [x] 向 `POST /api/books/:bookId/chat/stream` 与 `POST /api/agent/chat` 传入 `epistemicMode: 'pov'` + `viewerCharacterId`（或绑定含 `pov_character_id` 的 `sceneId`）时，`context-breakdown` 与实际系统提示词中**0 条**该角色未知的受控秘密或未目击事件泄漏；
+  - [x] 传入 `branchId` 时，主写作检索与上下文注入反映该分支的事件与 `branch_event_tombstones` 墓碑屏蔽效果，且不污染主干；
+  - [x] 未传上述字段的旧请求与前端默认状态保持 100% 行为兼容，所有既有聊天与 Agent 集成测试通过。
 
 ---
 
@@ -236,7 +236,7 @@
 | Step | 对应阶段 | 对应缺口 | 核心交付物 | 关键涉及模块 | 状态 |
 |---|---|---|---|---|---|
 | **Step 0** | 基线规划 | 缺口 7 | 核验 `dev@e7c5f64` 现状，创建 `docs/world-model-gaps.md` 并在 `docs/world-model-blueprint.md` 补充 Phase 5–7 路线图 | `docs/world-model-gaps.md`, `docs/world-model-blueprint.md` | `[x]` |
-| **Step 1** | Phase 5 | 缺口 1 | 主写作链路（Chat/Agent/LLM/Context）与前端写作 UI 端到端接入 `sceneId`、`povCharacterId`/`viewerCharacterId`、`epistemicMode`、`branchId` | `server/routes/chat.js`, `server/routes/agent.js`, `server/llm.js`, `server/context/index.js`, `server/context/providers/scene.js`, `server/domain/narrativeScope.js`, `frontend/lib/chat-transport.js`, `frontend/components/AgentScopeBar.jsx`, `frontend/components/ChatPanel.jsx` | `[ ]` |
+| **Step 1** | Phase 5 | 缺口 1 | 主写作链路（Chat/Agent/LLM/Context）与前端写作 UI 端到端接入 `sceneId`、`povCharacterId`/`viewerCharacterId`、`epistemicMode`、`branchId` | `server/routes/chat.js`, `server/routes/agent.js`, `server/llm.js`, `server/context/index.js`, `server/context/providers/scene.js`, `server/domain/narrativeScope.js`, `frontend/lib/chat-transport.js`, `frontend/components/AgentScopeBar.jsx`, `frontend/components/ChatPanel.jsx` | `[x]`（PR #49 / #50 + Wave 2 路由与工具贯通） |
 | **Step 2** | Phase 5 | 缺口 2 | 全本体自动抽取升级：支持 `world_entity_state`、`thread_transition`、`plot_event` 及 `scenes`/`event_witnesses`/`character_beliefs`/`event_causal_edges` 候选提案 | `server/domain/chapterSummaryProposals.js`, `server/domain/proposals.js`, `server/domain/backfill.js` | `[ ]` |
 | **Step 3** | Phase 6 | 缺口 3 | 新增 `world_entity_links` M2M 关系表/API/UI/GraphRAG 接入，并在 `worldRules.js` 实现安全的声明式 `custom_guard` 运行时求值器 | `server/migrations/041+`, `server/domain/worldEntities.js`, `server/domain/worldRules.js`, `server/routes/world.js`, `server/evidence/graphRag.js`, `frontend/components/WorldOntologyPanel.jsx` | `[ ]` |
 | **Step 4** | Phase 6 | 缺口 4 | `character_beliefs` 全面事件溯源（`belief_update` 变更类型 + 投影重建 + 分支隔离）与二阶心智理论（`belief_order = 2`, `about_character_id`） | `server/migrations/042+`, `server/domain/epistemic.js`, `server/domain/proposals.js`, `server/domain/storyLedger.js`, `server/routes/epistemic.js`, `frontend/components/EpistemicInspectorPanel.jsx` | `[ ]` |

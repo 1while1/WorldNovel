@@ -343,6 +343,7 @@ function narrativeScope(bookId, chapterId, positions, options = {}) {
 
   return {
     ...chapterScope,
+    bookId: Number(bookId),
     branchId,
     branch: branchOverlay ? branchOverlay.branch : null,
     branchOverlay,
@@ -561,6 +562,144 @@ function getAsOfState(bookId, query) {
   return require('./temporalState').getAsOfState(bookId, query);
 }
 
+function pickFirstDefined(...values) {
+  for (const v of values) {
+    if (v !== undefined && v !== null && v !== '') return v;
+  }
+  return undefined;
+}
+
+function extractScopeOptions(input) {
+  if (!input || typeof input !== 'object') return {};
+  const nestedScope = input.scope && typeof input.scope === 'object' && !Array.isArray(input.scope) ? input.scope : null;
+  const nestedNarrative = input.narrativeScope && typeof input.narrativeScope === 'object' && !Array.isArray(input.narrativeScope)
+    ? input.narrativeScope
+    : (input.narrative_scope && typeof input.narrative_scope === 'object' && !Array.isArray(input.narrative_scope)
+      ? input.narrative_scope
+      : null);
+  const pick = (camel, snake) => pickFirstDefined(
+    input[camel],
+    input[snake],
+    nestedScope && nestedScope[camel],
+    nestedScope && nestedScope[snake],
+    nestedNarrative && nestedNarrative[camel],
+    nestedNarrative && nestedNarrative[snake]
+  );
+
+  const out = {};
+  const branchId = pick('branchId', 'branch_id');
+  if (branchId !== undefined) out.branchId = branchId;
+  const sceneId = pick('sceneId', 'scene_id');
+  if (sceneId !== undefined) out.sceneId = sceneId;
+  const viewerCharacterId = pick('viewerCharacterId', 'viewer_character_id');
+  if (viewerCharacterId !== undefined) out.viewerCharacterId = viewerCharacterId;
+  const povCharacterId = pick('povCharacterId', 'pov_character_id');
+  if (povCharacterId !== undefined) out.povCharacterId = povCharacterId;
+  const epistemicMode = pick('epistemicMode', 'epistemic_mode');
+  if (epistemicMode !== undefined) out.epistemicMode = epistemicMode;
+  const storyTimeOrder = pick('storyTimeOrder', 'story_time_order');
+  if (storyTimeOrder !== undefined) out.storyTimeOrder = storyTimeOrder;
+  return out;
+}
+
+function hasScopeOptions(opts) {
+  if (!opts || typeof opts !== 'object') return false;
+  return [
+    opts.branchId,
+    opts.sceneId,
+    opts.viewerCharacterId,
+    opts.povCharacterId,
+    opts.epistemicMode,
+    opts.storyTimeOrder,
+  ].some(v => v !== undefined && v !== null && v !== '');
+}
+
+function parseStrictPositiveInt(value, field) {
+  if (typeof value === 'boolean') {
+    throw new DomainError('VALIDATION_ERROR', `${field} 必须是正整数`, 400, { field });
+  }
+  const id = Number(value);
+  if (!Number.isInteger(id) || id <= 0) {
+    throw new DomainError('VALIDATION_ERROR', `${field} 必须是正整数`, 400, { field });
+  }
+  return id;
+}
+
+function parseStrictFiniteNumber(value, field) {
+  if (typeof value === 'boolean') {
+    throw new DomainError('VALIDATION_ERROR', `${field} 必须是有限数字`, 400, { field });
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n)) {
+    throw new DomainError('VALIDATION_ERROR', `${field} 必须是有限数字`, 400, { field });
+  }
+  return n;
+}
+
+function parseAndValidateScopeParams(bookId, input, { chapterId = null } = {}) {
+  const raw = extractScopeOptions(input);
+  if (!hasScopeOptions(raw)) return {};
+
+  const out = {};
+  if (raw.branchId !== undefined) {
+    out.branchId = parseStrictPositiveInt(raw.branchId, 'branchId');
+  }
+  if (raw.sceneId !== undefined) {
+    out.sceneId = parseStrictPositiveInt(raw.sceneId, 'sceneId');
+  }
+  if (raw.viewerCharacterId !== undefined) {
+    out.viewerCharacterId = parseStrictPositiveInt(raw.viewerCharacterId, 'viewerCharacterId');
+  }
+  if (raw.povCharacterId !== undefined) {
+    out.povCharacterId = parseStrictPositiveInt(raw.povCharacterId, 'povCharacterId');
+    if (out.viewerCharacterId === undefined) {
+      out.viewerCharacterId = out.povCharacterId;
+    }
+  }
+  if (raw.epistemicMode !== undefined) {
+    const mode = typeof raw.epistemicMode === 'string' ? raw.epistemicMode.trim() : '';
+    if (!EPISTEMIC_MODES.has(mode)) {
+      throw new DomainError('VALIDATION_ERROR', 'epistemicMode 必须是 omniscient 或 pov', 400, { field: 'epistemicMode' });
+    }
+    out.epistemicMode = mode;
+  }
+  if (raw.storyTimeOrder !== undefined) {
+    out.storyTimeOrder = parseStrictFiniteNumber(raw.storyTimeOrder, 'storyTimeOrder');
+  }
+
+  const numericBookId = Number(bookId);
+  const hasBook = Number.isInteger(numericBookId) && numericBookId > 0;
+  if (!hasBook && (out.branchId !== undefined || out.sceneId !== undefined || out.viewerCharacterId !== undefined)) {
+    throw new DomainError('VALIDATION_ERROR', '指定 branchId、sceneId 或 viewerCharacterId 时必须绑定有效书籍', 400);
+  }
+
+  if (hasBook) {
+    if (out.branchId !== undefined) {
+      const branch = db.get('SELECT id FROM timeline_branches WHERE id = ? AND book_id = ?', [out.branchId, numericBookId]);
+      if (!branch) {
+        throw new DomainError('VALIDATION_ERROR', '时间线分支不存在或不属于当前书籍', 400, { field: 'branchId', branchId: out.branchId });
+      }
+    }
+    if (out.sceneId !== undefined) {
+      const scene = db.get('SELECT id, chapter_id FROM scenes WHERE id = ? AND book_id = ?', [out.sceneId, numericBookId]);
+      if (!scene) {
+        throw new DomainError('VALIDATION_ERROR', '场景不存在或不属于当前书籍', 400, { field: 'sceneId', sceneId: out.sceneId });
+      }
+      if (chapterId != null && Number(scene.chapter_id) !== Number(chapterId)) {
+        throw new DomainError('VALIDATION_ERROR', '场景不属于指定的叙事边界章节', 400, { field: 'sceneId', sceneId: out.sceneId, chapterId: Number(chapterId) });
+      }
+    }
+    if (out.viewerCharacterId !== undefined) {
+      const ch = db.get('SELECT id FROM characters WHERE id = ? AND book_id = ?', [out.viewerCharacterId, numericBookId]);
+      if (!ch) {
+        throw new DomainError('VALIDATION_ERROR', '视角人物不存在或不属于当前书籍', 400, { field: 'viewerCharacterId', viewerCharacterId: out.viewerCharacterId });
+      }
+    }
+  }
+
+  return out;
+}
+
 module.exports = {
   narrativeScope,
   chapterClause,
@@ -570,4 +709,7 @@ module.exports = {
   containsSecretKeyword,
   resolveBranchOverlay,
   isCanonicalEventIncludedInBranch,
+  extractScopeOptions,
+  hasScopeOptions,
+  parseAndValidateScopeParams,
 };

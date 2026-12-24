@@ -194,6 +194,14 @@ async function runAgent(messages, res, context = {}) {
         toolContext: {
           profile: 'agent', sessionId: context.sessionId, model: modelName, source: 'agent',
           actor: context.actor || 'author', runId: context.runId || null, signal: controller.signal,
+          chapterId: context.chapterId ?? null,
+          narrativeScope: context.narrativeScope || null,
+          branchId: context.branchId ?? null,
+          sceneId: context.sceneId ?? null,
+          viewerCharacterId: context.viewerCharacterId ?? null,
+          povCharacterId: context.povCharacterId ?? null,
+          epistemicMode: context.epistemicMode ?? null,
+          storyTimeOrder: context.storyTimeOrder ?? null,
         },
       });
       // 真实读取证据并入顶层 system，不在 messages 中段插入 role='system'
@@ -534,6 +542,12 @@ async function runAgentHeadless(messages, agentSpec = {}, context = {}) {
     autonomyMode,
     scratchpad,
     viewerCharacterId,
+    povCharacterId: spec.povCharacterId ?? context.povCharacterId ?? null,
+    branchId: spec.branchId ?? context.branchId ?? null,
+    sceneId: spec.sceneId ?? context.sceneId ?? null,
+    epistemicMode: spec.epistemicMode ?? context.epistemicMode ?? null,
+    storyTimeOrder: spec.storyTimeOrder ?? context.storyTimeOrder ?? null,
+    narrativeScope: spec.narrativeScope ?? context.narrativeScope ?? null,
     role,
     turn: spec.turn ?? context.turn ?? null,
     source: spec.source || context.source || (role ? `sim:${role}` : 'agent'),

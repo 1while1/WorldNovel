@@ -20,6 +20,7 @@ const { truncateToolResult, toolResultMessage, serializeToolError, toolErrorCont
 // 共享同一实现，消除「防护只挂在一条路径上」的分叉（W2/W3）
 const streamGuards = require('../chat/stream-guards');
 const { sendDomainError } = require('../domain/errors');
+const { parseAndValidateScopeParams } = require('../domain/narrativeScope');
 
 const WRITING_SCHEMAS = toOpenAITools('writing');
 // 工具规则：唯一来源是 bookTools.TOOL_GUIDE（工具清单与它同源，改一处即生效）。
@@ -137,7 +138,9 @@ router.get('/:bookId/context-breakdown', async (req, res, next) => {
     if (!book) return res.status(404).json({ error: '书籍不存在' });
     const conversationSvc = require('../conversations/service');
     const conv = conversationSvc.resolveWritingConversation(bookId, req.query.conversationId);
-    const chapterId = Number(req.query.chapterId) > 0 ? Number(req.query.chapterId) : null;
+    const rawChapterId = req.query.chapterId !== undefined ? req.query.chapterId : req.query.chapter_id;
+    const chapterId = Number(rawChapterId) > 0 ? Number(rawChapterId) : null;
+    const scopeOptions = parseAndValidateScopeParams(Number(bookId), req.query, { chapterId });
     const { llmConfig, contextWindowInfo } = require('../llm');
     const { estimateTokens } = require('../contextBudget');
     const cfg = llmConfig();
@@ -145,7 +148,7 @@ router.get('/:bookId/context-breakdown', async (req, res, next) => {
 
     // 系统提示：跑一遍与真实写作相同的组装管道（不调 LLM），取各节占用
     const lastUser = db.get('SELECT content FROM messages WHERE conversation_id = ? AND role = ? ORDER BY id DESC LIMIT 1', [conv.id, 'user']);
-    const assembled = await buildChatMessages(book, (lastUser && lastUser.content) || '', chapterId, HISTORY_MESSAGE_LIMIT, conv.id);
+    const assembled = await buildChatMessages(book, (lastUser && lastUser.content) || '', chapterId, HISTORY_MESSAGE_LIMIT, conv.id, scopeOptions);
     const messages = withToolGuide([...assembled.messages]);
 
     // 对话历史：必须与真实发送口径一致（A-13）。窗口与最近全文条数来自共享预算；
@@ -198,6 +201,15 @@ router.get('/:bookId/context-breakdown', async (req, res, next) => {
       recentCalls: llmCallLog.list(bookId, 12).map(usageView),
       officialSource: cwi.officialSource,
       officialFetchedAt: cwi.fetchedAt,
+      narrativeScope: assembled.narrativeScope ? {
+        chapterId: assembled.narrativeScope.chapterId ?? null,
+        branchId: assembled.narrativeScope.branchId ?? null,
+        sceneId: assembled.narrativeScope.sceneId ?? null,
+        epistemicMode: assembled.narrativeScope.epistemicMode || 'omniscient',
+        viewerCharacterId: assembled.narrativeScope.viewerCharacterId ?? null,
+        storyTimeOrder: assembled.narrativeScope.storyTimeOrder ?? null,
+        isFlashback: Boolean(assembled.narrativeScope.isFlashback),
+      } : null,
     });
   } catch (err) {
     next(err);
@@ -536,6 +548,14 @@ async function settleToolCalls(bookId, assistantContent, toolCalls, hooks, signa
     // S5-02 / R01：本运行的真实读取凭据/失败尝试由共享执行器写入（模型自报不产生凭据）
     readReceipts: Array.isArray(hooks._readReceipts) ? hooks._readReceipts : null,
     readAttempts: Array.isArray(hooks._readAttempts) ? hooks._readAttempts : null,
+    chapterId: hooks._chapterId ?? (hooks._narrativeScope ? hooks._narrativeScope.chapterId : null),
+    narrativeScope: hooks._narrativeScope || null,
+    branchId: hooks._scopeOptions?.branchId ?? hooks._narrativeScope?.branchId ?? null,
+    sceneId: hooks._scopeOptions?.sceneId ?? hooks._narrativeScope?.sceneId ?? null,
+    viewerCharacterId: hooks._narrativeScope?.viewerCharacterId ?? hooks._scopeOptions?.viewerCharacterId ?? hooks._scopeOptions?.povCharacterId ?? null,
+    povCharacterId: hooks._scopeOptions?.povCharacterId ?? null,
+    epistemicMode: hooks._narrativeScope?.epistemicMode ?? hooks._scopeOptions?.epistemicMode ?? null,
+    storyTimeOrder: hooks._narrativeScope?.storyTimeOrder ?? hooks._scopeOptions?.storyTimeOrder ?? null,
   };
   for (const tc of toolCalls) {
     const name = tc.function?.name || '';
@@ -1044,6 +1064,9 @@ router.post('/:bookId/chat', async (req, res, next) => {
     if (!book) {
       return res.status(404).json({ error: 'Book not found' });
     }
+    const rawChapterId = chapterId !== undefined ? chapterId : (req.body && req.body.chapter_id);
+    const effectiveChapterId = Number(rawChapterId) > 0 ? Number(rawChapterId) : null;
+    const scopeOptions = parseAndValidateScopeParams(Number(bookId), req.body, { chapterId: effectiveChapterId });
     // S3-03：会话解析（显式校验属于该书且 kind=writing；未指定 → legacy 会话）
     const conversationSvc = require('../conversations/service');
     const conv = conversationSvc.resolveWritingConversation(bookId, conversationId);
@@ -1095,7 +1118,9 @@ router.post('/:bookId/chat', async (req, res, next) => {
     const userContent = content.trim();
 
     // 先组装消息（此时新消息还未入库，buildChatMessages 会把它拼在末尾）——S3-03 起按会话取历史
-    const { messages, retrieval, parts, writingTarget } = await buildChatMessages(book, userContent, chapterId || null, HISTORY_MESSAGE_LIMIT, conv.id);
+    const { messages, retrieval, parts, writingTarget, narrativeScope } = await buildChatMessages(
+      book, userContent, effectiveChapterId, HISTORY_MESSAGE_LIMIT, conv.id, scopeOptions
+    );
 
     db.run(
       'INSERT INTO messages (book_id, conversation_id, role, content, source, created_at) VALUES (?, ?, ?, ?, ?, datetime(\'now\',\'localtime\'))',
@@ -1115,6 +1140,9 @@ router.post('/:bookId/chat', async (req, res, next) => {
       _runBudget: runPolicy.createBudget({ steps: 1 }),
       _runId: runId,
       _conversationId: conv.id,
+      _chapterId: (writingTarget && (writingTarget.targetChapterId || writingTarget.anchorChapterId)) || effectiveChapterId,
+      _narrativeScope: narrativeScope || null,
+      _scopeOptions: scopeOptions,
       // S5-02 / R01：本运行的真实读取凭据/失败尝试（共享执行器写入）
       _readReceipts: [],
       _readAttempts: [],
@@ -1346,6 +1374,18 @@ router.post('/:bookId/chat/stream', async (req, res) => {
   }
   const book = db.get('SELECT * FROM books WHERE id = ?', [bookId]);
   if (!book) return res.status(404).json({ error: '书籍不存在' });
+  const rawStreamChapterId = chapterId !== undefined ? chapterId : (req.body && req.body.chapter_id);
+  const confirmedChapter = resumeAction?.status === 'approved'
+    ? resumeAction.result?.chapter?.id || resumeAction.args?.chapterId || resumeAction.args?.chapter_id : null;
+  const resumeChapter = confirmedChapter && db.get('SELECT id FROM chapters WHERE id = ? AND book_id = ?', [confirmedChapter, bookId]);
+  const effectiveStreamChapterId = resumeChapter?.id || (Number(rawStreamChapterId) > 0 ? Number(rawStreamChapterId) : null);
+  let scopeOptions;
+  try {
+    scopeOptions = parseAndValidateScopeParams(Number(bookId), req.body, { chapterId: effectiveStreamChapterId });
+  } catch (err) {
+    if (sendDomainError(res, err)) return;
+    return res.status(err.status || 400).json({ error: err.message || 'Invalid narrative scope parameters' });
+  }
   // S3-03：会话解析——续跑优先绑定「发起该动作的会话」（run 快照），显式带别的会话 403
   //（待确认动作留在原会话，不能切会话后在新会话偷偷续跑）；普通消息按显式指定校验，
   // 未指定 → 该书 legacy 会话（旧调用过渡）。
@@ -1517,10 +1557,9 @@ router.post('/:bookId/chat/stream', async (req, res) => {
       }
       actionStore.markExpiredNotified(unnotified.map(a => a.id));
     }
-    const confirmedChapter = resumeAction?.status === 'approved'
-      ? resumeAction.result?.chapter?.id || resumeAction.args?.chapterId || resumeAction.args?.chapter_id : null;
-    const resumeChapter = confirmedChapter && db.get('SELECT id FROM chapters WHERE id = ? AND book_id = ?', [confirmedChapter, bookId]);
-    const { messages, retrieval, parts, writingTarget } = await buildChatMessages(book, userContent, resumeChapter?.id || chapterId || null, HISTORY_MESSAGE_LIMIT, conv.id);
+    const { messages, retrieval, parts, writingTarget, narrativeScope } = await buildChatMessages(
+      book, userContent, effectiveStreamChapterId, HISTORY_MESSAGE_LIMIT, conv.id, scopeOptions
+    );
     userMsgId = db.run(
       // 契约 5：用户消息写来源页 source（续跑信封写来源页 source，无则 'system'）
       'INSERT INTO messages (book_id, conversation_id, role, content, source, created_at) VALUES (?, ?, ?, ?, ?, datetime(\'now\',\'localtime\'))',
@@ -1543,6 +1582,9 @@ router.post('/:bookId/chat/stream', async (req, res) => {
       _runBudget: runPolicy.createBudget({ steps: 1 }),
       _runId: runId,
       _conversationId: conv.id,
+      _chapterId: (writingTarget && (writingTarget.targetChapterId || writingTarget.anchorChapterId)) || effectiveStreamChapterId,
+      _narrativeScope: narrativeScope || null,
+      _scopeOptions: scopeOptions,
       // S5-02 / R01：本运行的真实读取凭据/失败尝试（共享执行器写入，模型自报不产生凭据）
       _readReceipts: [],
       _readAttempts: [],
@@ -1975,9 +2017,12 @@ router.post('/:bookId/consult', async (req, res, next) => {
     }
     const book = db.get('SELECT * FROM books WHERE id = ?', [bookId]);
     if (!book) return res.status(404).json({ error: '书籍不存在' });
+    const rawConsultChapterId = chapterId !== undefined ? chapterId : (req.body && req.body.chapter_id);
+    const effectiveConsultChapterId = Number(rawConsultChapterId) > 0 ? Number(rawConsultChapterId) : null;
+    const scopeOptions = parseAndValidateScopeParams(Number(bookId), req.body, { chapterId: effectiveConsultChapterId });
 
     try {
-      const result = await consult(book, question.trim(), chapterId || null);
+      const result = await consult(book, question.trim(), effectiveConsultChapterId, scopeOptions);
       res.json({ reply: result.content, reasoning: result.reasoning, retrieval: result.retrieval || [] });
     } catch (err) {
       res.status(502).json({ error: err.message || 'LLM call failed' });
