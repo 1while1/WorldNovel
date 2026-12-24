@@ -1,79 +1,82 @@
 # Phased World-Model Architecture & Migration Blueprint
 
-> **Status**: Planned architecture and migration blueprint (not yet implemented).  
-> **Scope**: Incremental evolution of WorldNovel on its existing local-first React 19 + Express 5 + SQLite (`sql.js`) stack.  
-> **Current baseline**: See [Architecture](architecture.md) and [Project history](project-history.md) for shipped single-agent studio behavior. This document defines future phases and must not be read as already implemented autonomous simulation.
+> **Status**: Shipped (Phases 1–4 implemented on `dev`, migrations `034-entity-event-ontology.js` through `040-temporal-belief-versioning.js`).  
+> **Scope**: Author-directed story world model and bounded multi-agent simulation built on WorldNovel's local-first React 19 + Express 5 + built-in `node:sqlite` (`DatabaseSync` with `PRAGMA journal_mode = WAL`) stack.  
+> **Current baseline**: See [Architecture](architecture.md) and [Project history](project-history.md) for system overview and governance boundaries. All canonical story mutations continue to flow exclusively through author-confirmed `event_proposals`.
 
 ---
 
 ## 1. Context, Objectives & Architectural Thesis
 
-### 1.1 Problem Statement
+### 1.1 Evolution Summary
 
-WorldNovel declares an author-directed story world with bounded character autonomy as its longer-term goal ([`README.md`](../README.md), lines 10–15), while the current codebase ships a single-agent writing studio ([`docs/architecture.md`](architecture.md), lines 1–16). A codebase audit against ten core world-model pillars identified roughly 15% coverage in the current baseline:
+WorldNovel declares an author-directed story world with bounded character autonomy as its core goal ([`README.md`](../README.md), lines 10–15). Across Phases 1–4 (migrations `034` through `040`), WorldNovel evolved from a single-agent writing studio into a full local-first world-model and rehearsal studio:
 
-| Pillar / Subsystem | Current Shipped State | Key Codebase Evidence |
+| Pillar / Subsystem | Shipped State on `dev` | Key Codebase Modules |
 |---|---|---|
-| World ontology & rules | Flat `world_entries(id, book_id, title, content)` notes; unvalidated `state_field_definitions.options_json` enums | `server/db.js:L46-L51`, `server/migrations/001-character-hub.js:L324-L330` |
-| Event ledger & ordering | Narrative-only ordering `(v.sort_order, c.sort_order, narrative_sequence, id)`; empty-change events rejected; relation proposals broken on `rel_` IDs | `server/domain/storyLedger.js:L188-L190`, `L424-L440`; `server/domain/proposals.js:L74-L81`; `server/domain/chapterSummaryProposals.js:L62-L68`; `server/domain/relations.js:L285-L290` |
-| Temporal modeling | No first-class scenes, no separation of `story_time` vs `discourse_time` (`narrative_time`), no branchable what-if snapshots | `server/domain/storyLedger.js:L424-L440`, `server/domain/narrativeScope.js` |
-| Epistemic isolation | Omniscient context injection (`hub.js` injects secret relations and global state); no witness tracking or per-character belief memory | `server/context/providers/hub.js:L7-L45` |
-| Context budgeting | Greedy cutoff drops lower-priority providers when `style.js` (up to 48,000 chars) consumes budget; `hub.js` capped at 800 chars; `volumes.summary_stale` unsurfaced | `server/context/index.js:L51-L84`, `server/context/providers/style.js:L20-L31`, `server/context/providers/hub.js:L7-L45`, `server/context/providers/memory.js:L26-L36` |
-| Retrieval & evidence | Locked-chapter-only embeddings, 1-chunk-per-chapter cap, `world_entries` omitted from structured search, 6 of 7 anchor types return `501 ANCHOR_LOOKUP_PENDING` | `server/vector/indexer.js:L102-L108`, `server/vector/search.js:L30-L39`, `server/evidence/structured.js:L25-L109`, `server/routes/evidence.js:L25-L62` |
-| Consistency verification | Projection-integrity audit in `stateAudit.js`, plus a 2,000-character LLM `checkDrift` window | `server/domain/stateAudit.js:L45-L234`, `server/llm.js:L710-L768` |
-| Agent & simulation runtime | HTTP SSE-coupled agent loop, single global LLM config, coarse `book:write:<bookId>` lock only, unused `character.js` tool profile | `server/agent/agent.js:L99-L104`, `server/agent/model.js:L11-L20`, `server/runtime/run-service.js:L24-L53`, `server/tools/profiles/character.js` |
-| Studio UI & transport | Single-speaker SSE folding in `chat-event-hub.js`, single-flight writing queue in `chat-transport.js`, flat world notes and basic workbench panels | `frontend/lib/chat-event-hub.js:L167-L448`, `frontend/lib/chat-transport.js:L130-L212`, `frontend/components/RelationMap.jsx:L14-L58`, `frontend/components/LedgerWorkbenchPanel.jsx:L666-L728` |
+| Storage & persistence | Node.js built-in `node:sqlite` (`DatabaseSync` + WAL) with versioned migrations `001`–`040` and automatic pre-migration backups | `server/db.js`, `server/migrations/index.js`, `server/migrations/034-entity-event-ontology.js`–`040-temporal-belief-versioning.js` |
+| World ontology & rules | Typed `world_entities` (`location`, `faction`, `item`, `rule`, `lore`), `entity_field_definitions`, `entity_state_values`, and declarative `world_rules` (`enum_membership`, `unique_item_owner`, `entity_ref_exists`, `life_status_guard`, `custom_guard`) | `server/domain/worldEntities.js`, `server/domain/worldRules.js`, `server/routes/world.js` |
+| Event ledger & ordering | Expanded `story_event_changes` / `event_proposal_changes` (`character_state`, `relation`, `world_entity_state`, `thread_transition`, `plot_event`), multi-volume historical filtering, bi-temporal replay (`getAsOfState`), and `event_causal_edges` DAG | `server/domain/storyLedger.js`, `server/domain/temporalState.js`, `server/domain/causalGraph.js`, `server/domain/proposals.js`, `server/routes/ledger.js` |
+| Temporal modeling & branches | First-class `scenes` (`story_time_order` vs discourse order), `timeline_branches`, `branch_event_tombstones`, isolated branch replay/diff, and proposal-only branch promotion | `server/domain/scenes.js`, `server/domain/branches.js`, `server/routes/scenes.js`, `server/routes/branches.js` |
+| Epistemic isolation | `event_witnesses`, temporally versioned `character_beliefs` (`effective_chapter_id`, `story_time_order`, `version`), SQL/scope-enforced `viewerCharacterId` POV filtering, and post-turn `disclosureGate` leak blocking | `server/domain/epistemic.js`, `server/domain/disclosureGate.js`, `server/domain/narrativeScope.js`, `server/routes/epistemic.js` |
+| Context budgeting | Two-pass reserved-floor token allocator (`PROVIDER_FLOORS`) with `scene` (`providers/scene.js`) and `threads` (`providers/threads.js`) providers, POV-filtered `hub.js`, and `volumes.summary_stale` surfacing | `server/context/index.js`, `server/context/providers/scene.js`, `server/context/providers/threads.js`, `server/context/providers/hub.js`, `server/context/providers/memory.js` |
+| Hybrid retrieval & evidence | Local SQLite FTS5 (`evidence_fts`, with in-memory BM25 fallback), dense embeddings, structured search, in-process entity-passage PPR (`graphRag.js`), and full 12-prefix anchor resolution with POV scope authorization | `server/evidence/ftsIndex.js`, `server/evidence/graphRag.js`, `server/evidence/fusion.js`, `server/evidence/anchors.js`, `server/evidence/search.js`, `server/routes/evidence.js` |
+| Consistency verification | Tier 1 zero-LLM deterministic SQLite invariants (`consistencyInvariants.js` + `stateAudit.js`) and Tier 2 evidence-grounded atomic claim verifier (`consistencyVerifier.js`, no 2,000-char cap) | `server/domain/consistencyInvariants.js`, `server/domain/consistencyVerifier.js`, `server/domain/stateAudit.js`, `server/routes/chapters.js` |
+| Agent & simulation runtime | Headless multi-agent simulation orchestrator (`server/simulation/orchestrator.js`, `scratchpad.js`), persistent `simulation_sessions` / `simulation_turns`, `sim:session:<simId>` + `branch:write:<bookId>:<branchId>` locks, per-role BYOK model overrides, and read-only `character.js` tool profile | `server/simulation/orchestrator.js`, `server/simulation/scratchpad.js`, `server/routes/simulation.js`, `server/runtime/run-service.js`, `server/tools/profiles/character.js` |
+| World Studio UI & transport | Unified World Studio API client (`world-model-api.js`), shared multiplexed SSE hub (`chat-event-hub.js`), and shipped studio panels wired into `WorkbenchPage.jsx`, `WorldWorkbenchPanel.jsx`, `LedgerWorkbenchPanel.jsx`, `CharacterWorkbenchPanel.jsx`, and `SettingsPage.jsx` | `frontend/lib/world-model-api.js`, `frontend/lib/chat-event-hub.js`, `frontend/components/DirectorSimulationPanel.jsx`, `frontend/components/WorldOntologyPanel.jsx`, `frontend/components/ScenesBranchesPanel.jsx`, `frontend/components/EpistemicInspectorPanel.jsx`, `frontend/components/CausalTimelinePanel.jsx`, `frontend/components/ConsistencyVerifierPanel.jsx`, `frontend/components/RelationMap.jsx`, `frontend/components/ModelProfilesPanel.jsx` |
 
 ### 1.2 Architectural Thesis
 
-Rather than rewriting WorldNovel around external cloud services or a separate graph database server, this blueprint evolves the existing event-sourced SQLite ledger, proposal pipeline, local retrieval layer, and React studio across **four incremental, backward-compatible phases**:
+Rather than rewriting WorldNovel around external cloud services or a separate graph database server, WorldNovel evolved its local-first event-sourced SQLite ledger, proposal pipeline, local retrieval layer, and React studio across **four incremental, backward-compatible phases**:
 
-1. **Phase 1 — Baseline Stabilization, Structured World Ontology & Declarative Rules**: Fix five audited baseline defects, migrate flat `world_entries` to typed `world_entities` + `world_entity_links` + declarative world rules, expand `story_event_changes.change_kind`, and complete anchor resolution.
-2. **Phase 2 — Bi-Temporal Scenes, Epistemic Isolation & Branchable Timeline Snapshots**: Introduce first-class `scenes` with bi-temporal validity (`story_time` vs `discourse_time` / `narrative_time`), safe what-if timeline branches, witness tracking (`event_witnesses`), per-character `character_beliefs`, SQL-enforced `viewerCharacterId` filtering, and reserved-floor context budgeting.
-3. **Phase 3 — Hybrid Graph RAG, Causal Graph & Tiered Consistency Verifier**: Add scene-level entity-tagged indexing, BM25 + dense cosine fusion + in-process Personalized PageRank (PPR), `event_causal_links` + key-item ownership tracking, Tier 1 deterministic SQLite invariants, Tier 2 evidence-grounded atomic claim verification, and a storage adapter boundary for `sql.js` → `better-sqlite3`.
-4. **Phase 4 — Headless Game Master Simulation, Disclosure Gate & Multiplexed World Studio UI**: Extract a transport-agnostic `AgentRuntime` + `AgentSpec` with per-role BYOK routing, wire scoped sandbox locks (`scene:sim:<sceneId>`) and read-only `character.js` tool profiles, run a Concordia Game Master + StoryVerse Abstract Act + Disclosure Gate + Writer pass outputting staged `event_proposals`, and upgrade `chat-event-hub.js` + `WorkbenchPage.jsx` for multiplexed World Studio workflows.
+1. **Phase 1 — Baseline Stabilization, Structured World Ontology & Declarative Rules**: Fixed baseline proposal, multi-volume query, staleness, and evidence-anchor defects; added typed `world_entities`, `entity_field_definitions`, `entity_state_values`, and `world_rules` (`034-entity-event-ontology.js`, `035-core-fk-indexes.js`); expanded `story_event_changes.change_kind` and `event_proposal_changes.change_kind`.
+2. **Phase 2 — Bi-Temporal Scenes, Epistemic Isolation & Branchable Timeline Snapshots**: Added first-class `scenes`, `timeline_branches`, `branch_event_tombstones`, and `event_causal_edges` (`036-bitemporal-scenes-branches.js`); added `event_witnesses` and temporally versioned `character_beliefs` (`037-epistemic-beliefs.js`, `040-temporal-belief-versioning.js`); enforced `viewerCharacterId` POV isolation across `narrativeScope`, context providers, retrieval, and anchor resolution; introduced reserved-floor context budgeting (`server/context/index.js`).
+3. **Phase 3 — Hybrid Graph RAG, Causal Graph & Tiered Consistency Verifier**: Added `evidence_fts` FTS5 indexing (`038-hybrid-rag-fts5.js`, `server/evidence/ftsIndex.js`), in-process entity-passage Personalized PageRank (`server/evidence/graphRag.js`), causal DAG impact analysis (`server/domain/causalGraph.js`), Tier 1 deterministic SQLite invariants (`server/domain/consistencyInvariants.js`), and Tier 2 evidence-grounded atomic claim verification (`server/domain/consistencyVerifier.js`).
+4. **Phase 4 — Headless Game Master Simulation, Disclosure Gate & World Studio UI**: Added persistent `simulation_sessions` and `simulation_turns` (`039-simulation-sessions.js`), headless Game Master + bounded character rehearsal orchestration (`server/simulation/orchestrator.js`, `server/simulation/scratchpad.js`) with `sim:session:<simId>` locks, read-only `character.js` tool profiles, and post-turn `disclosureGate.js` leak blocking; unified simulation SSE in `frontend/lib/chat-event-hub.js` + `frontend/lib/world-model-api.js` and wired all World Studio React panels.
 
 ```text
 Author
-  └─ React 19 World Studio (frontend/pages/WorkbenchPage.jsx + chat-event-hub.js)
-       ├─ Writing Chat (single-flight, book:write:<bookId>)
-       └─ World Studio (Ontology, Timeline Scrubber, Knowledge Matrix, Simulation Director)
+  └─ React 19 Workspace & World Studio (WorkbenchPage, WorldWorkbenchPanel, LedgerWorkbenchPanel, CharacterWorkbenchPanel)
+       ├─ Writing Chat (single-flight, book:write:<bookId>, chat-transport.js)
+       └─ World Studio (WorldOntologyPanel, ScenesBranchesPanel, EpistemicInspectorPanel,
+                        CausalTimelinePanel, ConsistencyVerifierPanel, DirectorSimulationPanel, RelationMap)
             │
-            ▼  HTTP API + Multiplexed SSE Envelope ({ runId, seq, actorId, phase, type, payload })
-       Express 5 Local Server (server/)
+            ▼  HTTP API (world-model-api.js) + Shared SSE Hub (frontend/lib/chat-event-hub.js)
+       Express 5 Local Server (server/app.js, server/routes/)
             ├─ Run & Lock Coordinator (server/runtime/run-service.js)
-            │    ├─ book:write:<bookId>   (canonical chapter & ledger writes)
-            │    └─ scene:sim:<sceneId>   (sandboxed multi-agent rehearsals)
-            ├─ Headless AgentRuntime (server/agent/) + Per-Role BYOK Model Router
-            │    ├─ Game Master + StoryVerse Abstract Acts
-            │    ├─ Bounded Character Agents (profiles/character.js + character_beliefs)
-            │    ├─ Disclosure Gate (epistemic leak blocker)
-            │    └─ Writer Pass → staged event_proposals & draft scenes ONLY
-            ├─ Budgeted Context Pipeline (server/context/) with Reserved Token Floors
-            ├─ Hybrid Graph RAG (server/vector/ + server/evidence/: BM25 + Dense + In-Process PPR)
-            ├─ Tiered Consistency Verifier (Tier 1 SQLite Invariants + Tier 2 Atomic Claim Verifier)
-            └─ Event-Sourced Domain & Storage Adapter (server/domain/ + server/db.js)
-                 └─ Local SQLite (data/novel.db: sql.js → optional better-sqlite3 WAL+FTS5)
+            │    ├─ book:write:<bookId>              (canonical chapter & ledger writes)
+            │    ├─ sim:session:<simId>              (sandboxed multi-agent rehearsals)
+            │    └─ branch:write:<bookId>:<branchId> (isolated what-if branch writes)
+            ├─ Headless Simulation Orchestrator (server/simulation/orchestrator.js + scratchpad.js)
+            │    ├─ Game Master + optional Critic (per-role BYOK model overrides)
+            │    ├─ Bounded Character Agents (profiles/character.js + viewerCharacterId)
+            │    ├─ Disclosure Gate (server/domain/disclosureGate.js)
+            │    └─ Proposal Promotion → staged event_proposals ONLY (never direct canon writes)
+            ├─ Budgeted Context Pipeline (server/context/index.js) with Reserved Token Floors
+            ├─ Hybrid Graph RAG (server/vector/ + server/evidence/: FTS5/BM25 + Dense + In-Process PPR + 12-prefix Anchors)
+            ├─ Tiered Consistency Verifier (consistencyInvariants.js + consistencyVerifier.js)
+            └─ Event-Sourced Domain & Persistence (server/domain/ + server/db.js)
+                 └─ Local SQLite (data/novel.db: built-in node:sqlite DatabaseSync + WAL + FTS5)
 ```
 
-### 1.3 Success Metrics
+### 1.3 Verified Design Goals
 
-- **Phase 1**: All five audited baseline defects in proposals, multi-volume historical queries, volume staleness surfacing, and evidence anchor resolution pass automated regression tests; all existing `world_entries` migrate non-destructively into `world_entities`.
-- **Phase 2**: Bi-temporal scene queries return accurate historical world state for flashbacks and multi-POV chapters without overwriting later canon; what-if timeline branches isolate hypothetical changes; epistemic context filtering achieves zero unapproved secret leaks in character-perspective prompts (following SimToM, arXiv:2311.10227, and Structured Knowledge Trees, arXiv:2609.23043).
-- **Phase 3**: Hybrid retrieval with in-process PPR resolves 2-hop and 3-hop entity-event-relation queries in under 10 ms on a 1,000-entity synthetic fixture; Tier 1 deterministic invariants catch dead-character actions, duplicate unique items, co-location violations, and invalid enums with zero LLM calls; Tier 2 evidence-grounded audits catch factual, spatial, and temporal contradictions with verified anchor citations before author confirmation (following SCORE, arXiv:2503.23512, and ConStory-Checker, arXiv:2603.05890).
-- **Phase 4**: Multi-agent scene rehearsals (2 character agents + Game Master) execute under sandboxed `scene:sim:<sceneId>` locks without blocking `discuss` mode and commit exclusively through author-confirmed `event_proposals` (following Concordia, arXiv:2312.03664, and StoryVerse, arXiv:2405.13042).
+- **Phase 1**: Baseline defects in relation proposals, multi-volume historical queries, volume staleness surfacing, and evidence anchor resolution are resolved; existing `world_entries` backfill non-destructively into `world_entities` (`legacy_world_entry_id`).
+- **Phase 2**: Bi-temporal scene queries (`getAsOfState`) replay historical world state for flashbacks and multi-POV chapters without overwriting later canon; what-if timeline branches isolate hypothetical changes via `timeline_branches` and `branch_event_tombstones`; epistemic filtering enforces POV isolation across retrieval, providers, and anchor endpoints (following SimToM, arXiv:2311.10227, and Structured Knowledge Trees, arXiv:2609.23043).
+- **Phase 3**: Hybrid retrieval combines FTS5/BM25 lexical scoring, dense cosine similarity, structured search, and bounded in-process PPR (`graphRag.js`) with write-epoch cache invalidation; Tier 1 deterministic invariants catch dead-character actions, unique-item conflicts, co-location conflicts, and enum/rule violations with zero LLM calls; Tier 2 evidence-grounded verification audits full chapters with balanced ledger/retrieved evidence and verified anchor citations (following SCORE, arXiv:2503.23512, and ConStory-Checker, arXiv:2603.05890).
+- **Phase 4**: Multi-agent scene rehearsals execute under `sim:session:<simId>` locks without blocking writing chat or `discuss` mode, persist state in `simulation_sessions`/`simulation_turns`, enforce post-turn `disclosureGate` checks, and promote outcomes exclusively as staged `event_proposals` (following Concordia, arXiv:2312.03664, and StoryVerse, arXiv:2405.13042).
 
 ---
 
 ## 2. Architectural Guardrails & Preserved Contracts
 
-Every phase MUST preserve the behavioral and governance contracts established in [`AGENTS.md`](../AGENTS.md) and [`docs/project-history.md`](project-history.md):
+Every subsystem preserves the behavioral and governance contracts established in [`AGENTS.md`](../AGENTS.md) and [`docs/project-history.md`](project-history.md):
 
-1. **Zero-Auto-Canon Rule**: Automated chapter extraction, consistency-verifier repair suggestions, and multi-agent character simulations MUST NEVER write directly to `story_events`, canonical projections (`character_state_values`, `character_relations`, `world_entity_states`), or locked chapters. All canonical mutations flow through `event_proposals` with explicit author confirmation, optimistic locking (`chapters.revision`, `updated_at`), and SHA-256 `sourceGuard` staleness verification (`server/domain/sourceGuard.js:L24-L167`).
-2. **Per-Book Writing Concurrency & Shared Event Hub**: Preserve one active writing chat run per book (`CHAT_BUSY`, `book:write:<bookId>`) and cooperative cancellation (`AbortController`). All frontend SSE consumption MUST continue routing through `frontend/lib/chat-event-hub.js` without adding parallel ad-hoc event parsers. New frontend code lives under `frontend/`.
-3. **Structural Epistemic Isolation (SQL Boundary, Never Prompt-Only)**: Character agents MUST receive only facts queryable from `character_beliefs` for `viewerCharacterId` (plus public world rules and witnessed scene state). Relying on prompt instructions telling an LLM to "pretend not to know" secrets already present in context is explicitly prohibited (refuted by SimToM, arXiv:2311.10227, and Rahmati & Zhao, arXiv:2609.23043).
-4. **BYOK Token-Cost & Context Discipline**: Never dump raw full-novel prose into prompts (refuted by NoCha, arXiv:2406.16264, and ConStory-Bench, arXiv:2603.05890). Use structured projections, reserved token floors, and targeted hybrid retrieval to bound token consumption and prevent mid-book consistency collapse.
-5. **Local-First Persistence & Isolated Testing**: Keep one local SQLite database file (`data/novel.db`) with single-instance locking and automatic backups. Every schema migration MUST be backward-compatible with existing `novel.db` files and tested exclusively against a fresh temporary `NOVEL_DB_FILE` path using short synthetic fixtures.
+1. **Zero-Auto-Canon Rule**: Automated chapter extraction, consistency-verifier findings, timeline branch promotions, and multi-agent character simulations NEVER write directly to `story_events`, canonical projections (`character_state_values`, `character_relations`, `entity_state_values`), or locked chapters. All canonical mutations flow through `event_proposals` with explicit author confirmation, optimistic locking (`chapters.revision`, `updated_at`), and SHA-256 `sourceGuard` staleness verification (`server/domain/sourceGuard.js`).
+2. **Per-Book Writing Concurrency & Shared Event Hub**: Preserve one active writing chat run per book (`CHAT_BUSY`, `book:write:<bookId>`) and cooperative cancellation (`AbortController`). Both writing chat and simulation SSE consumption route through `frontend/lib/chat-event-hub.js` without parallel ad-hoc SSE parsers. New frontend code lives under `frontend/`.
+3. **Structural Epistemic Isolation (Data/SQL Boundary, Never Prompt-Only)**: Character agents receive only facts permitted by `narrativeScope` (`epistemicMode: 'pov'`, `viewerCharacterId`), `event_witnesses`, and temporally versioned `character_beliefs`, backed by `disclosureGate.js` post-turn leak detection. Relying on prompt instructions telling an LLM to "pretend not to know" secrets already injected in context is prohibited.
+4. **BYOK Token-Cost & Context Discipline**: Never dump raw full-novel prose into prompts. Use structured projections, reserved token floors (`PROVIDER_FLOORS` in `server/context/index.js`), and targeted Hybrid Graph RAG retrieval to bound token consumption.
+5. **Local-First Persistence & Isolated Testing**: Keep one local SQLite database file (`data/novel.db`) via built-in `node:sqlite` (`DatabaseSync` with WAL), single-instance locking, and automatic pre-migration backups. Every schema migration is backward-compatible with existing `novel.db` files and tested against a fresh temporary `NOVEL_DB_FILE` path using short synthetic fixtures.
 6. **Explicit Non-Goals**:
    - Cloud multi-tenant hosting or hosted WorldNovel accounts.
    - External graph database servers (e.g., Neo4j) or separate vector daemons.
@@ -85,507 +88,206 @@ Every phase MUST preserve the behavioral and governance contracts established in
 ## 3. Target User Scenarios
 
 ### Scenario A — Flashback Chapter Without Corrupting Current Canon (Phase 2)
-- **Author intent**: Insert a flashback chapter in Volume 3 set five years before Volume 1, needing accurate character locations, injuries, and item ownership for that earlier era.
+- **Author intent**: Insert a flashback chapter set earlier in story time, needing accurate historical character locations, states, and item ownership for that era.
 - **System flow**:
-  1. Author creates a `scene` linked to the new chapter with `story_time_order = -500` and `location_entity_id = 'ent_old_citadel'`.
-  2. Context assembly (`server/context/index.js`) resolves `narrativeScope` in **story-time mode** (`asOfStoryTime = -500`) instead of discourse-time order.
-  3. `storyLedger.getStatesAsOf(bookId, { mode: 'story_time', storyTimeOrder: -500 })` replays only events with `story_time_order <= -500` and valid bi-temporal intervals.
-  4. When the author confirms new flashback `event_proposals`, events are recorded with `story_time_order = -500` and `valid_to_scene_id` boundaries so present-day `character_state_values` remain uncorrupted.
+  1. Author creates a `scene` linked to the chapter (`POST /api/books/:bookId/scenes`) with `story_time_order` and `location_entity_id`.
+  2. `server/context/providers/scene.js` injects active scene metadata (title, POV character, location entity, `story_time_label`, `abstract_act`) into context.
+  3. `GET /api/books/:bookId/ledger/as-of` (backed by `server/domain/temporalState.js` `getAsOfState`) replays events in discourse or story-time order (and optionally on a `branch_id`) without mutating canonical projections.
+  4. Confirmed flashback `event_proposals` record `scene_id`, `story_time_order`, and `story_time_label` while preserving present-day projections.
 
-### Scenario B — Bounded Character Rehearsal Under Abstract Act Direction (Phase 4)
-- **Author intent**: Rehearse a tense negotiation scene where Character A secretly betrayed Character B, steering toward an author-defined Abstract Act ("B grows suspicious but does not learn the betrayal yet").
+### Scenario B — Bounded Character Rehearsal Under Director Control (Phase 4)
+- **Author intent**: Rehearse a tense negotiation scene where Character A holds a secret unknown to Character B, without blocking writing chat or mutating canon.
 - **System flow**:
-  1. Author starts a rehearsal in the Simulation Director panel; `run-service.js` acquires `scene:sim:<sceneId>` (leaving `book:write:<bookId>` free for `discuss` mode).
-  2. Character B's `AgentSpec` binds `epistemicScope: { viewerCharacterId: B }` and `toolProfile: 'character'` (the 6 read-only tools in `server/tools/profiles/character.js`). SQL queries against `character_beliefs` omit Character A's secret betrayal.
-  3. Character A and Character B emit structured intents; the Game Master checks preconditions against SQLite invariants and steers beats toward the Abstract Act.
-  4. Before dialogue/prose rendering, the **Disclosure Gate** checks outgoing utterances against `character_beliefs` to block accidental secret leaks.
-  5. A Writer pass renders a draft scene transcript and stages `event_proposals` (`origin = 'simulation'`, `source_type = 'simulation'`) for author inspection and selective acceptance.
+  1. Author starts a rehearsal in `DirectorSimulationPanel.jsx` (`POST /api/books/:bookId/simulations`), streaming events via `frontend/lib/world-model-api.js` + `frontend/lib/chat-event-hub.js` (`GET /api/books/:bookId/simulations/:simId/stream`).
+  2. `server/simulation/orchestrator.js` acquires `sim:session:<simId>` (and optional `branch:write:<bookId>:<branchId>`) in `server/runtime/run-service.js`, leaving `book:write:<bookId>` free.
+  3. Each participating character runs with `viewerCharacterId` POV isolation and the 6 read-only tools in `server/tools/profiles/character.js` (`search_evidence`, `get_character_context`, `get_character_relations`, `get_character_timeline`, `get_story_event`, `get_story_threads`).
+  4. After each character turn, `server/domain/disclosureGate.js` checks outgoing output against gated secrets and `character_beliefs`, pausing or redacting leaks before GM adjudication.
+  5. Sandbox outcomes accumulate in `server/simulation/scratchpad.js` and persist in `simulation_sessions` / `simulation_turns`; author promotion (`POST /api/books/:bookId/simulations/:simId/promote`) stages standard `event_proposals` for review.
 
-### Scenario C — Long-Horizon Continuity Audit Before Locking Chapter 35 (Phase 3)
-- **Author intent**: Verify before locking Chapter 35 that deceased characters do not act, unique artifacts are not duplicated, spatial travel is plausible, and open plot threads remain coherent.
+### Scenario C — Long-Horizon Continuity Audit Before Locking a Chapter (Phase 3)
+- **Author intent**: Verify before locking a chapter that deceased characters do not act, unique artifacts are not duplicated, co-location is respected, and drafted prose does not contradict prior canon.
 - **System flow**:
-  1. Author triggers **Continuity Audit** (or runs pre-lock check in `chapterLifecycle.js`).
-  2. **Tier 1 (Zero-LLM SQLite Invariants)** executes in `stateAudit.js`: checks dead-character participation, unique-item conservation, physical transfer co-location, and `state_field_definitions.options_json` enum compliance.
-  3. **Tier 2 (Evidence-Grounded Consistency Verifier)** decomposes Chapter 35 into atomic factual/temporal claims, queries Hybrid Graph RAG (BM25 + dense + PPR) for prior canon, and flags contradictions with verified evidence anchors (`chapter`, `event`, `world`, `char`, `rel`, `thread`).
-  4. Each finding offers a one-click resolution path (open source anchor, stage a corrective `supersedes_event_id` proposal, or dismiss with rationale).
+  1. Author triggers verification in `ConsistencyVerifierPanel.jsx` (`POST /api/books/:bookId/chapters/:id/verify-consistency` or `POST /api/books/:bookId/verify-consistency`).
+  2. **Tier 1 (`server/domain/consistencyInvariants.js` + `stateAudit.js`)** runs deterministic zero-LLM checks: dead-character active action guard, co-location conflicts, unique-item ownership/usage (`world_entities.is_unique = 1`), and high-severity projection integrity.
+  3. **Tier 2 (`server/domain/consistencyVerifier.js`)** decomposes the full chapter (chunked at 24,000 chars with overlap instead of a 2,000-char cutoff) into atomic claims, gathers balanced ledger + Hybrid Graph RAG evidence (`searchEvidence`), and outputs structured conflicts with verified evidence anchors resolvable via `GET /api/books/:bookId/evidence/anchors/:anchor`.
 
 ---
 
-## 4. Four-Phase Evolutionary Architecture
+## 4. Shipped Four-Phase Architecture
 
-> Migration numbering continues sequentially from the current latest migration `server/migrations/033-embedding-runtime-q8.js`.
+> Shipped migrations on `dev` HEAD: `034-entity-event-ontology.js`, `035-core-fk-indexes.js`, `036-bitemporal-scenes-branches.js`, `037-epistemic-beliefs.js`, `038-hybrid-rag-fts5.js`, `039-simulation-sessions.js`, and `040-temporal-belief-versioning.js` (registered in `server/migrations/index.js`).
 
 ---
 
 ### Phase 1: Baseline Stabilization, Structured World Ontology & Declarative Rules
 
-**Objective**: Eliminate five audited baseline defects in the ledger, proposal, and evidence layers, and upgrade flat `world_entries` notes into a typed, queryable world ontology with declarative world rules.
+**Shipped in**: `034-entity-event-ontology.js`, `035-core-fk-indexes.js`, `server/domain/worldEntities.js`, `server/domain/worldRules.js`, `server/routes/world.js`, `server/evidence/anchors.js`, `server/routes/evidence.js`.
 
-#### 4.1.1 Baseline Defect Fixes
+#### 4.1.1 Baseline Stabilization
+- **Proposal & extraction validation**: `server/domain/proposals.js` and `server/domain/chapterSummaryProposals.js` support `character_state`, `relation` (`rel_` public IDs), `world_entity_state`, `thread_transition`, and `plot_event` change kinds.
+- **Multi-volume historical filtering**: `server/domain/relations.js` and `server/domain/temporalState.js` compare `(volume.sort_order, chapter.sort_order)` tuples to prevent cross-volume leakage.
+- **Volume staleness surfacing**: `server/context/providers/memory.js` queries and surfaces `volumes.summary_stale`.
+- **Full evidence anchor resolution**: `server/evidence/anchors.js` and `GET /api/books/:bookId/evidence/anchors/:anchor` resolve all 12 anchor prefixes (`char:`, `rel:`, `relation:`, `event:`, `thread:`, `ch:`, `world:`, `msg:`, `belief:`, `character_state:`, `world_entity:`, `ledger_audit:`) with book-ownership checks and POV `narrativeScope` authorization.
+- **Scope propagation in search tools**: `search_evidence`, `search_story`, and `grep_chapters` propagate `chapterId` and `narrativeScope`.
 
-1. **Relation proposal validation (`server/domain/proposals.js:L74-L81`)**:
-   - *Current bug*: `normalizeChange` enforces `/^\d+$/` + `characters` lookup for every `subject_ref`, rejecting `rel_<id>` public IDs when `change_kind === 'relation'`.
-   - *Fix*: Branch validation on `change_kind`:
-     - `character_state`: numeric `characters.id` belonging to `bookId`.
-     - `relation`: `rel_` public ID matching `character_relations.public_id` (or validated `{ endpoint_a, endpoint_b, relation_type_id }` creation metadata).
-     - `world_entity_state`: `ent_` public ID (or numeric `world_entities.id`) belonging to `bookId`.
-     - `belief_update` / `thread_transition`: validated character/thread references.
-2. **Extracted relation filtering (`server/domain/chapterSummaryProposals.js:L62-L68`)**:
-   - *Current bug*: `changes.filter(...)` casts every `subject_ref` to `Number(...)` and checks `rosterIds.has(ref)`, silently dropping all LLM-extracted `relation` updates.
-   - *Fix*: Validate `change_kind === 'character_state'` against `rosterIds`, `change_kind === 'relation'` against known `rel_` IDs or valid endpoint pairs, and `change_kind === 'world_entity_state'` against `worldEntityIds`.
-3. **Multi-volume historical filtering (`server/domain/relations.js:L285-L290`)**:
-   - *Current bug*: `effectiveRelationEvents(bookId, maxChapterSort)` filters with `c.sort_order <= ?` alone, leaking chapters from later volumes that reuse low `sort_order` values.
-   - *Fix*: Replace `maxChapterSort` with a `(maxVolumeSort, maxChapterSort)` tuple comparison: `(COALESCE(v.sort_order, 2147483647) < ? OR (COALESCE(v.sort_order, 2147483647) = ? AND COALESCE(c.sort_order, 2147483647) <= ?))`, matching `storyLedger.effectiveEvents` ordering.
-4. **Structured historical state API (`server/domain/storyLedger.js`)**:
-   - *Fix*: Export `getStatesAsOf(bookId, scope)` returning structured `{ characters: Map<charId, Record<fieldKey, { value, eventId }>>, worldEntities: Map<entityId, Record<fieldKey, { value, eventId }>>, relations: RelationSnapshot[], watermarkEventId }` so downstream providers, verifiers, and UI components do not parse prose strings.
-5. **Volume staleness surfacing (`server/context/providers/memory.js:L26-L36`)**:
-   - *Current bug*: Queries `SELECT id, title, sort_order, summary FROM volumes` without `summary_stale` (added in `012-volume-summary-propagation.js`).
-   - *Fix*: Include `summary_stale` in the query and append an explicit staleness notice (`（分卷摘要底料已变化，请以正文为准）`) matching the existing `book_summary` convention on line 30.
-6. **Full evidence anchor resolution (`server/routes/evidence.js:L25-L62`)**:
-   - *Current bug*: Only `chapter` anchors resolve; `char`, `rel`, `event`, `thread`, `world`, and `msg` return HTTP `501 ANCHOR_LOOKUP_PENDING`.
-   - *Fix*: Implement resolvers for all 7 anchor types with book-ownership checks, returning `{ anchor, quote, location, stale, metadata }`.
-7. **Historical scope propagation in search tools (`server/tools/registry.js:L130-L144`, `server/bookTools.js:L353-L381`)**:
-   - *Fix*: Pass `chapterId` and `narrativeScope` through `search_evidence`, `search_story`, and `grep_chapters` so editing an earlier chapter cannot leak future-chapter content into context.
+#### 4.1.2 Structured World Ontology & Declarative Rules (Shipped Schema)
 
-#### 4.1.2 Structured World Ontology & Declarative Rules (SQLite Schema Sketch)
+**Migration `034-entity-event-ontology.js`** (non-destructive backfill from `world_entries`):
+- `world_entities(id, book_id, entity_type IN ('location','faction','item','rule','lore'), name, summary, parent_entity_id, is_unique, legacy_world_entry_id, archived_at, created_at, updated_at)`
+- `entity_field_definitions(id, book_id, entity_type, field_key, label, value_type IN ('text','enum','list','level','entity_ref'), options_json, ref_target_type, enabled, sort_order, created_at, updated_at)`
+- `entity_state_values(book_id, entity_id, field_key, value_json, source_event_id, last_event_id, updated_at)`
+- `world_rules(id, book_id, rule_key, name, description, rule_type IN ('enum_membership','unique_item_owner','entity_ref_exists','life_status_guard','custom_guard'), config_json, enforcement IN ('block','warn'), severity IN ('high','medium','low'), enabled, created_at, updated_at)`
+- Rebuilds `story_event_changes` and `event_proposal_changes` with `change_kind IN ('character_state','relation','world_entity_state','thread_transition','plot_event')`, adds `world_entities` and `story_threads` to `projection_watermarks`, and adds `entity_ref` + `ref_target_type` to `state_field_definitions`.
+- Backfills existing `world_entries` rows into `world_entities` (`entity_type = 'lore'`, `legacy_world_entry_id = world_entries.id`) while keeping `world_entries` readable for legacy compatibility.
 
-**Migration `034-world-ontology.js`** (non-destructive migration preserving `world_entries`):
+**Migration `035-core-fk-indexes.js`**:
+- Adds secondary foreign-key and sort-order indexes on `chapters`, `volumes`, `characters`, `world_entries`, `story_event_changes`, and `event_proposal_changes` (also healed on startup via `CRITICAL_INDEXES` in `server/migrations/index.js`).
 
-```sql
-CREATE TABLE IF NOT EXISTS world_entities (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  public_id TEXT NOT NULL UNIQUE,               -- e.g. 'ent_<base36>'
-  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-  entity_type TEXT NOT NULL
-    CHECK(entity_type IN ('location','faction','item','rule','concept')),
-  name TEXT NOT NULL,
-  summary TEXT NOT NULL DEFAULT '',
-  attributes_json TEXT NOT NULL DEFAULT '{}',   -- typed metadata (e.g., unique: true, rule_predicate: {...})
-  parent_entity_id INTEGER REFERENCES world_entities(id) ON DELETE SET NULL,
-  legacy_entry_id INTEGER REFERENCES world_entries(id) ON DELETE SET NULL,
-  archived_at TEXT,
-  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
-);
-CREATE INDEX IF NOT EXISTS idx_world_entities_book_type
-  ON world_entities(book_id, entity_type, archived_at);
-CREATE INDEX IF NOT EXISTS idx_world_entities_parent
-  ON world_entities(book_id, parent_entity_id);
-
-CREATE TABLE IF NOT EXISTS world_entity_links (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-  source_kind TEXT NOT NULL CHECK(source_kind IN ('world_entity','character')),
-  source_id INTEGER NOT NULL,
-  target_kind TEXT NOT NULL CHECK(target_kind IN ('world_entity','character')),
-  target_id INTEGER NOT NULL,
-  link_type TEXT NOT NULL,                      -- 'located_in','member_of','owns','governs','restricts','related_to'
-  attributes_json TEXT NOT NULL DEFAULT '{}',
-  source_event_id INTEGER REFERENCES story_events(id) ON DELETE SET NULL,
-  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
-);
-CREATE INDEX IF NOT EXISTS idx_world_entity_links_src
-  ON world_entity_links(book_id, source_kind, source_id, link_type);
-CREATE INDEX IF NOT EXISTS idx_world_entity_links_tgt
-  ON world_entity_links(book_id, target_kind, target_id, link_type);
-
--- Materialized projection for mutable world entity state (e.g., item owner, location status)
-CREATE TABLE IF NOT EXISTS world_entity_states (
-  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-  entity_id INTEGER NOT NULL REFERENCES world_entities(id) ON DELETE CASCADE,
-  field_key TEXT NOT NULL,
-  value_json TEXT NOT NULL,
-  source_event_id INTEGER NOT NULL REFERENCES story_events(id),
-  last_event_id INTEGER NOT NULL REFERENCES story_events(id),
-  updated_at TEXT NOT NULL,
-  PRIMARY KEY (book_id, entity_id, field_key)
-);
-```
-
-- **Non-destructive backfill**: During `034-world-ontology.js`, every existing `world_entries` row is copied into `world_entities` with `entity_type = 'concept'`, `name = world_entries.title`, `summary = world_entries.content`, and `legacy_entry_id = world_entries.id`. Existing `world_entries` rows remain readable for legacy compatibility until UI migration completes.
-- **Declarative world rules**: Entries with `entity_type = 'rule'` carry structured `attributes_json` descriptors:
-  ```json
-  {
-    "severity": "hard",
-    "scope": "global",
-    "predicate": {
-      "kind": "unique_owner | enum_constraint | forbidden_state | custom_check",
-      "target_type": "item | character | location",
-      "params": {}
-    }
-  }
-  ```
-  Tier 1 invariants in Phase 3 evaluate `hard` declarative rules deterministically in SQLite; `soft` rules feed Tier 2 critic prompts.
-
-**Migration `035-event-change-kinds.js`**:
-- Rebuild `story_event_changes` (via SQLite table-rebuild pattern in a transaction) to expand the `CHECK` constraint:
-  ```sql
-  change_kind TEXT NOT NULL CHECK(change_kind IN (
-    'character_state',
-    'relation',
-    'world_entity_state',
-    'belief_update',
-    'thread_transition',
-    'plot_event'
-  ))
-  ```
-- Relax the non-empty `changes` check in `server/domain/storyLedger.js:L188-L190` when `event_kind === 'plot_event'` (allowing zero-mutation plot beats to anchor witnesses and causal links without dummy state diffs).
-- Index `world_entities` (and `world_entity_links`) in `server/evidence/structured.js` with `world:<id>` anchors so locations, factions, items, and declarative rules appear in `searchEvidence`.
-
-#### 4.1.3 Phase 1 API & Contract Changes
-
-- `GET/POST/PATCH /api/books/:bookId/world-entities` and `/api/books/:bookId/world-entities/:id/links`
-- `GET /api/books/:bookId/ledger/states-as-of?chapterId=...` → backed by `storyLedger.getStatesAsOf(bookId, scope)`
-- `GET /api/books/:bookId/evidence/anchors/:anchor` → resolves `chapter`, `char`, `rel`, `event`, `thread`, `world`, `msg` (zero `501` responses)
-- New read tools in `server/tools/registry.js`: `list_world_entities`, `get_world_entity` (registered in `agent`, `agent-discuss`, `writing`, and `character` profiles where appropriate)
-
-#### 4.1.4 Phase 1 Acceptance Criteria
-- `proposals.js` and `chapterSummaryProposals.js` accept and extract `change_kind = 'relation'` proposals with `rel_` IDs.
-- `relations.js` `rowsAsOf` / `effectiveRelationEvents` passes multi-volume tests with zero cross-volume leakage.
-- `storyLedger.getStatesAsOf` returns structured historical snapshots.
-- `memory.js` surfaces `volumes.summary_stale` warnings.
-- `world_entities` migration preserves 100% of existing `world_entries` rows, exposes them in `searchEvidence`, and all 7 evidence anchor types resolve without `501`.
-- `search_evidence`, `search_story`, and `grep_chapters` respect `narrativeScope` during historical edits.
+#### 4.1.3 Shipped Phase 1 Routes
+- `GET/POST /api/books/:bookId/world/entities`, `GET/PATCH/DELETE /api/books/:bookId/world/entities/:entityId`, `GET /api/books/:bookId/world/entities/:entityId/states`
+- `GET/POST /api/books/:bookId/world/entity-fields`
+- `GET/POST /api/books/:bookId/world/rules`, `PATCH/DELETE /api/books/:bookId/world/rules/:ruleId`
+- `GET /api/books/:bookId/relations` and `GET /api/books/:bookId/characters/:characterId/relations`
+- `GET /api/books/:bookId/evidence/anchors/:anchor` and `POST /api/books/:bookId/evidence/search`
 
 ---
 
 ### Phase 2: Bi-Temporal Scenes, Epistemic Isolation & Branchable Timeline Snapshots
 
-**Objective**: Separate chronological story time (`story_time`) from reader disclosure order (`discourse_time` / `narrative_time`), introduce first-class scenes and branchable what-if snapshots, enforce SQL-boundary epistemic isolation (`character_beliefs`), and fix context-budget starvation.
+**Shipped in**: `036-bitemporal-scenes-branches.js`, `037-epistemic-beliefs.js`, `040-temporal-belief-versioning.js`, `server/domain/scenes.js`, `server/domain/branches.js`, `server/domain/temporalState.js`, `server/domain/epistemic.js`, `server/domain/narrativeScope.js`, `server/context/index.js`, `server/context/providers/scene.js`, `server/context/providers/threads.js`.
 
-#### 4.2.1 Bi-Temporal Scenes & Non-Destructive Retcons (SQLite Schema Sketch)
+#### 4.2.1 Bi-Temporal Scenes, Branches & Causal Edges (Shipped Schema)
 
-**Migration `036-bitemporal-scenes.js`** (following Zep Graphiti, arXiv:2501.13956):
+**Migration `036-bitemporal-scenes-branches.js`**:
+- `scenes(id, book_id, chapter_id, scene_order, title, pov_character_id, location_entity_id, location_label, abstract_act, story_time_order, story_time_label, created_at, updated_at)`
+- `timeline_branches(id, book_id, name, description, status IN ('active','archived','promoted'), fork_chapter_id, fork_scene_id, fork_story_time_order, fork_event_id, created_by, created_at, updated_at)`
+- `branch_event_tombstones(id, book_id, branch_id, canonical_event_id, reason, created_at)` — suppresses inherited canonical events inside a branch without mutating `main` canon.
+- `event_causal_edges(id, book_id, source_event_id, target_event_id, edge_type IN ('caused_by','enables','prevents','resolves'), branch_id, note, created_at)` — branch-aware causal DAG with `trg_story_events_causal_delete` trigger flagging downstream `causal_review_needed = 1`.
+- Additive columns on `story_events` (`scene_id`, `story_time_order`, `story_time_label`, `branch_id`, `replaces_canonical_event_id`, `causal_review_needed`, `causal_review_reason`) and `event_proposals` (`scene_id`, `story_time_order`, `story_time_label`, `source_branch_id`, `source_branch_event_id`).
 
-```sql
-CREATE TABLE IF NOT EXISTS scenes (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-  chapter_id INTEGER NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
-  scene_order INTEGER NOT NULL DEFAULT 0,       -- discourse order within chapter
-  title TEXT NOT NULL DEFAULT '',
-  location_entity_id INTEGER REFERENCES world_entities(id) ON DELETE SET NULL,
-  pov_character_id INTEGER REFERENCES characters(id) ON DELETE SET NULL,
-  story_time_order INTEGER NOT NULL DEFAULT 0,  -- chronological world-time axis (supports negative/flashback values)
-  story_time_label TEXT NOT NULL DEFAULT '',    -- human-readable label, e.g. '五年前·秋'
-  abstract_act_json TEXT NOT NULL DEFAULT '{}', -- author-directed beat specification (used in Phase 4)
-  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
-  UNIQUE(chapter_id, scene_order)
-);
-CREATE INDEX IF NOT EXISTS idx_scenes_story_time
-  ON scenes(book_id, story_time_order, id);
+#### 4.2.2 Epistemic Isolation & Temporal Belief Versioning (Shipped Schema)
 
-CREATE TABLE IF NOT EXISTS scene_participants (
-  scene_id INTEGER NOT NULL REFERENCES scenes(id) ON DELETE CASCADE,
-  character_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
-  role TEXT NOT NULL DEFAULT 'present'
-    CHECK(role IN ('pov','present','mentioned','eavesdropping')),
-  PRIMARY KEY (scene_id, character_id)
-);
+**Migration `037-epistemic-beliefs.js`** & **Migration `040-temporal-belief-versioning.js`**:
+- `event_witnesses(id, book_id, event_id, character_id, witness_role IN ('direct','overheard','reported','inferred'), chapter_id, note, created_at, updated_at)`
+- `character_beliefs(id, book_id, character_id, subject_kind IN ('event','relation','character_state','fact'), subject_ref, fact_key, status IN ('known','suspected','false_belief','unknown'), belief_claim, secret_keywords_json, source_event_id, updated_chapter_id, effective_chapter_id, story_time_order, version, confidence, note, created_at, updated_at)`
+  - `040-temporal-belief-versioning.js` drops the legacy single-row `UNIQUE(book_id, character_id, fact_key)` constraint and adds `effective_chapter_id`, `story_time_order`, and `version` with index `idx_character_beliefs_temporal`, enabling point-in-time belief queries as characters learn or revise facts across chapters.
+  - `040-temporal-belief-versioning.js` also adds `witnesses_json` to `event_proposals` so witness assignments flow through proposal review.
+- `server/domain/narrativeScope.js` and `server/domain/epistemic.js` enforce POV isolation (`epistemicMode: 'pov'`, `viewerCharacterId`) across context providers, FTS5/GraphRAG retrieval, and `GET /api/books/:bookId/evidence/anchors/:anchor`.
 
--- Bi-temporal columns on story_events (additive ALTER TABLE)
-ALTER TABLE story_events ADD COLUMN scene_id INTEGER REFERENCES scenes(id) ON DELETE SET NULL;
-ALTER TABLE story_events ADD COLUMN story_time_order INTEGER;
-ALTER TABLE story_events ADD COLUMN valid_from_scene_id INTEGER REFERENCES scenes(id) ON DELETE SET NULL;
-ALTER TABLE story_events ADD COLUMN valid_to_scene_id INTEGER REFERENCES scenes(id) ON DELETE SET NULL;
-```
+#### 4.2.3 Context Pipeline Budget Allocation (`server/context/`)
+- `server/context/index.js` registers `scene` (`server/context/providers/scene.js`, priority `12`) and `threads` (`server/context/providers/threads.js`) alongside `identity`, `writingTarget`, `style`, `worldview`, `characters`, `hub`, `outline`, `memory`, `storyState`, and `retrieval`.
+- Uses a two-pass reserved-floor allocator (`PROVIDER_FLOORS` for `writingTarget`, `scene`, `worldview`, `characters`, `hub`, `threads`, `memory`, `retrieval`) with codepoint-safe XML-section token truncation (`truncateToXmlSectionTokens`) so large style packs cannot starve core canon or retrieval context.
 
-- **Two explicit time axes**:
-  - `discourse_time` (`narrative_time`): `(v.sort_order, c.sort_order, s.scene_order, e.narrative_sequence, e.id)` — order in which the *reader* encounters events.
-  - `story_time`: `(COALESCE(e.story_time_order, s.story_time_order, derived_ordinal), e.id)` — chronological order in the *story world*.
-- **Non-destructive retcons**: When an author retcons a fact, the prior event is never overwritten in place; instead, the new event sets `supersedes_event_id` and closes the prior edge's validity interval via `valid_to_scene_id`. Historical queries replay events whose `[valid_from_scene_id, valid_to_scene_id)` interval covers the requested `story_time_order`.
-
-#### 4.2.2 Branchable Timeline Snapshots (What-If Exploration)
-
-**Migration `038-timeline-branches.js`**:
-
-```sql
-CREATE TABLE IF NOT EXISTS timeline_branches (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  public_id TEXT NOT NULL UNIQUE,               -- 'br_<base36>'
-  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-  name TEXT NOT NULL,
-  parent_branch_id INTEGER REFERENCES timeline_branches(id) ON DELETE SET NULL,
-  fork_event_id INTEGER REFERENCES story_events(id) ON DELETE SET NULL,
-  fork_scene_id INTEGER REFERENCES scenes(id) ON DELETE SET NULL,
-  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','merged','archived')),
-  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
-);
-
-CREATE TABLE IF NOT EXISTS branch_event_overlays (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  branch_id INTEGER NOT NULL REFERENCES timeline_branches(id) ON DELETE CASCADE,
-  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-  overlay_kind TEXT NOT NULL CHECK(overlay_kind IN ('add_event','suppress_event')),
-  target_event_id INTEGER REFERENCES story_events(id) ON DELETE CASCADE,
-  payload_json TEXT NOT NULL DEFAULT '{}',      -- proposed event payload when overlay_kind='add_event'
-  story_time_order INTEGER,
-  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
-);
-CREATE INDEX IF NOT EXISTS idx_branch_overlays_branch
-  ON branch_event_overlays(branch_id, story_time_order, id);
-```
-
-- **Safety contract**: Canonical projections (`character_state_values`, `character_relations`, `world_entity_states`) always reflect the `main` canon timeline. Querying `getStatesAsOf(bookId, { branchId })` computes an in-memory overlay replay starting from `fork_event_id`. Merging a branch into canon converts its `branch_event_overlays` into standard `event_proposals` requiring author confirmation.
-
-#### 4.2.3 Epistemic Isolation & Per-Character Belief Memory
-
-**Migration `037-epistemic-beliefs.js`** (following SimToM, arXiv:2311.10227):
-
-```sql
-CREATE TABLE IF NOT EXISTS event_witnesses (
-  event_id INTEGER NOT NULL REFERENCES story_events(id) ON DELETE CASCADE,
-  character_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
-  role TEXT NOT NULL DEFAULT 'witness'
-    CHECK(role IN ('actor','witness','told','inferred','eavesdropper')),
-  PRIMARY KEY (event_id, character_id)
-);
-CREATE INDEX IF NOT EXISTS idx_event_witnesses_char
-  ON event_witnesses(character_id, event_id);
-
-CREATE TABLE IF NOT EXISTS character_beliefs (
-  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-  character_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
-  fact_ref TEXT NOT NULL,                       -- e.g. 'event:42', 'rel:rel_abc', 'char:7:injury', 'entity:12:owner'
-  stance TEXT NOT NULL CHECK(stance IN ('known','suspected','false_belief','unknown')),
-  believed_value_json TEXT NOT NULL DEFAULT 'null', -- supports false beliefs differing from canon
-  source_event_id INTEGER NOT NULL REFERENCES story_events(id),
-  last_event_id INTEGER NOT NULL REFERENCES story_events(id),
-  updated_at TEXT NOT NULL,
-  PRIMARY KEY (book_id, character_id, fact_ref)
-);
-CREATE INDEX IF NOT EXISTS idx_character_beliefs_char_stance
-  ON character_beliefs(book_id, character_id, stance);
-```
-
-- **SQL-level perspective filtering (`server/domain/narrativeScope.js`)**:
-  - Extend `narrativeScope` with optional `viewerCharacterId` and `timeAxis: 'discourse' | 'story'`.
-  - When `viewerCharacterId` is set:
-    - Character state and relation queries join against `character_beliefs` (`stance IN ('known', 'suspected', 'false_belief')`) and return `believed_value_json` rather than raw canonical values.
-    - Relations with `secrecy = 'secret'` are excluded unless `viewerCharacterId` is an endpoint or holds a `known`/`suspected` belief row for `rel:<public_id>`.
-    - Unwitnessed `story_events` (no matching `event_witnesses` row and no `character_beliefs` entry) are excluded at the SQL `WHERE` clause before context serialization.
-
-#### 4.2.4 Context Pipeline Budget Overhaul (`server/context/`)
-
-- **Problem**: `server/context/index.js:L69-L78` uses a greedy priority cutoff; when `providers/style.js` injects up to 48,000 chars (`~33,600` tokens), lower-priority providers (`hub`, `memory`, `retrieval`) can be completely dropped. Meanwhile `providers/hub.js` is hard-capped at 800 chars and sorts by `updated_at DESC`.
-- **Target design**:
-  1. Register two new providers in `server/context/index.js:L18`:
-     - `sceneContext` (`server/context/providers/scene.js`, priority `18`): active scene location, `story_time_label`, POV character, participants, and active local `world_entities`.
-     - `storyThreads` (`server/context/providers/threads.js`, priority `36`): open plot threads relevant to the active chapter/scene.
-  2. Replace the greedy loop in `assembleDetailed(ctx)` with a **two-pass reserved-floor allocator**:
-     - Pass 1: Each provider declares `{ minTokens, maxChars, weight }`. Reserve `minTokens` floors for critical providers (`identity`, `writingTarget`, `sceneContext`, `hub`, `memory`, `retrieval`) before allocating remaining budget to high-ceiling providers (`style`, `worldview`, `outline`).
-     - Pass 2: Distribute remaining token budget proportionally up to each provider's cap, invoking `stylePacks.compileCardsText(..., { maxChars })` graceful degradation when `style` exceeds remaining headroom.
-  3. Raise `providers/hub.js` budget from `800` chars to `2400` chars (configurable), rank injected characters and relations by **active scene participants** first (falling back to recent chapter co-occurrence, then `updated_at DESC`), and apply `viewerCharacterId` epistemic filtering when assembling character-perspective prompts.
-
-#### 4.2.5 Phase 2 Acceptance Criteria
-- Flashback scenes write events with `story_time_order` without corrupting current-day projections in `character_state_values`.
-- Non-destructive retcons close prior intervals via `valid_to_scene_id` + `supersedes_event_id` while preserving full audit history.
-- Timeline branches compute isolated what-if snapshots and merge only via author-confirmed `event_proposals`.
-- Context assembly with `viewerCharacterId` excludes unwitnessed secrets and `secrecy = 'secret'` relations from character prompts (verified by automated leak tests).
-- `server/context/index.js` enforces reserved token floors so a full 48,000-character style pack never drops `hub`, `memory`, `sceneContext`, or `retrieval`.
+#### 4.2.4 Shipped Phase 2 Routes
+- `GET/POST /api/books/:bookId/scenes`, `GET/PATCH/DELETE /api/books/:bookId/scenes/:sceneId`, `GET/POST /api/books/:bookId/chapters/:chapterId/scenes`
+- `GET/POST /api/books/:bookId/branches`, `GET/PATCH /api/books/:bookId/branches/:branchId`, `POST .../archive`, `GET/POST .../events`, `POST .../tombstones`, `GET .../state`, `GET .../diff`, `POST .../promote`
+- `GET /api/books/:bookId/ledger/as-of`
+- `GET /api/books/:bookId/epistemic/matrix`, `GET/POST/DELETE /api/books/:bookId/epistemic/witnesses`, `GET/POST/PUT/DELETE /api/books/:bookId/epistemic/beliefs`, `POST /api/books/:bookId/epistemic/reveal`, `POST /api/books/:bookId/epistemic/disclosure-check`
 
 ---
 
 ### Phase 3: Hybrid Graph RAG, Causal Graph & Tiered Consistency Verifier
 
-**Objective**: Upgrade local retrieval from 1-chunk-per-chapter dense search into a multi-hop Hybrid Graph RAG engine, add causal and key-item tracking, and deploy a two-tier consistency verifier that replaces the 2,000-character `checkDrift` window.
+**Shipped in**: `038-hybrid-rag-fts5.js`, `server/evidence/ftsIndex.js`, `server/evidence/graphRag.js`, `server/evidence/fusion.js`, `server/evidence/search.js`, `server/domain/causalGraph.js`, `server/domain/consistencyInvariants.js`, `server/domain/consistencyVerifier.js`, `server/db.js`.
 
-#### 4.3.1 Scene-Level Indexing, BM25 + Dense Fusion & In-Process PPR
+#### 4.3.1 Local FTS5 Lexical Index & In-Process GraphRAG PPR
+- **Migration `038-hybrid-rag-fts5.js`**:
+  - Extends `embeddings` with `source_type` (default `'chapter_final'`) and `source_id` (`idx_embeddings_book_source`).
+  - Creates virtual table `evidence_fts USING fts5(book_id UNINDEXED, source_type UNINDEXED, source_id UNINDEXED, chapter_id UNINDEXED, anchor UNINDEXED, title, body, tokens, tokenize = 'unicode61')`, with automatic fallback to in-memory BM25 lexical search if a host SQLite build omits FTS5.
+- **`server/evidence/ftsIndex.js`**: CJK 2-gram + word tokenizer with incremental write-epoch synchronization covering locked chapters, active drafts, characters, relations, branch-isolated story events, threads, `world_entries`, `world_entities`, and `world_rules`.
+- **`server/evidence/graphRag.js`**: In-process entity-passage knowledge graph (`DEFAULT_MAX_NODES = 600`) with bounded Personalized PageRank (`α = 0.85`, max 15 iterations), write-epoch backbone caching, bi-temporal validity filtering, and POV epistemic filtering.
+- **`server/evidence/fusion.js` & `server/evidence/search.js`**: Combines dense vector search, FTS5/BM25 lexical search, structured search, and GraphRAG PPR hits under `narrativeScope`.
 
-- **Indexer & Vector Search (`server/vector/indexer.js`, `server/vector/search.js`)**:
-  - Tag prose chunks with `scene_id` and extracted `entity_refs_json` (character IDs, `world_entities` IDs, `story_events` IDs).
-  - Index `world_entities` summaries and `story_events` summaries alongside prose chunks in `embeddings` (with a `source_kind` discriminator: `'chapter_chunk' | 'world_entity' | 'story_event'`).
-  - Relax the 1-chunk-per-chapter cap (`server/vector/search.js:L30-L39`) to scene-level diversity (e.g., max 1 chunk per scene, up to 3 per chapter), preserving same-book isolation and `narrativeScope` filtering.
-- **Hybrid Fusion (`server/evidence/fusion.js`)**:
-  - Add CJK-aware lexical tokenization + BM25 scoring alongside dense cosine similarity (`Xenova/bge-small-zh-v1.5`, `server/vector/embed.js`) and exact structured matches via Reciprocal Rank Fusion (RRF).
-- **In-Process Personalized PageRank (`server/evidence/ppr.js`)** (following HippoRAG 2, arXiv:2502.14802):
-  - Build a lightweight, book-scoped adjacency graph in memory (cached and invalidated on projection watermark bump) containing nodes for `characters`, `world_entities`, `story_events`, `character_relations`, and tagged passage chunks.
-  - Seed teleportation weights from top BM25 + dense hits and run power iteration (damping `α = 0.85`, 10–15 iterations, sparse CSR/adjacency lists).
-  - Target latency: **< 10 ms** on a 1,000-entity synthetic fixture in Node.js 24, with zero external graph database processes.
-
-#### 4.3.2 Causal Graph & Key-Item Ownership Tracking (SQLite Schema Sketch)
-
-**Migration `039-causal-graph-and-hybrid-rag.js`** (following SCORE, arXiv:2503.23512):
-
-```sql
-CREATE TABLE IF NOT EXISTS event_causal_links (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-  event_id INTEGER NOT NULL REFERENCES story_events(id) ON DELETE CASCADE,
-  caused_by_event_id INTEGER NOT NULL REFERENCES story_events(id) ON DELETE CASCADE,
-  link_type TEXT NOT NULL DEFAULT 'causes'
-    CHECK(link_type IN ('causes','enables','motivates','contradicts','resolves')),
-  note TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
-  CHECK(event_id != caused_by_event_id),
-  UNIQUE(event_id, caused_by_event_id, link_type)
-);
-CREATE INDEX IF NOT EXISTS idx_causal_links_book_event
-  ON event_causal_links(book_id, event_id);
-CREATE INDEX IF NOT EXISTS idx_causal_links_book_cause
-  ON event_causal_links(book_id, caused_by_event_id);
-
--- Extend embeddings for entity-tagged scene chunks & non-chapter nodes
-ALTER TABLE embeddings ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'chapter_chunk';
-ALTER TABLE embeddings ADD COLUMN source_ref TEXT NOT NULL DEFAULT '';
-ALTER TABLE embeddings ADD COLUMN scene_id INTEGER REFERENCES scenes(id) ON DELETE SET NULL;
-ALTER TABLE embeddings ADD COLUMN entity_refs_json TEXT NOT NULL DEFAULT '[]';
-```
-
-- **Key-item ownership tracking**: Items with `entity_type = 'item'` and `attributes_json.unique === true` track `owner_character_id` and `location_entity_id` via `world_entity_states` updated through `world_entity_state` event changes.
+#### 4.3.2 Causal Graph & Key-Item Ownership Tracking
+- **`server/domain/causalGraph.js`** & **`server/routes/ledger.js`**:
+  - `GET/POST /api/books/:bookId/ledger/causal-edges`, `DELETE /api/books/:bookId/ledger/causal-edges/:edgeId`
+  - `GET /api/books/:bookId/ledger/events/:eventId/impact` and `POST /api/books/:bookId/ledger/events/:eventId/clear-causal-review`
+  - Operates on `event_causal_edges` with branch isolation and cycle/impact traversal.
+- **Unique items**: `world_entities.is_unique = 1` items track `holder`, `location`, and `status` in `entity_state_values` and are enforced by `world_rules` (`unique_item_owner`) and `consistencyInvariants.js`.
 
 #### 4.3.3 Tiered Consistency Verifier
+1. **Tier 1 — Deterministic SQLite Invariants (`server/domain/consistencyInvariants.js` + `server/domain/stateAudit.js`)**:
+   - Zero LLM calls; checks dead-character active speech/action (excluding flashback/memory/dream context), co-location conflicts between co-acting characters, unique-item ownership/usage conflicts (`is_unique = 1`), and high-severity projection integrity audits.
+2. **Tier 2 — Evidence-Grounded Atomic Claim Verifier (`server/domain/consistencyVerifier.js`)**:
+   - Exposed via `POST /api/books/:bookId/chapters/:id/verify-consistency` and `POST /api/books/:bookId/verify-consistency`.
+   - Processes full chapters (24,000-char overlapping chunks, removing the old 2,000-char `checkDrift` ceiling), gathers balanced canonical ledger snapshots + `searchEvidence` hits (`EVIDENCE_TOTAL_CAP = 80`, `EVIDENCE_LEDGER_QUOTA = 50`, `EVIDENCE_RETRIEVED_QUOTA = 30`), and reports structured conflicts with verified `source_anchor` and `conflicting_quote`.
 
-1. **Tier 1 — Deterministic SQLite Invariants (`server/domain/stateAudit.js`)** (following ByteSized32, arXiv:2305.14879):
-   - Zero LLM calls, executes synchronously inside `stateAudit.runAudit(bookId, options)` and as a pre-acceptance validator in `proposals.js`:
-     - **Vitality invariant**: Reject/flag `scene_participants` (`role IN ('pov','present')`) or `event_witnesses` (`role = 'actor'`) referencing characters whose `alive` / `status` state at `story_time_order` is `dead`.
-     - **Unique-item conservation**: Flag any `world_entities` row with `attributes_json.unique = true` held simultaneously by two distinct owners at the same `story_time_order`.
-     - **Physical co-location**: Validate that physical item transfers or direct physical interactions occur between characters/items sharing the same `location_entity_id` (or linked sub-location) at that scene.
-     - **Enum & rule compliance**: Enforce `state_field_definitions.options_json` allowed values (`server/migrations/001-character-hub.js:L324-L330`) and `world_entities` (`entity_type = 'rule'`, `severity = 'hard'`) predicates.
-2. **Tier 2 — Evidence-Grounded Consistency Verifier (`server/domain/consistencyVerifier.js`)** (following ConStory-Checker, arXiv:2603.05890, and FABLES, arXiv:2404.01261):
-   - Replaces the 2,000-character `checkDrift` window (`server/llm.js:L710-L768`) with a three-stage pipeline:
-     1. **Atomic Claim Decomposition**: Segment the drafted chapter/scene into atomic factual, spatial, relational, and temporal claims with paragraph indices.
-     2. **Canon Retrieval**: Query Tier 1 projections (`getStatesAsOf`) + Hybrid Graph RAG (BM25 + dense + PPR) scoped to `narrativeScope` (`story_time` / `discourse_time`).
-     3. **Evidence-Grounded Verdict**: Classify each claim as `supported | contradicted | ungrounded`, attaching verified evidence anchors (`chapter`, `event`, `world`, `char`, `rel`, `thread`) and optional staged corrective `event_proposals` (never auto-committed).
-
-#### 4.3.4 Storage Adapter Boundary (`server/db.js`)
-
-- `sql.js` serializes the entire database buffer on flush (`server/migrations/023-corpus-tables.js:L10-L15`). As entity-tagged embeddings, scenes, and belief tables grow, export latency can exceed interactive thresholds.
-- **Adapter contract**: Isolate `server/db.js` behind a thin synchronous adapter interface (`get`, `all`, `run`, `exec`, `transaction`, `metrics()`).
-- **Trigger**: Instrument `exportLatencyMs` in `server/db.js`. Retain `sql.js` as the default zero-native-build driver; adopt native `better-sqlite3` (with `PRAGMA journal_mode = WAL` and `FTS5` virtual tables for BM25) only when median export latency exceeds **50 ms** on realistic multi-volume workloads.
-
-#### 4.3.5 Phase 3 Acceptance Criteria
-- Hybrid retrieval with in-process PPR resolves 2-hop and 3-hop entity-event-relation queries in under 10 ms on a 1,000-entity fixture.
-- Tier 1 deterministic checks reject dead-character actions, duplicate unique items, co-location violations, and invalid `options_json` enum values with zero LLM calls.
-- Tier 2 Consistency Verifier flags seeded factual and temporal contradictions across a full chapter with verified anchor citations and replaces the 2,000-char `checkDrift` ceiling.
-- `server/db.js` exposes export latency telemetry and passes all migration/domain tests behind the storage adapter boundary.
+#### 4.3.4 Built-In `node:sqlite` Persistence (`server/db.js`)
+- `server/db.js` uses Node.js 24 built-in `node:sqlite` (`DatabaseSync`) with `PRAGMA journal_mode = WAL`, eliminating native compilation and full-buffer export bottlenecks while keeping synchronous transactions, versioned migrations, and a single local `data/novel.db` file.
 
 ---
 
-### Phase 4: Headless Game Master Simulation, Disclosure Gate & Multiplexed World Studio UI
+### Phase 4: Headless Game Master Simulation, Disclosure Gate & World Studio UI
 
-**Objective**: Decouple agent execution from HTTP SSE responses so bounded character agents and a Game Master can rehearse scenes under author-directed Abstract Acts, while preserving single-flight writing chat and surfacing World Studio tools in React.
+**Shipped in**: `039-simulation-sessions.js`, `server/simulation/orchestrator.js`, `server/simulation/scratchpad.js`, `server/domain/disclosureGate.js`, `server/routes/simulation.js`, `server/runtime/run-service.js`, `frontend/lib/world-model-api.js`, `frontend/lib/chat-event-hub.js`, and World Studio React components.
 
-#### 4.4.1 Headless `AgentRuntime`, `AgentSpec` & Scoped Sandbox Locks
+#### 4.4.1 Persistent Simulation Sessions & Headless Orchestration
 
-- **Runtime extraction (`server/agent/runtime.js`)**:
-  - Extract the tool-calling loop and watchdog from `server/agent/agent.js:L99-L104` and `server/routes/chat.js` into a transport-agnostic `AgentRuntime` emitting structured events to an `EventEmitter` / async iterator sink (HTTP SSE routes become thin adapters).
-  - Parameterize every run by an `AgentSpec`:
-    ```ts
-    interface AgentSpec {
-      agentId: string;                  // e.g. 'writer', 'gm', 'char:12'
-      role: 'writer' | 'advisor' | 'gm' | 'character' | 'verifier';
-      persona: string;
-      modelConfig: { profileId?: string; provider?: string; model?: string; temperature?: number };
-      toolProfile: 'writing' | 'agent' | 'agent-discuss' | 'character' | 'gm';
-      epistemicScope: { viewerCharacterId: number | null; timeAxis: 'discourse' | 'story'; branchId?: number | null };
-      autonomyMode: 'propose_only' | 'sandbox_rehearsal';
-    }
-    ```
-- **Per-role BYOK model routing (`server/agent/model.js:L11-L20`)**:
-  - Extend `getModel(roleOrProfileId)` so authors can assign different OpenAI-compatible profiles by role (e.g., strong reasoning model for Game Master / Writer, fast economical model for Character Agents and Tier 2 Claim Decomposition), falling back to the global default config.
-- **Character profile & scoped locks (`server/tools/profiles/character.js`, `server/runtime/run-service.js:L24-L53`)**:
-  - Wire the existing 6 read-only tools in `server/tools/profiles/character.js` (`search_evidence`, `get_character_context`, `get_character_relations`, `get_character_timeline`, `get_story_event`, `get_story_threads`) into character `AgentSpec`s, wrapped with `viewerCharacterId` epistemic enforcement.
-  - Add `sceneSimScope(sceneId) = 'scene:sim:' + Number(sceneId)` in `server/runtime/run-service.js` alongside `bookWriteScope(bookId)` and `sessionScope(sessionKey)`. Rehearsals acquire `scene:sim:<sceneId>` only, so `discuss` mode and non-conflicting book operations are never blocked, while canonical writes remain strictly guarded by `book:write:<bookId>`.
+**Migration `039-simulation-sessions.js`**:
+- `simulation_sessions(id, book_id, book_title, premise, characters_json, turns, current_turn, chapter_id, branch_id, model_overrides_json, budgets_json, include_critic, status IN ('running','paused','finished','cancelled','failed'), reason, error, critic_notes, scratchpad_json, events_json, created_at, updated_at, finished_at)`
+- `simulation_turns(id, sim_id, turn, observation, actions_json, resolution, gm_model_name, gm_tool_events_json, outcome_json, created_at)`
 
-#### 4.4.2 Concordia GM + StoryVerse Abstract Act + Disclosure Gate Loop
+**Runtime & Governance**:
+- **`server/simulation/orchestrator.js`**: Runs headless multi-agent rehearsals via `runAgentHeadless` (`server/agent/agent.js`), separating the Game Master, participating character agents (using `server/tools/profiles/character.js` + `viewerCharacterId` POV scope), and optional Critic, with per-role `model_overrides_json` BYOK routing.
+- **Scoped locks (`server/runtime/run-service.js`)**: Simulations acquire `sim:session:<simId>` (and optional `branch:write:<bookId>:<branchId>`) — never `book:write:<bookId>` — so writing chat and chapter editing proceed without contention.
+- **Disclosure Gate (`server/domain/disclosureGate.js`)**: Validates character utterances against gated secrets and `character_beliefs` (`POST /api/books/:bookId/epistemic/disclosure-check` and in-loop checks), pausing for author decision or redacting leaks.
+- **Sandbox scratchpad (`server/simulation/scratchpad.js`)**: Captures proposed state/relation changes during rehearsal and promotes them exclusively to staged `event_proposals` via `POST /api/books/:bookId/simulations/:simId/promote`.
 
-**Migration `040-simulation-runtime.js`**:
+#### 4.4.2 Shipped Phase 4 Routes
+- `POST /api/books/:bookId/simulations` — start a headless simulation session
+- `GET /api/books/:bookId/simulations` — list persisted simulation sessions
+- `GET /api/books/:bookId/simulations/:simId` — inspect session state, turns, and buffered events (`afterSeq`)
+- `GET /api/books/:bookId/simulations/:simId/stream` — SSE stream of multiplexed simulation events
+- `POST /api/books/:bookId/simulations/:simId/cancel` — cancel an active rehearsal
+- `POST /api/books/:bookId/simulations/:simId/promote` — stage scratchpad outcomes as `event_proposals`
 
-```sql
-CREATE TABLE IF NOT EXISTS simulation_runs (
-  id TEXT PRIMARY KEY,                          -- matches agent_runs.id
-  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-  scene_id INTEGER NOT NULL REFERENCES scenes(id) ON DELETE CASCADE,
-  branch_id INTEGER REFERENCES timeline_branches(id) ON DELETE SET NULL,
-  abstract_act_json TEXT NOT NULL DEFAULT '{}',
-  participant_specs_json TEXT NOT NULL DEFAULT '[]',
-  status TEXT NOT NULL DEFAULT 'running'
-    CHECK(status IN ('running','paused','finished','cancelled','failed')),
-  staged_proposal_ids_json TEXT NOT NULL DEFAULT '[]',
-  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
-  finished_at TEXT
-);
-
-CREATE TABLE IF NOT EXISTS simulation_turns (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  simulation_run_id TEXT NOT NULL REFERENCES simulation_runs(id) ON DELETE CASCADE,
-  turn_index INTEGER NOT NULL,
-  actor_id TEXT NOT NULL,                       -- 'gm' | 'char:<id>' | 'disclosure_gate' | 'writer'
-  phase TEXT NOT NULL CHECK(phase IN ('intent','adjudicate','disclosure_check','utterance','prose_draft')),
-  payload_json TEXT NOT NULL DEFAULT '{}',
-  blocked_leaks_json TEXT NOT NULL DEFAULT '[]',
-  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
-);
-CREATE INDEX IF NOT EXISTS idx_sim_turns_run
-  ON simulation_turns(simulation_run_id, turn_index, id);
-```
-
-- **Four-step turn cycle**:
-  1. **Character Intent (SimToM-isolated)**: Each participating character agent queries only `character_beliefs` + read-only `character.js` tools and proposes a structured intent (`{ action, speech_intent, target_refs }`).
-  2. **Game Master Adjudication (Concordia + StoryVerse)**: The GM validates physical/world preconditions against Tier 1 SQLite invariants, resolves action outcomes, and nudges pacing toward the author's `abstract_act_json` beat milestones without forcing unnatural out-of-character behavior.
-  3. **Disclosure Gate (Rahmati & Zhao, arXiv:2609.23043)**: Deterministic + lightweight semantic check verifying that no character utterance or narrated internal thought reveals a `fact_ref` absent from that speaker's `character_beliefs`. Violations trigger a bounded regeneration or GM redaction logged in `blocked_leaks_json`.
-  4. **Writer Pass & Proposal Staging (HoLLMwood, arXiv:2406.11683)**: Once the author approves the rehearsal beats, a Writer pass renders prose into a draft scene buffer and emits staged `event_proposals` (`source_type = 'simulation'`, `origin = 'proposal'`). No canonical table is mutated until author confirmation.
-
-#### 4.4.3 Multiplexed SSE Envelope & World Studio UI (`frontend/`)
-
-- **Versioned Multiplexed Event Envelope (`frontend/lib/chat-event-hub.js:L167-L448`)**:
-  - Upgrade `chat-event-hub.js` to accept a versioned envelope while remaining 100% backward-compatible with existing single-speaker writing SSE payloads:
-    ```json
-    {
-      "v": 2,
-      "runId": "run_...",
-      "seq": 14,
-      "actorId": "char:7 | gm | writer | verifier",
-      "phase": "intent | adjudicate | disclosure_check | utterance | prose_draft | done",
-      "type": "delta | tool_started | tool_result | leak_blocked | proposal_staged | run_finished | error",
-      "payload": {}
-    }
-    ```
-  - Preserve single-flight writing chat semantics (`CHAT_BUSY`, cancellation, `AbortController`) in `frontend/lib/chat-transport.js:L130-L212` for writing runs.
-- **World Studio Views (`frontend/pages/WorkbenchPage.jsx` and `frontend/components/`)**:
-  - **Ontology Editor (`WorldWorkbenchPanel.jsx`)**: Extend from flat `world_entries` notes to typed tabs (`Locations`, `Factions`, `Items`, `Declarative Rules`, `Concepts`) with hierarchy (`parent_entity_id`) and entity-link editing.
-  - **Timeline Scrubber (`TimelineScrubberPanel.jsx`)**: Dual-axis (`discourse_time` vs `story_time`) scrubber showing bi-temporal world state snapshots and branch overlays at any scene.
-  - **Knowledge Matrix (`KnowledgeMatrixPanel.jsx`)**: `Characters × Secrets/Facts` grid inspecting `character_beliefs` (`known`, `suspected`, `false_belief`, `unknown`) with witness drill-down.
-  - **Simulation Director (`SimulationDirectorPanel.jsx`)**: Author Abstract Act editor, participant roster, live multiplexed rehearsal stream (via `chat-event-hub.js`), disclosure-gate alerts, and one-click staging to proposals.
-  - **Multi-Hop Relation & Impact Views**: Upgrade `RelationMap.jsx` for multi-hop entity-relation traversal, and add side-by-side proposal impact diffing (showing affected `character_state_values`, `world_entity_states`, `character_beliefs`, and Tier 1 invariant status) in `LedgerWorkbenchPanel.jsx`.
-
-#### 4.4.4 Phase 4 Acceptance Criteria
-- Headless `AgentRuntime` executes a 3-agent (2 character agents + Game Master) scene rehearsal under a `scene:sim:<sceneId>` lock without blocking `discuss` mode and outputs staged `event_proposals`.
-- Disclosure Gate blocks seeded secret leaks from character agents with zero unapproved leaks reaching the rendered transcript.
-- World Studio UI renders the ontology editor, bi-temporal Timeline Scrubber, Knowledge Matrix, and Simulation Director panel, passing `npm test`, `npm run test:fe -- --no-file-parallelism`, `npx biome check frontend`, and `npm run build`.
+#### 4.4.3 Shipped World Studio UI & Unified SSE Transport (`frontend/`)
+- **Unified API & SSE Transport**:
+  - `frontend/lib/world-model-api.js` provides typed client wrappers for all five World-Model API groups (simulations + `streamSimulation` SSE, world ontology & rules, scenes/branches/bi-temporal ledger, epistemic matrix/beliefs/disclosure-check, and consistency verification + anchor lookup).
+  - `frontend/lib/chat-event-hub.js` consumes both writing chat SSE and simulation SSE events (`simulation_started`, `simulation_paused`, `simulation_finished`, `simulation_cancelled`, `simulation_error`, turn/actor updates) through a single shared parser (`readSSE` / `createAbort`).
+  - `frontend/lib/chat-transport.js` preserves single-flight writing chat semantics (`CHAT_BUSY`, cancellation).
+- **Shipped World Studio Components**:
+  - **`WorldWorkbenchPanel.jsx` + `WorldOntologyPanel.jsx`**: Typed entity management (`location`, `faction`, `item`, `rule`, `lore`), hierarchy, `is_unique` flags, and declarative `world_rules` editor alongside legacy `world_entries` notes.
+  - **`LedgerWorkbenchPanel.jsx`**: Houses the World Studio tabs:
+    - `CausalTimelinePanel.jsx` — causal DAG (`event_causal_edges`), impact analysis, and causal review clearing (also mounted in `CharacterWorkbenchPanel.jsx`).
+    - `ScenesBranchesPanel.jsx` — bi-temporal scene metadata, timeline branch creation/diff/tombstones/promotion, and `as-of` state inspection.
+    - `EpistemicInspectorPanel.jsx` — character × fact knowledge matrix, witness management, belief versioning, reveal actions, and disclosure-gate testing.
+    - `ConsistencyVerifierPanel.jsx` — Tier 1 + Tier 2 consistency audits with clickable evidence anchor inspection.
+    - `DirectorSimulationPanel.jsx` — live headless multi-agent simulation director wired to `/api/books/:bookId/simulations/*` and SSE streaming, supporting `disclosure_gate` decisions, `simulation_paused` continuation, and proposal promotion.
+  - **`CharacterWorkbenchPanel.jsx` + `RelationMap.jsx`**: Interactive relation graph and character causal timeline.
+  - **`SettingsPage.jsx` + `ModelProfilesPanel.jsx`**: Server-stored BYOK provider and model profile management.
 
 ---
 
-## 5. Module-to-Phase Dependency Matrix & Milestones
+## 5. Module-to-Phase Mapping
 
 ### 5.1 Dependency Graph
 
 ```text
-Phase 1: Baseline Fixes + World Ontology + Declarative Rules (034, 035)
+Phase 1: Baseline Fixes + World Ontology + Declarative Rules + Core FK Indexes (034, 035)
    │
-   ├──► Phase 2: Bi-Temporal Scenes + Epistemic Beliefs + Timeline Branches + Context Floors (036, 037, 038)
+   ├──► Phase 2: Bi-Temporal Scenes + Branches + Causal Edges + Epistemic Beliefs + Context Floors (036, 037, 040)
    │       │
-   │       ├──► Phase 3: Hybrid Graph RAG (BM25+Dense+PPR) + Causal Graph + Tier 1/2 Verifier (039)
+   │       ├──► Phase 3: Hybrid Graph RAG (FTS5 + Dense + In-Process PPR) + Causal DAG + Tier 1/2 Verifier (038)
    │       │       │
    │       │       └───────────────────────────┐
    │       │                                   ▼
-   │       └──────────────────────────► Phase 4: Headless AgentRuntime + GM/Abstract Acts + Disclosure Gate + World Studio UI (040)
+   │       └──────────────────────────► Phase 4: Persistent Headless Simulation + Disclosure Gate + World Studio UI (039)
    │
-   └──► (Independent Parallel Track) Storage Adapter Boundary in server/db.js (triggered when export > 50 ms)
+   └──► Built-In Storage Foundation: Node.js node:sqlite (DatabaseSync + WAL + FTS5) in server/db.js
 ```
 
-### 5.2 Module Mapping Across Existing Codebase
+### 5.2 Module Mapping Across Shipped Codebase
 
 | Module Area | Phase 1 | Phase 2 | Phase 3 | Phase 4 |
 |---|---|---|---|---|
-| `server/db.js` & `server/migrations/` | `034-world-ontology.js`, `035-event-change-kinds.js` | `036-bitemporal-scenes.js`, `037-epistemic-beliefs.js`, `038-timeline-branches.js` | `039-causal-graph-and-hybrid-rag.js`, storage adapter & export telemetry | `040-simulation-runtime.js` |
-| `server/domain/` | Fix `proposals.js`, `chapterSummaryProposals.js`, `relations.js`; add `getStatesAsOf` in `storyLedger.js`; add `worldEntities.js` | Add `scenes.js`, `beliefs.js`, `timelineBranches.js`; upgrade `narrativeScope.js` (`viewerCharacterId`, `story_time`) | Upgrade `stateAudit.js` (Tier 1 invariants); add `consistencyVerifier.js` (Tier 2), `causalLinks.js` | Add `simulation.js` (GM + Abstract Act + Disclosure Gate staging to `proposals.js`) |
-| `server/context/` | Surface `volumes.summary_stale` in `providers/memory.js` | Reserved token floors in `index.js`; add `providers/scene.js` & `providers/threads.js`; upgrade `providers/hub.js` (2400 chars, participant ranking, epistemic filter) | Consume Hybrid Graph RAG results in `providers/retrieval.js` | Character-scoped context assembly for `AgentSpec.epistemicScope` |
-| `server/evidence/` & `server/vector/` | Index `world_entities` in `structured.js`; resolve all 7 anchors in `routes/evidence.js`; scope `search_evidence`/`search_story`/`grep_chapters` | Scene-aware & `viewerCharacterId`-filtered evidence queries | Entity-tagged scene chunks in `vector/indexer.js`; scene diversity in `vector/search.js`; BM25 in `evidence/fusion.js`; add `evidence/ppr.js` | Evidence-backed GM adjudication & verifier citations |
-| `server/agent/` & `server/runtime/` | Register `list_world_entities` / `get_world_entity` tools | Pass `narrativeScope` & `sceneId` into tool context | Verifier LLM role & structured claim schemas | Extract headless `AgentRuntime` + `AgentSpec`; per-role `model.js`; wire `profiles/character.js`; add `scene:sim:<sceneId>` in `run-service.js` |
-| `frontend/` | Ontology API client & anchor preview support | Scene/time-axis metadata in workbench APIs | Audit & claim-citation UI hooks | Multiplexed envelope in `chat-event-hub.js`; `WorldWorkbenchPanel`, Timeline Scrubber, Knowledge Matrix, Simulation Director, `RelationMap`, `LedgerWorkbenchPanel` impact diff |
+| `server/db.js` & `server/migrations/` | `034-entity-event-ontology.js`, `035-core-fk-indexes.js` | `036-bitemporal-scenes-branches.js`, `037-epistemic-beliefs.js`, `040-temporal-belief-versioning.js` | `038-hybrid-rag-fts5.js`; built-in `node:sqlite` (`DatabaseSync` + WAL) | `039-simulation-sessions.js` |
+| `server/domain/` | `worldEntities.js`, `worldRules.js`, `proposals.js`, `chapterSummaryProposals.js`, `relations.js` | `scenes.js`, `branches.js`, `temporalState.js`, `epistemic.js`, `narrativeScope.js` | `causalGraph.js`, `consistencyInvariants.js`, `consistencyVerifier.js`, `stateAudit.js` | `disclosureGate.js` |
+| `server/routes/` | `world.js`, `relations.js`, `evidence.js` | `scenes.js`, `branches.js`, `epistemic.js`, `ledger.js` (`/ledger/as-of`) | `ledger.js` (`/ledger/causal-edges`), `chapters.js` (`/verify-consistency`) | `simulation.js` |
+| `server/context/` | `providers/memory.js` (`volumes.summary_stale`) | `index.js` (`PROVIDER_FLOORS`), `providers/scene.js`, `providers/threads.js`, `providers/hub.js` (POV filter) | `providers/retrieval.js` (Hybrid Graph RAG) | POV-scoped context assembly for character agents |
+| `server/evidence/` & `server/vector/` | `anchors.js` (12 prefixes), `structured.js` | POV-filtered evidence queries & anchor authorization | `ftsIndex.js`, `graphRag.js`, `fusion.js`, `search.js` | Evidence-backed verification citations |
+| `server/simulation/`, `server/agent/` & `server/runtime/` | Tool registry scope propagation | `narrativeScope` in tool execution | Verifier LLM calls | `simulation/orchestrator.js`, `simulation/scratchpad.js`, `agent/agent.js` (`runAgentHeadless`), `tools/profiles/character.js`, `runtime/run-service.js` (`sim:session:<simId>`, `branch:write:<bookId>:<branchId>`) |
+| `frontend/` | `WorldOntologyPanel.jsx` inside `WorldWorkbenchPanel.jsx` | `ScenesBranchesPanel.jsx`, `EpistemicInspectorPanel.jsx` | `CausalTimelinePanel.jsx`, `ConsistencyVerifierPanel.jsx`, `RelationMap.jsx` | `world-model-api.js`, `chat-event-hub.js`, `DirectorSimulationPanel.jsx`, `ModelProfilesPanel.jsx` |
 
 ---
 
@@ -593,28 +295,20 @@ Phase 1: Baseline Fixes + World Ontology + Declarative Rules (034, 035)
 
 ### 6.1 Forward-Only Additive Migrations
 
-1. **Sequential numbering**: Register migrations `034` through `040` in `server/migrations/index.js` and cover every migration in `test/db-migrations.test.js` (including upgrade-from-legacy-schema tests on an isolated `NOVEL_DB_FILE`).
+1. **Sequential numbering**: Migrations `034-entity-event-ontology.js` through `040-temporal-belief-versioning.js` are registered in `MIGRATION_FILES` and `MIGRATIONS` in `server/migrations/index.js` and covered by `test/db-migrations.test.js` on isolated `NOVEL_DB_FILE` paths.
 2. **Non-destructive data preservation**:
-   - `034-world-ontology.js` preserves `world_entries` intact and backfills `world_entities` with `legacy_entry_id` links.
-   - `035-event-change-kinds.js` copies all existing `story_event_changes` rows inside an atomic transaction before swapping the table with the expanded `CHECK` constraint.
-   - `036-bitemporal-scenes.js` uses nullable additive columns on `story_events`; legacy events without `scene_id` or `story_time_order` automatically fall back to chapter/volume discourse ordering so existing books require zero manual backfill.
-3. **Deterministic projection rebuilds**: Every new materialized projection (`world_entity_states`, `character_beliefs`) records a `projection_watermarks` row (`server/domain/relations.js:L272-L283` pattern) and exposes an idempotent `rebuild*Projection(bookId)` helper for repair and audit verification.
+   - `034-entity-event-ontology.js` preserves `world_entries` intact and backfills `world_entities` via `legacy_world_entry_id`.
+   - `036-bitemporal-scenes-branches.js` adds nullable bi-temporal and branch columns to `story_events` and `event_proposals` so legacy rows fall back to discourse ordering without manual backfill.
+   - `038-hybrid-rag-fts5.js` degrades gracefully if a host SQLite build omits FTS5.
+   - `040-temporal-belief-versioning.js` migrates existing `character_beliefs` rows in place to versioned temporal rows (`effective_chapter_id`, `story_time_order`, `version`).
+3. **Deterministic projection rebuilds**: Materialized projections (`character_state`, `relations`, `world_entities`, `story_threads`) track watermarks in `projection_watermarks` and can be rebuilt via `POST /api/books/:bookId/ledger/rebuild-projections`.
 
-### 6.2 Feature Flags & Incremental Rollout
-
-Each phase ships behind explicit, local `settings` table flags so authors can adopt capabilities incrementally without disrupting active manuscripts:
-- `world_model.ontology_ui_enabled` (Phase 1)
-- `world_model.bitemporal_scenes_enabled` (Phase 2)
-- `world_model.hybrid_ppr_enabled` & `world_model.tier2_verifier_enabled` (Phase 3)
-- `world_model.simulation_director_enabled` (Phase 4)
-- `storage.driver` (`sqljs` default | `better-sqlite3` opt-in when export latency > 50 ms)
-
-### 6.3 Rollback Procedure
+### 6.2 Rollback & Verification Procedure
 
 Aligned with [`docs/project-history.md`](project-history.md) ("Code rollback and database restoration are separate operations"):
-- **Pre-upgrade backup**: Automatic local SQLite backup is written before running any new migration batch (`034+`).
-- **Code rollback**: Revert the phase's PR on `dev` (or check out the prior reviewed commit). Because Phase 1–4 schema additions are additive and preserve legacy columns/tables (`world_entries`, `story_events`, `character_state_values`, `character_relations`), rolling back application code within a minor phase does not corrupt legacy tables; full database downgrade uses the pre-migration backup on an isolated `NOVEL_DB_FILE`.
-- **Verification gate before every phase merge**:
+- **Pre-upgrade backup**: `server/migrations/index.js` runs `PRAGMA wal_checkpoint(TRUNCATE)` and writes an automatic local SQLite backup under `data/backups/` before applying any pending migration batch.
+- **Code rollback**: Revert the PR on `dev` (or check out a prior reviewed commit). Because schema additions are additive and preserve legacy tables, code rollback does not corrupt legacy tables; full database downgrade restores from the pre-migration backup on an isolated `NOVEL_DB_FILE`.
+- **Verification gates**:
   - `NOVEL_DB_FILE="$(mktemp -d)/qa.db" npm test`
   - `npm run test:db`
   - `npm run test:fe -- --no-file-parallelism`
@@ -627,19 +321,13 @@ Aligned with [`docs/project-history.md`](project-history.md) ("Code rollback and
 
 ### 7.1 Codebase Evidence
 
-- `README.md:L10-L15` — Declares author-directed story world with bounded character autonomy as WorldNovel's long-term goal.
-- `docs/architecture.md:L1-L16` — Confirms current React, Express, single-agent, and SQLite studio has no autonomous world simulation.
-- `docs/project-history.md:L1-L20` — Mandates preserving proposal, confirmation, and concurrency boundaries during future evolution.
-- `AGENTS.md:L9-L42` — Establishes React/Express/`sql.js` architecture, `CHAT_BUSY`, `chat-event-hub.js`, tool profiles, and validation contracts.
-- `server/db.js:L46-L51`, `server/migrations/023-corpus-tables.js:L10-L15` — Flat `world_entries` table and `sql.js` full-export latency ceiling.
-- `server/migrations/001-character-hub.js:L92-L159`, `L324-L330` — Current event ledger, relation projection, and unvalidated `options_json` enum fields.
-- `server/domain/proposals.js:L74-L81`, `server/domain/chapterSummaryProposals.js:L62-L68`, `server/domain/relations.js:L285-L290` — Verified relation-proposal and multi-volume `rowsAsOf` / `effectiveRelationEvents` defects.
-- `server/domain/storyLedger.js:L188-L190`, `L424-L440` — Empty-change rejection and narrative-only event ordering.
-- `server/domain/stateAudit.js:L45-L234`, `server/domain/sourceGuard.js:L24-L167` — Deterministic state audit checks and SHA-256 staleness CAS.
-- `server/runtime/run-service.js:L24-L53`, `server/agent/agent.js:L99-L104`, `server/agent/model.js:L11-L20` — Coarse `book:write:<bookId>` lock, HTTP SSE loop coupling, and single global LLM config.
-- `server/context/index.js:L51-L84`, `server/context/providers/style.js:L20-L31`, `server/context/providers/hub.js:L7-L45`, `server/context/providers/memory.js:L26-L36` — Greedy context cutoff, 48,000-char style dominance, 800-char `hub` bottleneck, and missing `volumes.summary_stale` surfacing.
-- `server/vector/indexer.js:L102-L108`, `server/vector/search.js:L30-L39`, `server/evidence/structured.js:L25-L109`, `server/routes/evidence.js:L25-L62` — Locked-chapter-only indexing, 1-chunk-per-chapter cap, missing `world_entries` retrieval, and `501 ANCHOR_LOOKUP_PENDING`.
-- `frontend/lib/chat-event-hub.js:L167-L448`, `frontend/lib/chat-transport.js:L130-L212`, `frontend/components/RelationMap.jsx:L14-L58`, `frontend/components/LedgerWorkbenchPanel.jsx:L666-L728` — Single-speaker SSE folding, single-flight queue, and current workbench UI limits.
+- `server/db.js` — Built-in `node:sqlite` (`DatabaseSync` + WAL), synchronous transactions, and persistence health telemetry.
+- `server/migrations/index.js`, `034-entity-event-ontology.js` through `040-temporal-belief-versioning.js` — Shipped ontology, FK indexes, bi-temporal scenes/branches/causal edges, epistemic beliefs, FTS5 hybrid RAG, simulation sessions, and temporal belief versioning schemas.
+- `server/domain/worldEntities.js`, `server/domain/worldRules.js`, `server/domain/temporalState.js`, `server/domain/scenes.js`, `server/domain/branches.js`, `server/domain/causalGraph.js`, `server/domain/epistemic.js`, `server/domain/disclosureGate.js`, `server/domain/consistencyInvariants.js`, `server/domain/consistencyVerifier.js` — Shipped world-model domain services.
+- `server/evidence/ftsIndex.js`, `server/evidence/graphRag.js`, `server/evidence/anchors.js`, `server/routes/evidence.js` — Shipped FTS5 lexical index, in-process PPR GraphRAG, and 12-prefix POV-scoped anchor resolvers.
+- `server/context/index.js`, `server/context/providers/scene.js`, `server/context/providers/threads.js`, `server/context/providers/hub.js`, `server/context/providers/memory.js` — Reserved-floor context allocator and scene/thread/epistemic providers.
+- `server/simulation/orchestrator.js`, `server/simulation/scratchpad.js`, `server/routes/simulation.js`, `server/runtime/run-service.js`, `server/tools/profiles/character.js` — Headless simulation runtime, isolated session/branch locks, and read-only character tool profile.
+- `frontend/lib/world-model-api.js`, `frontend/lib/chat-event-hub.js`, `frontend/components/DirectorSimulationPanel.jsx`, `frontend/components/WorldOntologyPanel.jsx`, `frontend/components/ScenesBranchesPanel.jsx`, `frontend/components/EpistemicInspectorPanel.jsx`, `frontend/components/CausalTimelinePanel.jsx`, `frontend/components/ConsistencyVerifierPanel.jsx`, `frontend/components/RelationMap.jsx`, `frontend/components/ModelProfilesPanel.jsx` — Shipped World Studio frontend integration.
 
 ### 7.2 Academic Literature
 
