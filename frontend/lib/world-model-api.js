@@ -790,3 +790,171 @@ export function previewBranchTimeSkip(bookId, branchId, payload = {}) {
 		payload,
 	);
 }
+
+// ---- 11. Directional Trust, Information Propagation, Belief Correction & Salience Decay (#74) ----
+
+export function getDirectionalTrust(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/relations/trust${buildQuery(params)}`,
+	);
+}
+
+export function setDirectionalTrust(bookId, payload = {}) {
+	return api(
+		"PUT",
+		`/api/books/${encodeBook(bookId)}/relations/trust`,
+		payload,
+	);
+}
+
+export function recordTransmission(bookId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/epistemic/transmissions`,
+		payload,
+	);
+}
+
+export function listTransmissions(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/epistemic/transmissions${buildQuery(params)}`,
+	);
+}
+
+export function getTransmissionChain(bookId, transmissionId) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/epistemic/transmissions/${encodeURIComponent(transmissionId)}/chain`,
+	);
+}
+
+export function compareTransmissionAblation(bookId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/epistemic/transmissions/ablation`,
+		payload,
+	);
+}
+
+export function correctBelief(bookId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/epistemic/beliefs/correct`,
+		payload,
+	);
+}
+
+export function getBeliefSalience(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/epistemic/beliefs/salience${buildQuery(params)}`,
+	);
+}
+
+export function decayBeliefSalience(bookId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/epistemic/beliefs/decay`,
+		payload,
+	);
+}
+
+// ---- 12. Offscreen Character & Faction Evolution (#71) ----
+
+export function listOffscreenProfiles(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/offscreen/profiles${buildQuery(params)}`,
+	);
+}
+
+export function upsertOffscreenProfile(bookId, payload = {}) {
+	return api(
+		"PUT",
+		`/api/books/${encodeBook(bookId)}/offscreen/profiles`,
+		payload,
+	);
+}
+
+export function runOffscreenEvolution(bookId, payload = {}) {
+	return api("POST", `/api/books/${encodeBook(bookId)}/offscreen/run`, payload);
+}
+
+export function discoverOffscreenClues(bookId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/offscreen/discover`,
+		payload,
+	);
+}
+
+export function listOffscreenWatermarks(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/offscreen/watermarks${buildQuery(params)}`,
+	);
+}
+
+export function listOffscreenEvents(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/offscreen/events${buildQuery(params)}`,
+	);
+}
+
+export function listOffscreenClues(bookId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/offscreen/clues${buildQuery(params)}`,
+	);
+}
+
+export function compareOffscreenEvolution(bookId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/offscreen/compare`,
+		payload,
+	);
+}
+
+// ---- 13. Long-Run Controllable Simulation: Checkpoints, Diff, Reject, Branch & Replay (#78) ----
+
+export function listSimulationCheckpoints(bookId, simId) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/checkpoints`,
+	);
+}
+
+export function getSimulationDiff(bookId, simId, params) {
+	return api(
+		"GET",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/diff${buildQuery(params)}`,
+	);
+}
+
+export function rejectSimulationDelta(bookId, simId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/reject`,
+		payload,
+	);
+}
+
+export function branchSimulationFromCheckpoint(bookId, simId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/branch`,
+		payload,
+	);
+}
+
+export function replaySimulation(bookId, simId, payload = {}) {
+	return api(
+		"POST",
+		`/api/books/${encodeBook(bookId)}/simulations/${encodeURIComponent(simId)}/replay`,
+		payload,
+	);
+}

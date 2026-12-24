@@ -37,6 +37,8 @@ import {
 	upsertBelief,
 	validateSimulationSetup,
 } from "../lib/world-model-api.js";
+import OffscreenEvolutionPanel from "./OffscreenEvolutionPanel.jsx";
+import SimulationControlPanel from "./SimulationControlPanel.jsx";
 import SimulationPreviewDiffPanel from "./SimulationPreviewDiffPanel.jsx";
 
 const STATUS_LABELS = {
@@ -558,6 +560,14 @@ export default function DirectorSimulationPanel({
 	const [clockBusy, setClockBusy] = useState(false);
 	const [clockSkipDays, setClockSkipDays] = useState("1");
 	const [clockPreview, setClockPreview] = useState(null);
+
+	// Long-Run Horizon, LLM Budgets, Replay Mode & Offscreen Toggle (#78 / #71)
+	const [horizonDays, setHorizonDays] = useState("");
+	const [maxLlmCalls, setMaxLlmCalls] = useState("");
+	const [maxTokens, setMaxTokens] = useState("");
+	const [maxCostUsd, setMaxCostUsd] = useState("");
+	const [replayMode, setReplayMode] = useState("live");
+	const [offscreenEnabled, setOffscreenEnabled] = useState(false);
 
 	const streamHandleRef = useRef(null);
 	const mountedRef = useRef(true);
@@ -1160,7 +1170,7 @@ export default function DirectorSimulationPanel({
 		const startPayload = {
 			premise: finalPremise,
 			characterIds: selectedCharIds,
-			turns: Math.max(1, Math.min(20, Number(turns) || 3)),
+			turns: Math.max(1, Number(turns) || 3),
 			branchId: branchId || undefined,
 			includeCritic,
 			proactiveMode,
@@ -1169,6 +1179,61 @@ export default function DirectorSimulationPanel({
 				Math.min(10, Number(maxBlockedRetries) || 0),
 			),
 		};
+		if (
+			horizonDays !== "" &&
+			Number.isFinite(Number(horizonDays)) &&
+			Number(horizonDays) > 0
+		) {
+			startPayload.horizonDays = Number(horizonDays);
+		}
+		const parsedMaxCalls =
+			maxLlmCalls !== "" &&
+			Number.isFinite(Number(maxLlmCalls)) &&
+			Number(maxLlmCalls) > 0
+				? Number(maxLlmCalls)
+				: undefined;
+		const parsedMaxTokens =
+			maxTokens !== "" &&
+			Number.isFinite(Number(maxTokens)) &&
+			Number(maxTokens) > 0
+				? Number(maxTokens)
+				: undefined;
+		const parsedMaxCost =
+			maxCostUsd !== "" &&
+			Number.isFinite(Number(maxCostUsd)) &&
+			Number(maxCostUsd) > 0
+				? Number(maxCostUsd)
+				: undefined;
+		if (parsedMaxCalls !== undefined) {
+			startPayload.maxLlmCalls = parsedMaxCalls;
+		}
+		if (parsedMaxTokens !== undefined) {
+			startPayload.maxTokens = parsedMaxTokens;
+		}
+		if (parsedMaxCost !== undefined) {
+			startPayload.maxCostUsd = parsedMaxCost;
+		}
+		if (
+			parsedMaxCalls !== undefined ||
+			parsedMaxTokens !== undefined ||
+			parsedMaxCost !== undefined
+		) {
+			startPayload.budgets = {
+				...(parsedMaxCalls !== undefined
+					? { maxLlmCalls: parsedMaxCalls }
+					: {}),
+				...(parsedMaxTokens !== undefined
+					? { maxTokens: parsedMaxTokens }
+					: {}),
+				...(parsedMaxCost !== undefined ? { maxCostUsd: parsedMaxCost } : {}),
+			};
+		}
+		if (replayMode && replayMode !== "live") {
+			startPayload.replayMode = replayMode;
+		}
+		if (offscreenEnabled) {
+			startPayload.offscreenEnabled = true;
+		}
 		if (storyTimeOrder !== "" && Number.isFinite(Number(storyTimeOrder))) {
 			startPayload.storyTimeOrder = Number(storyTimeOrder);
 		}
@@ -2266,10 +2331,22 @@ export default function DirectorSimulationPanel({
 						<input
 							type="number"
 							min={1}
-							max={20}
 							data-sim-turns="1"
 							value={turns}
-							onChange={(e) => setTurns(Number(e.target.value) || 1)}
+							onChange={(e) =>
+								setTurns(Math.max(1, Number(e.target.value) || 1))
+							}
+						/>
+					</label>
+					<label className="director-field">
+						<span>故事日跨度（天，可选）</span>
+						<input
+							type="number"
+							min={1}
+							data-sim-horizon-days="1"
+							placeholder="例如：30"
+							value={horizonDays}
+							onChange={(e) => setHorizonDays(e.target.value)}
 						/>
 					</label>
 					<label className="director-field">
@@ -2329,6 +2406,64 @@ export default function DirectorSimulationPanel({
 							onChange={(e) => setIncludeCritic(e.target.checked)}
 						/>
 						<span>启用剧情评论员</span>
+					</label>
+					<label className="director-checkbox">
+						<input
+							type="checkbox"
+							data-sim-offscreen-enabled="1"
+							checked={offscreenEnabled}
+							onChange={(e) => setOffscreenEnabled(e.target.checked)}
+						/>
+						<span>启用离场后台演化</span>
+					</label>
+				</div>
+				<div className="director-inline-fields" data-sim-budget-inputs="1">
+					<label className="director-field">
+						<span>最大 LLM 调用次数（可选）</span>
+						<input
+							type="number"
+							min={1}
+							data-sim-max-llm-calls="1"
+							placeholder="不限"
+							value={maxLlmCalls}
+							onChange={(e) => setMaxLlmCalls(e.target.value)}
+						/>
+					</label>
+					<label className="director-field">
+						<span>最大 Token 预算（可选）</span>
+						<input
+							type="number"
+							min={1}
+							data-sim-max-tokens="1"
+							placeholder="不限"
+							value={maxTokens}
+							onChange={(e) => setMaxTokens(e.target.value)}
+						/>
+					</label>
+					<label className="director-field">
+						<span>最大费用预算 USD（可选）</span>
+						<input
+							type="number"
+							min={0}
+							step="0.01"
+							data-sim-max-cost-usd="1"
+							placeholder="例如：0.50"
+							value={maxCostUsd}
+							onChange={(e) => setMaxCostUsd(e.target.value)}
+						/>
+					</label>
+					<label className="director-field">
+						<span>回放模式（Cassette）</span>
+						<select
+							aria-label="推演回放模式"
+							data-sim-replay-mode="1"
+							value={replayMode}
+							onChange={(e) => setReplayMode(e.target.value)}
+						>
+							<option value="live">实时运行（live）</option>
+							<option value="record">录制 Cassette（record）</option>
+							<option value="replay">确定性回放（replay）</option>
+						</select>
 					</label>
 				</div>
 			</div>
@@ -2519,6 +2654,25 @@ export default function DirectorSimulationPanel({
 						setBdiStatesByChar((prev) => mergeBdiStateMap(prev, mapped));
 					}
 				}}
+			/>
+
+			<SimulationControlPanel
+				bookId={bookId}
+				activeSim={activeSim}
+				onBranchCreated={(newBranch) => {
+					if (newBranch?.id) {
+						setBranches((prev) => [
+							newBranch,
+							...prev.filter((b) => String(b.id) !== String(newBranch.id)),
+						]);
+					}
+				}}
+			/>
+
+			<OffscreenEvolutionPanel
+				bookId={bookId}
+				characters={characters}
+				branchId={branchId}
 			/>
 
 			{/* Workflow 2: Live Beat Sheet Progress Stepper */}
