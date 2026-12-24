@@ -5,7 +5,7 @@
 // 复用 chat-event-hub 多路复用事件流存储（按 (runId, actorId) 隔离并发角色通道），
 // 支持 BDI 心智状态检查器与折叠内心独白、节拍表编排与实时进度、每回合 Critic 裁决流与实时介入/原地续演、
 // 以及文风对齐散文渲染预览与零自动写正典显式导出。
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getApp } from "../lib/app-runtime.js";
 import {
 	createStreamStore,
@@ -28,7 +28,9 @@ import {
 	startSimulation,
 	streamSimulation,
 	upsertBelief,
+	validateSimulationSetup,
 } from "../lib/world-model-api.js";
+import SimulationPreviewDiffPanel from "./SimulationPreviewDiffPanel.jsx";
 
 const STATUS_LABELS = {
 	idle: "待命",
@@ -57,6 +59,13 @@ const CRITIC_ACTION_LABELS = {
 	steer_next_turn: "引导下回合（Steer）",
 	retry_turn: "重演本回合（Retry）",
 	pause_for_author: "暂停等待导演（Pause）",
+};
+
+const ACTION_TYPE_LABELS = {
+	act: "行动（Act）",
+	wait: "等待（Wait）",
+	abandon: "放弃（Abandon）",
+	replan: "重规划（Replan）",
 };
 
 const TERMINAL_SSE_TYPES = new Set([
@@ -162,6 +171,11 @@ function normalizeBdiState(raw) {
 		src.disclosureMeta ?? src.disclosure_meta ?? src.disclosure_meta_json,
 		null,
 	);
+	const planState = safeJsonParse(
+		src.planState ?? src.plan_state ?? src.plan_state_json,
+		null,
+	);
+	const provenance = safeJsonParse(src.provenance ?? src.provenance_json, null);
 	return {
 		characterId: Number(characterId),
 		characterName: src.characterName || src.character_name || "",
@@ -182,6 +196,19 @@ function normalizeBdiState(raw) {
 		publicAction: String(
 			src.publicAction ?? src.public_action ?? src.action ?? "",
 		),
+		actionType: String(src.actionType ?? src.action_type ?? "").trim(),
+		provenance,
+		planState,
+		blocked: Boolean(
+			src.blocked || planState?.blocked || planState?.status === "blocked",
+		),
+		blockedReason: String(
+			src.blockedReason ??
+				src.blocked_reason ??
+				planState?.blockedReason ??
+				planState?.blocked_reason ??
+				"",
+		).trim(),
 		disclosureMeta,
 	};
 }
@@ -208,6 +235,11 @@ function mergeBdiStateMap(prevMap, incomingList) {
 				emotionalState: norm.emotionalState || existing[idx].emotionalState,
 				innerMonologue: norm.innerMonologue || existing[idx].innerMonologue,
 				publicAction: norm.publicAction || existing[idx].publicAction,
+				actionType: norm.actionType || existing[idx].actionType,
+				provenance: norm.provenance || existing[idx].provenance,
+				planState: norm.planState || existing[idx].planState,
+				blocked: norm.blocked || existing[idx].blocked,
+				blockedReason: norm.blockedReason || existing[idx].blockedReason,
 				disclosureMeta: norm.disclosureMeta || existing[idx].disclosureMeta,
 			};
 			existing[idx] = merged;
@@ -397,6 +429,18 @@ export default function DirectorSimulationPanel({
 	);
 	const [turns, setTurns] = useState(3);
 	const [includeCritic, setIncludeCritic] = useState(false);
+	const [proactiveMode, setProactiveMode] = useState(false);
+	const [maxBlockedRetries, setMaxBlockedRetries] = useState(2);
+	const [storyTimeOrder, setStoryTimeOrder] = useState("");
+
+	// Pre-flight setup validation (#67 AC2)
+	const [preflight, setPreflight] = useState({
+		loading: false,
+		checked: false,
+		valid: true,
+		errors: [],
+		warnings: [],
+	});
 
 	const [simulations, setSimulations] = useState([]);
 	const [activeSim, setActiveSim] = useState(null);
@@ -519,6 +563,75 @@ export default function DirectorSimulationPanel({
 		};
 	}, [bookId, injectedCharacters]);
 
+	const runPreflightValidation = useCallback(
+		async (overrideCharIds) => {
+			const ids = overrideCharIds ?? selectedCharIds;
+			if (!bookId || !Array.isArray(ids) || ids.length === 0) {
+				const emptyState = {
+					loading: false,
+					checked: false,
+					valid: true,
+					errors: [],
+					warnings: [],
+				};
+				if (mountedRef.current) setPreflight(emptyState);
+				return emptyState;
+			}
+			if (mountedRef.current) {
+				setPreflight((prev) => ({ ...prev, loading: true }));
+			}
+			try {
+				const payload = {
+					participantIds: ids,
+					branchId: branchId || undefined,
+					storyTimeOrder:
+						storyTimeOrder !== "" && Number.isFinite(Number(storyTimeOrder))
+							? Number(storyTimeOrder)
+							: undefined,
+				};
+				const res = await validateSimulationSetup(bookId, payload);
+				const errors = Array.isArray(res?.errors) ? res.errors : [];
+				const warnings = Array.isArray(res?.warnings) ? res.warnings : [];
+				// Backward compatibility: if response is `{}` (unmocked legacy test), treat as valid
+				const valid = res?.valid === false ? false : errors.length === 0;
+				const next = {
+					loading: false,
+					checked: true,
+					valid,
+					errors,
+					warnings,
+				};
+				if (mountedRef.current) setPreflight(next);
+				return next;
+			} catch (_err) {
+				const fallback = {
+					loading: false,
+					checked: false,
+					valid: true,
+					errors: [],
+					warnings: [],
+				};
+				if (mountedRef.current) setPreflight(fallback);
+				return fallback;
+			}
+		},
+		[bookId, selectedCharIds, branchId, storyTimeOrder],
+	);
+
+	useEffect(() => {
+		if (!bookId || selectedCharIds.length === 0) {
+			setPreflight({
+				loading: false,
+				checked: false,
+				valid: true,
+				errors: [],
+				warnings: [],
+			});
+			return;
+		}
+		runPreflightValidation(selectedCharIds);
+	}, [bookId, selectedCharIds, runPreflightValidation]);
+
 	useEffect(() => {
 		const unsub = store.subscribe({ runId }, () => {
 			if (mountedRef.current) setLaneTick((n) => n + 1);
@@ -628,7 +741,10 @@ export default function DirectorSimulationPanel({
 				"";
 			const discMeta =
 				payload.disclosureMeta ?? payload.disclosure_meta ?? null;
-			if (innerText || discMeta) {
+			const actionType = payload.actionType ?? payload.action_type ?? "";
+			const provenance = payload.provenance ?? null;
+			const planState = payload.planState ?? payload.plan_state ?? null;
+			if (innerText || discMeta || actionType || provenance || planState) {
 				setBdiStatesByChar((prev) =>
 					mergeBdiStateMap(prev, [
 						{
@@ -637,6 +753,11 @@ export default function DirectorSimulationPanel({
 							turn: payload.turn ?? 1,
 							innerMonologue: innerText,
 							publicAction: publicText,
+							actionType,
+							provenance,
+							planState,
+							blocked: payload.blocked,
+							blockedReason: payload.blockedReason ?? payload.blocked_reason,
 							disclosureMeta: discMeta,
 						},
 					]),
@@ -901,12 +1022,19 @@ export default function DirectorSimulationPanel({
 		const finalPremise = String(
 			overridePremise !== undefined ? overridePremise : premise,
 		).trim();
-		if (!finalPremise) {
+		if (!proactiveMode && !finalPremise) {
 			setError("请填写推演场景前提（premise）");
 			return;
 		}
 		if (!selectedCharIds.length) {
 			setError("请至少选择一位参与推演的角色");
+			return;
+		}
+		// Pre-flight validation gate (#67 AC2)
+		const preflightResult = await runPreflightValidation(selectedCharIds);
+		if (!mountedRef.current) return;
+		if (!preflightResult.valid && preflightResult.errors.length > 0) {
+			setError("推演启动前预检未通过，请先修复下方阻断错误。");
 			return;
 		}
 		stopStreamOnly();
@@ -940,7 +1068,15 @@ export default function DirectorSimulationPanel({
 			turns: Math.max(1, Math.min(20, Number(turns) || 3)),
 			branchId: branchId || undefined,
 			includeCritic,
+			proactiveMode,
+			maxBlockedRetries: Math.max(
+				0,
+				Math.min(10, Number(maxBlockedRetries) || 0),
+			),
 		};
+		if (storyTimeOrder !== "" && Number.isFinite(Number(storyTimeOrder))) {
+			startPayload.storyTimeOrder = Number(storyTimeOrder);
+		}
 		if (cleanedBeats.length > 0) {
 			startPayload.beatSheet = cleanedBeats;
 		}
@@ -1599,6 +1735,9 @@ export default function DirectorSimulationPanel({
 		[chapters, exportChapterId],
 	);
 
+	const hasBlockingPreflightErrors =
+		!preflight.valid && preflight.errors.length > 0;
+
 	return (
 		<section className="director-sandbox" aria-label="导演模拟沙盘">
 			<div className="director-sandbox-head">
@@ -1615,10 +1754,22 @@ export default function DirectorSimulationPanel({
 					</span>
 					<button
 						type="button"
+						className="btn btn-outline btn-small"
+						data-sim-validate="1"
+						disabled={preflight.loading || !selectedCharIds.length}
+						onClick={() => runPreflightValidation(selectedCharIds)}
+					>
+						{preflight.loading ? "预检中…" : "预检校验"}
+					</button>
+					<button
+						type="button"
 						className="btn btn-primary btn-small"
 						data-sim-start="1"
 						disabled={
-							busyAction || status === "running" || !selectedCharIds.length
+							busyAction ||
+							status === "running" ||
+							!selectedCharIds.length ||
+							hasBlockingPreflightErrors
 						}
 						onClick={() => handleStartSimulation()}
 					>
@@ -1682,15 +1833,82 @@ export default function DirectorSimulationPanel({
 				</div>
 			) : null}
 
+			{hasBlockingPreflightErrors ? (
+				<section
+					className="director-preflight-banner is-error"
+					data-sim-preflight-banner="1"
+					role="alert"
+					aria-label="推演预检阻断诊断"
+				>
+					<div className="director-preflight-head">
+						<strong>
+							启动前预检发现 {preflight.errors.length} 项阻断错误（已禁止启动）
+						</strong>
+						<button
+							type="button"
+							className="btn btn-ghost btn-small"
+							onClick={() => runPreflightValidation(selectedCharIds)}
+						>
+							重新校验
+						</button>
+					</div>
+					<ul className="director-preflight-list">
+						{preflight.errors.map((errItem) => (
+							<li
+								key={`${errItem.code || "err"}-${errItem.entity_type || ""}-${errItem.entity_id ?? ""}-${errItem.field || ""}-${errItem.message || ""}`}
+								data-preflight-error={errItem.code || "err"}
+							>
+								<span className="director-preflight-loc">
+									[{errItem.entity_type || "entity"}#{errItem.entity_id ?? "?"}{" "}
+									· {errItem.field || "field"}]
+								</span>{" "}
+								<span className="director-preflight-msg">
+									{errItem.message || errItem.code}
+								</span>
+							</li>
+						))}
+					</ul>
+				</section>
+			) : null}
+
+			{preflight.warnings.length > 0 ? (
+				<section
+					className="director-preflight-banner is-warning"
+					data-sim-preflight-warnings="1"
+					role="status"
+				>
+					<strong>预检提示（{preflight.warnings.length} 项非阻断警告）</strong>
+					<ul className="director-preflight-list">
+						{preflight.warnings.map((w) => (
+							<li
+								key={`${w.code || "warn"}-${w.entity_type || ""}-${w.entity_id ?? ""}-${w.field || ""}-${w.message || ""}`}
+							>
+								<span className="director-preflight-loc">
+									[{w.entity_type || "entity"}#{w.entity_id ?? "?"} ·{" "}
+									{w.field || "field"}]
+								</span>{" "}
+								<span>{w.message || w.code}</span>
+							</li>
+						))}
+					</ul>
+				</section>
+			) : null}
+
 			<div className="director-config-grid">
 				<label className="director-field">
-					<span>场景前提（Premise）</span>
+					<span>
+						场景前提（Premise{proactiveMode ? "，主动模式下可选" : ""}）
+					</span>
 					<input
 						type="text"
 						data-sim-premise="1"
 						value={premise}
 						onChange={(e) => setPremise(e.target.value)}
-						placeholder="描述本场推演的冲突起点与场景环境…"
+						placeholder={
+							proactiveMode
+								? "主动议程模式已开启：可留空，由角色依据自身目标自主发起行动…"
+								: "描述本场推演的冲突起点与场景环境…"
+						}
 					/>
 				</label>
 				<div className="director-inline-fields">
@@ -1719,6 +1937,40 @@ export default function DirectorSimulationPanel({
 								</option>
 							))}
 						</select>
+					</label>
+					<label className="director-field">
+						<span>受阻重规划上限</span>
+						<input
+							type="number"
+							min={0}
+							max={10}
+							data-sim-max-blocked-retries="1"
+							value={maxBlockedRetries}
+							onChange={(e) =>
+								setMaxBlockedRetries(
+									Math.max(0, Math.min(10, Number(e.target.value) || 0)),
+								)
+							}
+						/>
+					</label>
+					<label className="director-field">
+						<span>故事时间序号（可选）</span>
+						<input
+							type="number"
+							data-sim-story-time-order="1"
+							value={storyTimeOrder}
+							onChange={(e) => setStoryTimeOrder(e.target.value)}
+							placeholder="留空=最新"
+						/>
+					</label>
+					<label className="director-checkbox">
+						<input
+							type="checkbox"
+							data-sim-proactive-mode="1"
+							checked={proactiveMode}
+							onChange={(e) => setProactiveMode(e.target.checked)}
+						/>
+						<span>主动议程模式（无前提自主行动）</span>
 					</label>
 					<label className="director-checkbox">
 						<input
@@ -1893,6 +2145,32 @@ export default function DirectorSimulationPanel({
 					})
 				)}
 			</fieldset>
+
+			<SimulationPreviewDiffPanel
+				bookId={bookId}
+				selectedCharIds={selectedCharIds}
+				characters={characters}
+				premise={premise}
+				branchId={branchId}
+				storyTimeOrder={storyTimeOrder}
+				proactiveMode={proactiveMode}
+				activeSimId={activeSim?.id || ""}
+				onDecisionInputsLoaded={(items) => {
+					const mapped = (items || []).map((item) => ({
+						characterId: item.characterId,
+						turn: item.turn ?? 1,
+						planState: item.planState,
+						provenance: item.provenance,
+						actionType:
+							item.planState?.actionType ?? item.planState?.action_type,
+						blocked: item.planState?.blocked,
+						blockedReason: item.planState?.blockedReason,
+					}));
+					if (mapped.length > 0) {
+						setBdiStatesByChar((prev) => mergeBdiStateMap(prev, mapped));
+					}
+				}}
+			/>
 
 			{/* Workflow 2: Live Beat Sheet Progress Stepper */}
 			{beatProgress.length > 0 ? (
@@ -2097,6 +2375,26 @@ export default function DirectorSimulationPanel({
 											{latestBdi.emotionalState}
 										</span>
 									) : null}
+									{latestBdi?.actionType ? (
+										<span
+											className={`director-action-badge is-${latestBdi.actionType}`}
+											data-actor-action-type={latestBdi.actionType}
+										>
+											{ACTION_TYPE_LABELS[latestBdi.actionType] ||
+												latestBdi.actionType}
+										</span>
+									) : null}
+									{latestBdi?.blocked ? (
+										<span
+											className="director-blocked-badge"
+											data-actor-blocked={actor.characterId}
+										>
+											受阻
+											{latestBdi.blockedReason
+												? `：${latestBdi.blockedReason}`
+												: ""}
+										</span>
+									) : null}
 								</div>
 								<div className="director-lane-head-actions">
 									<span className="director-lane-status">
@@ -2295,6 +2593,60 @@ export default function DirectorSimulationPanel({
 									<p className="field-hint">无记录</p>
 								)}
 							</div>
+							{activeBdiSnapshot.actionType ||
+							activeBdiSnapshot.provenance ||
+							activeBdiSnapshot.blocked ? (
+								<div className="director-bdi-card" data-bdi-provenance="1">
+									<h4>主动决策与溯源（Provenance & Plan State）</h4>
+									{activeBdiSnapshot.actionType ? (
+										<p>
+											动作类型：
+											<span
+												className={`director-action-badge is-${activeBdiSnapshot.actionType}`}
+											>
+												{ACTION_TYPE_LABELS[activeBdiSnapshot.actionType] ||
+													activeBdiSnapshot.actionType}
+											</span>
+										</p>
+									) : null}
+									{activeBdiSnapshot.blocked ? (
+										<p className="director-blocked-text">
+											受阻状态：
+											{activeBdiSnapshot.blockedReason || "动作受阻待重规划"}
+											{activeBdiSnapshot.planState?.blockedRetries != null
+												? `（已重试 ${activeBdiSnapshot.planState.blockedRetries} 次）`
+												: ""}
+										</p>
+									) : null}
+									{activeBdiSnapshot.provenance ? (
+										<ul className="wb-compact-list">
+											{activeBdiSnapshot.provenance.goalRef ||
+											activeBdiSnapshot.provenance.goal_ref ? (
+												<li>
+													触发目标：
+													{activeBdiSnapshot.provenance.goalRef ||
+														activeBdiSnapshot.provenance.goal_ref}
+												</li>
+											) : null}
+											{Array.isArray(
+												activeBdiSnapshot.provenance.evidenceRefs ||
+													activeBdiSnapshot.provenance.evidence_refs,
+											) ? (
+												<li>
+													证据引用：
+													{(
+														activeBdiSnapshot.provenance.evidenceRefs ||
+														activeBdiSnapshot.provenance.evidence_refs
+													).join("、")}
+												</li>
+											) : null}
+											{activeBdiSnapshot.provenance.rationale ? (
+												<li>理由：{activeBdiSnapshot.provenance.rationale}</li>
+											) : null}
+										</ul>
+									) : null}
+								</div>
+							) : null}
 							{activeBdiSnapshot.innerMonologue ? (
 								<div className="director-bdi-card director-bdi-monologue-card">
 									<h4>

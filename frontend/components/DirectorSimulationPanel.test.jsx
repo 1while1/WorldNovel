@@ -1101,4 +1101,337 @@ describe("DirectorSimulationPanel（真实后端推演与 SSE 流）", () => {
 			modal.querySelector('[data-prose-notice="1"]')?.textContent,
 		).toContain("导出成功");
 	});
+
+	it("Wave 2B：预检诊断横幅阻断启动、决策输入预览秘密徽章、双快照 Diff 高亮与反事实对照", async () => {
+		let shouldFailPreflight = true;
+
+		setAppForTests({
+			api: vi.fn(async (method, path, body) => {
+				apiCalls.push({ method, path, body });
+				if (method === "GET" && path.includes("/characters")) {
+					return {
+						characters: [
+							{ id: 1, name: "沈守卫", role: "守卫" },
+							{ id: 2, name: "阿青", role: "友人" },
+						],
+					};
+				}
+				if (method === "GET" && path.endsWith("/branches")) {
+					return { items: [] };
+				}
+				if (method === "GET" && path.endsWith("/simulations")) {
+					return { simulations: [] };
+				}
+				if (method === "POST" && path.endsWith("/simulations/validate-setup")) {
+					if (shouldFailPreflight) {
+						return {
+							valid: false,
+							errors: [
+								{
+									code: "DEAD_PARTICIPANT",
+									severity: "error",
+									entity_type: "character",
+									entity_id: 1,
+									field: "life_status",
+									message: "参与角色沈守卫处于死亡状态，无法进入推演",
+								},
+							],
+							warnings: [],
+						};
+					}
+					return { valid: true, errors: [], warnings: [] };
+				}
+				if (method === "POST" && path.endsWith("/simulations/preview-input")) {
+					return {
+						generatedAt: "2026-12-24T10:00:00Z",
+						characters: [
+							{
+								characterId: 1,
+								characterName: "沈守卫",
+								compiledInput: {
+									personality: "忠于商会",
+									loyalty_target_id: 9,
+								},
+								systemPrompt: "你是沈守卫",
+								secretLeakCheck: { passed: true, violations: [] },
+								visibleInfo: ["渡口宵禁"],
+								secretBoundaries: ["友人藏匿密信（不可见）"],
+								motivations: ["效忠商会", "守住账册"],
+							},
+							{
+								characterId: 2,
+								characterName: "阿青",
+								compiledInput: { personality: "机警" },
+								secretLeakCheck: {
+									passed: false,
+									violations: [
+										{ factKey: "secret_ledger", message: "包含未揭示秘密" },
+									],
+								},
+								visibleInfo: ["密信在手"],
+								secretBoundaries: ["商会暗桩名单"],
+								motivations: ["保全性命"],
+							},
+						],
+					};
+				}
+				if (method === "POST" && path.endsWith("/simulations/diff-inputs")) {
+					return {
+						characterId: 1,
+						changedFields: ["personality", "loyalty_target_id"],
+						diffs: [
+							{
+								field: "personality",
+								before: "忠于商会",
+								after: "倒向友人",
+							},
+							{
+								field: "loyalty_target_id",
+								before: 9,
+								after: 2,
+							},
+						],
+						summary: "检测到 2 项核心设定变更",
+						secretLeakCheck: { passed: true, violations: [] },
+					};
+				}
+				if (
+					method === "POST" &&
+					path.endsWith("/simulations/counterfactual-diff")
+				) {
+					return {
+						diffId: "cf_1",
+						targetCharacterId: 1,
+						baseline: "按商会规矩拦截阿青",
+						variant: "放行阿青并隐瞒行踪",
+						inputDiff: { changedFields: ["loyalty_target_id"] },
+						decisionDiff: { actionChanged: true },
+						explanation: "忠诚对象从商会改为阿青后，守卫优先保护友人。",
+						secretLeakCheck: { passed: true, violations: [] },
+					};
+				}
+				return {};
+			}),
+		});
+
+		await act(async () => {
+			root.render(<DirectorSimulationPanel bookId={7} store={store} />);
+		});
+		await flush(10);
+
+		// 1. 预检阻断横幅展示定位信息且禁用启动按钮
+		const banner = host.querySelector('[data-sim-preflight-banner="1"]');
+		expect(banner).toBeTruthy();
+		expect(banner.textContent).toContain("character#1");
+		expect(banner.textContent).toContain("life_status");
+		expect(banner.textContent).toContain("参与角色沈守卫处于死亡状态");
+		expect(host.querySelector('[data-sim-start="1"]').disabled).toBe(true);
+
+		// 修复后重新校验通过，启动按钮解除禁用
+		shouldFailPreflight = false;
+		await act(async () => {
+			host.querySelector('[data-sim-validate="1"]').click();
+		});
+		await flush(8);
+		expect(host.querySelector('[data-sim-preflight-banner="1"]')).toBeNull();
+		expect(host.querySelector('[data-sim-start="1"]').disabled).toBe(false);
+
+		// 2. 决策输入预览与秘密边界徽章
+		await act(async () => {
+			host.querySelector('[data-sim-preview-btn="1"]').click();
+		});
+		await flush(8);
+		const badge1 = host.querySelector('[data-secret-leak-badge="1"]');
+		const badge2 = host.querySelector('[data-secret-leak-badge="2"]');
+		expect(badge1.getAttribute("data-secret-passed")).toBe("1");
+		expect(badge1.textContent).toContain("秘密隔离通过");
+		expect(badge2.getAttribute("data-secret-passed")).toBe("0");
+		expect(badge2.textContent).toContain("泄密风险");
+		expect(
+			host.querySelector('[data-preview-visible="1"]').textContent,
+		).toContain("渡口宵禁");
+
+		// 3. 双快照 Diff 对照与高亮字段
+		await act(async () => {
+			host.querySelector('[data-pin-snapshot-a="1"]').click();
+			host.querySelector('[data-pin-snapshot-b="2"]').click();
+		});
+		await flush(4);
+		await act(async () => {
+			host.querySelector('[data-diff-run-btn="1"]').click();
+		});
+		await flush(8);
+
+		expect(
+			host.querySelector('[data-diff-field-chip="loyalty_target_id"]'),
+		).toBeTruthy();
+		expect(
+			host.querySelector('[data-diff-field-row="personality"]').textContent,
+		).toContain("忠于商会");
+		expect(
+			host.querySelector('[data-diff-field-row="personality"]').textContent,
+		).toContain("倒向友人");
+		expect(
+			host.querySelector('[data-diff-secret-check="1"]').textContent,
+		).toContain("秘密隔离校验通过");
+
+		// 4. 反事实对照面板
+		await act(async () => {
+			host.querySelector('[data-counterfactual-toggle="1"]').click();
+		});
+		await flush(4);
+		await act(async () => {
+			const valInput = host.querySelector('[data-counterfactual-value="1"]');
+			const setter = Object.getOwnPropertyDescriptor(
+				HTMLInputElement.prototype,
+				"value",
+			).set;
+			setter.call(valInput, "2");
+			valInput.dispatchEvent(new Event("input", { bubbles: true }));
+			valInput.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		await act(async () => {
+			host.querySelector('[data-counterfactual-run="1"]').click();
+		});
+		await flush(8);
+		expect(
+			host.querySelector('[data-counterfactual-result="1"]').textContent,
+		).toContain("忠诚对象从商会改为阿青后");
+	});
+
+	it("Wave 2B (#70)：主动模式允许空 premise 启动、传递 maxBlockedRetries 并渲染 action_type 与决策溯源", async () => {
+		const proactiveSim = {
+			id: "sim_proactive_1",
+			bookId: 7,
+			premise: "",
+			status: "running",
+			turns: 2,
+			currentTurn: 1,
+			characters: [{ id: 1, name: "沈商人", role: "商人" }],
+		};
+
+		setAppForTests({
+			api: vi.fn(async (method, path, body) => {
+				apiCalls.push({ method, path, body });
+				if (method === "GET" && path.includes("/characters")) {
+					return { characters: [{ id: 1, name: "沈商人", role: "商人" }] };
+				}
+				if (method === "GET" && path.endsWith("/branches")) {
+					return { items: [] };
+				}
+				if (method === "GET" && path.endsWith("/simulations")) {
+					return { simulations: [] };
+				}
+				if (method === "POST" && path.endsWith("/simulations/validate-setup")) {
+					return { valid: true, errors: [], warnings: [] };
+				}
+				if (method === "POST" && path.endsWith("/simulations")) {
+					return { simulation: proactiveSim };
+				}
+				if (method === "GET" && path.includes("/simulations/sim_proactive_1")) {
+					return {
+						simulation: { ...proactiveSim, status: "finished" },
+						events: [],
+					};
+				}
+				return {};
+			}),
+		});
+
+		globalThis.fetch = vi.fn(async () =>
+			makeSSEResponse([
+				{
+					seq: 1,
+					simId: "sim_proactive_1",
+					type: "simulation_started",
+					payload: { characters: [{ id: 1, name: "沈商人", role: "商人" }] },
+				},
+				{
+					seq: 2,
+					simId: "sim_proactive_1",
+					type: "character_action",
+					payload: {
+						turn: 1,
+						characterId: 1,
+						characterName: "沈商人",
+						action: "得知渡口封闭后改道陆路筹款。",
+						action_type: "replan",
+						blocked: true,
+						blockedReason: "渡口封闭",
+						provenance: {
+							goal_ref: "goal:repay_debt",
+							evidence_refs: ["ev:ferry_closed"],
+							rationale: "原定渡口路线受阻，需改道以如期偿债",
+						},
+						planState: { blocked: true, blockedRetries: 1 },
+					},
+				},
+				{
+					seq: 3,
+					simId: "sim_proactive_1",
+					type: "simulation_finished",
+					payload: { turns: 1 },
+				},
+			]),
+		);
+
+		await act(async () => {
+			root.render(<DirectorSimulationPanel bookId={7} store={store} />);
+		});
+		await flush(8);
+
+		// 开启主动模式、清空 premise、设置 maxBlockedRetries = 4
+		await act(async () => {
+			host.querySelector('[data-sim-proactive-mode="1"]').click();
+		});
+		await act(async () => {
+			const premiseInput = host.querySelector('[data-sim-premise="1"]');
+			const retryInput = host.querySelector(
+				'[data-sim-max-blocked-retries="1"]',
+			);
+			const setter = Object.getOwnPropertyDescriptor(
+				HTMLInputElement.prototype,
+				"value",
+			).set;
+			setter.call(premiseInput, "");
+			premiseInput.dispatchEvent(new Event("input", { bubbles: true }));
+			premiseInput.dispatchEvent(new Event("change", { bubbles: true }));
+			setter.call(retryInput, "4");
+			retryInput.dispatchEvent(new Event("input", { bubbles: true }));
+			retryInput.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		await flush(4);
+
+		await act(async () => {
+			host.querySelector('[data-sim-start="1"]').click();
+		});
+		await flush(12);
+
+		const startCall = apiCalls.find(
+			(c) => c.method === "POST" && c.path === "/api/books/7/simulations",
+		);
+		expect(startCall).toBeTruthy();
+		expect(startCall.body.proactiveMode).toBe(true);
+		expect(startCall.body.maxBlockedRetries).toBe(4);
+		expect(startCall.body.premise).toBe("");
+
+		// 渲染 action_type 与受阻状态徽章
+		expect(
+			host.querySelector('[data-actor-action-type="replan"]')?.textContent,
+		).toContain("重规划");
+		expect(
+			host.querySelector('[data-actor-blocked="1"]')?.textContent,
+		).toContain("渡口封闭");
+
+		// 打开 BDI 抽屉验证决策溯源（goal_ref + evidence_refs + rationale）
+		await act(async () => {
+			host.querySelector('[data-open-bdi-drawer="1"]').click();
+		});
+		await flush(6);
+		const provBox = host.querySelector('[data-bdi-provenance="1"]');
+		expect(provBox).toBeTruthy();
+		expect(provBox.textContent).toContain("goal:repay_debt");
+		expect(provBox.textContent).toContain("ev:ferry_closed");
+		expect(provBox.textContent).toContain("已重试 1 次");
+	});
 });
