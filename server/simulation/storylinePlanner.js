@@ -5,14 +5,14 @@
 // Strictly preserves Zero-Auto-Canon and acquires ONLY sim:session:<simId>.
 const crypto = require('crypto');
 const db = require('../db');
+const llm = require('../llm');
+const contextBudget = require('../contextBudget');
 const runSvc = require('../runtime/run-service');
 const { DomainError } = require('../domain/errors');
 const causalGraph = require('../domain/causalGraph');
 const threads = require('../domain/threads');
-const { getModel, PROVIDER_NAME } = require('../agent/model');
-const { loadSDK } = require('../agent/sdk');
-const { buildModelOptions } = require('../runtime/model-options');
 const orchestrator = require('./orchestrator');
+const budgetedAiRunner = require('./budgetedAiRunner');
 
 const ROUTINE_KEYWORDS = [
   '日常', '交易', '集市', '例行', '巡逻', '照常', '清点', '采购', '寒暄',
@@ -796,6 +796,162 @@ function formatStorylineRow(row) {
   };
 }
 
+function compactPlannerText(value, maxTokens) {
+  const s = String(value == null ? '' : value).trim();
+  if (!s) return '';
+  if (contextBudget.estimateTokens(s) <= maxTokens) return s;
+  return llm.fitTextToTokenBudget(s, maxTokens, { mode: 'head', suffix: '…' });
+}
+
+function projectStorylinePayload({
+  premise = '',
+  turnStart = 1,
+  turnEnd = 1,
+  selectedTurns = [],
+  stateRows = [],
+  compressedTurns = [],
+  openThreads = [],
+  tokenBudget = 8000,
+} = {}) {
+  const limit = Math.max(600, Math.floor(Number(tokenBudget) || 8000));
+  const turnsBudget = Math.max(240, Math.floor(limit * 0.56));
+  const statesBudget = Math.max(80, Math.floor(limit * 0.16));
+  const compressedBudget = Math.max(60, Math.floor(limit * 0.12));
+  const threadsBudget = Math.max(60, Math.floor(limit * 0.10));
+
+  let inputTruncated = false;
+  const projectedPremise = compactPlannerText(premise, Math.max(60, Math.floor(limit * 0.06)));
+  if (projectedPremise.length < String(premise || '').trim().length) {
+    inputTruncated = true;
+  }
+
+  const turns = [];
+  let turnsUsed = 0;
+  for (const t of (Array.isArray(selectedTurns) ? selectedTurns : [])) {
+    if (!t || typeof t !== 'object') continue;
+    const obs = compactPlannerText(t.publicObservation || t.public_observation || t.observation || '', 80);
+    const actions = (Array.isArray(t.actions) ? t.actions : [])
+      .map(a => {
+        if (!a || typeof a !== 'object') return null;
+        const action = compactPlannerText(a.action || a.publicAction || a.public_action || '', 80);
+        if (!action) return null;
+        return {
+          characterId: a.characterId ?? a.character_id,
+          characterName: a.characterName || a.character_name || '',
+          action,
+        };
+      })
+      .filter(Boolean);
+    const resolution = compactPlannerText(t.resolution || '', 100);
+    const entry = {
+      turn: Number(t.turn),
+      ...(obs ? { publicObservation: obs } : {}),
+      ...(actions.length ? { actions } : {}),
+      ...(resolution ? { resolution } : {}),
+    };
+    const cost = contextBudget.estimateTokens(JSON.stringify(entry));
+    if (turnsUsed + cost > turnsBudget && turns.length > 0) {
+      inputTruncated = true;
+      break;
+    }
+    turns.push(entry);
+    turnsUsed += cost;
+  }
+
+  const stateDeltas = [];
+  let statesUsed = 0;
+  for (const st of (Array.isArray(stateRows) ? stateRows : [])) {
+    if (!st || typeof st !== 'object') continue;
+    const item = {
+      turn: Number(st.turn),
+      characterId: Number(st.characterId ?? st.character_id),
+    };
+    const emo = compactPlannerText(st.emotionalState ?? st.emotional_state ?? '', 24);
+    const intentions = Array.isArray(st.intentions)
+      ? st.intentions.slice(0, 2).map(x => compactPlannerText(x, 24)).filter(Boolean)
+      : [];
+    if (emo) item.emotionalState = emo;
+    if (intentions.length) item.intentions = intentions;
+    if (Object.keys(item).length <= 2) continue;
+    const cost = contextBudget.estimateTokens(JSON.stringify(item));
+    if (statesUsed + cost > statesBudget && stateDeltas.length > 0) {
+      inputTruncated = true;
+      break;
+    }
+    stateDeltas.push(item);
+    statesUsed += cost;
+  }
+
+  const projectedCompressed = [];
+  let compressedUsed = 0;
+  for (const g of (Array.isArray(compressedTurns) ? compressedTurns : [])) {
+    if (!g || typeof g !== 'object') continue;
+    const item = {
+      turnIds: Array.isArray(g.turnIds) ? g.turnIds : [],
+      summary: compactPlannerText(g.summary || '', 60),
+    };
+    const cost = contextBudget.estimateTokens(JSON.stringify(item));
+    if (compressedUsed + cost > compressedBudget && projectedCompressed.length > 0) {
+      inputTruncated = true;
+      break;
+    }
+    projectedCompressed.push(item);
+    compressedUsed += cost;
+  }
+
+  const projectedThreads = [];
+  let threadsUsed = 0;
+  for (const th of (Array.isArray(openThreads) ? openThreads.slice(0, 10) : [])) {
+    if (!th || typeof th !== 'object') continue;
+    const item = {
+      id: th.id,
+      title: compactPlannerText(th.title || '', 32),
+      status: th.status || '',
+      summary: compactPlannerText(th.summary || '', 48),
+    };
+    const cost = contextBudget.estimateTokens(JSON.stringify(item));
+    if (threadsUsed + cost > threadsBudget && projectedThreads.length > 0) {
+      inputTruncated = true;
+      break;
+    }
+    projectedThreads.push(item);
+    threadsUsed += cost;
+  }
+
+  const payload = {
+    premise: projectedPremise,
+    turnRange: [Number(turnStart), Number(turnEnd)],
+    turns,
+    stateDeltas,
+    compressedTurns: projectedCompressed,
+    openThreads: projectedThreads,
+  };
+
+  let serialized = JSON.stringify(payload);
+  while (contextBudget.estimateTokens(serialized) > limit) {
+    inputTruncated = true;
+    if (payload.openThreads.length > 0) {
+      payload.openThreads.pop();
+    } else if (payload.stateDeltas.length > 0) {
+      payload.stateDeltas.pop();
+    } else if (payload.compressedTurns.length > 0) {
+      payload.compressedTurns.pop();
+    } else if (payload.turns.length > 1) {
+      payload.turns.pop();
+    } else {
+      break;
+    }
+    serialized = JSON.stringify(payload);
+  }
+
+  return {
+    payload,
+    serialized,
+    estimatedTokens: contextBudget.estimateTokens(serialized),
+    inputTruncated,
+  };
+}
+
 async function planSimulationStoryline(simId, options = {}) {
   const simKey = String(simId || '').trim();
   if (!simKey) {
@@ -846,8 +1002,17 @@ async function planSimulationStoryline(simId, options = {}) {
     const modelOverride = options.modelOverride ?? options.model_override;
     let rawCandidates = null;
     let resolvedModelName = 'heuristic-storyline-planner';
+    const diagnostics = {
+      mode: 'heuristic',
+      truncated: false,
+      heuristicFallback: false,
+      fallbackReason: null,
+      inputTruncated: false,
+      finishReason: null,
+    };
 
     if (typeof options.plannerRunner === 'function') {
+      diagnostics.mode = 'runner';
       const runnerOutput = await options.plannerRunner({
         simId: simKey,
         bookId,
@@ -876,48 +1041,72 @@ async function planSimulationStoryline(simId, options = {}) {
           rawCandidates = parsed.candidates;
         }
       }
+      if (!rawCandidates) {
+        diagnostics.heuristicFallback = true;
+        diagnostics.fallbackReason = 'runner_invalid_output';
+      }
     } else if (options.useLlm === true) {
+      diagnostics.mode = 'llm';
       try {
-        const [{ model, modelName }, { generateText }] = await Promise.all([
-          getModel({ role: 'storyline_planner', modelOverride }),
-          loadSDK(),
-        ]);
         const systemPrompt = [
           '你是小说故事线编排器（IPOCL/DOC 事后故事线规划器）。',
           '基于开放式推演回合与角色 BDI 状态，提炼至少 2 条不同叙事焦点的候选故事线。',
           '绝不编造未在回合中发生的事实；若动机或因果缺口存在，须显式保留缺口标记。',
           '严格输出 JSON：{"candidates":[{"candidateId":"...","title":"...","angle":"...","summary":"...","beats":[{"beatId":"...","title":"...","summary":"...","sourceTurnIds":[1],"characterIds":[],"characterGoals":[],"consequences":[],"unresolvedConflicts":[],"foreshadowing":[],"prerequisiteTurnIds":[],"narrativeOrder":1}]}]}',
         ].join('\n');
-        const userPrompt = JSON.stringify({
+        const activeModelHint = typeof modelOverride === 'string' && modelOverride.trim()
+          ? modelOverride.trim()
+          : (modelOverride && typeof modelOverride === 'object' && modelOverride.model
+            ? String(modelOverride.model)
+            : llm.llmConfig().model);
+        const inputTokenBudget = options.inputTokenBudget || budgetedAiRunner.resolveInputTokenBudget(
+          activeModelHint,
+          4096,
+          { systemTokens: contextBudget.estimateTokens(systemPrompt), minTokens: 600 }
+        );
+        const projected = projectStorylinePayload({
           premise: sim.premise,
-          turnRange: [turnStart, turnEnd],
-          turns: selectedTurns.map(t => ({
-            turn: t.turn,
-            publicObservation: t.publicObservation || t.observation || '',
-            actions: (t.actions || []).map(a => ({ characterId: a.characterId, characterName: a.characterName, action: a.action })),
-            resolution: t.resolution || '',
-          })),
+          turnStart,
+          turnEnd,
+          selectedTurns,
+          stateRows,
           compressedTurns: analysis.compressedTurns,
-          openThreads: canonicalContext.openThreads.slice(0, 10),
+          openThreads: canonicalContext.openThreads,
+          tokenBudget: inputTokenBudget,
         });
-        const modelOptions = buildModelOptions({ model: modelName, operation: 'chat' });
-        const generateOpts = {
-          model,
+        diagnostics.inputTruncated = projected.inputTruncated;
+
+        const runResult = await budgetedAiRunner.runBudgetedGenerateText({
+          role: 'utility_json',
+          modelRole: 'storyline_planner',
+          modelOverride,
+          operation: 'chat',
+          minOutputTokens: 4096,
           system: systemPrompt,
-          prompt: userPrompt,
-          maxOutputTokens: Math.max(4096, modelOptions.maxOutputTokens || 0),
-        };
-        if (Object.keys(modelOptions.requestOverrides).length) {
-          generateOpts.providerOptions = { [PROVIDER_NAME]: { ...modelOptions.requestOverrides } };
-        }
-        const result = await generateText(generateOpts);
-        const parsed = extractJsonObject(result?.text || '');
+          prompt: projected.serialized,
+          abortSignal: options.abortSignal || options.signal,
+          bookId,
+          simulationId: simKey,
+          scope: 'storyline_plan',
+          generateTextImpl: options.generateTextImpl,
+          getModelImpl: options.getModelImpl,
+        });
+        diagnostics.finishReason = runResult.finishReason || null;
+        diagnostics.truncated = Boolean(runResult.truncated);
+
+        const parsed = extractJsonObject(runResult.text);
         if (parsed && Array.isArray(parsed.candidates) && parsed.candidates.length > 0) {
           rawCandidates = parsed.candidates;
-          resolvedModelName = modelName || 'llm-storyline-planner';
+          resolvedModelName = runResult.modelName || 'llm-storyline-planner';
+        } else {
+          diagnostics.heuristicFallback = true;
+          diagnostics.fallbackReason = runResult.truncated ? 'llm_output_truncated' : 'llm_invalid_json';
         }
-      } catch (_) {
-        // Fall back to deterministic heuristic candidates when LLM is unavailable
+      } catch (err) {
+        diagnostics.heuristicFallback = true;
+        diagnostics.fallbackReason = (err && (err.code || err.message))
+          ? String(err.code || err.message).slice(0, 160)
+          : 'llm_error';
       }
     }
 
@@ -967,7 +1156,12 @@ async function planSimulationStoryline(simId, options = {}) {
     );
 
     const row = db.get('SELECT * FROM simulation_storylines WHERE id = ?', [storylineId]);
-    return formatStorylineRow(row);
+    const formatted = formatStorylineRow(row);
+    formatted.truncated = diagnostics.truncated;
+    formatted.heuristicFallback = diagnostics.heuristicFallback;
+    formatted.fallbackReason = diagnostics.fallbackReason;
+    formatted.diagnostics = diagnostics;
+    return formatted;
   } finally {
     runSvc.releaseScopes(scopes, ownerId);
   }
@@ -1139,4 +1333,5 @@ module.exports = {
   getSimulationStoryline,
   updateSimulationStoryline,
   detectEvidenceGapsForBeats,
+  projectStorylinePayload,
 };
