@@ -47,12 +47,26 @@ test('Issue #62 E2E World-Model Acceptance: 2 factions, 3 characters, 30-day off
   assert.equal(s3.outcomesDiverged, true, 'alternate branch must produce divergent outcome');
   assert.equal(s3.mainBranchUnpolluted, true, 'main branch must remain unpolluted');
 
-  // Stage 4: Interrupt, v5 backup, delete, restore, resume idempotency
+  // Stage 4: Interrupt, v5 backup, delete, restore, resume idempotency + behavioral equivalence (#107)
   const s4 = report.stages.stage4BackupRestoreResume;
   assert.equal(s4.pausedStatus, 'paused');
   assert.equal(s4.tablesRestoredCleanly, true, 'all 6 simulation tables must restore with exact row counts');
   assert.equal(s4.resumedStatus, 'finished');
   assert.equal(s4.zeroDuplicateTurns, true, 'resumed simulation must have zero duplicate turns');
+  assert.equal(s4.restartEquivalence.passed, true, `restart equivalence failed: ${JSON.stringify(s4.restartEquivalence.mismatches)}`);
+  assert.equal(s4.backupRestoreEquivalence.passed, true, `backup-restore equivalence failed: ${JSON.stringify(s4.backupRestoreEquivalence.mismatches)}`);
+  assert.equal(s4.clueDiscoveryEquivalence.passed, true, `clue discovery equivalence failed: ${JSON.stringify(s4.clueDiscoveryEquivalence)}`);
+  assert.equal(s4.restartEquivalence.candidate.startWorldDay, 5);
+  assert.equal(s4.restartEquivalence.candidate.worldClockDay, 17);
+  assert.equal(s4.restartEquivalence.candidate.turnCount, 4);
+  assert.equal(s4.restartEquivalence.candidate.resourceDeductionCount, 4);
+  assert.equal(s4.restartEquivalence.candidate.offscreenEventsCount, 0);
+  assert.ok(s4.clueDiscoveryEquivalence.restart.candidate.discoveredCluesCount > 0);
+  assert.equal(s4.provenance.deterministic, true);
+  assert.equal(s4.provenance.liveLlm, false);
+  assert.equal(s4.provenance.executionType, 'deterministic_recorded_responses');
+  assert.equal(report.provenance.requestedMode, 'mock');
+  assert.deepEqual(report.provenance.realLlmChecks, []);
 
   // Stage 5: Storyline -> Dual-POV rendering -> Pre-export verification -> Explicit export
   const s5 = report.stages.stage5StorylineDualPovVerifyExport;

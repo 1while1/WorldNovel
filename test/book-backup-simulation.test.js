@@ -409,3 +409,44 @@ test('bookBackup remains backward-compatible with legacy backups missing simulat
   assert.equal(db.get('SELECT COUNT(*) AS n FROM simulation_renders WHERE book_id = ?', [mainBook.bookId]).n, 0);
   assert.deepEqual(db.all('PRAGMA foreign_key_check'), []);
 });
+
+test('bookBackup remains backward-compatible with v1-v5 backups omitting migration 051/052 world-state columns', async t => {
+  const loc = createTempLocation();
+  t.after(() => {
+    sim.clearSessions();
+    cleanup(loc);
+  });
+
+  await db.init({ filePath: loc.filePath });
+  const mainBook = seedBookWithCharacters('旧版世界状态兼容书', '第一章', '林雾', '沈墨');
+  const mainSim = await seedBookSimulationAndRenders(mainBook, 'LEGACY-WS');
+
+  const exported = bookBackup.exportBookBackup(mainBook.bookId);
+  const backupsDir = path.join(path.dirname(db.getFilePath()), 'backups');
+  const legacyData = JSON.parse(fs.readFileSync(path.join(backupsDir, exported.file), 'utf8'));
+  for (const row of (legacyData.tables.simulation_sessions || [])) {
+    delete row.start_world_day;
+    delete row.days_per_turn;
+    delete row.offscreen_enabled;
+    delete row.protagonist_id;
+    delete row.protagonist_location_id;
+    delete row.present_character_ids_json;
+  }
+
+  const legacyFile = `book-${mainBook.bookId}-legacy-ws-20261224-000000.json`;
+  fs.writeFileSync(path.join(backupsDir, legacyFile), JSON.stringify(legacyData));
+
+  sim.clearSessions();
+  db.run('DELETE FROM books WHERE id = ?', [mainBook.bookId]);
+
+  const restored = bookBackup.restoreBookBackup(legacyFile);
+  assert.equal(Number(restored.book.id), mainBook.bookId);
+  const hydrated = sim.getSimulation(mainSim.simId);
+  assert.equal(hydrated.offscreenEnabled, true);
+  assert.equal(hydrated.protagonistId, null);
+  assert.equal(hydrated.protagonistLocationId, null);
+  assert.equal(hydrated.presentCharacterIds, null);
+  assert.equal(Number.isFinite(hydrated.startWorldDay), true);
+  assert.equal(Number.isFinite(hydrated.daysPerTurn), true);
+  assert.deepEqual(db.all('PRAGMA foreign_key_check'), []);
+});
