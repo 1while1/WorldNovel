@@ -88,6 +88,7 @@ const DEFERRED_FK_COLUMNS = {
   world_entity_links: ['valid_from_event_id', 'valid_to_event_id', 'branch_id'],
   timeline_branches: ['fork_event_id'],
   story_events: ['supersedes_event_id', 'replaces_canonical_event_id'],
+  character_beliefs: ['supersedes_belief_id'],
 };
 
 const columnCache = new Map();

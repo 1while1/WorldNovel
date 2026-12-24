@@ -668,8 +668,15 @@ function startSimulation(options = {}) {
 
             candidateAction = charResult.finalContent || charResult.text || '';
 
+            const peerListenerIds = characters
+              .filter(c => Number(c.id) !== Number(char.id))
+              .map(c => Number(c.id));
             verification = await disclosureGate.verifyDisclosure(book.id, char.id, candidateAction, {
+              chapterId: chapterScope ? chapterScope.chapterId : chapterId,
+              storyTimeOrder: chapterScope ? chapterScope.storyTimeOrder : undefined,
+              branchId,
               allowedIdSet: chapterScope ? chapterScope.allowedIdSet : undefined,
+              listenerCharacterIds: peerListenerIds,
               enableLlmCheck: Boolean(gateConfig.enableLlmCheck),
               llmVerifier: typeof gateConfig.llmVerifier === 'function' ? gateConfig.llmVerifier : undefined,
             });
@@ -685,6 +692,7 @@ function startSimulation(options = {}) {
                   outcome: 'passed_after_retry',
                   stage: verification.stage,
                   leakedFactIds: [],
+                  violationTypes: [],
                   violations: [],
                 });
               }
@@ -692,6 +700,7 @@ function startSimulation(options = {}) {
             }
 
             const canRetry = attempt < maxDisclosureRetries && !session.controller.signal.aborted && !isTimedOut();
+            const violationTypes = [...new Set((verification.violations || []).map(v => v.violationType || 'first_order_leak'))];
             session.emit('disclosure_gate', {
               turn,
               characterId: char.id,
@@ -701,11 +710,15 @@ function startSimulation(options = {}) {
               outcome: canRetry ? 'retry' : 'redacted',
               stage: verification.stage,
               leakedFactIds: verification.leakedFactIds,
+              violationTypes,
               violations: verification.violations,
             });
 
             if (canRetry) {
-              const feedback = `上次输出触发了视角保密门禁（违规事实 ID：${verification.leakedFactIds.join(', ')}）。请仅依据「${char.name}」亲历或已知的信息重写本回合的行动与台词，不要提及、暗示或预设未见证的事件与保密关系。`;
+              const violationSummary = (verification.violations || []).length
+                ? verification.violations.map(v => `${v.factId} (${v.violationType || 'first_order_leak'})`).join(', ')
+                : verification.leakedFactIds.join(', ');
+              const feedback = `上次输出触发了视角保密门禁（违规项：${violationSummary}）。请仅依据「${char.name}」亲历或已知的信息并遵守对在场听众的隐瞒边界重写本回合的行动与台词，不要提及、暗示或预设未见证的事件与保密关系。`;
               promptMessages.push(
                 { role: 'assistant', content: candidateAction },
                 { role: 'user', content: feedback }

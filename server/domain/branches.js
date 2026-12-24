@@ -376,6 +376,44 @@ function diffBranchAgainstCanon(bookId, branchId, options = {}) {
     });
   }
 
+  // 5. Belief diffs
+  const beliefKey = b => `${b.character_id}:${b.belief_order || 1}:${b.about_character_id ?? ''}:${b.fact_key}`;
+  const beliefComparable = b => (b ? {
+    character_id: Number(b.character_id),
+    belief_order: Number(b.belief_order || 1),
+    about_character_id: b.about_character_id != null ? Number(b.about_character_id) : null,
+    attributed_status: b.attributed_status || null,
+    fact_key: b.fact_key,
+    status: b.status,
+    belief_claim: b.belief_claim || '',
+    secret_keywords: Array.isArray(b.secret_keywords) ? b.secret_keywords : [],
+    confidence: b.confidence != null ? Number(b.confidence) : 1.0,
+    note: b.note || '',
+    revision_reason: b.revision_reason || '',
+    source_character_id: b.source_character_id != null ? Number(b.source_character_id) : null,
+  } : null);
+  const canonBeliefMap = new Map((canonState.beliefs || []).map(b => [beliefKey(b), b]));
+  const branchBeliefMap = new Map((branchState.beliefs || []).map(b => [beliefKey(b), b]));
+  const allBeliefKeys = [...new Set([...canonBeliefMap.keys(), ...branchBeliefMap.keys()])].sort();
+  const beliefDiffs = [];
+  for (const key of allBeliefKeys) {
+    const c = canonBeliefMap.get(key) || null;
+    const b = branchBeliefMap.get(key) || null;
+    if (c && b && sameJson(beliefComparable(c), beliefComparable(b))) continue;
+    const ref = b || c;
+    beliefDiffs.push({
+      character_id: Number(ref.character_id),
+      character_name: ref.character_name || '',
+      belief_order: Number(ref.belief_order || 1),
+      about_character_id: ref.about_character_id != null ? Number(ref.about_character_id) : null,
+      about_character_name: ref.about_character_name || null,
+      fact_key: ref.fact_key,
+      change_type: !c ? 'added' : (!b ? 'removed' : 'changed'),
+      canon: c,
+      branch: b,
+    });
+  }
+
   const deltaEvents = getAllBranchDeltaEvents(branch.book_id, branch.id);
   const tombstonedEventIds = db.all(
     'SELECT canonical_event_id FROM branch_event_tombstones WHERE branch_id = ? ORDER BY canonical_event_id',
@@ -390,6 +428,7 @@ function diffBranchAgainstCanon(bookId, branchId, options = {}) {
     relation_diffs: relationDiffs,
     world_entity_diffs: worldEntityDiffs,
     thread_diffs: threadDiffs,
+    belief_diffs: beliefDiffs,
     delta_events: deltaEvents,
     tombstoned_event_ids: tombstonedEventIds,
   };
@@ -447,7 +486,31 @@ function promoteBranchEvents(bookId, branchId, options = {}, actor = 'author') {
     const createdProposals = [];
     const createdBy = text(actor) || 'author';
     const createdVia = `branch_promote:${branch.id}`;
+    const witnessesByEventId = new Map();
+    if (targets.length > 0) {
+      const targetIds = targets.map(ev => Number(ev.id));
+      const placeholders = targetIds.map(() => '?').join(',');
+      const wRows = db.all(
+        `SELECT event_id, character_id, witness_role, visibility, chapter_id, note
+         FROM event_witnesses
+         WHERE book_id = ? AND branch_id = ? AND event_id IN (${placeholders})
+         ORDER BY event_id, id`,
+        [branch.book_id, branch.id, ...targetIds]
+      );
+      for (const w of wRows) {
+        const eid = Number(w.event_id);
+        if (!witnessesByEventId.has(eid)) witnessesByEventId.set(eid, []);
+        witnessesByEventId.get(eid).push({
+          character_id: Number(w.character_id),
+          witness_role: w.witness_role || 'direct',
+          ...(w.visibility && w.visibility !== 'public' ? { visibility: w.visibility } : {}),
+          ...(w.chapter_id != null ? { chapter_id: Number(w.chapter_id) } : {}),
+          ...(w.note ? { note: w.note } : {}),
+        });
+      }
+    }
     for (const ev of targets) {
+      const evWitnesses = witnessesByEventId.get(Number(ev.id)) || [];
       const prop = proposals.createProposalInTransaction(branch.book_id, {
         title: ev.title,
         summary: ev.summary,
@@ -463,9 +526,10 @@ function promoteBranchEvents(bookId, branchId, options = {}, actor = 'author') {
         supersedes_event_id: ev.replaces_canonical_event_id || null,
         source_branch_id: branch.id,
         source_branch_event_id: ev.id,
-        event_kind: ev.changes.length === 0 ? 'plot_event' : undefined,
+        event_kind: ev.changes.length === 0 && evWitnesses.length === 0 ? 'plot_event' : undefined,
         created_by: createdBy,
         created_via: createdVia,
+        witnesses: evWitnesses,
         changes: ev.changes.map(ch => ({
           change_kind: ch.change_kind,
           subject_ref: ch.subject_ref,
