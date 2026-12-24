@@ -332,6 +332,7 @@ describe("AppRouter A 组：单根 React 路由树 / 11 条路由 / 重定向", 
 		expect(calls.bookShell.at(-1)).toBe("7");
 		expect(activeRouteKind()).toBe("book");
 		expect(document.body.dataset.activeRoute).toBe("book");
+		expect(byId("page-book").classList.contains("hidden")).toBe(false);
 	});
 
 	it("R2-3 同 hash 重复事件不重复渲染/不重复调守卫", async () => {

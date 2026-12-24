@@ -34,9 +34,10 @@ let app;
 let toasts;
 let apiCalls;
 
-function buildShell({ bookVisible = true } = {}) {
+function buildShell() {
+	document.body.dataset.activeRoute = "book";
 	document.body.innerHTML = `
-		<div id="page-book" class="${bookVisible ? "" : "hidden"}">
+		<div id="page-book" class="page">
 			<button id="btn-lock-chapter" type="button">定稿</button>
 			<button id="btn-focus-mode" type="button">专注</button>
 		</div>
@@ -94,6 +95,7 @@ afterEach(() => {
 	setAppForTests(null);
 	resetAppearanceForTest();
 	localStorage.clear();
+	delete document.body.dataset.activeRoute;
 	document.body.innerHTML = "";
 });
 
@@ -198,7 +200,7 @@ describe("快捷键分发", () => {
 		const e1 = press("s", { ctrlKey: true });
 		expect(e1.defaultPrevented).toBe(false);
 		document.getElementById("modal-mask").classList.add("hidden");
-		document.getElementById("page-book").classList.add("hidden");
+		document.body.dataset.activeRoute = "shelf";
 		const e2 = press("s", { ctrlKey: true });
 		expect(e2.defaultPrevented).toBe(false);
 		expect(editor.saveChapter).not.toHaveBeenCalled();
