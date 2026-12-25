@@ -371,7 +371,11 @@ test('run-world-model-acceptance parses --turns, supports custom turn counts, an
     turns: 3,
     skipStability: true,
   });
-  assert.equal(report.verdicts.allPassed, true);
+  assert.equal(report.verdicts.executedStagesPassed, true);
+  assert.equal(report.verdicts.allStagesExecuted, false);
+  assert.equal(report.verdicts.allPassed, false);
+  assert.equal(report.stages.stage6StabilityArchive.status, 'skipped');
+  assert.equal(report.stages.stage6StabilityArchive.passed, null);
   assert.equal(report.inputs.turns, 3);
   assert.equal(report.stages.stage2ThirtyDayOffscreen.turnsExecuted, 3);
   assert.ok(report.stages.stage2ThirtyDayOffscreen.worldDayReached >= 30);
