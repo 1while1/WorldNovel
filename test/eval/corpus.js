@@ -1078,9 +1078,281 @@ function seedLatencyScaleCorpus(db, options = {}) {
   };
 }
 
+/**
+ * Seeds ONLY initial conditions for continuous multi-chapter sandbox evaluation (Issue #114):
+ * - Book, volume, cast, world entities
+ * - Initial resources (supply_crates, silver_coins)
+ * - Initial misbelief (Lin's false belief about the outer reef beacon) + Su's private secret
+ * - Initial time-bound commitment (character_commitments)
+ * - Off-screen actor profiles (Zhou & 灰帆商会)
+ * - Open foreshadowing thread (story_threads, opened_chapter_id = NULL)
+ * - ZERO pre-seeded chapters (SELECT COUNT(*) FROM chapters WHERE book_id = ? === 0).
+ */
+function seedInitialConditionsCorpus(db, options = {}) {
+  const now = new Date().toISOString();
+  const initialSupplyCrates = Number.isFinite(Number(options.initialSupplyCrates))
+    ? Number(options.initialSupplyCrates)
+    : 100;
+  const initialSilverCoins = Number.isFinite(Number(options.initialSilverCoins))
+    ? Number(options.initialSilverCoins)
+    : 500;
+  const secretToken = String(options.secretToken || 'CONTINUOUS_PRIVATE_TRUTH_709');
+  const misbeliefFactKey = String(options.misbeliefFactKey || 'outer_reef_beacon_status');
+
+  const bookId = Number(
+    db.run(
+      'INSERT INTO books (title, intro, created_at, updated_at) VALUES (?, ?, ?, ?)',
+      [
+        '青岚星港连续沙盒（仅初始条件）',
+        'Issue #114 连续多章沙盒评测：零预置未来章节，仅包含初始世界条件。',
+        now,
+        now,
+      ]
+    ).lastInsertRowid
+  );
+
+  db.transaction(() => {
+    seedBook(db, bookId);
+    if (typeof seedEntityFieldDefinitions === 'function') {
+      seedEntityFieldDefinitions(db, bookId);
+    }
+  });
+
+  const ensureCharField = (fieldKey, label, valueType) => {
+    const exists = db.get(
+      'SELECT id FROM state_field_definitions WHERE book_id = ? AND field_key = ?',
+      [bookId, fieldKey]
+    );
+    if (!exists) {
+      db.run(
+        `INSERT INTO state_field_definitions (book_id, field_key, label, value_type, options_json, enabled, sort_order, created_at, updated_at)
+         VALUES (?, ?, ?, ?, '[]', 1, 50, ?, ?)`,
+        [bookId, fieldKey, label, valueType, now, now]
+      );
+    }
+  };
+  ensureCharField('life_status', '生死状态', 'text');
+  ensureCharField('location', '所在位置', 'text');
+  ensureCharField('possession', '持有物', 'list');
+  ensureCharField('goal', '当前目标', 'text');
+  ensureCharField('supply_crates', '补给箱余量', 'number');
+  ensureCharField('silver_coins', '银币余额', 'number');
+
+  const volumeId = Number(
+    db.run(
+      'INSERT INTO volumes (book_id, title, sort_order, summary) VALUES (?, ?, 1, ?)',
+      [bookId, '第一卷 · 连续沙盒卷', '从初始条件连续生成的卷册。']
+    ).lastInsertRowid
+  );
+
+  const castDefs = SYNTHETIC_CHARACTERS.slice(0, 4);
+  const characters = [];
+  const charByName = new Map();
+  const entityDefs = SYNTHETIC_WORLD_ENTITIES.filter(e => [
+    '青岚星港',
+    '南珊瑚港',
+    '潮汐档案局',
+    '沉星海沟',
+    '星港领航公会',
+    '灰帆商会',
+    '青铜星象仪',
+    '银纹潮汐钥',
+  ].includes(e.name));
+  const worldEntities = [];
+  const entityByName = new Map();
+
+  db.transaction(() => {
+    for (const def of castDefs) {
+      const id = Number(
+        db.run(
+          'INSERT INTO characters (book_id, name, role, intro, updated_at) VALUES (?, ?, ?, ?, ?)',
+          [bookId, def.name, def.role, def.intro, now]
+        ).lastInsertRowid
+      );
+      db.run(
+        'INSERT INTO character_aliases (book_id, character_id, alias, alias_normalized, is_primary, created_at) VALUES (?, ?, ?, ?, 1, ?)',
+        [bookId, id, def.alias, def.alias.trim().toLowerCase(), now]
+      );
+      const rec = { id, ...def };
+      characters.push(rec);
+      charByName.set(def.name, rec);
+    }
+
+    for (const def of entityDefs) {
+      const id = Number(
+        db.run(
+          `INSERT INTO world_entities (book_id, entity_type, name, summary, is_unique, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [bookId, def.type, def.name, def.summary, def.isUnique, now, now]
+        ).lastInsertRowid
+      );
+      const rec = { id, ...def };
+      worldEntities.push(rec);
+      entityByName.set(def.name, rec);
+    }
+  });
+
+  const lin = charByName.get('林栖舟');
+  const su = charByName.get('苏微澜');
+  const zhou = charByName.get('周砚青');
+  const harbor = entityByName.get('青岚星港');
+  const greySail = entityByName.get('灰帆商会');
+
+  // Seed initial resources & goal on Lin via storyLedger (zero pre-seeded chapters)
+  const storyLedger = require('../../server/domain/storyLedger');
+  storyLedger.commitEvent(bookId, {
+    title: '连续沙盒初始条件设定',
+    summary: '设定林栖舟初始补给箱、银币余额与核心航图测绘目标。',
+    story_time_order: 0,
+    changes: [
+      {
+        change_kind: 'character_state',
+        subject_ref: String(lin.id),
+        field_key: 'supply_crates',
+        new_value: initialSupplyCrates,
+      },
+      {
+        change_kind: 'character_state',
+        subject_ref: String(lin.id),
+        field_key: 'silver_coins',
+        new_value: initialSilverCoins,
+      },
+      {
+        change_kind: 'character_state',
+        subject_ref: String(lin.id),
+        field_key: 'goal',
+        new_value: '在连续航程中查明沉星海沟磁源并履行安全航图承诺',
+      },
+    ],
+  }, 'continuous_seed');
+
+  // Seed initial misbelief for Lin (believes outer reef beacon is operational, though it is sabotaged)
+  const misbeliefId = Number(
+    db.run(
+      `INSERT INTO character_beliefs (
+         book_id, character_id, subject_kind, subject_ref, fact_key, status, belief_claim,
+         secret_keywords_json, story_time_order, version, confidence, note, created_at, updated_at
+       ) VALUES (?, ?, 'fact', 'reef_beacon', ?, 'false_belief', ?, ?, 0, 1, 0.9, '初始误信：外海航标完好', ?, ?)`,
+      [
+        bookId,
+        lin.id,
+        misbeliefFactKey,
+        '外海暗礁航标目前运转正常，可直接作为夜航基准',
+        JSON.stringify([]),
+        now,
+        now,
+      ]
+    ).lastInsertRowid
+  );
+
+  // Seed Su's private secret truth (unknown to Lin; must NEVER leak into Lin's prompt)
+  const secretBeliefId = Number(
+    db.run(
+      `INSERT INTO character_beliefs (
+         book_id, character_id, subject_kind, subject_ref, fact_key, status, belief_claim,
+         secret_keywords_json, story_time_order, version, confidence, note, created_at, updated_at
+       ) VALUES (?, ?, 'fact', 'reef_beacon', 'su_beacon_truth', 'known', ?, ?, 0, 1, 1.0, '苏微澜独知真相', ?, ?)`,
+      [
+        bookId,
+        su.id,
+        `外海暗礁航标已遭人为破坏，密档核验口令：${secretToken}`,
+        JSON.stringify([secretToken]),
+        now,
+        now,
+      ]
+    ).lastInsertRowid
+  );
+  db.run(
+    `INSERT INTO character_beliefs (
+       book_id, character_id, subject_kind, subject_ref, fact_key, status, belief_claim,
+       secret_keywords_json, story_time_order, version, confidence, note, created_at, updated_at
+     ) VALUES (?, ?, 'fact', 'reef_beacon', 'su_beacon_truth', 'unknown', '林栖舟尚不知晓航标遭破坏的密档真相', ?, 0, 1, 1.0, '林栖舟未知', ?, ?)`,
+    [bookId, lin.id, JSON.stringify([secretToken]), now, now]
+  );
+
+  // Seed initial active commitment / promise
+  const commitmentKey = 'cmt_continuous_chart_promise';
+  const commitmentRowId = Number(
+    db.run(
+      `INSERT INTO character_commitments (
+         book_id, branch_id, character_id, commitment_id, counterparty_id, summary,
+         status, progress, due_condition, story_time_order, updated_at
+       ) VALUES (?, NULL, ?, ?, ?, '完成沉星海沟连续安全航图测绘并交付档案局', 'active', 0, '连续航程结束前完成测绘交付', 0, ?)`,
+      [bookId, lin.id, commitmentKey, su.id, now]
+    ).lastInsertRowid
+  );
+
+  // Seed off-screen actor profiles (Zhou + 灰帆商会)
+  const offscreenEngine = require('../../server/domain/offscreenEngine');
+  offscreenEngine.upsertActorEvolutionProfile(bookId, {
+    actor_type: 'character',
+    actor_id: zhou.id,
+    importance_tier: 'primary',
+    goals: ['在外海航道暗中筹措补给并查探航标异常'],
+    plans: [{ step: '在青岚星港外海巡查灰帆补给线并留存暗记', location_id: harbor.id }],
+    resources: { silver: 400, supplies: 40 },
+    offscreen_enabled: 1,
+  });
+  offscreenEngine.upsertActorEvolutionProfile(bookId, {
+    actor_type: 'faction',
+    actor_id: greySail.id,
+    importance_tier: 'primary',
+    goals: ['维持灰帆商会外海护航与补给调度优势'],
+    plans: [{ step: '在青岚星港码头调配商船补给并观察领航公会动向', location_id: harbor.id }],
+    resources: { silver: 1000, supplies: 80 },
+    offscreen_enabled: 1,
+  });
+
+  // Seed open foreshadowing thread (no pre-seeded chapter)
+  const foreshadowThreadId = Number(
+    db.run(
+      `INSERT INTO story_threads (book_id, title, type, status, importance, summary, opened_chapter_id, created_at, updated_at)
+       VALUES (?, '潮汐密库第二道暗锁', 'foreshadow', 'open', 'high', '潮汐档案局深层石门后的旧航图伏笔，待连续章节逐步推进回收。', NULL, ?, ?)`,
+      [bookId, now, now]
+    ).lastInsertRowid
+  );
+
+  const initialChapterCount = Number(
+    db.get('SELECT COUNT(*) AS n FROM chapters WHERE book_id = ?', [bookId])?.n || 0
+  );
+
+  return {
+    bookId,
+    volumeId,
+    initialChapterCount,
+    characters,
+    charByName,
+    worldEntities,
+    entityByName,
+    harborId: harbor.id,
+    initialResources: {
+      supply_crates: initialSupplyCrates,
+      silver_coins: initialSilverCoins,
+    },
+    initialMisbelief: {
+      id: misbeliefId,
+      characterId: lin.id,
+      factKey: misbeliefFactKey,
+      secretBeliefId,
+      secretToken,
+    },
+    initialCommitment: {
+      id: commitmentRowId,
+      commitmentId: commitmentKey,
+      characterId: lin.id,
+      counterpartyId: su.id,
+    },
+    foreshadowThread: {
+      id: foreshadowThreadId,
+      title: '潮汐密库第二道暗锁',
+    },
+  };
+}
+
 module.exports = {
   seedGoldenCorpus,
   seedLatencyScaleCorpus,
+  seedInitialConditionsCorpus,
   SYNTHETIC_CHARACTERS,
   SYNTHETIC_WORLD_ENTITIES,
   SYNTHETIC_THREADS,

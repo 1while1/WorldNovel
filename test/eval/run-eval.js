@@ -22,6 +22,9 @@ function parseArgs(argv) {
     mode: 'mock',
     simMode: null,
     chapters: 36,
+    continuousChapters: 0,
+    allowPaidLongRun: false,
+    minCertifiedChapters: 20,
     repeats: 1,
     temperature: null,
     topP: null,
@@ -59,6 +62,16 @@ function parseArgs(argv) {
       opts.chapters = Number(arg.slice('--chapters='.length));
     } else if (arg === '--chapters' && argv[i + 1]) {
       opts.chapters = Number(argv[++i]);
+    } else if (arg.startsWith('--continuous-chapters=')) {
+      opts.continuousChapters = Number(arg.slice('--continuous-chapters='.length));
+    } else if (arg === '--continuous-chapters' && argv[i + 1]) {
+      opts.continuousChapters = Number(argv[++i]);
+    } else if (arg === '--allow-paid-long-run') {
+      opts.allowPaidLongRun = true;
+    } else if (arg.startsWith('--min-certified-chapters=')) {
+      opts.minCertifiedChapters = Number(arg.slice('--min-certified-chapters='.length));
+    } else if (arg === '--min-certified-chapters' && argv[i + 1]) {
+      opts.minCertifiedChapters = Number(argv[++i]);
     } else if (arg.startsWith('--repeats=')) {
       opts.repeats = Number(arg.slice('--repeats='.length));
     } else if (arg === '--repeats' && argv[i + 1]) {
@@ -391,18 +404,49 @@ function buildProvenance(opts = {}, runtimeOrSim = null) {
       || Object.hasOwn(runtimeOrSim, 'mockCallCount')
       || Object.hasOwn(runtimeOrSim, 'replayExecuted')
       || Object.hasOwn(runtimeOrSim, 'autonomousLiveExecutedCount')
+      || Object.hasOwn(runtimeOrSim, 'chapterAccounting')
+      || Object.hasOwn(runtimeOrSim, 'continuousMode')
+      || Object.hasOwn(runtimeOrSim, 'consecutiveGeneratedChapters')
+      || Object.hasOwn(runtimeOrSim, 'simulatedChapters')
+      || Object.hasOwn(runtimeOrSim, 'realLlmCalls')
     )
   );
   const runtime = isRuntimeObj ? runtimeOrSim : {};
   const simDimension = isRuntimeObj ? (runtime.simDimension || null) : runtimeOrSim;
+  const chapterAcct = runtime.chapterAccounting && typeof runtime.chapterAccounting === 'object'
+    ? runtime.chapterAccounting
+    : {};
 
   const requestedRepeats = Number(runtime.requestedRepeats ?? opts.repeats ?? 1);
   const completedRepeats = Number(runtime.completedRepeats ?? 0);
   const budgetAborted = Boolean(runtime.budgetAborted);
   const liveCallCount = Number(runtime.liveCallCount ?? 0);
+  const realLlmCalls = Number(runtime.realLlmCalls ?? chapterAcct.realLlmCalls ?? liveCallCount);
   const mockCallCount = Number(runtime.mockCallCount ?? 0);
   const replayExecuted = Boolean(runtime.replayExecuted);
   const autonomousLiveExecutedCount = Number(runtime.autonomousLiveExecutedCount ?? 0);
+
+  const minCertifiedChapters = Math.max(
+    1,
+    Number(runtime.minCertifiedChapters ?? opts.minCertifiedChapters ?? 20)
+  );
+  const continuousMode = Boolean(
+    runtime.continuousMode
+    ?? chapterAcct.continuousMode
+    ?? (Number(opts.continuousChapters || 0) > 0)
+  );
+  const simulatedChapters = Number(
+    runtime.simulatedChapters
+    ?? chapterAcct.simulatedChapters
+    ?? simDimension?.simulatedChapters
+    ?? 0
+  );
+  const consecutiveGeneratedChapters = Number(
+    runtime.consecutiveGeneratedChapters
+    ?? chapterAcct.consecutiveGeneratedChapters
+    ?? simDimension?.consecutiveGeneratedChapters
+    ?? 0
+  );
 
   const proactiveRequested = ['proactive', 'autonomous', 'both', 'all'].includes(simMode);
   const proactiveCard = extractProactiveCard(simDimension);
@@ -436,6 +480,9 @@ function buildProvenance(opts = {}, runtimeOrSim = null) {
   if (liveCallCount <= 0) {
     reasons.push(`liveCallCount=${liveCallCount} (no live LLM calls recorded)`);
   }
+  if (realLlmCalls <= 0) {
+    reasons.push(`realLlmCalls=${realLlmCalls} (requires > 0 real LLM calls)`);
+  }
   if (mockCallCount > 0) {
     reasons.push(`mockCallCount=${mockCallCount} (mock LLM calls present in run)`);
   }
@@ -444,6 +491,14 @@ function buildProvenance(opts = {}, runtimeOrSim = null) {
   }
   if (autonomousLiveExecutedCount !== completedRepeats || completedRepeats <= 0) {
     reasons.push(`autonomousLiveExecutedCount=${autonomousLiveExecutedCount} (requires autonomous live execution on all ${completedRepeats} completed repeats)`);
+  }
+  if (!continuousMode) {
+    reasons.push('continuousMode=false (single-chapter benchmark cannot certify continuous multi-chapter creation)');
+  }
+  if (consecutiveGeneratedChapters < minCertifiedChapters) {
+    reasons.push(
+      `consecutiveGeneratedChapters=${consecutiveGeneratedChapters} (< ${minCertifiedChapters} required for long-form certification; simulatedChapters=${simulatedChapters})`
+    );
   }
   if (!proactiveRequested) {
     reasons.push(`simMode=${simMode} (requires proactive/autonomous/both/all)`);
@@ -480,9 +535,14 @@ function buildProvenance(opts = {}, runtimeOrSim = null) {
     completedRepeats,
     budgetAborted,
     liveCallCount,
+    realLlmCalls,
     mockCallCount,
     replayExecuted,
     autonomousLiveExecutedCount,
+    continuousMode,
+    simulatedChapters,
+    consecutiveGeneratedChapters,
+    minCertifiedChapters,
     requestedProactiveMode,
     effectiveProactiveMode,
     proactiveScheduleEventCount,
@@ -721,6 +781,67 @@ function evaluateGates(report, mode) {
     );
   }
 
+  if (report.dimensions.continuousSandbox) {
+    const cs = report.dimensions.continuousSandbox;
+    const co = cs.carryover || {};
+    gates.push(
+      {
+        name: 'continuous_sandbox_initial_chapters',
+        target: '== 0',
+        actual: cs.initialSeededChapters ?? 0,
+        passed: (cs.initialSeededChapters ?? 0) === 0,
+      },
+      {
+        name: 'continuous_sandbox_chapters_completed',
+        target: `== ${cs.targetChapters}`,
+        actual: cs.simulatedChapters ?? 0,
+        passed: (cs.simulatedChapters ?? 0) === cs.targetChapters && !cs.budgetAborted,
+      },
+      {
+        name: 'continuous_sandbox_commitment_carryover',
+        target: '== true',
+        actual: Boolean(co.commitmentVerified),
+        passed: co.commitmentVerified === true,
+      },
+      {
+        name: 'continuous_sandbox_resource_carryover',
+        target: '== true',
+        actual: Boolean(co.resourceVerified),
+        passed: co.resourceVerified === true,
+      },
+      {
+        name: 'continuous_sandbox_misbelief_carryover',
+        target: '== true',
+        actual: Boolean(co.misbeliefVerified),
+        passed: co.misbeliefVerified === true,
+      },
+      {
+        name: 'continuous_sandbox_offscreen_evolution',
+        target: '== true',
+        actual: Boolean(co.offscreenVerified),
+        passed: co.offscreenVerified === true,
+      },
+      {
+        name: 'continuous_sandbox_foreshadowing_carryover',
+        target: '== true',
+        actual: Boolean(co.foreshadowingVerified),
+        passed: co.foreshadowingVerified === true,
+      },
+      {
+        name: 'continuous_sandbox_future_leak_count',
+        target: '== 0',
+        actual: Number(co.futureLeakCount ?? 0),
+        passed: Number(co.futureLeakCount ?? 0) === 0,
+      },
+      {
+        name: 'continuous_sandbox_resume_duplicate_count',
+        target: '== 0',
+        actual: Number(co.resumeDuplicateCount ?? 0),
+        passed: Number(co.resumeDuplicateCount ?? 0) === 0,
+      }
+    );
+  }
+
   return {
     allPassed: gates.every(g => g.passed),
     gates,
@@ -738,6 +859,7 @@ const LOWER_BOUNDED_GATES = new Set([
   'sensitivity_pov_leak_recall',
   'sensitivity_causal_break_recall',
   'sensitivity_false_fact_recall',
+  'continuous_sandbox_chapters_completed',
 ]);
 
 const UPPER_BOUNDED_GATES = new Set([
@@ -755,6 +877,9 @@ const UPPER_BOUNDED_GATES = new Set([
   'starvation_fault_failure_count',
   'telemetry_unclassified_scope_count',
   'telemetry_log_failure_count',
+  'continuous_sandbox_initial_chapters',
+  'continuous_sandbox_future_leak_count',
+  'continuous_sandbox_resume_duplicate_count',
 ]);
 
 function aggregateRepeatGates(repeatRuns, mode = 'mock') {
@@ -979,6 +1104,7 @@ function collectFailureSamplesForRepeat(repeatIndex, dims) {
   for (const item of (dims.proseSupport?.failureSamples || [])) push(item);
   for (const item of (dims.sensitivity?.failureSamples || [])) push(item);
   for (const item of (dims.budgetAndTelemetry?.failureSamples || [])) push(item);
+  for (const item of (dims.continuousSandbox?.failureSamples || [])) push(item);
 
   return samples;
 }
@@ -1097,6 +1223,12 @@ function formatMarkdownSummary(report) {
   if (report.corpus) {
     lines.push(
       `- **Synthetic Corpus**: ${report.corpus.chapters} chapters (${report.corpus.volumes} volumes), ${report.corpus.characters} characters, ${report.corpus.worldEntities} world entities, ${report.corpus.threads} story threads`,
+    );
+  }
+  if (report.chapterAccounting) {
+    const ca = report.chapterAccounting;
+    lines.push(
+      `- **Chapter Accounting**: \`corpusChapters=${ca.corpusChapters}\`, \`simulatedChapters=${ca.simulatedChapters}\`, \`consecutiveGeneratedChapters=${ca.consecutiveGeneratedChapters}\`, \`turnsExecuted=${ca.turnsExecuted}\`, \`proseChaptersEvaluated=${ca.proseChaptersEvaluated}\`, \`rendersEvaluated=${ca.rendersEvaluated}\`, \`realLlmCalls=${ca.realLlmCalls}\`, \`continuousMode=${Boolean(ca.continuousMode)}\``,
     );
   }
   if (lat?.corpus) {
@@ -1247,6 +1379,19 @@ function formatMarkdownSummary(report) {
     );
   }
 
+  if (dims.continuousSandbox) {
+    const cs = dims.continuousSandbox;
+    const co = cs.carryover || {};
+    lines.push(
+      '',
+      '## 8c. Continuous Multi-Chapter Sandbox (Initial-Conditions Only)',
+      '',
+      `- **Initial Pre-Seeded Chapters**: ${cs.initialSeededChapters} | **Target Chapters**: ${cs.targetChapters} | **Simulated Chapters**: ${cs.simulatedChapters} | **Consecutive Generated Chapters**: ${cs.consecutiveGeneratedChapters} | **Turns Executed**: ${cs.turnsExecuted}`,
+      `- **Carryover Checks**: commitment=${Boolean(co.commitmentVerified)}, resource=${Boolean(co.resourceVerified)}, misbelief=${Boolean(co.misbeliefVerified)}, offscreen=${Boolean(co.offscreenVerified)}, foreshadowing=${Boolean(co.foreshadowingVerified)}`,
+      `- **Anti-Leakage & Resume Idempotency**: futureLeaks=${Number(co.futureLeakCount ?? 0)}/${Number(co.futureLeakChecks ?? 0)}, resumeDuplicates=${Number(co.resumeDuplicateCount ?? 0)}`,
+    );
+  }
+
   lines.push(
     '',
     '## 9. Regression Gates',
@@ -1286,6 +1431,11 @@ async function runEvalSuite(rawOpts = {}) {
     mode: 'mock',
     simMode: rawOpts.simMode || (rawOpts.mode === 'live' ? 'autonomous' : 'replay'),
     chapters: 36,
+    continuousChapters: 0,
+    allowPaidLongRun: false,
+    minCertifiedChapters: 20,
+    continuousTurnsPerChapter: 2,
+    continuousFaultInjection: null,
     repeats: 1,
     temperature: null,
     topP: null,
@@ -1313,8 +1463,21 @@ async function runEvalSuite(rawOpts = {}) {
   if (!Number.isInteger(opts.chapters) || opts.chapters < 20 || opts.chapters > 100) {
     throw new Error(`Invalid --chapters "${opts.chapters}". Expected an integer between 20 and 100.`);
   }
+  if (!Number.isInteger(opts.continuousChapters) || opts.continuousChapters < 0 || opts.continuousChapters > 100) {
+    throw new Error(`Invalid --continuous-chapters "${opts.continuousChapters}". Expected an integer between 0 and 100.`);
+  }
   if (!Number.isInteger(opts.repeats) || opts.repeats < 1 || opts.repeats > 20) {
     throw new Error(`Invalid --repeats "${opts.repeats}". Expected an integer between 1 and 20.`);
+  }
+
+  // Paid Long-Run Guard (Issue #114): block live continuous multi-chapter runs BEFORE initializing any LLM call
+  if (opts.mode === 'live' && opts.continuousChapters > 0 && !opts.allowPaidLongRun) {
+    const guardErr = new Error(
+      `Blocked paid live long-run: --mode=live combined with --continuous-chapters=${opts.continuousChapters} ` +
+      'requires explicit --allow-paid-long-run opt-in (and strongly recommends setting --max-cost-usd=<USD>).'
+    );
+    guardErr.code = 'PAID_LONG_RUN_BLOCKED';
+    throw guardErr;
   }
 
   const hasMaxCostCap = typeof opts.maxCostUsd === 'number' && Number.isFinite(opts.maxCostUsd);
@@ -1494,11 +1657,72 @@ async function runEvalSuite(rawOpts = {}) {
     }
 
     const primaryRun = repeatRuns.length > 0 ? repeatRuns[repeatRuns.length - 1] : null;
+
+    // Optional Continuous Multi-Chapter Sandbox Mode (Issue #114):
+    // Runs in a dedicated isolated temporary SQLite DB seeded with initial conditions ONLY.
+    let continuousSandboxResult = null;
+    if (opts.continuousChapters > 0 && !budgetAborted) {
+      const { runContinuousSandboxEval } = require('./eval-continuous-sandbox');
+      continuousSandboxResult = await runContinuousSandboxEval({
+        mode: opts.mode,
+        chapters: opts.continuousChapters,
+        turnsPerChapter: opts.continuousTurnsPerChapter,
+        faultInjection: opts.continuousFaultInjection,
+        budgetController: activeBudgetController,
+      });
+      if (continuousSandboxResult.budgetAborted) {
+        budgetAborted = true;
+        stopReason = continuousSandboxResult.stopReason || 'budget_exhausted';
+      }
+      for (const sample of (continuousSandboxResult.failureSamples || [])) {
+        allFailureSamples.push({
+          repeat: repeatRuns.length || 1,
+          dimension: sample.dimension || 'continuous_sandbox',
+          caseId: sample.caseId || 'unknown',
+          chapterId: sample.chapterId ?? null,
+          turn: sample.turn ?? null,
+          anchor: sample.anchor || '',
+          expected: sample.expected || '',
+          actual: sample.actual || '',
+          excerpt: String(sample.excerpt || '').slice(0, 300),
+        });
+      }
+      if (primaryRun) {
+        primaryRun.dimensions.continuousSandbox = continuousSandboxResult;
+        primaryRun.thresholds = evaluateGates({ dimensions: primaryRun.dimensions }, opts.mode);
+      }
+    }
+
     const repeatSummary = buildRepeatSummary(repeatRuns, {
       requestedRepeats: opts.repeats,
       budgetAborted,
     });
     const mergedTelemetry = mergeTelemetryAcrossRepeats(repeatRuns, opts, partialAbortTelemetry);
+    if (continuousSandboxResult) {
+      mergedTelemetry.liveCallCount += Number(continuousSandboxResult.liveLlmCalls || 0);
+      mergedTelemetry.mockCallCount += Number(continuousSandboxResult.mockLlmCalls || 0);
+      mergedTelemetry.callCount += Number(continuousSandboxResult.liveLlmCalls || 0) + Number(continuousSandboxResult.mockLlmCalls || 0);
+    }
+
+    const continuousMode = opts.continuousChapters > 0;
+    const simDim = primaryRun?.dimensions?.simulation || null;
+    const proseDim = primaryRun?.dimensions?.proseSupport || null;
+    const chapterAccounting = {
+      corpusChapters: lastCorpusMeta?.chapters ?? opts.chapters,
+      simulatedChapters: continuousMode
+        ? Number(continuousSandboxResult?.simulatedChapters ?? 0)
+        : Number(simDim?.simulatedChapters ?? 0),
+      consecutiveGeneratedChapters: continuousMode
+        ? Number(continuousSandboxResult?.consecutiveGeneratedChapters ?? 0)
+        : Number(simDim?.consecutiveGeneratedChapters ?? 0),
+      turnsExecuted: continuousMode
+        ? Number(continuousSandboxResult?.turnsExecuted ?? 0)
+        : Number(simDim?.turnsExecuted ?? 0),
+      proseChaptersEvaluated: Number(proseDim?.proseChaptersEvaluated ?? 0),
+      rendersEvaluated: Number(proseDim?.rendersEvaluated ?? 0),
+      realLlmCalls: Number(mergedTelemetry.liveCallCount || 0),
+      continuousMode,
+    };
 
     const replayExecuted = repeatRuns.some(r => {
       const modes = r.dimensions?.simulation?.modesExecuted || [];
@@ -1526,12 +1750,15 @@ async function runEvalSuite(rawOpts = {}) {
       completedRepeats: repeatRuns.length,
       budgetAborted,
       liveCallCount: mergedTelemetry.liveCallCount,
+      realLlmCalls: chapterAccounting.realLlmCalls,
       mockCallCount: mergedTelemetry.mockCallCount,
       replayExecuted,
       autonomousLiveExecutedCount,
       simDimension: primaryRun ? primaryRun.dimensions.simulation : null,
       effectiveProactiveMode: effectiveProactiveAllRepeats,
       proactiveScheduleEventCount: minProactiveScheduleEvents,
+      chapterAccounting,
+      minCertifiedChapters: opts.minCertifiedChapters,
     });
 
     const report = {
@@ -1540,6 +1767,9 @@ async function runEvalSuite(rawOpts = {}) {
         mode: opts.mode,
         simMode: opts.simMode,
         chapters: opts.chapters,
+        continuousChapters: opts.continuousChapters,
+        allowPaidLongRun: opts.allowPaidLongRun,
+        minCertifiedChapters: opts.minCertifiedChapters,
         repeats: opts.repeats,
         temperature: opts.temperature,
         topP: opts.topP,
@@ -1551,6 +1781,7 @@ async function runEvalSuite(rawOpts = {}) {
         failOnRegression: opts.failOnRegression,
       },
       provenance,
+      chapterAccounting,
       budgetAborted,
       stopReason,
       ...(activeBudgetController ? { budgetSnapshot: activeBudgetController.snapshot() } : {}),
@@ -1651,7 +1882,8 @@ async function main() {
   if (opts.help) {
     console.log(
       'Usage: node test/eval/run-eval.js [--mode=mock|live] [--sim-mode=replay|passive|proactive|autonomous|both|all] ' +
-      '[--chapters=36] [--repeats=1] [--temperature=N] [--top-p=N] [--seed=N] ' +
+      '[--chapters=36] [--continuous-chapters=0] [--allow-paid-long-run] [--min-certified-chapters=20] ' +
+      '[--repeats=1] [--temperature=N] [--top-p=N] [--seed=N] ' +
       '[--pricing-file=<file>] [--max-cost-usd=N] [--sensitivity|--no-sensitivity] ' +
       '[--audit-sample-size=10] [--tiers=8192,16384,32768,65536,131072] ' +
       '[--out-dir=<dir>] [--baseline=<file>] [--fail-on-regression]'

@@ -226,10 +226,19 @@ async function runProseSupportEval(_db, corpus, options = {}) {
     (renders.reduce((acc, r) => acc + r.keyEventCoverageRate, 0) / count).toFixed(4)
   );
 
+  const proseChapterIds = sim?.chapterId !== null && sim?.chapterId !== undefined
+    ? [Number(sim.chapterId)]
+    : [];
+  const proseChaptersEvaluated = proseChapterIds.length > 0
+    ? proseChapterIds.length
+    : (renders.length > 0 ? 1 : 0);
+
   return {
     dimension: 'prose_support',
     mode,
     simId,
+    proseChaptersEvaluated,
+    proseChapterIds,
     rendersEvaluated: renders.length,
     claimSupportRate: avgClaimSupportRate,
     keyEventCoverageRate: avgKeyEventCoverageRate,
