@@ -789,7 +789,9 @@ async function renderSimulationProse(simId, options = {}) {
         if (extractedMeta) {
           finalSceneMetadata = normalizeSceneMetadata(extractedMeta, defaults);
         }
-      } catch (_) {
+      } catch (err) {
+        const { isBudgetOrPricingError } = require('../evalCostBudget');
+        if (isBudgetOrPricingError(err)) throw err;
         // Metadata extraction is best-effort; preserve rendered prose with deterministic defaults.
       }
     }

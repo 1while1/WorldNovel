@@ -620,16 +620,24 @@ function runHeuristicVerification(proseContent, sim, selectedTurns, stateRows, r
 
   const objectiveClaims = claims.filter(c => c.modality === 'objective_fact');
   const supportedObjectiveClaims = objectiveClaims.filter(c => c.status === 'supported').length;
-  const claimSupportRate = objectiveClaims.length > 0
-    ? Number((supportedObjectiveClaims / objectiveClaims.length).toFixed(4))
+  const objectiveClaimCount = objectiveClaims.length;
+  const supportedObjectiveClaimCount = supportedObjectiveClaims;
+  const keyEventCount = keyEvents.length;
+  const coveredKeyEventCount = coveredKeyEvents;
+  const claimSupportRate = objectiveClaimCount > 0
+    ? Number((supportedObjectiveClaimCount / objectiveClaimCount).toFixed(4))
     : 1.0;
-  const keyEventCoverageRate = keyEvents.length > 0
-    ? Number((coveredKeyEvents / keyEvents.length).toFixed(4))
+  const keyEventCoverageRate = keyEventCount > 0
+    ? Number((coveredKeyEventCount / keyEventCount).toFixed(4))
     : 1.0;
 
   return {
     claimSupportRate,
     keyEventCoverageRate,
+    objectiveClaimCount,
+    supportedObjectiveClaimCount,
+    keyEventCount,
+    coveredKeyEventCount,
     claims,
     omissions,
     disputes,
@@ -803,30 +811,49 @@ function normalizeRunnerVerificationOutput(rawOutput, proseContent, sim, selecte
   // Always compute separate metrics deterministically from claims & key events
   const objectiveClaims = claims.filter(c => c.modality === 'objective_fact');
   const supportedCount = objectiveClaims.filter(c => c.status === 'supported').length;
-  const claimSupportRate = objectiveClaims.length > 0
-    ? Number((supportedCount / objectiveClaims.length).toFixed(4))
+  const objectiveClaimCount = objectiveClaims.length;
+  const supportedObjectiveClaimCount = supportedCount;
+  const claimSupportRate = objectiveClaimCount > 0
+    ? Number((supportedObjectiveClaimCount / objectiveClaimCount).toFixed(4))
     : 1.0;
 
   let keyEventCoverageRate;
-  if (typeof obj.totalKeyEvents === 'number' && obj.totalKeyEvents >= 0) {
-    const total = obj.totalKeyEvents;
-    const covered = typeof obj.coveredKeyEvents === 'number'
-      ? Math.max(0, Math.min(total, obj.coveredKeyEvents))
-      : Math.max(0, total - omissions.length);
-    keyEventCoverageRate = total > 0 ? Number((covered / total).toFixed(4)) : 1.0;
+  let keyEventCount = 0;
+  let coveredKeyEventCount = 0;
+  if (typeof obj.totalKeyEvents === 'number' && Number.isFinite(obj.totalKeyEvents) && obj.totalKeyEvents >= 0) {
+    keyEventCount = Math.floor(obj.totalKeyEvents);
+    coveredKeyEventCount = typeof obj.coveredKeyEvents === 'number' && Number.isFinite(obj.coveredKeyEvents)
+      ? Math.max(0, Math.min(keyEventCount, Math.floor(obj.coveredKeyEvents)))
+      : Math.max(0, keyEventCount - omissions.length);
+    keyEventCoverageRate = keyEventCount > 0 ? Number((coveredKeyEventCount / keyEventCount).toFixed(4)) : 1.0;
   } else if (Array.isArray(obj.keyEvents)) {
-    const total = obj.keyEvents.length;
-    const covered = obj.keyEvents.filter(e => e && e.covered === true).length;
-    keyEventCoverageRate = total > 0 ? Number((covered / total).toFixed(4)) : 1.0;
+    keyEventCount = obj.keyEvents.length;
+    coveredKeyEventCount = obj.keyEvents.filter(e => e && e.covered === true).length;
+    keyEventCoverageRate = keyEventCount > 0 ? Number((coveredKeyEventCount / keyEventCount).toFixed(4)) : 1.0;
   } else if (typeof obj.keyEventCoverageRate === 'number' && Number.isFinite(obj.keyEventCoverageRate)) {
     keyEventCoverageRate = Number(Math.max(0, Math.min(1, obj.keyEventCoverageRate)).toFixed(4));
+    if (omissions.length > 0) {
+      keyEventCount = keyEventCoverageRate < 1
+        ? Math.max(omissions.length, Math.round(omissions.length / (1 - keyEventCoverageRate)))
+        : omissions.length;
+      coveredKeyEventCount = Math.max(0, keyEventCount - omissions.length);
+    } else {
+      keyEventCount = 0;
+      coveredKeyEventCount = 0;
+    }
   } else {
+    keyEventCount = omissions.length;
+    coveredKeyEventCount = 0;
     keyEventCoverageRate = omissions.length > 0 ? 0.0 : 1.0;
   }
 
   return {
     claimSupportRate,
     keyEventCoverageRate,
+    objectiveClaimCount,
+    supportedObjectiveClaimCount,
+    keyEventCount,
+    coveredKeyEventCount,
     claims,
     omissions,
     disputes,
@@ -835,8 +862,41 @@ function normalizeRunnerVerificationOutput(rawOutput, proseContent, sim, selecte
   };
 }
 
-function formatVerificationRow(row) {
+function formatVerificationRow(row, extraCounts = null) {
   if (!row) return null;
+  const claims = parseJsonSafe(row.claims_json, []);
+  const omissions = parseJsonSafe(row.omissions_json, []);
+  const disputes = parseJsonSafe(row.disputes_json, []);
+  const exemptions = parseJsonSafe(row.exemptions_json, []);
+  const objectiveClaims = claims.filter(c => c && c.modality === 'objective_fact');
+  const derivedObjectiveCount = objectiveClaims.length;
+  const derivedSupportedCount = objectiveClaims.filter(c => c.status === 'supported').length;
+  const keyEventCoverageRate = Number(row.key_event_coverage_rate);
+
+  const objectiveClaimCount = Number.isInteger(extraCounts?.objectiveClaimCount) && extraCounts.objectiveClaimCount >= 0
+    ? extraCounts.objectiveClaimCount
+    : derivedObjectiveCount;
+  const supportedObjectiveClaimCount = Number.isInteger(extraCounts?.supportedObjectiveClaimCount) && extraCounts.supportedObjectiveClaimCount >= 0
+    ? extraCounts.supportedObjectiveClaimCount
+    : derivedSupportedCount;
+
+  let keyEventCount;
+  let coveredKeyEventCount;
+  if (Number.isInteger(extraCounts?.keyEventCount) && extraCounts.keyEventCount >= 0) {
+    keyEventCount = extraCounts.keyEventCount;
+    coveredKeyEventCount = Number.isInteger(extraCounts?.coveredKeyEventCount) && extraCounts.coveredKeyEventCount >= 0
+      ? Math.min(keyEventCount, extraCounts.coveredKeyEventCount)
+      : Math.max(0, keyEventCount - omissions.length);
+  } else if (omissions.length > 0) {
+    keyEventCount = Number.isFinite(keyEventCoverageRate) && keyEventCoverageRate >= 0 && keyEventCoverageRate < 1
+      ? Math.max(omissions.length, Math.round(omissions.length / (1 - keyEventCoverageRate)))
+      : omissions.length;
+    coveredKeyEventCount = Math.max(0, keyEventCount - omissions.length);
+  } else {
+    keyEventCount = 0;
+    coveredKeyEventCount = 0;
+  }
+
   return {
     id: row.id,
     renderId: row.render_id,
@@ -844,11 +904,15 @@ function formatVerificationRow(row) {
     bookId: Number(row.book_id),
     contentHash: row.content_hash,
     claimSupportRate: Number(row.claim_support_rate),
-    keyEventCoverageRate: Number(row.key_event_coverage_rate),
-    claims: parseJsonSafe(row.claims_json, []),
-    omissions: parseJsonSafe(row.omissions_json, []),
-    disputes: parseJsonSafe(row.disputes_json, []),
-    exemptions: parseJsonSafe(row.exemptions_json, []),
+    keyEventCoverageRate,
+    objectiveClaimCount,
+    supportedObjectiveClaimCount,
+    keyEventCount,
+    coveredKeyEventCount,
+    claims,
+    omissions,
+    disputes,
+    exemptions,
     modelName: row.model_name ?? null,
     createdAt: row.created_at,
   };
@@ -1160,6 +1224,8 @@ async function verifySimulationRenderProse(bookId, simId, renderId, options = {}
           diagnostics.fallbackReason = runResult.truncated ? 'llm_output_truncated' : 'llm_invalid_json';
         }
       } catch (err) {
+        const { isBudgetOrPricingError } = require('../evalCostBudget');
+        if (isBudgetOrPricingError(err)) throw err;
         diagnostics.heuristicFallback = true;
         diagnostics.fallbackReason = (err && (err.code || err.message))
           ? String(err.code || err.message).slice(0, 160)
@@ -1208,7 +1274,12 @@ async function verifySimulationRenderProse(bookId, simId, renderId, options = {}
     );
 
     const row = db.get('SELECT * FROM simulation_render_verifications WHERE id = ?', [verificationId]);
-    const formatted = formatVerificationRow(row);
+    const formatted = formatVerificationRow(row, {
+      objectiveClaimCount: verified.objectiveClaimCount,
+      supportedObjectiveClaimCount: verified.supportedObjectiveClaimCount,
+      keyEventCount: verified.keyEventCount,
+      coveredKeyEventCount: verified.coveredKeyEventCount,
+    });
     formatted.truncated = diagnostics.truncated;
     formatted.heuristicFallback = diagnostics.heuristicFallback;
     formatted.fallbackReason = diagnostics.fallbackReason;

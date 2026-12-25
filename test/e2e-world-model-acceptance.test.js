@@ -80,16 +80,47 @@ test('Issue #62 E2E World-Model Acceptance: 2 factions, 3 characters, 30-day off
   assert.ok(s5.candidatesCount >= 2, 'storyline planner must generate >= 2 candidates');
   assert.equal(s5.strictPovIsolated, true, `dual-POV renders must have zero leaks: ${JSON.stringify(s5.povAudit)}`);
   assert.equal(s5.zeroAutoCanonVerified, true, 'must preserve Zero-Auto-Canon before explicit export');
+  assert.equal(s5.separateMetricsVerified, true, 'both POV A and POV B must meet thresholds with non-zero denominators');
   assert.equal(s5.explicitExportVerified, true, 'explicit export must create chapter and scene');
-  assert.equal(typeof s5.verifications.povA.claimSupportRate, 'number');
-  assert.equal(typeof s5.verifications.povA.keyEventCoverageRate, 'number');
+  assert.equal(s5.exportGuardChecks.staleVerificationBlocked, true, 'stale prose export must be blocked with 409');
+  assert.equal(s5.exportGuardChecks.staleZeroDbWrites, true, 'stale prose export rejection must perform 0 DB writes');
+  assert.equal(s5.exportGuardChecks.autoConfirmationBypassRemoved, true);
+  for (const key of ['povA', 'povB']) {
+    const v = s5.verifications[key];
+    assert.equal(typeof v.claimSupportRate, 'number');
+    assert.equal(typeof v.keyEventCoverageRate, 'number');
+    assert.ok(v.objectiveClaimCount > 0, `${key} must have objectiveClaimCount > 0`);
+    assert.ok(v.keyEventCount > 0, `${key} must have keyEventCount > 0`);
+    assert.ok(Array.isArray(v.unsupportedClaims), `${key} must expose unsupportedClaims`);
+    assert.ok(Array.isArray(v.omittedKeyEvents), `${key} must expose omittedKeyEvents`);
+    assert.ok(Array.isArray(v.blockingDisputes), `${key} must expose blockingDisputes`);
+    assert.equal(v.passed, true, `${key} verification must pass thresholds`);
+  }
 
   // Stage 6: Archived JSON report & 20-50 chapter stability
   assert.ok(reportFilePath && fs.existsSync(reportFilePath), 'acceptance-report.json must be written');
   const archived = JSON.parse(fs.readFileSync(reportFilePath, 'utf8'));
   assert.equal(archived.verdicts.allPassed, true);
+  assert.equal(archived.verdicts.executedStagesPassed, true);
+  assert.equal(archived.verdicts.allStagesExecuted, true);
+  assert.equal(archived.verdicts.fullAcceptanceCertified, false, 'mock run must not claim full acceptance certification');
+  assert.equal(archived.executionScope, 'single_repeat_quick_check');
   assert.ok(archived.costTelemetry.callCount > 0, 'must archive LLM call telemetry');
+  assert.equal(
+    archived.costTelemetry.total.callCount,
+    archived.costTelemetry.mainStages.callCount + archived.costTelemetry.stage6Stability.callCount,
+    'total callCount must equal mainStages + stage6Stability'
+  );
+  assert.equal(
+    archived.costTelemetry.total.totalCostUsd,
+    Number((archived.costTelemetry.mainStages.totalCostUsd + archived.costTelemetry.stage6Stability.totalCostUsd).toFixed(6)),
+    'total cost must equal mainStages + stage6Stability'
+  );
+  assert.equal(archived.stages.stage6StabilityArchive.status, 'passed');
+  assert.equal(archived.stages.stage6StabilityArchive.executed, true);
   assert.equal(archived.stages.stage6StabilityArchive.passed, true);
+  assert.ok(archived.stages.stage6StabilityArchive.stabilityEval.provenance, 'Stage 6 must propagate provenance');
+  assert.equal(archived.stages.stage6StabilityArchive.stabilityEval.provenance.longFormCertified, false);
   assert.ok(
     archived.stages.stage6StabilityArchive.stabilityEval.graphragSearchEvidenceP95Ms < 150,
     'GraphRAG searchEvidence P95 must be < 150ms'
@@ -121,6 +152,11 @@ test('Issue #77 Eval Suite: supports --sim-mode=both, --repeats=2, --out-dir art
   assert.ok(run1.markdown.includes('NOT LONG-FORM CERTIFIED'), 'markdown must include provenance warning banner');
   assert.equal(run1.report.annotations.schemaVersion, '1.0.0');
   assert.equal(run1.report.repeatRuns.length, 2, 'must preserve per-repeat details');
+  for (const repRun of run1.report.repeatRuns) {
+    assert.ok(repRun.thresholds && Array.isArray(repRun.thresholds.gates), 'each repeatRun must persist thresholds');
+    assert.equal(repRun.thresholds.allPassed, true);
+  }
+  assert.equal(run1.report.thresholds.aggregationRule, 'worst_case_across_all_repeats');
   assert.equal(run1.report.repeatSummary.repeats, 2);
   assert.deepEqual(run1.report.dimensions.simulation.modesExecuted, ['replay', 'autonomous']);
 

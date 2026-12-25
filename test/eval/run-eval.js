@@ -4,20 +4,18 @@ const os = require('node:os');
 const path = require('node:path');
 const { percentile } = require('./eval-graphrag-latency');
 const { DEFAULT_TIERS, parseTiersArg } = require('./eval-budget-telemetry');
+const {
+  DEFAULT_MODEL_PRICING,
+  CostBudgetController,
+  EvalBudgetExceededError,
+  UnknownModelPricingError,
+  loadPricingTable: loadSharedPricingTable,
+  resolveModelPricing: resolveSharedModelPricing,
+  calculateUsageCostUsd,
+  runWithBudgetContext,
+} = require('../../server/evalCostBudget');
 
 const ANNOTATIONS_PATH = path.join(__dirname, 'annotations', 'v1', 'corpus-annotations.json');
-
-// Built-in USD pricing table per 1M tokens (overridable via --pricing-file)
-const DEFAULT_MODEL_PRICING = {
-  'gpt-4o': { inputPer1M: 2.5, outputPer1M: 10.0, cacheHitPer1M: 1.25, reasoningPer1M: 10.0 },
-  'gpt-4o-mini': { inputPer1M: 0.15, outputPer1M: 0.6, cacheHitPer1M: 0.075, reasoningPer1M: 0.6 },
-  'gpt-4.1': { inputPer1M: 2.0, outputPer1M: 8.0, cacheHitPer1M: 0.5, reasoningPer1M: 8.0 },
-  'gpt-4.1-mini': { inputPer1M: 0.4, outputPer1M: 1.6, cacheHitPer1M: 0.1, reasoningPer1M: 1.6 },
-  'deepseek-chat': { inputPer1M: 0.27, outputPer1M: 1.1, cacheHitPer1M: 0.07, reasoningPer1M: 1.1 },
-  'deepseek-reasoner': { inputPer1M: 0.55, outputPer1M: 2.19, cacheHitPer1M: 0.14, reasoningPer1M: 2.19 },
-  'claude-3-5-sonnet': { inputPer1M: 3.0, outputPer1M: 15.0, cacheHitPer1M: 0.3, reasoningPer1M: 15.0 },
-  default: { inputPer1M: 0.5, outputPer1M: 1.5, cacheHitPer1M: 0.125, reasoningPer1M: 1.5 },
-};
 
 function parseArgs(argv) {
   const opts = {
@@ -116,30 +114,24 @@ function loadAnnotations() {
   return JSON.parse(fs.readFileSync(ANNOTATIONS_PATH, 'utf8'));
 }
 
-function loadPricingTable(pricingFile) {
-  const table = { ...DEFAULT_MODEL_PRICING };
-  if (pricingFile) {
-    if (!fs.existsSync(pricingFile)) {
-      throw new Error(`Pricing file not found: ${pricingFile}`);
-    }
-    const custom = JSON.parse(fs.readFileSync(pricingFile, 'utf8'));
-    if (custom && typeof custom === 'object') {
-      Object.assign(table, custom);
-    }
-  }
-  return table;
+function loadPricingTable(pricingFile, options = {}) {
+  return loadSharedPricingTable(pricingFile, options);
 }
 
-function resolveModelPricing(modelName, pricingTable) {
-  const key = String(modelName || '').trim().toLowerCase();
-  if (!key) return pricingTable.default || DEFAULT_MODEL_PRICING.default;
-  if (pricingTable[key]) return pricingTable[key];
-  for (const [k, v] of Object.entries(pricingTable)) {
-    if (k !== 'default' && key.includes(k.toLowerCase())) {
-      return v;
-    }
-  }
-  return pricingTable.default || DEFAULT_MODEL_PRICING.default;
+function resolveModelPricing(modelName, pricingTable, options = {}) {
+  return resolveSharedModelPricing(modelName, pricingTable, options);
+}
+
+function isMockModelName(modelName) {
+  const lower = String(modelName || '').trim().toLowerCase();
+  if (!lower) return true;
+  return (
+    lower === 'mock'
+    || lower === 'mock-deterministic'
+    || lower.endsWith('-mock')
+    || lower === 'cassette-replay'
+    || lower === 'heuristic-fact-verifier'
+  );
 }
 
 function collectLlmTelemetry(db, pricingTable, opts, modelFallback = '') {
@@ -150,7 +142,12 @@ function collectLlmTelemetry(db, pricingTable, opts, modelFallback = '') {
     rows = [];
   }
 
+  const strictPricing = opts?.mode === 'live'
+    || (typeof opts?.maxCostUsd === 'number' && Number.isFinite(opts.maxCostUsd));
+
   let callCount = 0;
+  let liveCallCount = 0;
+  let mockCallCount = 0;
   let errorCount = 0;
   let promptTokens = 0;
   let completionTokens = 0;
@@ -165,7 +162,14 @@ function collectLlmTelemetry(db, pricingTable, opts, modelFallback = '') {
   for (const row of rows) {
     callCount += 1;
     if (row.status && row.status !== 'ok') errorCount += 1;
+    const rowModel = String(row.model || modelFallback || '').trim();
     if (row.model) modelsSeen.add(String(row.model));
+
+    if (opts?.mode === 'mock' || isMockModelName(rowModel)) {
+      mockCallCount += 1;
+    } else {
+      liveCallCount += 1;
+    }
 
     const pTok = Number(row.prompt_tokens || 0);
     const cTok = Number(row.completion_tokens || 0);
@@ -186,13 +190,18 @@ function collectLlmTelemetry(db, pricingTable, opts, modelFallback = '') {
     if (recordedCost > 0) {
       estimatedCostUsd += recordedCost;
     } else if (pTok > 0 || cTok > 0 || chTok > 0 || rTok > 0) {
-      const price = resolveModelPricing(row.model || modelFallback, pricingTable);
-      const billableInput = Math.max(0, pTok - chTok);
-      const callCost =
-        (billableInput / 1_000_000) * Number(price.inputPer1M || 0) +
-        (chTok / 1_000_000) * Number(price.cacheHitPer1M || 0) +
-        (cTok / 1_000_000) * Number(price.outputPer1M || 0) +
-        (rTok / 1_000_000) * Number(price.reasoningPer1M || 0);
+      const price = resolveModelPricing(rowModel, pricingTable, {
+        strict: strictPricing && !isMockModelName(rowModel),
+      });
+      const callCost = calculateUsageCostUsd(
+        {
+          promptTokens: pTok,
+          completionTokens: cTok,
+          cacheHitTokens: chTok,
+          reasoningTokens: rTok,
+        },
+        price
+      );
       estimatedCostUsd += callCost;
     }
   }
@@ -210,6 +219,8 @@ function collectLlmTelemetry(db, pricingTable, opts, modelFallback = '') {
     },
     repeats: opts.repeats,
     callCount,
+    liveCallCount,
+    mockCallCount,
     errorCount,
     promptTokens,
     completionTokens,
@@ -236,10 +247,17 @@ function summarizeNumericMetric(values) {
   };
 }
 
-function buildRepeatSummary(repeatRuns) {
-  const pick = fn => summarizeNumericMetric(repeatRuns.map(fn));
+function buildRepeatSummary(repeatRuns, meta = {}) {
+  const runs = Array.isArray(repeatRuns) ? repeatRuns : [];
+  const pick = fn => summarizeNumericMetric(runs.map(r => {
+    try {
+      return fn(r);
+    } catch (_) {
+      return null;
+    }
+  }));
   const pickScorecard = bucket => {
-    const cards = repeatRuns
+    const cards = runs
       .map(r => r.dimensions?.simulation?.scorecards?.[bucket])
       .filter(Boolean);
     if (!cards.length) return null;
@@ -251,12 +269,24 @@ function buildRepeatSummary(repeatRuns) {
       effectiveProactiveRuns: cards.filter(c => c.effectiveProactiveMode === true).length,
     };
   };
+  const requestedRepeats = Number(meta.requestedRepeats ?? runs.length);
+  const completedRepeats = runs.length;
+  const passedRepeats = runs.filter(r => r.thresholds?.allPassed === true).length;
   return {
-    repeats: repeatRuns.length,
+    repeats: completedRepeats,
+    requestedRepeats,
+    completedRepeats,
+    passedRepeats,
+    budgetAborted: Boolean(meta.budgetAborted),
+    aggregationRule: 'worst_case_across_all_repeats',
     extractionMacroF1: pick(r => r.dimensions.extraction.macro.f1),
     tier1ConsistencyRecall: pick(r => r.dimensions.consistency.tier1.recall),
     tier2ConsistencyRecall: pick(r => r.dimensions.consistency.tier2.recall),
     povLeakageRate: pick(r => r.dimensions.epistemic.povLeakageRate),
+    graphragEntityAdmissionRate: pick(r => r.dimensions.graphragLatency.entityAdmissionRate),
+    graphragIncrementalUpdateP95Ms: pick(r => r.dimensions.graphragLatency.incrementalUpdate.overall.p95Ms),
+    graphragColdPprP95Ms: pick(r => r.dimensions.graphragLatency.multiHopQuery.coldPpr.p95Ms),
+    graphragWarmPprP95Ms: pick(r => r.dimensions.graphragLatency.multiHopQuery.warmPpr.p95Ms),
     graphragSearchEvidenceP95Ms: pick(r => r.dimensions.graphragLatency.multiHopQuery.searchEvidence.p95Ms),
     simGoalCompletionRate: pick(r => r.dimensions.simulation.goalCompletionRate),
     simPovLeakageRate: pick(r => r.dimensions.simulation.povLeakage.rate),
@@ -267,14 +297,19 @@ function buildRepeatSummary(repeatRuns) {
     },
     proseClaimSupportRate: pick(r => r.dimensions.proseSupport.claimSupportRate),
     proseKeyEventCoverageRate: pick(r => r.dimensions.proseSupport.keyEventCoverageRate),
+    sensitivityPovLeakRecall: pick(r => r.dimensions.sensitivity?.povLeakRecall),
+    sensitivityCausalBreakRecall: pick(r => r.dimensions.sensitivity?.causalBreakRecall),
+    sensitivityFalseFactRecall: pick(r => r.dimensions.sensitivity?.falseFactRecall),
     sensitivityOverallRecall: pick(r => r.dimensions.sensitivity?.overallRecall),
     estimatedCostUsd: pick(r => r.telemetry.estimatedCostUsd),
   };
 }
 
-function mergeTelemetryAcrossRepeats(repeatRuns, opts) {
+function mergeTelemetryAcrossRepeats(repeatRuns, opts, extraPartialTelemetry = null) {
   const latencies = [];
   let callCount = 0;
+  let liveCallCount = 0;
+  let mockCallCount = 0;
   let errorCount = 0;
   let promptTokens = 0;
   let completionTokens = 0;
@@ -285,20 +320,26 @@ function mergeTelemetryAcrossRepeats(repeatRuns, opts) {
   let estimatedCostUsd = 0;
   const models = new Set();
 
-  for (const run of repeatRuns) {
-    const t = run.telemetry;
+  const items = [
+    ...(Array.isArray(repeatRuns) ? repeatRuns.map(r => r.telemetry).filter(Boolean) : []),
+    ...(extraPartialTelemetry ? [extraPartialTelemetry] : []),
+  ];
+
+  for (const t of items) {
     if (t.model) models.add(t.model);
-    callCount += t.callCount;
-    errorCount += t.errorCount;
-    promptTokens += t.promptTokens;
-    completionTokens += t.completionTokens;
-    cacheHitTokens += t.cacheHitTokens;
-    cacheMissTokens += t.cacheMissTokens;
-    reasoningTokens += t.reasoningTokens;
-    totalLatencyMs += t.latencyMs.total;
-    if (t.latencyMs.p50 > 0) latencies.push(t.latencyMs.p50);
-    if (t.latencyMs.p95 > 0) latencies.push(t.latencyMs.p95);
-    estimatedCostUsd += t.estimatedCostUsd;
+    callCount += Number(t.callCount || 0);
+    liveCallCount += Number(t.liveCallCount || 0);
+    mockCallCount += Number(t.mockCallCount || 0);
+    errorCount += Number(t.errorCount || 0);
+    promptTokens += Number(t.promptTokens || 0);
+    completionTokens += Number(t.completionTokens || 0);
+    cacheHitTokens += Number(t.cacheHitTokens || 0);
+    cacheMissTokens += Number(t.cacheMissTokens || 0);
+    reasoningTokens += Number(t.reasoningTokens || 0);
+    totalLatencyMs += Number(t.latencyMs?.total || 0);
+    if (t.latencyMs?.p50 > 0) latencies.push(t.latencyMs.p50);
+    if (t.latencyMs?.p95 > 0) latencies.push(t.latencyMs.p95);
+    estimatedCostUsd += Number(t.estimatedCostUsd || 0);
   }
 
   return {
@@ -308,8 +349,10 @@ function mergeTelemetryAcrossRepeats(repeatRuns, opts) {
       topP: opts.topP,
       seed: opts.seed,
     },
-    repeats: repeatRuns.length,
+    repeats: Array.isArray(repeatRuns) ? repeatRuns.length : 0,
     callCount,
+    liveCallCount,
+    mockCallCount,
     errorCount,
     promptTokens,
     completionTokens,
@@ -333,39 +376,113 @@ function extractProactiveCard(sim) {
   return null;
 }
 
-function buildProvenance(opts, simDimension = null) {
+function buildProvenance(opts = {}, runtimeOrSim = null) {
   const reasons = [];
-  const proactiveRequested = ['proactive', 'autonomous', 'both', 'all'].includes(opts.simMode);
+  const mode = opts.mode || 'mock';
+  const simMode = opts.simMode || (mode === 'live' ? 'autonomous' : 'replay');
+  const isRuntimeObj = Boolean(
+    runtimeOrSim
+    && typeof runtimeOrSim === 'object'
+    && (
+      Object.hasOwn(runtimeOrSim, 'completedRepeats')
+      || Object.hasOwn(runtimeOrSim, 'requestedRepeats')
+      || Object.hasOwn(runtimeOrSim, 'budgetAborted')
+      || Object.hasOwn(runtimeOrSim, 'liveCallCount')
+      || Object.hasOwn(runtimeOrSim, 'mockCallCount')
+      || Object.hasOwn(runtimeOrSim, 'replayExecuted')
+      || Object.hasOwn(runtimeOrSim, 'autonomousLiveExecutedCount')
+    )
+  );
+  const runtime = isRuntimeObj ? runtimeOrSim : {};
+  const simDimension = isRuntimeObj ? (runtime.simDimension || null) : runtimeOrSim;
+
+  const requestedRepeats = Number(runtime.requestedRepeats ?? opts.repeats ?? 1);
+  const completedRepeats = Number(runtime.completedRepeats ?? 0);
+  const budgetAborted = Boolean(runtime.budgetAborted);
+  const liveCallCount = Number(runtime.liveCallCount ?? 0);
+  const mockCallCount = Number(runtime.mockCallCount ?? 0);
+  const replayExecuted = Boolean(runtime.replayExecuted);
+  const autonomousLiveExecutedCount = Number(runtime.autonomousLiveExecutedCount ?? 0);
+
+  const proactiveRequested = ['proactive', 'autonomous', 'both', 'all'].includes(simMode);
   const proactiveCard = extractProactiveCard(simDimension);
+  const hasProactiveTelemetry = Boolean(
+    simDimension
+    || Object.hasOwn(runtime, 'effectiveProactiveMode')
+    || Object.hasOwn(runtime, 'proactiveScheduleEventCount')
+  );
   const requestedProactiveMode = proactiveCard
     ? Boolean(proactiveCard.requestedProactiveMode)
-    : Boolean(simDimension?.requestedProactiveMode ?? proactiveRequested);
+    : Boolean(runtime.requestedProactiveMode ?? simDimension?.requestedProactiveMode ?? proactiveRequested);
   const effectiveProactiveMode = proactiveCard
     ? Boolean(proactiveCard.effectiveProactiveMode)
-    : Boolean(simDimension?.effectiveProactiveMode);
+    : Boolean(runtime.effectiveProactiveMode ?? simDimension?.effectiveProactiveMode ?? false);
   const proactiveScheduleEventCount = proactiveCard
     ? Number(proactiveCard.proactiveScheduleEventCount || 0)
-    : Number(simDimension?.proactiveScheduleEventCount || 0);
+    : Number(runtime.proactiveScheduleEventCount ?? simDimension?.proactiveScheduleEventCount ?? 0);
 
-  if (opts.mode === 'mock') reasons.push('mode=mock (deterministic offline fixtures)');
-  if (opts.repeats < 2) reasons.push(`repeats=${opts.repeats} (< 2 required for variance certification)`);
+  if (mode !== 'live') {
+    reasons.push(`mode=${mode} (deterministic offline fixtures)`);
+  }
+  if (budgetAborted) {
+    reasons.push('budgetAborted=true (run terminated early due to cost cap)');
+  }
+  if (completedRepeats < 2) {
+    reasons.push(`completedRepeats=${completedRepeats} (< 2 required for variance certification)`);
+  }
+  if (completedRepeats !== requestedRepeats) {
+    reasons.push(`completedRepeats=${completedRepeats} !== requestedRepeats=${requestedRepeats}`);
+  }
+  if (liveCallCount <= 0) {
+    reasons.push(`liveCallCount=${liveCallCount} (no live LLM calls recorded)`);
+  }
+  if (mockCallCount > 0) {
+    reasons.push(`mockCallCount=${mockCallCount} (mock LLM calls present in run)`);
+  }
+  if (replayExecuted) {
+    reasons.push('replayExecuted=true (replay mode mixed into run)');
+  }
+  if (autonomousLiveExecutedCount !== completedRepeats || completedRepeats <= 0) {
+    reasons.push(`autonomousLiveExecutedCount=${autonomousLiveExecutedCount} (requires autonomous live execution on all ${completedRepeats} completed repeats)`);
+  }
   if (!proactiveRequested) {
-    reasons.push(`simMode=${opts.simMode} (requires proactive/autonomous/both/all)`);
+    reasons.push(`simMode=${simMode} (requires proactive/autonomous/both/all)`);
   }
-  if (!effectiveProactiveMode) {
-    reasons.push('effectiveProactiveMode=false (proactive character scheduling was not active)');
+  if (hasProactiveTelemetry) {
+    if (!effectiveProactiveMode) {
+      reasons.push('effectiveProactiveMode=false (proactive character scheduling was not active)');
+    }
+    if (proactiveScheduleEventCount <= 0) {
+      reasons.push(`proactiveScheduleEventCount=${proactiveScheduleEventCount} (requires > 0 proactive_schedule events)`);
+    }
   }
-  if (proactiveScheduleEventCount <= 0) {
-    reasons.push(`proactiveScheduleEventCount=${proactiveScheduleEventCount} (requires > 0 proactive_schedule events)`);
-  }
+
   const longFormCertified = reasons.length === 0;
+  let status;
+  if (longFormCertified) {
+    status = 'certified_live';
+  } else if (mode === 'mock') {
+    status = 'mock_only';
+  } else if (budgetAborted || completedRepeats < requestedRepeats) {
+    status = 'partial_live';
+  } else {
+    status = 'uncertified_live';
+  }
+
   return {
     longFormCertified,
-    status: longFormCertified ? 'certified_live' : (opts.mode === 'mock' ? 'mock_only' : 'uncertified_live'),
+    status,
     reasons,
-    mode: opts.mode,
-    simMode: opts.simMode,
-    repeats: opts.repeats,
+    mode,
+    simMode,
+    repeats: requestedRepeats,
+    requestedRepeats,
+    completedRepeats,
+    budgetAborted,
+    liveCallCount,
+    mockCallCount,
+    replayExecuted,
+    autonomousLiveExecutedCount,
     requestedProactiveMode,
     effectiveProactiveMode,
     proactiveScheduleEventCount,
@@ -610,13 +727,128 @@ function evaluateGates(report, mode) {
   };
 }
 
+const LOWER_BOUNDED_GATES = new Set([
+  'extraction_macro_f1',
+  'tier1_consistency_recall',
+  'graphrag_entity_admission_rate',
+  'sim_goal_completion_rate',
+  'sim_proactive_schedule_events',
+  'prose_claim_support_rate',
+  'prose_key_event_coverage_rate',
+  'sensitivity_pov_leak_recall',
+  'sensitivity_causal_break_recall',
+  'sensitivity_false_fact_recall',
+]);
+
+const UPPER_BOUNDED_GATES = new Set([
+  'pov_leakage_rate',
+  'sim_pov_leakage_rate',
+  'prose_pov_leakage_rate',
+  'graphrag_incremental_update_p95_ms',
+  'graphrag_cold_ppr_p95_ms',
+  'graphrag_warm_ppr_p95_ms',
+  'graphrag_search_evidence_p95_ms',
+  'budget_matrix_overflow_count',
+  'budget_matrix_critical_section_drop_count',
+  'budget_matrix_graceful_degradation_violations',
+  'budget_matrix_prefix_mutation_count',
+  'starvation_fault_failure_count',
+  'telemetry_unclassified_scope_count',
+  'telemetry_log_failure_count',
+]);
+
+function aggregateRepeatGates(repeatRuns, mode = 'mock') {
+  const runs = Array.isArray(repeatRuns) ? repeatRuns : [];
+  if (runs.length === 0) {
+    return {
+      allPassed: false,
+      aggregationRule: 'worst_case_across_all_repeats',
+      completedRepeats: 0,
+      passedRepeats: 0,
+      gates: [],
+    };
+  }
+
+  const evaluations = runs.map(r => {
+    if (r?.thresholds && Array.isArray(r.thresholds.gates)) {
+      return {
+        allPassed: Boolean(r.thresholds.allPassed),
+        gates: r.thresholds.gates,
+      };
+    }
+    return evaluateGates({ dimensions: r.dimensions || {} }, mode);
+  });
+
+  const gateNameOrder = [];
+  const seenNames = new Set();
+  for (const ev of evaluations) {
+    for (const g of ev.gates) {
+      if (g?.name && !seenNames.has(g.name)) {
+        seenNames.add(g.name);
+        gateNameOrder.push(g.name);
+      }
+    }
+  }
+
+  const aggregatedGates = gateNameOrder.map(name => {
+    const entries = evaluations
+      .map(ev => ev.gates.find(g => g && g.name === name))
+      .filter(Boolean);
+    const target = entries[0]?.target || '';
+    const actualValues = entries.map(g => g.actual);
+    const passedRepeats = entries.filter(g => g.passed === true).length;
+    const allRepeatsPresent = entries.length === runs.length;
+    const passed = allRepeatsPresent && passedRepeats === runs.length;
+
+    let actual;
+    if (actualValues.every(v => typeof v === 'boolean')) {
+      actual = actualValues.every(v => v === true);
+    } else {
+      const nums = actualValues.filter(v => typeof v === 'number' && Number.isFinite(v));
+      if (nums.length === actualValues.length && nums.length > 0) {
+        if (UPPER_BOUNDED_GATES.has(name)) {
+          actual = Math.max(...nums);
+        } else if (LOWER_BOUNDED_GATES.has(name)) {
+          actual = Math.min(...nums);
+        } else {
+          // Conservative default: if target starts with '<' or '== 0', treat as upper-bounded
+          const isUpper = /^<|^==\s*0/.test(String(target).trim());
+          actual = isUpper ? Math.max(...nums) : Math.min(...nums);
+        }
+      } else {
+        actual = actualValues.find(v => v === false || v === null || v === undefined) ?? actualValues[0] ?? null;
+      }
+    }
+
+    return {
+      name,
+      target,
+      actual,
+      passed,
+      passedRepeats,
+      totalRepeats: runs.length,
+    };
+  });
+
+  const passedRepeats = evaluations.filter(ev => ev.allPassed === true).length;
+  const allPassed = passedRepeats === runs.length && aggregatedGates.every(g => g.passed === true);
+
+  return {
+    allPassed,
+    aggregationRule: 'worst_case_across_all_repeats',
+    completedRepeats: runs.length,
+    passedRepeats,
+    gates: aggregatedGates,
+  };
+}
+
 function computeBaselineDiff(report, baselinePath) {
   if (!baselinePath) return null;
   if (!fs.existsSync(baselinePath)) {
     throw new Error(`Baseline report file not found: ${baselinePath}`);
   }
   const prev = JSON.parse(fs.readFileSync(baselinePath, 'utf8'));
-  const curr = report.dimensions;
+  const curr = report.dimensions || {};
   const old = prev.dimensions || {};
   const delta = (a, b) => (typeof a === 'number' && typeof b === 'number' ? Number((a - b).toFixed(4)) : null);
 
@@ -756,7 +988,8 @@ function buildHumanAuditSheet(report, failureSamples, auditSampleSize) {
   const failRows = failureSamples.slice(0, Math.ceil(maxSamples / 2));
 
   const passCandidates = [];
-  for (const ch of (report.dimensions.extraction?.chapterResults || [])) {
+  const dims = report.dimensions || {};
+  for (const ch of (dims.extraction?.chapterResults || [])) {
     passCandidates.push({
       dimension: 'extraction',
       caseId: `ch-${ch.chapterNumber}`,
@@ -764,7 +997,7 @@ function buildHumanAuditSheet(report, failureSamples, auditSampleSize) {
       summary: `Chapter ${ch.chapterNumber}: ${ch.proposalsCreated} proposals, skipped=${ch.skippedChanges}`,
     });
   }
-  for (const r of (report.dimensions.proseSupport?.renders || [])) {
+  for (const r of (dims.proseSupport?.renders || [])) {
     passCandidates.push({
       dimension: 'prose_support',
       caseId: r.renderId,
@@ -772,8 +1005,8 @@ function buildHumanAuditSheet(report, failureSamples, auditSampleSize) {
       summary: `POV ${r.povCharacterName}: claimSupport=${formatPct(r.claimSupportRate)}, keyEventCoverage=${formatPct(r.keyEventCoverageRate)}`,
     });
   }
-  if (report.dimensions.sensitivity) {
-    for (const [cls, info] of Object.entries(report.dimensions.sensitivity.perClass || {})) {
+  if (dims.sensitivity) {
+    for (const [cls, info] of Object.entries(dims.sensitivity.perClass || {})) {
       passCandidates.push({
         dimension: 'sensitivity',
         caseId: `sensitivity-${cls}`,
@@ -826,15 +1059,21 @@ function formatPct(val) {
 }
 
 function formatMarkdownSummary(report) {
-  const ext = report.dimensions.extraction;
-  const con = report.dimensions.consistency;
-  const epi = report.dimensions.epistemic;
-  const lat = report.dimensions.graphragLatency;
-  const sim = report.dimensions.simulation;
-  const prose = report.dimensions.proseSupport;
-  const sens = report.dimensions.sensitivity;
+  const dims = report.dimensions || {};
+  const ext = dims.extraction || null;
+  const con = dims.consistency || null;
+  const epi = dims.epistemic || null;
+  const lat = dims.graphragLatency || null;
+  const sim = dims.simulation || null;
+  const prose = dims.proseSupport || null;
+  const sens = dims.sensitivity || null;
   const tel = report.telemetry;
   const prov = report.provenance;
+  const repSummary = report.repeatSummary || {};
+  const completedRepeats = Number(repSummary.completedRepeats ?? (Array.isArray(report.repeatRuns) ? report.repeatRuns.length : 0));
+  const requestedRepeats = Number(repSummary.requestedRepeats ?? report.config?.repeats ?? 1);
+  const passedRepeats = Number(report.thresholds?.passedRepeats ?? repSummary.passedRepeats ?? 0);
+  const aggregationRule = report.thresholds?.aggregationRule || repSummary.aggregationRule || 'worst_case_across_all_repeats';
 
   const lines = [
     '# WorldNovel Synthetic Golden Evaluation Report',
@@ -851,53 +1090,80 @@ function formatMarkdownSummary(report) {
 
   lines.push(
     `- **Generated At**: ${report.generatedAt}`,
-    `- **Mode**: \`${report.config.mode}\` | **Sim Mode**: \`${report.config.simMode}\` | **Repeats**: ${report.config.repeats}`,
+    `- **Mode**: \`${report.config.mode}\` | **Sim Mode**: \`${report.config.simMode}\` | **Repeats Completed**: ${completedRepeats}/${requestedRepeats} (passed: ${passedRepeats}/${completedRepeats})`,
+    `- **Budget Aborted**: ${Boolean(report.budgetAborted)} | **Stop Reason**: \`${report.stopReason || (report.budgetAborted ? 'budget_exhausted' : 'completed')}\` | **Aggregation Rule**: \`${aggregationRule}\``,
     `- **Annotations Schema**: \`${report.annotations?.schemaVersion || 'none'}\` (${report.annotations?.corpusId || 'n/a'})`,
-    `- **Synthetic Corpus**: ${report.corpus.chapters} chapters (${report.corpus.volumes} volumes), ${report.corpus.characters} characters, ${report.corpus.worldEntities} world entities, ${report.corpus.threads} story threads`,
-    `- **Scale Latency Corpus**: ${lat.corpus.chapters} chapters, ${lat.corpus.persistedTotalNodes} nodes (${lat.corpus.persistedEntityNodes} entities + ${lat.corpus.persistedPassageNodes} passages), ${lat.corpus.persistedTotalEdges} edges`,
+  );
+  if (report.corpus) {
+    lines.push(
+      `- **Synthetic Corpus**: ${report.corpus.chapters} chapters (${report.corpus.volumes} volumes), ${report.corpus.characters} characters, ${report.corpus.worldEntities} world entities, ${report.corpus.threads} story threads`,
+    );
+  }
+  if (lat?.corpus) {
+    lines.push(
+      `- **Scale Latency Corpus**: ${lat.corpus.chapters} chapters, ${lat.corpus.persistedTotalNodes} nodes (${lat.corpus.persistedEntityNodes} entities + ${lat.corpus.persistedPassageNodes} passages), ${lat.corpus.persistedTotalEdges} edges`,
+    );
+  }
+  lines.push(
     `- **Overall Status**: ${report.thresholds.allPassed ? 'PASS' : 'FAIL'}`,
-    '',
-    '## 1. Full-Ontology Extraction',
-    '',
-    `- Macro Precision: **${formatPct(ext.macro.precision)}** | Macro Recall: **${formatPct(ext.macro.recall)}** | Macro F1: **${formatPct(ext.macro.f1)}** (skipped changes: ${ext.totalSkippedChanges})`,
-    '',
-    '| Kind | TP | FP | FN | Precision | Recall | F1 |',
-    '|---|---:|---:|---:|---:|---:|---:|',
   );
 
-  for (const [kind, m] of Object.entries(ext.perKind)) {
-    lines.push(`| \`${kind}\` | ${m.tp} | ${m.fp} | ${m.fn} | ${formatPct(m.precision)} | ${formatPct(m.recall)} | ${formatPct(m.f1)} |`);
+  if (ext) {
+    lines.push(
+      '',
+      '## 1. Full-Ontology Extraction',
+      '',
+      `- Macro Precision: **${formatPct(ext.macro.precision)}** | Macro Recall: **${formatPct(ext.macro.recall)}** | Macro F1: **${formatPct(ext.macro.f1)}** (skipped changes: ${ext.totalSkippedChanges})`,
+      '',
+      '| Kind | TP | FP | FN | Precision | Recall | F1 |',
+      '|---|---:|---:|---:|---:|---:|---:|',
+    );
+    for (const [kind, m] of Object.entries(ext.perKind)) {
+      lines.push(`| \`${kind}\` | ${m.tp} | ${m.fp} | ${m.fn} | ${formatPct(m.precision)} | ${formatPct(m.recall)} | ${formatPct(m.f1)} |`);
+    }
   }
 
-  lines.push(
-    '',
-    '## 2. Tiered Consistency Verification',
-    '',
-    `- **Tier 1 (Deterministic Invariants)**: Recall **${formatPct(con.tier1.recall)}**, Precision **${formatPct(con.tier1.precision)}**, False Positives: **${con.tier1.falsePositives}**`,
-    `- **Tier 2 (Evidence-Grounded Verifier)**: Recall **${formatPct(con.tier2.recall)}**, Precision **${formatPct(con.tier2.precision)}**, False Positives: **${con.tier2.falsePositives}**`,
-    `- **Combined**: Precision **${formatPct(con.combined.precision)}**, Recall **${formatPct(con.combined.recall)}**, False Positives: **${con.combined.falsePositives}**`,
-    '',
-    '## 3. Epistemic POV Isolation',
-    '',
-    `- **POV Leakage Rate**: **${formatPct(epi.povLeakageRate)}** (${epi.totalLeaks}/${epi.totalLeakChecks} checks)`,
-    `- **Surface Breakdown**: \`searchEvidence\` leaks=${epi.surfaces.searchEvidence.leaks}/${epi.surfaces.searchEvidence.checks}, \`assembleDetailed\` leaks=${epi.surfaces.assembleDetailed.leaks}/${epi.surfaces.assembleDetailed.checks}, \`verifyDisclosure\` escapes=${epi.surfaces.verifyDisclosure.escapes}/${epi.surfaces.verifyDisclosure.leakingChecks}`,
-    `- **Disclosure False Positive Rate (Clean POV Prose)**: **${formatPct(epi.disclosureFalsePositiveRate)}** (${epi.surfaces.verifyDisclosure.falsePositives}/${epi.surfaces.verifyDisclosure.cleanChecks})`,
-    '',
-    '## 4. Persistent GraphRAG Scale & Latency',
-    '',
-    `- **Entity Admission Rate**: **${formatPct(lat.entityAdmissionRate)}** (${lat.corpus.persistedEntityNodes}/${lat.corpus.expectedEntityNodes} entities persisted; late-chapter entity present: ${lat.corpus.lateEntityPresent})`,
-    `- **Initial Hydration Time**: Graph ${lat.hydrateMs}ms${lat.ftsHydrateMs != null ? ` | FTS5 ${lat.ftsHydrateMs}ms` : ''}`,
-    '',
-    '| Benchmark | Samples | P50 (ms) | P95 (ms) | Max (ms) |',
-    '|---|---:|---:|---:|---:|',
-    `| Incremental Update (Overall) | ${lat.incrementalUpdate.overall.count} | ${lat.incrementalUpdate.overall.p50Ms} | ${lat.incrementalUpdate.overall.p95Ms} | ${lat.incrementalUpdate.overall.maxMs} |`,
-    `| Incremental Update (Entity) | ${lat.incrementalUpdate.entity.count} | ${lat.incrementalUpdate.entity.p50Ms} | ${lat.incrementalUpdate.entity.p95Ms} | ${lat.incrementalUpdate.entity.maxMs} |`,
-    `| Incremental Update (Event) | ${lat.incrementalUpdate.event.count} | ${lat.incrementalUpdate.event.p50Ms} | ${lat.incrementalUpdate.event.p95Ms} | ${lat.incrementalUpdate.event.maxMs} |`,
-    `| Incremental Update (Chapter) | ${lat.incrementalUpdate.chapter.count} | ${lat.incrementalUpdate.chapter.p50Ms} | ${lat.incrementalUpdate.chapter.p95Ms} | ${lat.incrementalUpdate.chapter.maxMs} |`,
-    `| Multi-hop PPR (Cold) | ${lat.multiHopQuery.coldPpr.count} | ${lat.multiHopQuery.coldPpr.p50Ms} | ${lat.multiHopQuery.coldPpr.p95Ms} | ${lat.multiHopQuery.coldPpr.maxMs} |`,
-    `| Multi-hop PPR (Warm) | ${lat.multiHopQuery.warmPpr.count} | ${lat.multiHopQuery.warmPpr.p50Ms} | ${lat.multiHopQuery.warmPpr.p95Ms} | ${lat.multiHopQuery.warmPpr.maxMs} |`,
-    `| Offline \`searchEvidence\` | ${lat.multiHopQuery.searchEvidence.count} | ${lat.multiHopQuery.searchEvidence.p50Ms} | ${lat.multiHopQuery.searchEvidence.p95Ms} | ${lat.multiHopQuery.searchEvidence.maxMs} |`,
-  );
+  if (con) {
+    lines.push(
+      '',
+      '## 2. Tiered Consistency Verification',
+      '',
+      `- **Tier 1 (Deterministic Invariants)**: Recall **${formatPct(con.tier1.recall)}**, Precision **${formatPct(con.tier1.precision)}**, False Positives: **${con.tier1.falsePositives}**`,
+      `- **Tier 2 (Evidence-Grounded Verifier)**: Recall **${formatPct(con.tier2.recall)}**, Precision **${formatPct(con.tier2.precision)}**, False Positives: **${con.tier2.falsePositives}**`,
+      `- **Combined**: Precision **${formatPct(con.combined.precision)}**, Recall **${formatPct(con.combined.recall)}**, False Positives: **${con.combined.falsePositives}**`,
+    );
+  }
+
+  if (epi) {
+    lines.push(
+      '',
+      '## 3. Epistemic POV Isolation',
+      '',
+      `- **POV Leakage Rate**: **${formatPct(epi.povLeakageRate)}** (${epi.totalLeaks}/${epi.totalLeakChecks} checks)`,
+      `- **Surface Breakdown**: \`searchEvidence\` leaks=${epi.surfaces.searchEvidence.leaks}/${epi.surfaces.searchEvidence.checks}, \`assembleDetailed\` leaks=${epi.surfaces.assembleDetailed.leaks}/${epi.surfaces.assembleDetailed.checks}, \`verifyDisclosure\` escapes=${epi.surfaces.verifyDisclosure.escapes}/${epi.surfaces.verifyDisclosure.leakingChecks}`,
+      `- **Disclosure False Positive Rate (Clean POV Prose)**: **${formatPct(epi.disclosureFalsePositiveRate)}** (${epi.surfaces.verifyDisclosure.falsePositives}/${epi.surfaces.verifyDisclosure.cleanChecks})`,
+    );
+  }
+
+  if (lat) {
+    lines.push(
+      '',
+      '## 4. Persistent GraphRAG Scale & Latency',
+      '',
+      `- **Entity Admission Rate**: **${formatPct(lat.entityAdmissionRate)}** (${lat.corpus.persistedEntityNodes}/${lat.corpus.expectedEntityNodes} entities persisted; late-chapter entity present: ${lat.corpus.lateEntityPresent})`,
+      `- **Initial Hydration Time**: Graph ${lat.hydrateMs}ms${lat.ftsHydrateMs != null ? ` | FTS5 ${lat.ftsHydrateMs}ms` : ''}`,
+      '',
+      '| Benchmark | Samples | P50 (ms) | P95 (ms) | Max (ms) |',
+      '|---|---:|---:|---:|---:|',
+      `| Incremental Update (Overall) | ${lat.incrementalUpdate.overall.count} | ${lat.incrementalUpdate.overall.p50Ms} | ${lat.incrementalUpdate.overall.p95Ms} | ${lat.incrementalUpdate.overall.maxMs} |`,
+      `| Incremental Update (Entity) | ${lat.incrementalUpdate.entity.count} | ${lat.incrementalUpdate.entity.p50Ms} | ${lat.incrementalUpdate.entity.p95Ms} | ${lat.incrementalUpdate.entity.maxMs} |`,
+      `| Incremental Update (Event) | ${lat.incrementalUpdate.event.count} | ${lat.incrementalUpdate.event.p50Ms} | ${lat.incrementalUpdate.event.p95Ms} | ${lat.incrementalUpdate.event.maxMs} |`,
+      `| Incremental Update (Chapter) | ${lat.incrementalUpdate.chapter.count} | ${lat.incrementalUpdate.chapter.p50Ms} | ${lat.incrementalUpdate.chapter.p95Ms} | ${lat.incrementalUpdate.chapter.maxMs} |`,
+      `| Multi-hop PPR (Cold) | ${lat.multiHopQuery.coldPpr.count} | ${lat.multiHopQuery.coldPpr.p50Ms} | ${lat.multiHopQuery.coldPpr.p95Ms} | ${lat.multiHopQuery.coldPpr.maxMs} |`,
+      `| Multi-hop PPR (Warm) | ${lat.multiHopQuery.warmPpr.count} | ${lat.multiHopQuery.warmPpr.p50Ms} | ${lat.multiHopQuery.warmPpr.p95Ms} | ${lat.multiHopQuery.warmPpr.maxMs} |`,
+      `| Offline \`searchEvidence\` | ${lat.multiHopQuery.searchEvidence.count} | ${lat.multiHopQuery.searchEvidence.p50Ms} | ${lat.multiHopQuery.searchEvidence.p95Ms} | ${lat.multiHopQuery.searchEvidence.maxMs} |`,
+    );
+  }
 
   if (sim) {
     lines.push(
@@ -969,8 +1235,8 @@ function formatMarkdownSummary(report) {
     );
   }
 
-  if (report.dimensions.budgetAndTelemetry) {
-    const bt = report.dimensions.budgetAndTelemetry;
+  if (dims.budgetAndTelemetry) {
+    const bt = dims.budgetAndTelemetry;
     lines.push(
       '',
       '## 8b. Multi-Tier Token-Budget Matrix & Telemetry Contract',
@@ -985,12 +1251,15 @@ function formatMarkdownSummary(report) {
     '',
     '## 9. Regression Gates',
     '',
-    '| Gate | Target | Actual | Status |',
-    '|---|---|---|---|',
+    `- **Aggregation Rule**: \`${aggregationRule}\` (${passedRepeats}/${completedRepeats} repeats passed all gates)`,
+    '',
+    '| Gate | Target | Actual | Repeats Passed | Status |',
+    '|---|---|---|---:|---|',
   );
 
   for (const g of report.thresholds.gates) {
-    lines.push(`| \`${g.name}\` | ${g.target} | ${g.actual} | ${g.passed ? 'PASS' : 'FAIL'} |`);
+    const repCol = g.totalRepeats != null ? `${g.passedRepeats}/${g.totalRepeats}` : '-';
+    lines.push(`| \`${g.name}\` | ${g.target} | ${g.actual} | ${repCol} | ${g.passed ? 'PASS' : 'FAIL'} |`);
   }
 
   if (report.baselineDiff) {
@@ -1048,8 +1317,20 @@ async function runEvalSuite(rawOpts = {}) {
     throw new Error(`Invalid --repeats "${opts.repeats}". Expected an integer between 1 and 20.`);
   }
 
+  const hasMaxCostCap = typeof opts.maxCostUsd === 'number' && Number.isFinite(opts.maxCostUsd);
+  const strictPricing = opts.mode === 'live' || hasMaxCostCap;
   const annotations = loadAnnotations();
-  const pricingTable = loadPricingTable(opts.pricingFile);
+  const pricingTable = loadPricingTable(opts.pricingFile, { includeDefault: !strictPricing });
+  const activeBudgetController = opts.budgetController instanceof CostBudgetController
+    ? opts.budgetController
+    : ((opts.mode === 'live' || hasMaxCostCap)
+      ? new CostBudgetController({
+          maxCostUsd: hasMaxCostCap ? opts.maxCostUsd : null,
+          pricingTable,
+          strictPricing,
+        })
+      : null);
+  const costBucket = opts.costBucket || 'eval';
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'worldnovel-eval-'));
   const prevDbEnv = process.env.NOVEL_DB_FILE;
 
@@ -1071,11 +1352,20 @@ async function runEvalSuite(rawOpts = {}) {
 
     const repeatRuns = [];
     const allFailureSamples = [];
-    let cumulativeCostUsd = 0;
     let budgetAborted = false;
+    let stopReason = 'completed';
     let lastCorpusMeta = null;
+    let partialAbortTelemetry = null;
 
     for (let rep = 1; rep <= opts.repeats; rep += 1) {
+      if (activeBudgetController && activeBudgetController.maxCostUsd !== null && activeBudgetController.maxCostUsd <= 0) {
+        activeBudgetController.budgetExceeded = true;
+        activeBudgetController.stopReason = 'budget_exhausted';
+        budgetAborted = true;
+        stopReason = 'budget_exhausted';
+        break;
+      }
+
       const tempDbFile = path.join(tempDir, `eval-repeat-${rep}.db`);
       process.env.NOVEL_DB_FILE = tempDbFile;
       await db.init({ filePath: tempDbFile });
@@ -1103,6 +1393,8 @@ async function runEvalSuite(rawOpts = {}) {
             'Set NOVEL_EVAL_API_KEY (or OPENAI_API_KEY) and optionally NOVEL_EVAL_BASE_URL / NOVEL_EVAL_MODEL.'
           );
         }
+        // Validate model pricing strictly BEFORE dispatching any LLM calls
+        resolveModelPricing(configuredModel, activeBudgetController ? activeBudgetController.pricingTable : pricingTable, { strict: true });
       }
 
       const corpus = seedGoldenCorpus(db, { chapters: opts.chapters });
@@ -1114,68 +1406,133 @@ async function runEvalSuite(rawOpts = {}) {
         threads: corpus.threads.length,
       };
 
-      const extraction = await runExtractionEval(db, corpus, { mode: opts.mode });
-      const consistency = await runConsistencyEval(db, corpus, { mode: opts.mode });
-      const epistemic = await runEpistemicEval(db, corpus);
-      const graphragLatency = await runGraphRagLatencyEval(db, { scaleChapters: 50 });
-      const simulation = await runSimulationEval(db, corpus, {
-        mode: opts.mode,
-        simMode: opts.simMode,
-        turns: 3,
-        annotations,
-        proactiveMode: opts.proactiveMode,
-        directorFree: opts.directorFree,
-        suppressProactiveSchedule: opts.suppressProactiveSchedule,
-        samplingParams: {
-          temperature: opts.temperature,
-          topP: opts.topP,
-          seed: opts.seed,
-        },
-      });
-      const proseSupport = await runProseSupportEval(db, corpus, {
-        mode: opts.mode,
-        simulationResult: simulation,
-      });
-      const sensitivity = opts.sensitivity ? await runSensitivityEval(db, corpus) : null;
-      const budgetAndTelemetry = await runBudgetAndTelemetryEval(db, corpus, { tiers: opts.tiers });
+      const executeRepeat = async () => {
+        const extraction = await runExtractionEval(db, corpus, { mode: opts.mode });
+        const consistency = await runConsistencyEval(db, corpus, { mode: opts.mode });
+        const epistemic = await runEpistemicEval(db, corpus);
+        const graphragLatency = await runGraphRagLatencyEval(db, { scaleChapters: 50 });
+        const simulation = await runSimulationEval(db, corpus, {
+          mode: opts.mode,
+          simMode: opts.simMode,
+          turns: 3,
+          annotations,
+          proactiveMode: opts.proactiveMode,
+          directorFree: opts.directorFree,
+          suppressProactiveSchedule: opts.suppressProactiveSchedule,
+          samplingParams: {
+            temperature: opts.temperature,
+            topP: opts.topP,
+            seed: opts.seed,
+          },
+        });
+        const proseSupport = await runProseSupportEval(db, corpus, {
+          mode: opts.mode,
+          simulationResult: simulation,
+        });
+        const sensitivity = opts.sensitivity ? await runSensitivityEval(db, corpus) : null;
+        const budgetAndTelemetry = await runBudgetAndTelemetryEval(db, corpus, { tiers: opts.tiers });
 
-      const dims = {
-        extraction,
-        consistency,
-        epistemic,
-        graphragLatency,
-        simulation,
-        proseSupport,
-        ...(sensitivity ? { sensitivity } : {}),
-        budgetAndTelemetry,
+        return {
+          extraction,
+          consistency,
+          epistemic,
+          graphragLatency,
+          simulation,
+          proseSupport,
+          ...(sensitivity ? { sensitivity } : {}),
+          budgetAndTelemetry,
+        };
       };
 
-      const telemetry = collectLlmTelemetry(db, pricingTable, opts, configuredModel);
-      cumulativeCostUsd += telemetry.estimatedCostUsd;
+      let dims = null;
+      try {
+        dims = activeBudgetController
+          ? await runWithBudgetContext(activeBudgetController, executeRepeat, { bucket: costBucket })
+          : await executeRepeat();
+      } catch (err) {
+        if (err instanceof EvalBudgetExceededError || err?.code === 'EVAL_BUDGET_EXCEEDED') {
+          budgetAborted = true;
+          stopReason = 'budget_exhausted';
+          try {
+            partialAbortTelemetry = collectLlmTelemetry(db, pricingTable, opts, configuredModel);
+          } catch (_) {
+            partialAbortTelemetry = null;
+          }
+          orchestrator.clearSessions();
+          db.close();
+          break;
+        }
+        throw err;
+      }
 
+      const telemetry = collectLlmTelemetry(db, pricingTable, opts, configuredModel);
       const repeatFailures = collectFailureSamplesForRepeat(rep, dims);
       allFailureSamples.push(...repeatFailures);
+      const repeatThresholds = evaluateGates({ dimensions: dims }, opts.mode);
 
       repeatRuns.push({
         repeat: rep,
         dimensions: dims,
         telemetry,
+        thresholds: repeatThresholds,
         failureCount: repeatFailures.length,
       });
 
       orchestrator.clearSessions();
       db.close();
 
-      if (opts.mode === 'live' && typeof opts.maxCostUsd === 'number' && Number.isFinite(opts.maxCostUsd) && cumulativeCostUsd >= opts.maxCostUsd) {
+      if (activeBudgetController?.budgetExceeded) {
         budgetAborted = true;
+        stopReason = 'budget_exhausted';
+        break;
+      }
+      if (hasMaxCostCap && activeBudgetController && activeBudgetController.spentCostUsd >= opts.maxCostUsd - 1e-12) {
+        budgetAborted = true;
+        stopReason = 'budget_exhausted';
         break;
       }
     }
 
-    const primaryRun = repeatRuns[repeatRuns.length - 1];
-    const repeatSummary = buildRepeatSummary(repeatRuns);
-    const mergedTelemetry = mergeTelemetryAcrossRepeats(repeatRuns, opts);
-    const provenance = buildProvenance(opts, primaryRun.dimensions.simulation);
+    const primaryRun = repeatRuns.length > 0 ? repeatRuns[repeatRuns.length - 1] : null;
+    const repeatSummary = buildRepeatSummary(repeatRuns, {
+      requestedRepeats: opts.repeats,
+      budgetAborted,
+    });
+    const mergedTelemetry = mergeTelemetryAcrossRepeats(repeatRuns, opts, partialAbortTelemetry);
+
+    const replayExecuted = repeatRuns.some(r => {
+      const modes = r.dimensions?.simulation?.modesExecuted || [];
+      return modes.includes('replay');
+    });
+    const autonomousLiveExecutedCount = repeatRuns.filter(r => {
+      const sim = r.dimensions?.simulation;
+      if (!sim) return false;
+      const autoMode = sim.perMode?.autonomous || sim.perMode?.proactive || null;
+      return Boolean(autoMode && autoMode.executedWithLiveLlm === true);
+    }).length;
+    const effectiveProactiveAllRepeats = repeatRuns.length > 0 && repeatRuns.every(r => {
+      const card = extractProactiveCard(r.dimensions?.simulation);
+      return Boolean(card ? card.effectiveProactiveMode : r.dimensions?.simulation?.effectiveProactiveMode);
+    });
+    const minProactiveScheduleEvents = repeatRuns.length > 0
+      ? Math.min(...repeatRuns.map(r => {
+          const card = extractProactiveCard(r.dimensions?.simulation);
+          return Number(card ? card.proactiveScheduleEventCount : (r.dimensions?.simulation?.proactiveScheduleEventCount || 0));
+        }))
+      : 0;
+
+    const provenance = buildProvenance(opts, {
+      requestedRepeats: opts.repeats,
+      completedRepeats: repeatRuns.length,
+      budgetAborted,
+      liveCallCount: mergedTelemetry.liveCallCount,
+      mockCallCount: mergedTelemetry.mockCallCount,
+      replayExecuted,
+      autonomousLiveExecutedCount,
+      simDimension: primaryRun ? primaryRun.dimensions.simulation : null,
+      effectiveProactiveMode: effectiveProactiveAllRepeats,
+      proactiveScheduleEventCount: minProactiveScheduleEvents,
+    });
 
     const report = {
       generatedAt: new Date().toISOString(),
@@ -1195,6 +1552,8 @@ async function runEvalSuite(rawOpts = {}) {
       },
       provenance,
       budgetAborted,
+      stopReason,
+      ...(activeBudgetController ? { budgetSnapshot: activeBudgetController.snapshot() } : {}),
       annotations: annotations
         ? {
           schemaVersion: annotations.schemaVersion,
@@ -1209,27 +1568,35 @@ async function runEvalSuite(rawOpts = {}) {
         : null,
       corpus: lastCorpusMeta,
       telemetry: mergedTelemetry,
-      dimensions: primaryRun.dimensions,
+      dimensions: primaryRun ? primaryRun.dimensions : null,
       repeatSummary,
       repeatRuns: repeatRuns.map(r => ({
         repeat: r.repeat,
         telemetry: r.telemetry,
+        thresholds: r.thresholds,
         failureCount: r.failureCount,
         metrics: {
           extractionMacroF1: r.dimensions.extraction.macro.f1,
           tier1ConsistencyRecall: r.dimensions.consistency.tier1.recall,
           povLeakageRate: r.dimensions.epistemic.povLeakageRate,
+          graphragEntityAdmissionRate: r.dimensions.graphragLatency.entityAdmissionRate,
+          incrementalUpdateP95Ms: r.dimensions.graphragLatency.incrementalUpdate.overall.p95Ms,
+          coldPprP95Ms: r.dimensions.graphragLatency.multiHopQuery.coldPpr.p95Ms,
+          warmPprP95Ms: r.dimensions.graphragLatency.multiHopQuery.warmPpr.p95Ms,
           searchEvidenceP95Ms: r.dimensions.graphragLatency.multiHopQuery.searchEvidence.p95Ms,
           simGoalCompletionRate: r.dimensions.simulation.goalCompletionRate,
           simPovLeakageRate: r.dimensions.simulation.povLeakage.rate,
           proseClaimSupportRate: r.dimensions.proseSupport.claimSupportRate,
           proseKeyEventCoverageRate: r.dimensions.proseSupport.keyEventCoverageRate,
+          sensitivityPovLeakRecall: r.dimensions.sensitivity?.povLeakRecall ?? null,
+          sensitivityCausalBreakRecall: r.dimensions.sensitivity?.causalBreakRecall ?? null,
+          sensitivityFalseFactRecall: r.dimensions.sensitivity?.falseFactRecall ?? null,
           sensitivityOverallRecall: r.dimensions.sensitivity?.overallRecall ?? null,
         },
       })),
     };
 
-    report.thresholds = evaluateGates(report, opts.mode);
+    report.thresholds = aggregateRepeatGates(repeatRuns, opts.mode);
     report.baselineDiff = computeBaselineDiff(report, opts.baseline);
 
     const markdown = formatMarkdownSummary(report);
@@ -1322,9 +1689,17 @@ module.exports = {
   parseArgs,
   buildProvenance,
   evaluateGates,
+  aggregateRepeatGates,
   buildRepeatSummary,
   computeBaselineDiff,
   formatMarkdownSummary,
+  loadPricingTable,
+  resolveModelPricing,
+  collectLlmTelemetry,
+  isMockModelName,
   runEvalSuite,
   DEFAULT_MODEL_PRICING,
+  CostBudgetController,
+  EvalBudgetExceededError,
+  UnknownModelPricingError,
 };

@@ -1103,6 +1103,8 @@ async function planSimulationStoryline(simId, options = {}) {
           diagnostics.fallbackReason = runResult.truncated ? 'llm_output_truncated' : 'llm_invalid_json';
         }
       } catch (err) {
+        const { isBudgetOrPricingError } = require('../evalCostBudget');
+        if (isBudgetOrPricingError(err)) throw err;
         diagnostics.heuristicFallback = true;
         diagnostics.fallbackReason = (err && (err.code || err.message))
           ? String(err.code || err.message).slice(0, 160)

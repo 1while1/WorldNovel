@@ -2,7 +2,9 @@
 // 免费渠道 apiKey 为空时不传，createOpenAICompatible 不会加 Authorization 头。
 const db = require('../db');
 const llm = require('../llm');
+const contextBudget = require('../contextBudget');
 const urlGuard = require('../urlGuard');
+const { getActiveBudgetContext } = require('../evalCostBudget');
 const { loadSDK } = require('./sdk');
 const { detectModelCapabilities, applyModelCapabilitiesToBody, ROLE_PROFILES } = require('../runtime/model-options');
 const {
@@ -272,6 +274,37 @@ function createAgentFetch({
         throw abortReason;
       }
 
+      const budgetCtx = getActiveBudgetContext();
+      const budgetController = budgetCtx && !budgetCtx.skipFetchReservation ? budgetCtx.controller : null;
+      let budgetReservation = null;
+      if (budgetController) {
+        let reqModel = model || '';
+        let estPromptTokens = 0;
+        let estMaxOutput = 4000;
+        if (typeof rewrittenBody === 'string') {
+          try {
+            const parsed = JSON.parse(rewrittenBody);
+            if (parsed && typeof parsed === 'object') {
+              if (parsed.model) reqModel = String(parsed.model);
+              if (Array.isArray(parsed.messages)) {
+                estPromptTokens = contextBudget.estimateMessagesTokens(parsed.messages);
+              }
+              const parsedOut = Number(parsed.max_tokens ?? parsed.max_completion_tokens ?? 0);
+              if (Number.isFinite(parsedOut) && parsedOut > 0) estMaxOutput = parsedOut;
+            }
+          } catch { /* non-JSON body */ }
+        }
+        budgetReservation = budgetController.reserve({
+          model: reqModel,
+          promptTokens: estPromptTokens,
+          maxOutputTokens: estMaxOutput,
+          scope: 'agentFetch',
+        });
+        if (budgetCtx) {
+          budgetCtx.lastReservation = budgetReservation;
+        }
+      }
+
       const attemptAc = new AbortController();
       let timedOut = false;
       const firstByteTimer = firstByteTimeoutMs > 0
@@ -291,6 +324,7 @@ function createAgentFetch({
         if (firstByteTimer) clearTimeout(firstByteTimer);
         if (!res.ok) {
           if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+          if (budgetController && budgetReservation) budgetController.release(budgetReservation);
           const bodyText = typeof res.text === 'function' ? await res.text().catch(() => '') : '';
           throw buildSafeUpstreamStatusError(res, bodyText);
         }
@@ -305,6 +339,7 @@ function createAgentFetch({
         if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
         return res;
       } catch (err) {
+        if (budgetController && budgetReservation) budgetController.release(budgetReservation);
         if (firstByteTimer) clearTimeout(firstByteTimer);
         if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
         if (timedOut && err && typeof err === 'object') {
