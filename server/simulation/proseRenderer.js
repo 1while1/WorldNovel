@@ -1080,11 +1080,34 @@ function exportSimulationRender(bookId, simId, renderId, options = {}) {
   });
 }
 
+function rejectSimulationRender(bookId, simId, renderId, options = {}) {
+  const bid = parsePositiveInt(bookId);
+  if (!bid) throw new DomainError('VALIDATION_ERROR', 'bookId 必须是正整数', 400, { field: 'bookId' });
+  const render = getSimulationRender(bid, simId, renderId);
+  const reason = String(options.reason || '').trim() || '作者拒绝此草稿';
+  const rejectionRecord = {
+    status: 'rejected',
+    reason,
+    rejectedAt: new Date().toISOString(),
+  };
+  db.run(
+    'UPDATE simulation_renders SET export_target_json = ? WHERE id = ? AND book_id = ?',
+    [JSON.stringify(rejectionRecord), render.id, bid]
+  );
+  const updatedRow = db.get('SELECT * FROM simulation_renders WHERE id = ?', [render.id]);
+  return {
+    render: formatRenderRow(updatedRow),
+    rejected: true,
+    reason,
+  };
+}
+
 module.exports = {
   renderSimulationProse,
   listSimulationRenders,
   getSimulationRender,
   exportSimulationRender,
+  rejectSimulationRender,
   parseRendererOutput,
   looksLikeRawJsonPayload,
   MAX_PROSE_CONTINUATIONS,

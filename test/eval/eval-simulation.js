@@ -544,6 +544,7 @@ async function executeSingleSimMode(db, corpus, {
     planStateTransitions: proactiveTelemetry.planStateTransitions,
     directorFree: useEmptyPremise,
     simId: simResult.id,
+    chapterId: chapter?.id ?? null,
     status: simResult.status,
     turnsExecuted: (simResult.transcript || []).length,
     characterStatesCount: Array.isArray(characterStates) ? characterStates.length : 0,
@@ -646,11 +647,27 @@ async function runSimulationEval(db, corpus, options = {}) {
     ? proactiveCard.proactiveScheduleEventCount
     : (primarySession ? primarySession.proactiveScheduleEventCount : 0);
 
+  const corpusChapters = Number(corpus?.chapterCount ?? corpus?.chapters?.length ?? 0);
+  const simulatedChapterIds = [
+    ...new Set(
+      modeResults
+        .map(r => r.chapterId)
+        .filter(id => id !== null && id !== undefined)
+    ),
+  ];
+  const simulatedChapters = simulatedChapterIds.length > 0
+    ? simulatedChapterIds.length
+    : (modeResults.length > 0 ? 1 : 0);
+
   return {
     dimension: 'simulation',
     mode,
     simMode,
     modesExecuted: modesToRun,
+    corpusChapters,
+    simulatedChapters,
+    consecutiveGeneratedChapters: 0,
+    simulatedChapterIds,
     requestedProactiveMode,
     effectiveProactiveMode,
     proactiveScheduleEventCount,

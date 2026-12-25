@@ -44,6 +44,12 @@ test('Issue #62 E2E World-Model Acceptance: 2 factions, 3 characters, 30-day off
   assert.ok(s2.causalEdgeCount > 0, 'must persist branch-scoped event_causal_edges');
   assert.equal(s2.causalChainVerified, true);
   assert.equal(s2.firstBreakpoint, null);
+  assert.equal(s2.actorReturnVerified, true, `Zhou off-screen departure & return must be verified: ${JSON.stringify(s2.actorReturnDetails)}`);
+  assert.ok(s2.actorReturnDetails.absentTurns.length > 0, 'Zhou must be absent in early turns');
+  assert.ok(s2.actorReturnDetails.returnTurns.length > 0, 'Zhou must act after returning');
+  assert.ok(s2.actorReturnDetails.actorOffscreenEventsCount > 0, 'Zhou must generate off-screen events while absent');
+  assert.ok(s2.actorReturnDetails.actorOffscreenCluesCount > 0, 'Zhou must generate off-screen clues while absent');
+  assert.ok(s2.actorReturnDetails.traceableReturnStatesCount > 0, 'Zhou must leave traceable simulation_character_states on return');
   assert.equal(s2.requestedProactiveMode, true);
   assert.equal(s2.effectiveProactiveMode, true);
   assert.ok(s2.proactiveScheduleEventCount >= s2.turnsExecuted);
@@ -57,7 +63,14 @@ test('Issue #62 E2E World-Model Acceptance: 2 factions, 3 characters, 30-day off
   // Stage 4: Interrupt, v5 backup, delete, restore, resume idempotency + behavioral equivalence (#107)
   const s4 = report.stages.stage4BackupRestoreResume;
   assert.equal(s4.pausedStatus, 'paused');
-  assert.equal(s4.tablesRestoredCleanly, true, 'all 6 simulation tables must restore with exact row counts');
+  assert.equal(s4.tablesRestoredCleanly, true, 'all 10 simulation & continuity tables must restore with exact row counts');
+  assert.equal(s4.continuityTablesParity, true, 'scheduled_events, character_mental_states, character_commitments, and world_clocks must restore with exact parity');
+  for (const tbl of ['scheduled_events', 'character_mental_states', 'character_commitments', 'world_clocks']) {
+    assert.ok(s4.beforeCounts[tbl] > 0, `${tbl} must be seeded before backup`);
+    assert.equal(s4.afterCounts[tbl], s4.beforeCounts[tbl], `${tbl} row count must match after restore`);
+  }
+  assert.equal(s4.scheduledEventSingleFireVerified, true, 'restored pending scheduled_event must execute exactly once on double clock advance');
+  assert.equal(s4.scheduledEventRunsCount, 1, 'scheduled_event_runs must record exactly 1 execution');
   assert.equal(s4.resumedStatus, 'finished');
   assert.equal(s4.zeroDuplicateTurns, true, 'resumed simulation must have zero duplicate turns');
   assert.equal(s4.restartEquivalence.passed, true, `restart equivalence failed: ${JSON.stringify(s4.restartEquivalence.mismatches)}`);
@@ -81,7 +94,9 @@ test('Issue #62 E2E World-Model Acceptance: 2 factions, 3 characters, 30-day off
   assert.equal(s5.strictPovIsolated, true, `dual-POV renders must have zero leaks: ${JSON.stringify(s5.povAudit)}`);
   assert.equal(s5.zeroAutoCanonVerified, true, 'must preserve Zero-Auto-Canon before explicit export');
   assert.equal(s5.separateMetricsVerified, true, 'both POV A and POV B must meet thresholds with non-zero denominators');
-  assert.equal(s5.explicitExportVerified, true, 'explicit export must create chapter and scene');
+  assert.equal(s5.draftRejectZeroCanonVerified, true, 'rejecting renderSu must leave chapters, scenes, and story_events unchanged');
+  assert.equal(s5.editedDraftStaleBlockedVerified, true, 'exporting author-edited renderLin before re-verification must fail with VERIFICATION_STALE and 0 writes');
+  assert.equal(s5.explicitExportVerified, true, 'explicit export after re-verification must create chapter and scene');
   assert.equal(s5.exportGuardChecks.staleVerificationBlocked, true, 'stale prose export must be blocked with 409');
   assert.equal(s5.exportGuardChecks.staleZeroDbWrites, true, 'stale prose export rejection must perform 0 DB writes');
   assert.equal(s5.exportGuardChecks.autoConfirmationBypassRemoved, true);
@@ -121,6 +136,12 @@ test('Issue #62 E2E World-Model Acceptance: 2 factions, 3 characters, 30-day off
   assert.equal(archived.stages.stage6StabilityArchive.passed, true);
   assert.ok(archived.stages.stage6StabilityArchive.stabilityEval.provenance, 'Stage 6 must propagate provenance');
   assert.equal(archived.stages.stage6StabilityArchive.stabilityEval.provenance.longFormCertified, false);
+  assert.equal(archived.stages.stage6StabilityArchive.stabilityEval.corpusChapters, 20);
+  assert.equal(archived.stages.stage6StabilityArchive.stabilityEval.simulatedChapters, 1);
+  assert.equal(archived.stages.stage6StabilityArchive.stabilityEval.consecutiveGeneratedChapters, 0);
+  assert.equal(archived.stages.stage6StabilityArchive.stabilityEval.turnsExecuted, 3);
+  assert.equal(archived.stages.stage6StabilityArchive.stabilityEval.realLlmCalls, 0);
+  assert.equal(archived.stages.stage6StabilityArchive.stabilityEval.continuousMode, false);
   assert.ok(
     archived.stages.stage6StabilityArchive.stabilityEval.graphragSearchEvidenceP95Ms < 150,
     'GraphRAG searchEvidence P95 must be < 150ms'
@@ -159,6 +180,13 @@ test('Issue #77 Eval Suite: supports --sim-mode=both, --repeats=2, --out-dir art
   assert.equal(run1.report.thresholds.aggregationRule, 'worst_case_across_all_repeats');
   assert.equal(run1.report.repeatSummary.repeats, 2);
   assert.deepEqual(run1.report.dimensions.simulation.modesExecuted, ['replay', 'autonomous']);
+  assert.equal(run1.report.chapterAccounting.corpusChapters, 20);
+  assert.equal(run1.report.chapterAccounting.simulatedChapters, 1);
+  assert.equal(run1.report.chapterAccounting.consecutiveGeneratedChapters, 0);
+  assert.equal(run1.report.chapterAccounting.realLlmCalls, 0);
+  assert.equal(run1.report.chapterAccounting.continuousMode, false);
+  assert.equal(run1.report.dimensions.proseSupport.proseChaptersEvaluated, 1);
+  assert.equal(run1.report.dimensions.proseSupport.rendersEvaluated, 2);
 
   // Verify all 4 artifacts exported
   for (const filename of ['eval-report.json', 'eval-report.md', 'failure-samples.jsonl', 'human-audit-sheet.md']) {

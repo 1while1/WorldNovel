@@ -1176,6 +1176,100 @@ function verifyStage2CausalChain(db, {
   };
 }
 
+function verifyStage2ActorReturn(db, {
+  bookId,
+  branchId = null,
+  simResult,
+  actorId,
+  returnStartTurn = 8,
+} = {}) {
+  const bid = Number(bookId);
+  const aid = Number(actorId);
+  const transcript = Array.isArray(simResult?.transcript) ? simResult.transcript : [];
+  const absentTurns = [];
+  const returnTurns = [];
+
+  for (const t of transcript) {
+    const turnNum = Number(t.turn || 0);
+    const acted = Array.isArray(t.actions) && t.actions.some(a => Number(a.characterId) === aid);
+    if (acted) {
+      returnTurns.push(turnNum);
+    } else {
+      absentTurns.push(turnNum);
+    }
+  }
+
+  const actorOffscreenEvents = db.all(
+    `SELECT * FROM offscreen_events
+     WHERE book_id = ? AND COALESCE(branch_id, 0) = COALESCE(?, 0)
+       AND actor_type = 'character' AND actor_id = ?
+     ORDER BY id ASC`,
+    [bid, branchId, aid]
+  );
+  const actorEventIds = actorOffscreenEvents.map(e => Number(e.id));
+  const actorOffscreenClues = actorEventIds.length > 0
+    ? db.all(
+        `SELECT * FROM offscreen_clues
+         WHERE book_id = ? AND COALESCE(branch_id, 0) = COALESCE(?, 0)
+           AND offscreen_event_id IN (${actorEventIds.map(() => '?').join(',')})
+         ORDER BY id ASC`,
+        [bid, branchId, ...actorEventIds]
+      )
+    : [];
+
+  const returnCharStates = db.all(
+    `SELECT turn, beliefs_json, desires_json, intentions_json, emotional_state, public_action
+     FROM simulation_character_states
+     WHERE sim_id = ? AND character_id = ? AND turn >= ?
+     ORDER BY turn ASC`,
+    [simResult.id, aid, returnStartTurn]
+  );
+
+  const traceableReturnStates = returnCharStates.filter(s => {
+    const beliefs = safeParseJsonArray(s.beliefs_json);
+    const desires = safeParseJsonArray(s.desires_json);
+    const intentions = safeParseJsonArray(s.intentions_json);
+    return beliefs.length > 0 && desires.length > 0 && intentions.length > 0;
+  });
+
+  const actorBeliefRecordsCount = Number(
+    db.get(
+      `SELECT COUNT(*) AS n FROM character_beliefs
+       WHERE book_id = ? AND COALESCE(branch_id, 0) = COALESCE(?, 0) AND character_id = ?`,
+      [bid, branchId, aid]
+    )?.n || 0
+  );
+  const actorRelationRecordsCount = Number(
+    db.get(
+      `SELECT COUNT(*) AS n FROM character_relations
+       WHERE book_id = ? AND (endpoint_a = ? OR endpoint_b = ?)`,
+      [bid, aid, aid]
+    )?.n || 0
+  );
+
+  const actorReturnVerified =
+    absentTurns.length > 0
+    && returnTurns.length > 0
+    && returnTurns.some(t => t >= returnStartTurn)
+    && actorOffscreenEvents.length > 0
+    && actorOffscreenClues.length > 0
+    && traceableReturnStates.length > 0;
+
+  return {
+    actorReturnVerified,
+    actorId: aid,
+    returnStartTurn,
+    absentTurns,
+    returnTurns,
+    actorOffscreenEventsCount: actorOffscreenEvents.length,
+    actorOffscreenCluesCount: actorOffscreenClues.length,
+    returnCharStatesCount: returnCharStates.length,
+    traceableReturnStatesCount: traceableReturnStates.length,
+    actorBeliefRecordsCount,
+    actorRelationRecordsCount,
+  };
+}
+
 const CANONICAL_SNAPSHOT_TABLES = [
   'simulation_turns',
   'actor_evolution_profiles',
@@ -1722,6 +1816,13 @@ async function runWorldModelAcceptance(rawOpts = {}) {
     // =========================================================================
     const sharedPremise = '青岚星港三十日博弈：两派势力与三名角色围绕暗礁航道、有限补给与十五日承诺展开推演。';
     const sharedDaysPerTurn = Math.max(1, Math.ceil(30 / opts.turns));
+    const zhouReturnStartTurn = Math.max(2, Math.min(opts.turns, Math.ceil(opts.turns * 0.7) + 1));
+    const presentSchedule = { default: [lin.id, su.id] };
+    for (let t = 1; t <= opts.turns; t += 1) {
+      presentSchedule[String(t)] = t < zhouReturnStartTurn
+        ? [lin.id, su.id]
+        : [lin.id, su.id, zhou.id];
+    }
     const sharedSimConfig = {
       turns: opts.turns,
       horizonDays: 30,
@@ -1729,7 +1830,7 @@ async function runWorldModelAcceptance(rawOpts = {}) {
       offscreenEnabled: true,
       protagonistId: lin.id,
       protagonistLocationId: port.id,
-      presentCharacterIds: [lin.id, su.id],
+      presentCharacterIds: presentSchedule,
       proactiveMode: requestedProactiveMode,
       premise: sharedPremise,
       storyTimeOrder: 1,
@@ -1761,6 +1862,13 @@ async function runWorldModelAcceptance(rawOpts = {}) {
       minElapsedDays: 30,
       initialClockTime: Number(sim30.startWorldDay ?? 1),
     });
+    const stage2ActorReturn = verifyStage2ActorReturn(db, {
+      bookId,
+      branchId: mainBranchId,
+      simResult: sim30,
+      actorId: zhou.id,
+      returnStartTurn: zhouReturnStartTurn,
+    });
     const stage2Proactive = collectStageProactiveTelemetry(orchestrator, sim30.id, sim30, {
       requestedProactiveMode,
       suppressProactiveSchedule: Boolean(opts.suppressProactiveSchedule),
@@ -1773,6 +1881,7 @@ async function runWorldModelAcceptance(rawOpts = {}) {
         sim30.status === 'finished' &&
         worldDayReached >= 30 &&
         stage2CausalCheck.causalChainVerified &&
+        stage2ActorReturn.actorReturnVerified &&
         stage2ProactivePassed,
       simId: sim30.id,
       status: sim30.status,
@@ -1787,6 +1896,8 @@ async function runWorldModelAcceptance(rawOpts = {}) {
       verifiedChainsCount: stage2CausalCheck.verifiedChains.length,
       causalChainVerified: stage2CausalCheck.causalChainVerified,
       firstBreakpoint: stage2CausalCheck.firstBreakpoint,
+      actorReturnVerified: stage2ActorReturn.actorReturnVerified,
+      actorReturnDetails: stage2ActorReturn,
       requestedProactiveMode: stage2Proactive.requestedProactiveMode,
       effectiveProactiveMode: stage2Proactive.effectiveProactiveMode,
       proactiveScheduleEventCount: stage2Proactive.proactiveScheduleEventCount,
@@ -1899,6 +2010,30 @@ async function runWorldModelAcceptance(rawOpts = {}) {
 
     await proseFactVerifier.verifySimulationRenderProse(bookId, sim30.id, preBackupRender.id, {});
 
+    // Seed pending scheduled_events and active character_mental_states BEFORE Stage 4 backup (Issue #62)
+    const preBackupClock = worldClock.getWorldClock(bookId, mainBranchId);
+    const scheduledDueTime = Number(preBackupClock.current_story_time || worldDayReached) + 5;
+    const pendingScheduledEvent = worldClock.scheduleEvent(bookId, {
+      branchId: mainBranchId,
+      title: '定时潮汐闸门开启',
+      event_type: 'world_event',
+      due_story_time: scheduledDueTime,
+      payload: {
+        title: '定时潮汐闸门开启',
+        summary: '恢复后世界时钟推进至第5日触发潮汐闸门开启事件（仅应执行一次）。',
+      },
+    });
+    const pendingScheduledEventId = Number(pendingScheduledEvent.id ?? pendingScheduledEvent.event?.id);
+
+    db.run(
+      `INSERT OR REPLACE INTO character_mental_states (
+         book_id, branch_id, character_id, item_id, kind, title, description,
+         priority, status, progress, target_ref, abandon_condition, emotional_state,
+         effective_chapter_id, story_time_order, updated_at
+       ) VALUES (?, ?, ?, 'goal_restore_continuity', 'goal', '在恢复后继续推进沉星海沟测绘', '检验保存与恢复后未完成目标不丢失', 90, 'active', 0.4, 'reef_chart', '', '笃定', ?, ?, ?)`,
+      [bookId, mainBranchId, lin.id, chapterId, Number(preBackupClock.current_story_time || worldDayReached), now]
+    );
+
     const countTables = () => ({
       simulation_sessions: Number(db.get('SELECT COUNT(*) AS n FROM simulation_sessions WHERE book_id = ?', [bookId]).n),
       simulation_turns: Number(db.get('SELECT COUNT(*) AS n FROM simulation_turns WHERE sim_id IN (SELECT id FROM simulation_sessions WHERE book_id = ?)', [bookId]).n),
@@ -1906,6 +2041,10 @@ async function runWorldModelAcceptance(rawOpts = {}) {
       simulation_storylines: Number(db.get('SELECT COUNT(*) AS n FROM simulation_storylines WHERE book_id = ?', [bookId]).n),
       simulation_renders: Number(db.get('SELECT COUNT(*) AS n FROM simulation_renders WHERE book_id = ?', [bookId]).n),
       simulation_render_verifications: Number(db.get('SELECT COUNT(*) AS n FROM simulation_render_verifications WHERE book_id = ?', [bookId]).n),
+      scheduled_events: Number(db.get('SELECT COUNT(*) AS n FROM scheduled_events WHERE book_id = ?', [bookId]).n),
+      character_mental_states: Number(db.get('SELECT COUNT(*) AS n FROM character_mental_states WHERE book_id = ?', [bookId]).n),
+      character_commitments: Number(db.get('SELECT COUNT(*) AS n FROM character_commitments WHERE book_id = ?', [bookId]).n),
+      world_clocks: Number(db.get('SELECT COUNT(*) AS n FROM world_clocks WHERE book_id = ?', [bookId]).n),
     });
 
     const beforeCounts = countTables();
@@ -1924,6 +2063,28 @@ async function runWorldModelAcceptance(rawOpts = {}) {
     const tablesRestoredCleanly = Object.keys(beforeCounts).every(
       k => beforeCounts[k] > 0 && beforeCounts[k] === afterCounts[k]
     );
+    const continuityTables = ['scheduled_events', 'character_mental_states', 'character_commitments', 'world_clocks'];
+    const continuityTablesParity = continuityTables.every(
+      k => beforeCounts[k] > 0 && beforeCounts[k] === afterCounts[k]
+    );
+
+    // Advance restored world clock past pending scheduled event trigger time TWICE and assert single-fire execution
+    const firstAdvance = worldClock.advanceClockTo(bookId, {
+      branchId: mainBranchId,
+      targetStoryTime: scheduledDueTime + 2,
+    });
+    const secondAdvance = worldClock.advanceClockTo(bookId, {
+      branchId: mainBranchId,
+      targetStoryTime: scheduledDueTime + 4,
+    });
+    const scheduledEventRuns = db.all(
+      'SELECT * FROM scheduled_event_runs WHERE book_id = ? AND scheduled_event_id = ? ORDER BY id ASC',
+      [bookId, pendingScheduledEventId]
+    );
+    const scheduledEventSingleFireVerified =
+      scheduledEventRuns.length === 1
+      && (firstAdvance.triggered || []).some(e => Number(e.scheduled_event_id ?? e.id) === pendingScheduledEventId)
+      && !(secondAdvance.triggered || []).some(e => Number(e.scheduled_event_id ?? e.id) === pendingScheduledEventId);
 
     // Resume the paused simulation after restore and verify zero duplicate turns
     const resumeRunner = makeScenarioRunner({ lin, su, zhou, pauseCriticOnTurn: null });
@@ -1944,12 +2105,18 @@ async function runWorldModelAcceptance(rawOpts = {}) {
         !deletedBookRow &&
         Boolean(restored?.book) &&
         tablesRestoredCleanly &&
+        continuityTablesParity &&
+        scheduledEventSingleFireVerified &&
         resumedFinished.status === 'finished' &&
         zeroDuplicateTurns,
       pausedStatus: pausedSim.status,
       beforeCounts,
       afterCounts,
       tablesRestoredCleanly,
+      continuityTablesParity,
+      scheduledEventId: pendingScheduledEventId,
+      scheduledEventRunsCount: scheduledEventRuns.length,
+      scheduledEventSingleFireVerified,
       resumedStatus: resumedFinished.status,
       resumedTurnCount: resumedTurnRows.length,
       zeroDuplicateTurns,
@@ -2037,14 +2204,30 @@ async function runWorldModelAcceptance(rawOpts = {}) {
       canonCountsBefore.scenes === canonCountsBeforeExport.scenes &&
       canonCountsBefore.story_events === canonCountsBeforeExport.story_events;
 
-    // Stage 5 export guard check 1: editing rendered prose after verification must reject with 409 VERIFICATION_STALE and 0 DB writes
+    // Stage 5 negative control (a): rejecting renderSu leaves chapters, scenes, and story_events unchanged
+    const rejectedSu = proseRenderer.rejectSimulationRender(bookId, sim30.id, renderSu.id, {
+      reason: '作者审阅后拒绝苏微澜视角草稿，保留林栖舟视角定稿',
+    });
+    const canonCountsAfterReject = {
+      chapters: Number(db.get('SELECT COUNT(*) AS n FROM chapters WHERE book_id = ?', [bookId]).n),
+      scenes: Number(db.get('SELECT COUNT(*) AS n FROM scenes WHERE book_id = ?', [bookId]).n),
+      story_events: Number(db.get('SELECT COUNT(*) AS n FROM story_events WHERE book_id = ?', [bookId]).n),
+    };
+    const draftRejectZeroCanonVerified =
+      Boolean(rejectedSu?.rejected) &&
+      canonCountsAfterReject.chapters === canonCountsBefore.chapters &&
+      canonCountsAfterReject.scenes === canonCountsBefore.scenes &&
+      canonCountsAfterReject.story_events === canonCountsBefore.story_events;
+
+    // Stage 5 negative control (b): exporting author-edited prose for renderLin fails with 409 VERIFICATION_STALE and 0 canon writes
+    const authorEditedProse = `${renderLin.renderedProse}\n林栖舟合上航图，心中暗道这三十日博弈终告段落。`;
     let staleVerificationBlocked = false;
     let staleZeroDbWrites = false;
     try {
       proseRenderer.exportSimulationRender(bookId, sim30.id, renderLin.id, {
         mode: 'new_chapter',
         title: '第二章 篡改后应被拒绝',
-        content: `${renderLin.renderedProse}\n（校验后私自篡改的未经核验段落）`,
+        content: authorEditedProse,
         createScene: true,
       });
     } catch (err) {
@@ -2059,11 +2242,16 @@ async function runWorldModelAcceptance(rawOpts = {}) {
         afterStaleCounts.scenes === canonCountsBefore.scenes &&
         afterStaleCounts.story_events === canonCountsBefore.story_events;
     }
+    const editedDraftStaleBlockedVerified = Boolean(staleVerificationBlocked && staleZeroDbWrites);
 
-    // Explicit author export after verification (NO auto-confirmation bypass of blocking disputes)
+    // Re-verify author-edited prose via verifySimulationRenderProse, then explicitly export
+    const verLinReverified = await proseFactVerifier.verifySimulationRenderProse(bookId, sim30.id, renderLin.id, {
+      content: authorEditedProse,
+    });
     const exported = proseRenderer.exportSimulationRender(bookId, sim30.id, renderLin.id, {
       mode: 'new_chapter',
       title: '第二章 青岚三十日定稿（林栖舟视角）',
+      content: authorEditedProse,
       createScene: true,
     });
 
@@ -2072,6 +2260,7 @@ async function runWorldModelAcceptance(rawOpts = {}) {
       scenes: Number(db.get('SELECT COUNT(*) AS n FROM scenes WHERE book_id = ?', [bookId]).n),
     };
     const explicitExportVerified =
+      Boolean(verLinReverified?.id) &&
       Boolean(exported?.chapter?.id) &&
       Boolean(exported?.scene?.id) &&
       canonCountsAfterExport.chapters === canonCountsBefore.chapters + 1 &&
@@ -2090,6 +2279,8 @@ async function runWorldModelAcceptance(rawOpts = {}) {
         strictPovIsolated &&
         zeroAutoCanonVerified &&
         separateMetricsVerified &&
+        draftRejectZeroCanonVerified &&
+        editedDraftStaleBlockedVerified &&
         staleVerificationBlocked &&
         staleZeroDbWrites &&
         explicitExportVerified,
@@ -2099,10 +2290,15 @@ async function runWorldModelAcceptance(rawOpts = {}) {
       povAudit,
       zeroAutoCanonVerified,
       separateMetricsVerified,
+      draftRejectZeroCanonVerified,
+      editedDraftStaleBlockedVerified,
       explicitExportVerified,
       exportGuardChecks: {
+        draftRejectZeroCanonVerified,
+        editedDraftStaleBlockedVerified,
         staleVerificationBlocked,
         staleZeroDbWrites,
+        reverifiedEditedDraftId: verLinReverified?.id || null,
         autoConfirmationBypassRemoved: true,
       },
       thresholds: stage5Eval.thresholds,
@@ -2196,9 +2392,19 @@ async function runWorldModelAcceptance(rawOpts = {}) {
         totalCostUsd: Number(Number(evalTel.estimatedCostUsd || 0).toFixed(6)),
       };
       const evalDims = evalOut.report.dimensions || null;
+      const evalAcct = evalOut.report.chapterAccounting || {};
       stabilityEval = {
         passed: Boolean(evalOut.report.thresholds.allPassed && !evalOut.report.budgetAborted),
         chapters: evalOut.report.corpus?.chapters ?? opts.chapters,
+        corpusChapters: evalAcct.corpusChapters ?? evalOut.report.corpus?.chapters ?? opts.chapters,
+        simulatedChapters: evalAcct.simulatedChapters ?? evalDims?.simulation?.simulatedChapters ?? 0,
+        consecutiveGeneratedChapters: evalAcct.consecutiveGeneratedChapters ?? 0,
+        turnsExecuted: evalAcct.turnsExecuted ?? evalDims?.simulation?.turnsExecuted ?? 0,
+        proseChaptersEvaluated: evalAcct.proseChaptersEvaluated ?? evalDims?.proseSupport?.proseChaptersEvaluated ?? 0,
+        rendersEvaluated: evalAcct.rendersEvaluated ?? evalDims?.proseSupport?.rendersEvaluated ?? 0,
+        realLlmCalls: evalAcct.realLlmCalls ?? Number(evalTel.liveCallCount || 0),
+        continuousMode: Boolean(evalAcct.continuousMode),
+        chapterAccounting: evalAcct,
         repeatsRequested: evalOut.report.config.repeats,
         repeatsCompleted: evalOut.report.repeatRuns.length,
         budgetAborted: Boolean(evalOut.report.budgetAborted),
@@ -2399,6 +2605,13 @@ async function main() {
       `- Stage 6 Provenance: status=${sp.status}, longFormCertified=${sp.longFormCertified}, ` +
       `repeats=${s6.stabilityEval.repeatsCompleted}/${s6.stabilityEval.repeatsRequested}, budgetAborted=${s6.stabilityEval.budgetAborted}`
     );
+    console.log(
+      `- Stage 6 Chapter Accounting: corpusChapters=${s6.stabilityEval.corpusChapters}, ` +
+      `simulatedChapters=${s6.stabilityEval.simulatedChapters}, ` +
+      `consecutiveGeneratedChapters=${s6.stabilityEval.consecutiveGeneratedChapters}, ` +
+      `turnsExecuted=${s6.stabilityEval.turnsExecuted}, realLlmCalls=${s6.stabilityEval.realLlmCalls}, ` +
+      `continuousMode=${Boolean(s6.stabilityEval.continuousMode)}`
+    );
   }
   const s4 = report.stages.stage4BackupRestoreResume;
   if (s4?.provenance) {
@@ -2440,6 +2653,7 @@ module.exports = {
   PRIVATE_TOKENS,
   CANONICAL_SNAPSHOT_TABLES,
   verifyStage2CausalChain,
+  verifyStage2ActorReturn,
   computeCanonicalSnapshotDigest,
   compareCanonicalSnapshots,
   verifyStage3ConfigParity,

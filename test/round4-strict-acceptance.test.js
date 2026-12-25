@@ -324,9 +324,13 @@ test('Issue #112-1: buildProvenance rejects certified_live on budgetAborted, com
     completedRepeats: 2,
     budgetAborted: false,
     liveCallCount: 24,
+    realLlmCalls: 24,
     mockCallCount: 0,
     replayExecuted: false,
     autonomousLiveExecutedCount: 2,
+    continuousMode: true,
+    simulatedChapters: 20,
+    consecutiveGeneratedChapters: 20,
     effectiveProactiveMode: true,
     proactiveScheduleEventCount: 6,
   };
