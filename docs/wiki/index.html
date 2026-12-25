@@ -1,0 +1,1557 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WorldNovel 技术 Wiki · dev@408c662</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('worldnovel-wiki-theme');
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        var theme = saved === 'dark' || saved === 'light' ? saved : (prefersDark ? 'dark' : 'light');
+        document.documentElement.setAttribute('data-theme', theme);
+      } catch (_) {
+        document.documentElement.setAttribute('data-theme', 'light');
+      }
+    })();
+  </script>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --bg-elev: #ffffff;
+      --bg-subtle: #f1f5f9;
+      --bg-code: #0f172a;
+      --fg: #0f172a;
+      --fg-muted: #475569;
+      --fg-soft: #64748b;
+      --fg-code: #e2e8f0;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --accent: #2563eb;
+      --accent-soft: #dbeafe;
+      --accent-fg: #1d4ed8;
+      --teal: #0d9488;
+      --teal-soft: #ccfbf1;
+      --amber: #d97706;
+      --amber-soft: #fef3c7;
+      --purple: #7c3aed;
+      --purple-soft: #ede9fe;
+      --rose: #e11d48;
+      --rose-soft: #ffe4e6;
+      --mark-bg: #fde047;
+      --mark-fg: #0f172a;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+      --shadow-lg: 0 10px 25px rgba(15, 23, 42, 0.12);
+      --sidebar-w: 300px;
+      --header-h: 58px;
+      --radius: 10px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    [data-theme="dark"] {
+      --bg: #0b1120;
+      --bg-elev: #111827;
+      --bg-subtle: #1e293b;
+      --bg-code: #020617;
+      --fg: #f1f5f9;
+      --fg-muted: #cbd5e1;
+      --fg-soft: #94a3b8;
+      --fg-code: #e2e8f0;
+      --border: #1e293b;
+      --border-strong: #334155;
+      --accent: #60a5fa;
+      --accent-soft: rgba(37, 99, 235, 0.2);
+      --accent-fg: #93c5fd;
+      --teal: #2dd4bf;
+      --teal-soft: rgba(13, 148, 136, 0.2);
+      --amber: #fbbf24;
+      --amber-soft: rgba(217, 119, 6, 0.2);
+      --purple: #a78bfa;
+      --purple-soft: rgba(124, 58, 237, 0.22);
+      --rose: #fb7185;
+      --rose-soft: rgba(225, 29, 72, 0.2);
+      --mark-bg: #eab308;
+      --mark-fg: #020617;
+      --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+      --shadow-lg: 0 12px 30px rgba(0, 0, 0, 0.5);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; scroll-padding-top: calc(var(--header-h) + 18px); }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.68;
+      font-size: 15px;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Top Header */
+    .topbar {
+      position: fixed;
+      top: 0; left: 0; right: 0;
+      height: var(--header-h);
+      background: var(--bg-elev);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 0 18px;
+      z-index: 40;
+      box-shadow: var(--shadow);
+    }
+    .menu-btn {
+      display: none;
+      align-items: center;
+      justify-content: center;
+      width: 36px; height: 36px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--fg);
+      cursor: pointer;
+      font-size: 18px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 16px;
+      color: var(--fg);
+      text-decoration: none;
+      white-space: nowrap;
+    }
+    .brand-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px; height: 28px;
+      border-radius: 8px;
+      background: var(--accent);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 800;
+    }
+    .commit-pill {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent-fg);
+      border: 1px solid transparent;
+    }
+
+    /* Search Box */
+    .search-wrap {
+      position: relative;
+      flex: 1;
+      max-width: 460px;
+      margin-left: auto;
+    }
+    .search-input {
+      width: 100%;
+      height: 36px;
+      padding: 0 88px 0 34px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-subtle);
+      color: var(--fg);
+      font-size: 13.5px;
+      outline: none;
+      transition: border-color .15s, background .15s;
+    }
+    .search-input:focus {
+      border-color: var(--accent);
+      background: var(--bg-elev);
+    }
+    .search-icon {
+      position: absolute;
+      left: 11px; top: 50%;
+      transform: translateY(-50%);
+      color: var(--fg-soft);
+      font-size: 13px;
+      pointer-events: none;
+    }
+    .search-meta {
+      position: absolute;
+      right: 8px; top: 50%;
+      transform: translateY(-50%);
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11.5px;
+      color: var(--fg-soft);
+    }
+    .search-clear {
+      display: none;
+      border: none;
+      background: var(--border);
+      color: var(--fg);
+      border-radius: 4px;
+      width: 18px; height: 18px;
+      font-size: 12px;
+      cursor: pointer;
+      line-height: 1;
+    }
+    .search-clear.visible { display: inline-flex; align-items: center; justify-content: center; }
+    .search-results {
+      display: none;
+      position: absolute;
+      top: calc(100% + 6px);
+      left: 0; right: 0;
+      max-height: 380px;
+      overflow-y: auto;
+      background: var(--bg-elev);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow-lg);
+      z-index: 60;
+      padding: 6px;
+    }
+    .search-results.open { display: block; }
+    .search-item {
+      display: block;
+      width: 100%;
+      text-align: left;
+      border: none;
+      background: transparent;
+      color: var(--fg);
+      padding: 8px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .search-item:hover { background: var(--bg-subtle); }
+    .search-item-title { font-weight: 600; font-size: 13px; color: var(--accent-fg); }
+    .search-item-snippet { font-size: 12px; color: var(--fg-muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .search-empty { padding: 14px; text-align: center; color: var(--fg-soft); font-size: 13px; }
+
+    .theme-btn {
+      height: 36px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-subtle);
+      color: var(--fg);
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .theme-btn:hover { border-color: var(--accent); }
+
+    /* Layout */
+    .layout {
+      display: flex;
+      padding-top: var(--header-h);
+      min-height: 100vh;
+    }
+    .sidebar {
+      position: fixed;
+      top: var(--header-h);
+      left: 0;
+      bottom: 0;
+      width: var(--sidebar-w);
+      background: var(--bg-elev);
+      border-right: 1px solid var(--border);
+      overflow-y: auto;
+      padding: 14px 12px 36px;
+      z-index: 30;
+      transition: transform .2s ease;
+    }
+    .sidebar-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 6px 10px;
+      margin-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--fg-soft);
+      text-transform: uppercase;
+      letter-spacing: .04em;
+    }
+    .sidebar-toggle-all {
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--fg-muted);
+      border-radius: 6px;
+      padding: 2px 8px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .tree-group { margin-bottom: 4px; }
+    .tree-row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .tree-caret {
+      width: 22px; height: 26px;
+      border: none;
+      background: transparent;
+      color: var(--fg-soft);
+      cursor: pointer;
+      border-radius: 4px;
+      font-size: 10px;
+      flex-shrink: 0;
+      transition: transform .15s;
+    }
+    .tree-caret:hover { background: var(--bg-subtle); color: var(--fg); }
+    .tree-group.collapsed .tree-caret { transform: rotate(-90deg); }
+    .tree-group.collapsed .tree-children { display: none; }
+    .tree-link {
+      flex: 1;
+      display: block;
+      padding: 5px 8px;
+      border-radius: 6px;
+      color: var(--fg-muted);
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 500;
+      line-height: 1.35;
+    }
+    .tree-link:hover { background: var(--bg-subtle); color: var(--fg); }
+    .tree-link.active {
+      background: var(--accent-soft);
+      color: var(--accent-fg);
+      font-weight: 700;
+    }
+    .tree-children {
+      padding-left: 24px;
+      margin-top: 2px;
+      border-left: 1px solid var(--border);
+      margin-left: 10px;
+    }
+    .tree-children .tree-link {
+      font-size: 12.5px;
+      font-weight: 400;
+      padding: 4px 8px;
+    }
+
+    .backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.45);
+      z-index: 25;
+    }
+    .backdrop.open { display: block; }
+
+    /* Main Content */
+    .main {
+      margin-left: var(--sidebar-w);
+      flex: 1;
+      min-width: 0;
+      padding: 28px 36px 80px;
+      max-width: 1120px;
+    }
+
+    .hero {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 26px 28px;
+      margin-bottom: 28px;
+      box-shadow: var(--shadow);
+    }
+    .hero h1 { margin: 0 0 8px; font-size: 26px; line-height: 1.25; }
+    .hero p { margin: 0 0 16px; color: var(--fg-muted); }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+    }
+    .kpi {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+    }
+    .kpi-val { font-size: 18px; font-weight: 800; color: var(--accent-fg); font-family: var(--font-mono); }
+    .kpi-lbl { font-size: 12px; color: var(--fg-soft); margin-top: 2px; }
+
+    section.wiki-section {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px 28px;
+      margin-bottom: 24px;
+      box-shadow: var(--shadow);
+    }
+    .sec-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 12px;
+      margin-bottom: 16px;
+    }
+    .sec-num {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: var(--accent-soft);
+      color: var(--accent-fg);
+    }
+    h2 { margin: 0; font-size: 21px; line-height: 1.3; flex: 1; }
+    h3 {
+      margin: 22px 0 10px;
+      font-size: 16.5px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .anchor-btn {
+      border: none;
+      background: transparent;
+      color: var(--fg-soft);
+      font-family: var(--font-mono);
+      font-size: 14px;
+      cursor: pointer;
+      padding: 2px 6px;
+      border-radius: 5px;
+      opacity: .55;
+      text-decoration: none;
+    }
+    .anchor-btn:hover { opacity: 1; background: var(--bg-subtle); color: var(--accent-fg); }
+
+    p { margin: 0 0 12px; color: var(--fg-muted); }
+    ul, ol { margin: 0 0 14px; padding-left: 22px; color: var(--fg-muted); }
+    li { margin-bottom: 5px; }
+    strong { color: var(--fg); }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      background: var(--bg-subtle);
+      color: var(--accent-fg);
+      padding: 1.5px 5px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      word-break: break-word;
+    }
+
+    .code-box {
+      position: relative;
+      margin: 14px 0;
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-code);
+    }
+    .code-box-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 12px;
+      background: rgba(255,255,255,0.04);
+      border-bottom: 1px solid rgba(255,255,255,0.08);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: #94a3b8;
+    }
+    .copy-code-btn {
+      border: 1px solid rgba(255,255,255,0.18);
+      background: transparent;
+      color: #cbd5e1;
+      border-radius: 5px;
+      padding: 2px 8px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .copy-code-btn:hover { background: rgba(255,255,255,0.1); color: #fff; }
+    pre {
+      margin: 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: var(--fg-code);
+    }
+    pre code { background: none; border: none; padding: 0; color: inherit; }
+
+    /* Callouts */
+    .callout {
+      border-left: 3px solid var(--accent);
+      background: var(--bg-subtle);
+      padding: 12px 15px;
+      border-radius: 0 8px 8px 0;
+      margin: 14px 0;
+      font-size: 13.5px;
+      color: var(--fg-muted);
+    }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; margin: 14px 0; border: 1px solid var(--border); border-radius: 10px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td { padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { background: var(--bg-subtle); color: var(--fg); font-weight: 700; white-space: nowrap; }
+    tr:last-child td { border-bottom: none; }
+    tbody tr:hover { background: var(--bg-subtle); }
+
+    /* SVG Diagram Container */
+    .diagram-card {
+      margin: 16px 0;
+      padding: 14px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow-x: auto;
+    }
+    .diagram-caption {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--fg-soft);
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+    }
+    svg.arch-svg {
+      display: block;
+      width: 100%;
+      min-width: 680px;
+      height: auto;
+      font-family: var(--font-sans);
+    }
+
+    /* Interactive Filter Controls */
+    .filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin: 12px 0;
+    }
+    .filter-input {
+      height: 34px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-subtle);
+      color: var(--fg);
+      font-size: 13px;
+      min-width: 220px;
+      flex: 1;
+      max-width: 340px;
+    }
+    .pill-group { display: flex; flex-wrap: wrap; gap: 6px; }
+    .pill {
+      border: 1px solid var(--border-strong);
+      background: var(--bg-subtle);
+      color: var(--fg-muted);
+      border-radius: 999px;
+      padding: 4px 11px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .pill.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .method-badge {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 5px;
+    }
+    .m-GET { background: var(--teal-soft); color: var(--teal); }
+    .m-POST { background: var(--accent-soft); color: var(--accent-fg); }
+    .m-PUT, .m-PATCH { background: var(--amber-soft); color: var(--amber); }
+    .m-DELETE { background: var(--rose-soft); color: var(--rose); }
+
+    mark.wiki-hit {
+      background: var(--mark-bg);
+      color: var(--mark-fg);
+      padding: 0 2px;
+      border-radius: 3px;
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 22px; right: 22px;
+      background: var(--fg);
+      color: var(--bg);
+      padding: 9px 15px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: var(--shadow-lg);
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: opacity .2s, transform .2s;
+      z-index: 80;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    .footer {
+      text-align: center;
+      font-size: 12.5px;
+      color: var(--fg-soft);
+      padding: 18px 0 6px;
+    }
+
+    @media (max-width: 960px) {
+      .topbar { gap: 8px; padding: 0 10px; }
+      .menu-btn { display: inline-flex; flex-shrink: 0; }
+      .brand { font-size: 14px; gap: 6px; }
+      .search-wrap { min-width: 0; flex: 1; }
+      .search-input { padding: 0 36px 0 28px; font-size: 12.5px; }
+      .search-icon { left: 9px; }
+      .theme-btn { padding: 0 9px; flex-shrink: 0; }
+      #themeLabel { display: none; }
+      .sidebar { transform: translateX(-100%); box-shadow: var(--shadow-lg); }
+      .sidebar.open { transform: translateX(0); }
+      .main { margin-left: 0; padding: 20px 16px 64px; }
+      section.wiki-section, .hero { padding: 18px 16px; }
+      .commit-pill { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <button id="menuBtn" class="menu-btn" aria-label="打开目录侧栏">☰</button>
+    <a class="brand" href="#sec-overview">
+      <span class="brand-badge">WN</span>
+      <span>WorldNovel Wiki</span>
+    </a>
+    <span class="commit-pill">dev@408c662</span>
+
+    <div class="search-wrap">
+      <span class="search-icon">🔍</span>
+      <input id="searchInput" class="search-input" type="search" placeholder="搜索模块、文件路径、迁移、API 端点… (/)" autocomplete="off" />
+      <span class="search-meta">
+        <span id="searchCount"></span>
+        <button id="searchClear" class="search-clear" title="清除搜索">×</button>
+      </span>
+      <div id="searchResults" class="search-results" role="listbox"></div>
+    </div>
+
+    <button id="themeBtn" class="theme-btn" type="button" aria-label="切换亮暗主题">
+      <span id="themeIcon">🌙</span><span id="themeLabel">暗色</span>
+    </button>
+  </header>
+
+  <div id="backdrop" class="backdrop"></div>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Wiki 目录">
+      <div class="sidebar-head">
+        <span>目录树 · 8 大领域</span>
+        <button id="toggleAllBtn" class="sidebar-toggle-all" type="button">全部折叠</button>
+      </div>
+      <nav id="sidebarTree"></nav>
+    </aside>
+
+    <main id="wikiMain" class="main">
+      <!-- HERO / OVERVIEW -->
+      <div id="sec-overview" class="hero" data-title="总览 · WorldNovel 技术 Wiki">
+        <h1>WorldNovel（世界小说系统）代码锚定技术百科</h1>
+        <p>本地优先（Local-First）AI 长篇创作工作台与多智能体世界推演引擎。本文档完全基于 <code>1while1/WorldNovel</code> 仓库 <code>dev@408c662</code> 源码生成，离线单文件零外部 CDN 依赖，与 <code>docs/wiki/*.md</code> 同步。</p>
+        <div class="kpi-grid">
+          <div class="kpi"><div class="kpi-val">node:sqlite</div><div class="kpi-lbl">内置 DatabaseSync · WAL + FTS5</div></div>
+          <div class="kpi"><div class="kpi-val">001–052</div><div class="kpi-lbl">51 个版本化迁移（跳过 022）</div></div>
+          <div class="kpi"><div class="kpi-val">29 Routers</div><div class="kpi-lbl">Express 5 REST &amp; SSE API</div></div>
+          <div class="kpi"><div class="kpi-val">11 Routes</div><div class="kpi-lbl">React 19 单根 HashRouter</div></div>
+          <div class="kpi"><div class="kpi-val">Backup v5</div><div class="kpi-lbl">v1–v5 兼容整书灾备（30 天）</div></div>
+          <div class="kpi"><div class="kpi-val">8K–128K+</div><div class="kpi-lbl">Wave 1–3 全链路预算与成本门禁</div></div>
+        </div>
+      </div>
+
+      <!-- 01 ARCHITECTURE -->
+      <section id="sec-01" class="wiki-section" data-title="01. 全局架构与核心数据流">
+        <div class="sec-head">
+          <span class="sec-num">01</span>
+          <h2>全局架构与核心数据流</h2>
+          <a class="anchor-btn" href="#sec-01" data-copy="#sec-01" title="复制锚点链接">#</a>
+        </div>
+        <p>WorldNovel 采用单机本地优先全栈架构：前端为 <strong>React 19 + Vite 8 + Tailwind CSS 4 + Three.js</strong>（构建输出至 <code>public/</code>），后端为 <strong>Express 5 + Node.js 内置 <code>node:sqlite</code></strong> 与 Vercel AI SDK（<code>ai</code> / <code>@ai-sdk/openai-compatible</code>），本地向量检索使用 <code>@huggingface/transformers</code>。默认仅监听 <code>127.0.0.1:3000</code>，并在 <code>server/app.js</code> 最前置部署 DNS Rebinding / <code>Origin</code> / <code>Sec-Fetch-Site</code> 跨站防护（<code>server/urlGuard.js</code>）。</p>
+
+        <div class="diagram-card">
+          <div class="diagram-caption"><span>图 1 · WorldNovel 全栈分层与核心请求数据流</span><span>SVG · 离线矢量图</span></div>
+          <svg class="arch-svg" viewBox="0 0 860 310" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="arr1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)" />
+              </marker>
+            </defs>
+            <!-- Frontend -->
+            <rect x="20" y="14" width="820" height="58" rx="10" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+            <text x="430" y="37" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">React 19 SPA (frontend/entry.jsx → AppRouter.jsx · 11 Hash Routes)</text>
+            <text x="430" y="57" text-anchor="middle" font-size="11.5" fill="var(--fg-muted)">BookShell · WorkbenchPage (World Studio) · ReadPage · AgentWorkspace · chat-event-hub.js (SSE)</text>
+            <!-- Arrow -->
+            <line x1="280" y1="72" x2="280" y2="98" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#arr1)"/>
+            <text x="290" y="89" font-size="11" fill="var(--fg-soft)">REST JSON</text>
+            <line x1="580" y1="72" x2="580" y2="98" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#arr1)"/>
+            <text x="590" y="89" font-size="11" fill="var(--fg-soft)">SSE Stream</text>
+            <!-- Express -->
+            <rect x="20" y="100" width="820" height="48" rx="10" fill="var(--bg-elev)" stroke="var(--border-strong)" stroke-width="1.5"/>
+            <text x="430" y="121" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Express 5 Gateway (server/app.js · 29 Route Modules + urlGuard.js)</text>
+            <text x="430" y="138" text-anchor="middle" font-size="11" fill="var(--fg-muted)">/api/books/* · /api/agent · /api/conversations · /api/runs · /api/resources · /api/handoffs · /api/health</text>
+            <!-- 4 Pillars -->
+            <line x1="120" y1="148" x2="120" y2="170" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#arr1)"/>
+            <line x1="326" y1="148" x2="326" y2="170" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#arr1)"/>
+            <line x1="533" y1="148" x2="533" y2="170" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#arr1)"/>
+            <line x1="740" y1="148" x2="740" y2="170" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#arr1)"/>
+
+            <rect x="20" y="172" width="196" height="62" rx="8" fill="var(--teal-soft)" stroke="var(--teal)" stroke-width="1.2"/>
+            <text x="118" y="193" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">Domain &amp; World Model</text>
+            <text x="118" y="210" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">storyLedger · worldRules</text>
+            <text x="118" y="224" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">branches · epistemic · proposals</text>
+
+            <rect x="228" y="172" width="196" height="62" rx="8" fill="var(--purple-soft)" stroke="var(--purple)" stroke-width="1.2"/>
+            <text x="326" y="193" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">Multi-Agent Simulation</text>
+            <text x="326" y="210" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">orchestrator · decisionInput</text>
+            <text x="326" y="224" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">worldClock · proseRenderer</text>
+
+            <rect x="436" y="172" width="196" height="62" rx="8" fill="var(--amber-soft)" stroke="var(--amber)" stroke-width="1.2"/>
+            <text x="534" y="193" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">Context &amp; Hybrid RAG</text>
+            <text x="534" y="210" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">context/index · graphRag (CSR)</text>
+            <text x="534" y="224" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">ftsIndex (FTS5) · vector/embed</text>
+
+            <rect x="644" y="172" width="196" height="62" rx="8" fill="var(--rose-soft)" stroke="var(--rose)" stroke-width="1.2"/>
+            <text x="742" y="193" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">Agent &amp; LLM Budget</text>
+            <text x="742" y="210" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">agent.js · tiered.js · llm.js</text>
+            <text x="742" y="224" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">token-budget · evalCostBudget</text>
+
+            <!-- DB -->
+            <line x1="430" y1="234" x2="430" y2="252" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#arr1)"/>
+            <rect x="20" y="254" width="820" height="44" rx="10" fill="var(--bg-elev)" stroke="var(--accent)" stroke-width="1.5"/>
+            <text x="430" y="274" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--fg)">Node.js Built-in node:sqlite (server/db.js · DatabaseSync · WAL + FTS5)</text>
+            <text x="430" y="290" text-anchor="middle" font-size="11" fill="var(--fg-muted)">51 Migrations (001–052, skip 022) · SHA-256 Checksum Self-Heal · CRITICAL_INDEXES (14) · BookBackup v1–v5</text>
+          </svg>
+        </div>
+
+        <h3 id="sec-01-startup">启动恢复链路（<code>server/index.js</code>） <a class="anchor-btn" href="#sec-01-startup" data-copy="#sec-01-startup">#</a></h3>
+        <ol>
+          <li><code>db.init()</code>：打开 <code>NOVEL_DB_FILE</code>，执行 <code>server/migrations/index.js</code> 的 <code>applyPending()</code> 与 <code>ensureCriticalIndexes()</code>。</li>
+          <li><code>run-service.recoverInterruptedRuns()</code>：将残留 <code>running</code> 写作运行标为 <code>interrupted</code>，保留待确认卡。</li>
+          <li><code>actionStore.recoverInterruptedActions()</code>：中断确认卡标 <code>interrupted</code>，有 durable 凭据则还原 <code>approved/failed</code>。</li>
+          <li><code>simulationControl.recoverInterruptedSimulations(db)</code>：残留 <code>running</code> 推演会话安全暂停并保留最新检查点。</li>
+          <li>监听端口后异步执行：<code>vector/embed.warmUp()</code>、<code>backfillMissingIndexes()</code>（补定稿章节向量）与 <code>domain/backfill.resumeInterrupted()</code>。</li>
+        </ol>
+
+        <h3 id="sec-01-migrations">SQLite 迁移 <code>001</code>–<code>052</code> 演进概览 <a class="anchor-btn" href="#sec-01-migrations" data-copy="#sec-01-migrations">#</a></h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>阶段</th><th>迁移范围</th><th>核心新增表 / 列</th></tr></thead>
+            <tbody>
+              <tr><td><strong>Phase A</strong></td><td><code>001</code>–<code>004</code></td><td><code>story_events</code>, <code>story_event_changes</code>, <code>character_state_values</code>, <code>character_relations</code>, <code>event_proposals</code>, <code>story_threads</code>, <code>proposal_revisions</code>, <code>chapter_extraction_runs</code></td></tr>
+              <tr><td><strong>Phase B</strong></td><td><code>005</code>–<code>017</code></td><td><code>model_info</code>, <code>llm_calls</code>, <code>chat_actions</code>, <code>backfill_jobs</code>, 卷/书摘要 <code>stale</code> 传播列, <code>messages.tools_json</code>/<code>source</code></td></tr>
+              <tr><td><strong>Phase C</strong></td><td><code>018</code>–<code>023</code></td><td><code>ai_style_samples</code>, <code>style_packs</code>, <code>style_rules</code>, <code>style_samples</code>, <code>book_style_packs</code>, <code>corpus_sources</code>, <code>corpus_docs</code>, <code>distill_jobs</code>（注：无 <code>022</code>）</td></tr>
+              <tr><td><strong>Phase D</strong></td><td><code>024</code>–<code>033</code></td><td><code>chapters.revision</code>, <code>chapter_recycle</code>, <code>agent_runs</code>, <code>conversations</code>, <code>conversation_summaries</code>, <code>planning_notes</code>, <code>handoffs</code>, <code>proposal_discards</code>, <code>run_read_evidence</code>, q8 嵌入升级</td></tr>
+              <tr><td><strong>Phase E</strong></td><td><code>034</code>–<code>036</code></td><td><code>world_entities</code>, <code>entity_field_definitions</code>, <code>entity_state_values</code>, <code>world_rules</code>, <code>scenes</code>, <code>timeline_branches</code>, <code>branch_event_tombstones</code>, <code>event_causal_edges</code></td></tr>
+              <tr><td><strong>Phase F</strong></td><td><code>037</code>–<code>041</code></td><td><code>event_witnesses</code>, <code>character_beliefs</code>（双时态版本化）, <code>evidence_fts</code>（FTS5）, <code>simulation_sessions</code>, <code>simulation_turns</code>, 提案本体暂存</td></tr>
+              <tr><td><strong>Phase G</strong></td><td><code>042</code>–<code>046</code></td><td><code>world_entity_links</code>, 二阶 ToM 台账, <code>simulation_character_states</code>, <code>simulation_renders</code>, <code>graph_nodes/edges/meta</code>, <code>character_mental_states</code>, <code>character_commitments</code></td></tr>
+              <tr><td><strong>Phase H</strong></td><td><code>047</code>–<code>049</code></td><td><code>world_clocks</code>, <code>scheduled_events</code>, <code>action_execution_snapshots</code>, <code>causal_propagation_runs</code>, <code>epistemic_transmissions</code>, <code>offscreen_*</code>, <code>simulation_checkpoints/action_ledger/llm_cassettes</code>, <code>simulation_storylines</code>, <code>simulation_render_verifications</code></td></tr>
+              <tr><td><strong>Phase I</strong></td><td><code>050</code>–<code>052</code></td><td><code>model_info.max_output_tokens</code>, <code>llm_calls.truncated/error_code</code>, <code>simulation_sessions.offscreen_enabled</code>, <code>start_world_day/days_per_turn/protagonist_id/protagonist_location_id/present_character_ids_json</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3 id="sec-01-env">环境变量与常用命令 <a class="anchor-btn" href="#sec-01-env" data-copy="#sec-01-env">#</a></h3>
+        <p>实测环境变量：<code>PORT</code>（默认 <code>3000</code>）、<code>HOST</code>（默认 <code>127.0.0.1</code>）、<code>NOVEL_DB_FILE</code>、<code>NOVEL_ALLOWED_HOSTS</code>、<code>NOVEL_ALLOW_PRIVATE_BASE_URL</code>、<code>NOVEL_EMBED_CACHE_DIR</code>、<code>HF_ENDPOINT</code>、<code>ANYSEARCH_API_KEY</code>/<code>ANYSEARCH_ENDPOINT</code>、<code>ZHUQUE_API_KEY</code>/<code>ZHUQUE_ENDPOINT</code>。</p>
+        <div class="code-box">
+          <div class="code-box-head"><span>shell · 开发、构建与测试命令 (package.json)</span><button class="copy-code-btn" type="button">复制</button></div>
+          <pre><code>npm start                                       # 启动 Express 生产服务 (server/index.js)
+npm run dev                                     # 启动 Vite 8 前端开发服务器
+npm run build                                   # 构建前端至 public/
+NOVEL_DB_FILE=/tmp/wn-test.db npm test          # 运行后端全量 node:test 套件
+npm run test:fe -- --no-file-parallelism        # 运行前端 Vitest 套件
+npx biome check frontend                        # 前端 Biome 格式化与 Lint 检查
+npm run eval -- --fail-on-regression            # 30–50 章世界模型离线基准评测
+npm run test:acceptance                         # 端到端 6 阶段严格验收</code></pre>
+        </div>
+      </section>
+
+      <!-- 02 FRONTEND -->
+      <section id="sec-02" class="wiki-section" data-title="02. 前端工作台与交互组件">
+        <div class="sec-head">
+          <span class="sec-num">02</span>
+          <h2>前端工作台与交互组件</h2>
+          <a class="anchor-btn" href="#sec-02" data-copy="#sec-02" title="复制锚点链接">#</a>
+        </div>
+        <p>前端位于 <code>frontend/</code>，通过 <code>frontend/entry.jsx</code> 挂载单根 <code>frontend/AppRouter.jsx</code>。<code>frontend/lib/resolve-route.js</code> 解析全部 11 条 Hash 路由，配合 <code>WorkspaceState.beforeNavigate()</code> 脏表单守卫与单调递增 <code>applySeq</code> 令牌防止异步 chunk 串页。</p>
+
+        <h3 id="sec-02-panels">核心工作台与 World Studio 面板 <a class="anchor-btn" href="#sec-02-panels" data-copy="#sec-02-panels">#</a></h3>
+        <ul>
+          <li><strong>写作工作台与阅读器</strong>：<code>frontend/pages/BookShell.jsx</code> 集成 <code>BookRail.jsx</code>、<code>ChapterListChrome.jsx</code>、<code>EditorChrome.jsx</code>（<code>DiffOverlay.jsx</code> / <code>FocusModeOverlay.jsx</code> / <code>StatusBar.jsx</code>）与右侧 <code>ChatWorkspace.jsx</code>（含确认卡 <code>ChatActionCard.jsx</code> 与步骤折叠 <code>ChatToolEventBlock.jsx</code>）；沉浸阅读由 <code>frontend/pages/ReadPage.jsx</code> 承载。</li>
+          <li><strong>全局 Agent 面板</strong>：<code>frontend/components/AgentWorkspace.jsx</code> 配合 <code>use-agent-workspace.js</code>、<code>use-agent-handoff.js</code> 支持跨书只读讨论与受控执行，并将规划笔记（<code>planning_notes</code>）交接（<code>handoffs</code>）至书内写作台。</li>
+          <li><strong><code>DirectorSimulationPanel.jsx</code></strong>：导演推演全流程面板，内嵌 <code>SimulationPreviewDiffPanel.jsx</code>、<code>SimulationControlPanel.jsx</code>、<code>StorylinePlannerSection.jsx</code> 与 <code>ProseFactVerificationSection.jsx</code>。</li>
+          <li><strong><code>WorldOntologyPanel.jsx</code></strong>：管理 <code>world_entities</code>、实体字段、<code>world_entity_links</code> 多对多图谱边，以及内嵌 <code>CustomGuardEditor.jsx</code> 可视化编辑测试 JSON-AST 规则。</li>
+          <li><strong><code>EpistemicInspectorPanel.jsx</code></strong>：角色认知矩阵、见证人、二阶 ToM 与戏剧反讽视图，内嵌 <code>EpistemicPropagationSection.jsx</code> 展示信息传播链与消融实验。</li>
+          <li><strong><code>ProposalReviewWorkspace.jsx</code></strong>：集中审阅来自自动抽取、Agent 或推演晋升的 <code>event_proposals</code>，支持批量审阅、修订历史、乐观锁冲突与预提交告警。</li>
+          <li><strong>协同面板</strong>：<code>ScenesBranchesPanel.jsx</code>、<code>CausalTimelinePanel.jsx</code>、<code>ConsistencyVerifierPanel.jsx</code>、<code>OffscreenEvolutionPanel.jsx</code>、<code>ModelProfilesPanel.jsx</code>、<code>RelationMap.jsx</code>。</li>
+        </ul>
+
+        <h3 id="sec-02-hooks">核心 Hooks 与统一 SSE/API 客户端 <a class="anchor-btn" href="#sec-02-hooks" data-copy="#sec-02-hooks">#</a></h3>
+        <div class="callout">
+          <strong>关键架构约束</strong>：所有流式事件（写作、Agent、导演推演）均必须经由 <code>frontend/lib/chat-event-hub.js</code>（<code>readSSE</code>、<code>consumeBookStream</code>、<code>consumeAgentStream</code>、<code>consumeMultiplexedStream</code>、<code>createStreamStore</code>）统一消费；写作并发冲突由 <code>frontend/lib/chat-transport.js</code> 处理 409 <code>CHAT_BUSY</code> 重试；世界模型与推演 REST/SSE 接口集中封装在 <code>frontend/lib/world-model-api.js</code>。
+        </div>
+        <ul>
+          <li><code>frontend/hooks/use-chat-workspace.js</code>（<code>useChatWorkspace</code>）、<code>use-chat-transport.js</code>（<code>useChatTransport</code>）</li>
+          <li><code>frontend/hooks/use-agent-workspace.js</code>（<code>useAgentWorkspace</code>）、<code>use-agent-handoff.js</code>（<code>useAgentHandoff</code>）</li>
+          <li><code>frontend/hooks/use-writing-prefs.js</code>（<code>useWritingPrefs</code>, <code>useNarrativeScope</code>）、<code>use-appearance.js</code>（<code>useAppearance</code>）</li>
+        </ul>
+      </section>
+
+      <!-- 03 WORLD MODEL -->
+      <section id="sec-03" class="wiki-section" data-title="03. 世界模型核心引擎">
+        <div class="sec-head">
+          <span class="sec-num">03</span>
+          <h2>世界模型核心引擎</h2>
+          <a class="anchor-btn" href="#sec-03" data-copy="#sec-03" title="复制锚点链接">#</a>
+        </div>
+        <p>世界模型核心引擎位于 <code>server/domain/</code>，将静态设定升级为基于事件溯源台账的动态状态机：覆盖结构化本体图谱、零 <code>eval</code> 声明式规则引擎、双时态场景与因果 DAG、以及支持墓碑隔离的时间线分支。</p>
+
+        <div class="diagram-card">
+          <div class="diagram-caption"><span>图 2 · 世界模型事件溯源、规则校验、分支叠加与认知隔离管线</span><span>SVG · 离线矢量图</span></div>
+          <svg class="arch-svg" viewBox="0 0 860 250" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="arr2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--teal)" />
+              </marker>
+            </defs>
+            <rect x="20" y="20" width="175" height="58" rx="8" fill="var(--amber-soft)" stroke="var(--amber)" stroke-width="1.4"/>
+            <text x="107" y="44" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">event_proposals</text>
+            <text x="107" y="62" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">抽取 / Agent / 推演晋升</text>
+
+            <line x1="195" y1="49" x2="232" y2="49" stroke="var(--teal)" stroke-width="1.8" marker-end="url(#arr2)"/>
+
+            <rect x="235" y="20" width="215" height="58" rx="8" fill="var(--rose-soft)" stroke="var(--rose)" stroke-width="1.4"/>
+            <text x="342" y="42" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">customGuardEvaluator.js</text>
+            <text x="342" y="59" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">22 Ops · depth≤6 · nodes≤64 · 零 eval</text>
+
+            <line x1="450" y1="49" x2="487" y2="49" stroke="var(--teal)" stroke-width="1.8" marker-end="url(#arr2)"/>
+
+            <rect x="490" y="20" width="350" height="58" rx="8" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.4"/>
+            <text x="665" y="42" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">story_events + story_event_changes</text>
+            <text x="665" y="59" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">叙事序 (narrative_sequence) × 故事时间 (story_time_order)</text>
+
+            <!-- Projections -->
+            <line x1="560" y1="78" x2="155" y2="122" stroke="var(--teal)" stroke-width="1.4" marker-end="url(#arr2)"/>
+            <line x1="630" y1="78" x2="430" y2="122" stroke="var(--teal)" stroke-width="1.4" marker-end="url(#arr2)"/>
+            <line x1="720" y1="78" x2="705" y2="122" stroke="var(--teal)" stroke-width="1.4" marker-end="url(#arr2)"/>
+
+            <rect x="20" y="124" width="265" height="54" rx="8" fill="var(--teal-soft)" stroke="var(--teal)" stroke-width="1.2"/>
+            <text x="152" y="146" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">本体与多对多图谱投影</text>
+            <text x="152" y="164" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">world_entities · entity_state_values · world_entity_links</text>
+
+            <rect x="298" y="124" width="265" height="54" rx="8" fill="var(--bg-elev)" stroke="var(--border-strong)" stroke-width="1.2"/>
+            <text x="430" y="146" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">双时态分支与因果 DAG</text>
+            <text x="430" y="164" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">scenes · timeline_branches · tombstones · causal_edges</text>
+
+            <rect x="576" y="124" width="264" height="54" rx="8" fill="var(--purple-soft)" stroke="var(--purple)" stroke-width="1.2"/>
+            <text x="708" y="146" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">认知与心智投影 (Epistemic &amp; ToM)</text>
+            <text x="708" y="164" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">event_witnesses · character_beliefs · transmissions</text>
+
+            <rect x="20" y="196" width="820" height="40" rx="8" fill="var(--bg-elev)" stroke="var(--accent)" stroke-width="1.3"/>
+            <text x="430" y="220" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">narrativeScope.js (POV / Branch / Story-Time 过滤)  +  disclosureGate.js (1st/2nd-Order 泄露双层门控)</text>
+          </svg>
+        </div>
+
+        <h3 id="sec-03-ontology">本体与规则引擎（<code>worldEntities.js</code> / <code>worldRules.js</code> / <code>customGuardEvaluator.js</code>） <a class="anchor-btn" href="#sec-03-ontology" data-copy="#sec-03-ontology">#</a></h3>
+        <ul>
+          <li><strong>本体与多对多链接</strong>：<code>world_entities</code>、<code>entity_field_definitions</code>、<code>entity_state_values</code>、<code>world_entity_links</code>（含 <code>valid_from_event_id</code>、<code>valid_to_event_id</code>、<code>branch_id</code> 及通行/耗时属性）；<code>adjustEntityNumericResource</code> 支持数值资源增减。</li>
+          <li><strong><code>customGuardEvaluator.js</code> 安全不变量</strong>：严禁 <code>eval</code>、<code>new Function</code>、<code>vm</code> 与用户态 <code>RegExp</code>；限制 <code>MAX_AST_DEPTH = 6</code>、<code>MAX_NODE_COUNT = 64</code>、<code>MAX_ARRAY_LENGTH = 100</code>，禁止原型链路径段；仅开放 5 个前缀（<code>change</code>、<code>event</code>、<code>subject</code>、<code>state</code>、<code>links</code>）与 22 个白名单算子（含 <code>link_exists</code>、<code>link_count</code>、<code>path_exists</code>、<code>travel_duration_lte</code>、<code>post_delta_gte</code>、<code>delta_non_negative</code> 等）。</li>
+          <li><strong>守卫与后果规则</strong>：支持 <code>validateCustomGuardConfig</code>（前置阻塞/审计）与 <code>validateConsequenceRuleConfig</code>（<code>deterministic</code> / <code>optional_reaction</code> 图遍历多跳后果生成）。</li>
+        </ul>
+
+        <h3 id="sec-03-bitemporal">双时态场景与分支台账（<code>scenes.js</code> / <code>temporalState.js</code> / <code>branches.js</code>） <a class="anchor-btn" href="#sec-03-bitemporal" data-copy="#sec-03-bitemporal">#</a></h3>
+        <ul>
+          <li><code>scenes</code> 与 <code>story_events</code> 双坐标区分叙事序（<code>NARRATIVE_ORDER_SQL</code>）与故事时间序（<code>CHRONOLOGICAL_ORDER_SQL</code>），<code>temporalState.getAsOfState</code> 支持任意时刻状态重放。</li>
+          <li><code>branches.js</code> 通过 Overlay 模型（分叉点前正典事件 − <code>branch_event_tombstones</code> + 分支独有事件）实现轻量零污染平行分叉，支持 <code>diffBranchAgainstCanon</code>、<code>branch_causal_invalidations</code> 与 <code>promoteBranchEvents</code>（经提案晋升主线）。</li>
+        </ul>
+      </section>
+
+      <!-- 04 EPISTEMIC -->
+      <section id="sec-04" class="wiki-section" data-title="04. 认知隔离与心智理论 (Epistemic &amp; ToM)">
+        <div class="sec-head">
+          <span class="sec-num">04</span>
+          <h2>认知隔离与心智理论 (Epistemic &amp; ToM)</h2>
+          <a class="anchor-btn" href="#sec-04" data-copy="#sec-04" title="复制锚点链接">#</a>
+        </div>
+        <p>在 <code>server/domain/epistemic.js</code>、<code>narrativeScope.js</code>、<code>mentalState.js</code> 与 <code>disclosureGate.js</code> 构成的认知隔离层中，角色只能基于自己目击或被传达的信息做决策，从底层根除全知视角剧透。</p>
+        <ul>
+          <li><strong>事件溯源信念与见证（迁移 <code>037</code>/<code>040</code>/<code>043</code>/<code>048</code>）</strong>：<code>event_witnesses</code> 与双时态版本化的 <code>character_beliefs</code> 通过 <code>applyBeliefProjectionInTransaction</code> 与 <code>resolveActiveBeliefs</code> 随故事时间确定性重放。</li>
+          <li><strong>二阶心智理论（2nd-Order ToM）与信息传播</strong>：支持“A 认为 B 知道/误信什么”（<code>/epistemic/second-order</code>）、认知鸿沟（<code>/gaps</code>）、戏剧反讽（<code>/dramatic-irony</code>）、秘密揭露（<code>/reveal</code>）、基于定向信任度（<code>relations.js</code>）的 <code>epistemic_transmissions</code> 传播链与失真建模、消融对比（<code>/transmissions/ablation</code>）及显著度衰减（<code>/beliefs/salience</code>、<code>/beliefs/decay</code>）。</li>
+          <li><strong>POV 视角投影</strong>：<code>narrativeScope.js</code> 统一向混合检索、上下文 Provider 与推演 BDI 输入下发 <code>viewerCharacterId</code>、<code>epistemicMode</code>（<code>pov</code>/<code>omniscient</code>）、<code>storyTimeOrder</code> 与 <code>branchId</code> 过滤集。</li>
+          <li><strong><code>disclosureGate.js</code> 双层泄露门控</strong>：先执行零延迟确定性扫描（<code>checkDeterministic</code>：秘密关键词、信念短语、实体对），再执行 LLM 语义核查（<code>runLlmSemanticCheck</code>，输出预算地板 <code>2048</code> / 重试 <code>4096</code>），拦截 4 类违规（<code>VIOLATION_TYPES</code>）：<code>first_order_leak</code>、<code>interlocutor_concealment</code>、<code>premature_shared_knowledge</code>、<code>false_belief_contradiction</code>，并通过 <code>gateAndRewrite</code> 驱动安全重写。</li>
+        </ul>
+      </section>
+
+      <!-- 05 SIMULATION -->
+      <section id="sec-05" class="wiki-section" data-title="05. 多智能体推演与成稿管线">
+        <div class="sec-head">
+          <span class="sec-num">05</span>
+          <h2>多智能体推演与成稿管线</h2>
+          <a class="anchor-btn" href="#sec-05" data-copy="#sec-05" title="复制锚点链接">#</a>
+        </div>
+        <p>推演引擎位于 <code>server/simulation/</code>，在独立锁 <code>sim:session:&lt;simId&gt;</code> 下运行，串联 BDI 决策、节拍导演与 Critic 干预、世界时钟与动作裁决、因果传播与离屏演化，以及故事线规划 → 双视角散文渲染 → 双向事实验证 → 显式导出。</p>
+
+        <div class="diagram-card">
+          <div class="diagram-caption"><span>图 3 · 多智能体推演回合主循环与成稿验证闭环</span><span>SVG · 离线矢量图</span></div>
+          <svg class="arch-svg" viewBox="0 0 860 220" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="arr3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--purple)" />
+              </marker>
+            </defs>
+            <rect x="16" y="22" width="152" height="58" rx="8" fill="var(--bg-elev)" stroke="var(--purple)" stroke-width="1.3"/>
+            <text x="92" y="45" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--fg)">1. World Clock</text>
+            <text x="92" y="63" text-anchor="middle" font-size="10" fill="var(--fg-muted)">worldClock.js · 定时事件</text>
+
+            <line x1="168" y1="51" x2="192" y2="51" stroke="var(--purple)" stroke-width="1.6" marker-end="url(#arr3)"/>
+
+            <rect x="195" y="22" width="156" height="58" rx="8" fill="var(--teal-soft)" stroke="var(--teal)" stroke-width="1.3"/>
+            <text x="273" y="45" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--fg)">2. Offscreen Engine</text>
+            <text x="273" y="63" text-anchor="middle" font-size="10" fill="var(--fg-muted)">offscreenEngine (051 控制)</text>
+
+            <line x1="351" y1="51" x2="375" y2="51" stroke="var(--purple)" stroke-width="1.6" marker-end="url(#arr3)"/>
+
+            <rect x="378" y="22" width="166" height="58" rx="8" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.3"/>
+            <text x="461" y="45" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--fg)">3. BDI + POV Decision</text>
+            <text x="461" y="63" text-anchor="middle" font-size="10" fill="var(--fg-muted)">decisionInput + disclosureGate</text>
+
+            <line x1="544" y1="51" x2="568" y2="51" stroke="var(--purple)" stroke-width="1.6" marker-end="url(#arr3)"/>
+
+            <rect x="571" y="22" width="270" height="58" rx="8" fill="var(--amber-soft)" stroke="var(--amber)" stroke-width="1.3"/>
+            <text x="706" y="45" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--fg)">4. Adjudicate + Causal + Critic</text>
+            <text x="706" y="63" text-anchor="middle" font-size="10" fill="var(--fg-muted)">actionAdjudicator · causalPropagation · Checkpoints</text>
+
+            <!-- Down to prose pipeline -->
+            <line x1="706" y1="80" x2="706" y2="122" stroke="var(--purple)" stroke-width="1.6" marker-end="url(#arr3)"/>
+            <line x1="706" y1="102" x2="145" y2="102" stroke="var(--purple)" stroke-width="1.4"/>
+            <line x1="145" y1="102" x2="145" y2="122" stroke="var(--purple)" stroke-width="1.6" marker-end="url(#arr3)"/>
+
+            <rect x="16" y="124" width="256" height="62" rx="8" fill="var(--bg-elev)" stroke="var(--border-strong)" stroke-width="1.3"/>
+            <text x="144" y="147" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">5. Storyline Planner (049)</text>
+            <text x="144" y="165" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">storylinePlanner.js · 证据缺口检测</text>
+
+            <line x1="272" y1="155" x2="300" y2="155" stroke="var(--purple)" stroke-width="1.6" marker-end="url(#arr3)"/>
+
+            <rect x="303" y="124" width="256" height="62" rx="8" fill="var(--purple-soft)" stroke="var(--purple)" stroke-width="1.3"/>
+            <text x="431" y="147" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">6. Dual-POV Prose Renderer</text>
+            <text x="431" y="165" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">proseRenderer.js · budgetedAiRunner.js</text>
+
+            <line x1="559" y1="155" x2="587" y2="155" stroke="var(--purple)" stroke-width="1.6" marker-end="url(#arr3)"/>
+
+            <rect x="590" y="124" width="251" height="62" rx="8" fill="var(--rose-soft)" stroke="var(--rose)" stroke-width="1.3"/>
+            <text x="715" y="147" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">7. Fact Verifier &amp; Export</text>
+            <text x="715" y="165" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">proseFactVerifier.js · 双向核验与导出</text>
+          </svg>
+        </div>
+
+        <ul>
+          <li><strong>BDI 角色输入与反事实对比</strong>：<code>decisionInput.js</code>（<code>compileCharacterDecisionInput</code>、<code>runCounterfactualDiff</code>）结合 <code>character_worldbuilding_profiles</code>、<code>character_mental_states</code>、<code>character_commitments</code>（迁移 <code>046</code>）编译视角隔离提示词。</li>
+          <li><strong>导演编排与容错控制</strong>：<code>orchestrator.js</code> + <code>scratchpad.js</code> + <code>simulationControl.js</code> 支持暂停/恢复、中途导演注记（<code>director-note</code> / <code>intervene</code>）、检查点分叉（<code>branchSimulationFromCheckpoint</code>）、幂等动作账本（<code>simulation_action_ledger</code>）与 LLM 录播回放（<code>simulation_llm_cassettes</code>）。</li>
+          <li><strong>时钟、裁决、因果与离屏</strong>：<code>worldClock.js</code> 推进世界日与定时事件，<code>actionAdjudicator.js</code> 基于规则裁决动作并快照，<code>causalPropagation.js</code> 展开多跳级联因果，<code>offscreenEngine.js</code> 按 <code>actor_evolution_profiles</code> 推进离屏角色并投放 <code>offscreen_clues</code>。</li>
+          <li><strong><code>offscreen_enabled</code> 与世界状态持久化（迁移 <code>051</code> &amp; <code>052</code>）</strong>：<code>simulation_sessions</code> 显式持久化 <code>offscreen_enabled</code>、<code>start_world_day</code>、<code>days_per_turn</code>、<code>protagonist_id</code>、<code>protagonist_location_id</code> 与 <code>present_character_ids_json</code>，保证跨重启与 v5 备份恢复后的严格等价性。</li>
+          <li><strong>故事线、渲染与双向事实验证</strong>：<code>storylinePlanner.js</code>（迁移 <code>049</code>）→ <code>proseRenderer.js</code>（迁移 <code>044</code>，通过 <code>budgetedAiRunner.js</code> 防裸 JSON 与自动续写）→ <code>proseFactVerifier.js</code>（绑定 <code>computeProseContentHash</code>、区分情态白名单 <code>EXEMPT_MODALITIES</code>、校验正向支撑与反向覆盖）→ <code>exportSimulationRender</code>。</li>
+        </ul>
+      </section>
+
+      <!-- 06 RETRIEVAL & CONTEXT -->
+      <section id="sec-06" class="wiki-section" data-title="06. 检索与上下文工程">
+        <div class="sec-head">
+          <span class="sec-num">06</span>
+          <h2>检索与上下文工程</h2>
+          <a class="anchor-btn" href="#sec-06" data-copy="#sec-06" title="复制锚点链接">#</a>
+        </div>
+        <p>结合持久化 SQLite 图谱缓存、CSR Personalized PageRank、FTS5 词法索引、本地向量检索与 <strong>Wave 1–3 全链路 Token 预算工程</strong>，确保 8K 紧窗口不饿死关键上下文、128K 宽窗口充分利用故事记忆，并在评测/验收中强制 USD 成本上限。</p>
+
+        <div class="diagram-card">
+          <div class="diagram-caption"><span>图 4 · Hybrid GraphRAG 检索与 Wave 1–3 Token Budget 水漫灌架构</span><span>SVG · 离线矢量图</span></div>
+          <svg class="arch-svg" viewBox="0 0 860 235" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="arr4" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--amber)" />
+              </marker>
+            </defs>
+            <rect x="20" y="16" width="250" height="52" rx="8" fill="var(--teal-soft)" stroke="var(--teal)" stroke-width="1.3"/>
+            <text x="145" y="37" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--fg)">FTS5 Lexical (ftsIndex.js)</text>
+            <text x="145" y="54" text-anchor="middle" font-size="10" fill="var(--fg-muted)">evidence_fts (038) · BM25 降级</text>
+
+            <rect x="305" y="16" width="250" height="52" rx="8" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.3"/>
+            <text x="430" y="37" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--fg)">Local Vectors (server/vector/)</text>
+            <text x="430" y="54" text-anchor="middle" font-size="10" fill="var(--fg-muted)">Transformers.js q8 (033) · embeddings</text>
+
+            <rect x="590" y="16" width="250" height="52" rx="8" fill="var(--purple-soft)" stroke="var(--purple)" stroke-width="1.3"/>
+            <text x="715" y="37" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--fg)">Persistent CSR GraphRAG</text>
+            <text x="715" y="54" text-anchor="middle" font-size="10" fill="var(--fg-muted)">graph_nodes/edges (045) · PPR α=0.85</text>
+
+            <line x1="145" y1="68" x2="360" y2="94" stroke="var(--amber)" stroke-width="1.5" marker-end="url(#arr4)"/>
+            <line x1="430" y1="68" x2="430" y2="94" stroke="var(--amber)" stroke-width="1.5" marker-end="url(#arr4)"/>
+            <line x1="715" y1="68" x2="500" y2="94" stroke="var(--amber)" stroke-width="1.5" marker-end="url(#arr4)"/>
+
+            <rect x="20" y="96" width="820" height="52" rx="8" fill="var(--amber-soft)" stroke="var(--amber)" stroke-width="1.4"/>
+            <text x="430" y="117" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">Water-Filling Context Assembler (server/context/index.js · 12 Providers)</text>
+            <text x="430" y="135" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">Pass 1 PROVIDER_FLOORS 保底 → Pass 2 PROVIDER_WEIGHTS 水漫灌 → KV-Cache 静态前缀 [identity, style, outline]</text>
+
+            <line x1="430" y1="148" x2="430" y2="168" stroke="var(--amber)" stroke-width="1.6" marker-end="url(#arr4)"/>
+
+            <rect x="20" y="170" width="264" height="50" rx="8" fill="var(--bg-elev)" stroke="var(--border-strong)" stroke-width="1.3"/>
+            <text x="152" y="191" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--fg)">Tiered Tools (tiered.js)</text>
+            <text x="152" y="208" text-anchor="middle" font-size="10" fill="var(--fg-muted)">≤16K 核心+意图域包 · ≥32K 全量</text>
+
+            <rect x="298" y="170" width="264" height="50" rx="8" fill="var(--bg-elev)" stroke="var(--border-strong)" stroke-width="1.3"/>
+            <text x="430" y="191" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--fg)">Step Guard &amp; Gateway (050)</text>
+            <text x="430" y="208" text-anchor="middle" font-size="10" fill="var(--fg-muted)">折叠旧只读输出 · 显式截断错误码</text>
+
+            <rect x="576" y="170" width="264" height="50" rx="8" fill="var(--rose-soft)" stroke="var(--rose)" stroke-width="1.3"/>
+            <text x="708" y="191" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--fg)">evalCostBudget.js</text>
+            <text x="708" y="208" text-anchor="middle" font-size="10" fill="var(--fg-muted)">AsyncLocalStorage USD 硬上限与定价表</text>
+          </svg>
+        </div>
+
+        <ul>
+          <li><strong>GraphRAG + CSR PPR</strong>：<code>server/evidence/graphIndex.js</code> 增量维护 <code>graph_nodes</code>/<code>graph_edges</code>/<code>graph_meta</code>（迁移 <code>045</code>）；<code>graphRag.js</code> 提取 3 跳受限子图（<code>DEFAULT_SUBGRAPH_CAP = 512</code>，度数上限 <code>64/48/16</code>）并用 CSR TypedArray 运行 PPR（<code>α = 0.85</code>、<code>maxIter = 15</code>、<code>ε = 1e-4</code>），严格遵循 POV 与分支墓碑。</li>
+          <li><strong>Token Budget Wave 1–3</strong>：
+            <ul>
+              <li><em>网关截断与可观测性</em>：<code>server/llm.js</code> 显式区分 <code>LLM_EMPTY_OUTPUT</code> / <code>LLM_TRUNCATED_OUTPUT</code>，迁移 <code>050</code> 落盘 <code>model_info.max_output_tokens</code> 与 <code>llm_calls.truncated/error_code</code>。</li>
+              <li><em>能力注册表</em>：<code>modelInfo.js</code> + <code>modelProfiles.js</code> + <code>runtime/model-options.js</code> 统一窗口与最大输出上限。</li>
+              <li><em>水漫灌组装器</em>：<code>server/context/index.js</code> 两遍分配（<code>PROVIDER_FLOORS</code> 保底 + <code>PROVIDER_WEIGHTS</code> 灌注，<code>IDENTITY_SOFT_SHARE = 0.40</code>），固定 <code>STATIC_EMIT_ORDER = ['identity', 'style', 'outline']</code> 提升 Prompt Cache 命中率。</li>
+              <li><em>分层工具画像与步级守卫</em>：<code>server/agent/token-budget.js</code> 统一前置分配，<code>server/tools/profiles/tiered.js</code> 在 <code>≤ 16384</code> 窗口下按意图挂载核心工具+域包（8K 上限 <code>2200t</code>、16K 上限 <code>2450t</code>），<code>step-budget-guard.js</code> 在多步循环中折叠旧只读工具输出。</li>
+              <li><em>预算化 AI Runner 与成本控管</em>：<code>server/simulation/budgetedAiRunner.js</code> 统一推演调用；<code>server/evalCostBudget.js</code>（<code>CostBudgetController</code>）经 <code>AsyncLocalStorage</code> 执行调用前上界预留与调用后精准结算，超支抛 <code>EvalBudgetExceededError</code>，未知模型费率抛 <code>UnknownModelPricingError</code>。</li>
+            </ul>
+          </li>
+        </ul>
+      </section>
+
+      <!-- 07 EXTRACTION & BACKUP -->
+      <section id="sec-07" class="wiki-section" data-title="07. 章节自动抽取与备份恢复">
+        <div class="sec-head">
+          <span class="sec-num">07</span>
+          <h2>章节自动抽取与备份恢复</h2>
+          <a class="anchor-btn" href="#sec-07" data-copy="#sec-07" title="复制锚点链接">#</a>
+        </div>
+        <h3 id="sec-07-extract">两阶段章节自动抽取（<code>chapterSummaryProposals.js</code> / <code>backfill.js</code> / <code>proposals.js</code>） <a class="anchor-btn" href="#sec-07-extract" data-copy="#sec-07-extract">#</a></h3>
+        <ul>
+          <li><strong>Stage 1 阶梯预算重试</strong>：初始 <code>STAGE1_INITIAL_MAX_TOKENS = 8000</code>；遇 <code>LLM_EMPTY_OUTPUT</code> / <code>LLM_TRUNCATED_OUTPUT</code> / JSON 语法截断自动升至 <code>16000</code> 重试，仍失败则启用 <code>buildCompactStage1Messages</code> 精简模式输出核心 1–6 条提案。</li>
+          <li><strong>Stage 2 细节丰富化与确定性段落吸附</strong>：<code>parseStage2</code> 补充因果/见证/本体/信念变更，<code>snapQuoteToParagraph</code> 按精确子串 → 去标点归一化 → bigram 相似度将引用锚定到真实 0-based 段落。</li>
+          <li><strong>断点续跑回填</strong>：<code>backfill.js</code> 持久化至 <code>backfill_jobs</code> 与 <code>chapter_extraction_runs</code>，服务重启后由 <code>resumeInterrupted()</code> 幂等续跑。</li>
+        </ul>
+
+        <h3 id="sec-07-backup">整册备份 v1–v5 与向后兼容恢复（<code>server/bookBackup.js</code>） <a class="anchor-btn" href="#sec-07-backup" data-copy="#sec-07-backup">#</a></h3>
+        <ul>
+          <li><strong>备份机制</strong>：删书前自动将 65+ 张关联表（跳过可重建的向量 BLOB）按父子依赖序导出至 <code>backups/book-&lt;id&gt;-&lt;title&gt;-YYYYMMDD-HHMMSS.json</code>，默认保留 <code>RETENTION_DAYS = 30</code> 天；<code>safeBackupPath</code> 严格阻止路径穿越。</li>
+          <li><strong>版本演进</strong>：<strong>v1</strong> 基础全书 → <strong>v2</strong> 新增 <code>style</code> 节（作家卡绑定与 manifest，不覆盖共享卡）→ <strong>v3</strong> 新增 <code>conversations/conversation_summaries</code>（兼容 v1/v2 自动补建 legacy 会话）→ <strong>v4</strong> 新增 <code>planning_notes/handoffs/world_entities/world_rules</code> → <strong>v5</strong> 新增 <code>simulation_storylines/simulation_render_verifications</code> 及全部推演/离屏/时钟表，完整兼容 v1–v4。</li>
+          <li><strong>环状外键两遍回填（<code>DEFERRED_FK_COLUMNS</code>）</strong>：对 <code>world_entity_links</code>、<code>timeline_branches</code>、<code>story_events</code>、<code>character_beliefs</code>、<code>epistemic_transmissions</code>、<code>scheduled_events</code> 的自引用/环状列，先置 <code>NULL</code> 插入，再在同事务内第二遍 <code>UPDATE</code> 回填，恢复后异步补建向量索引。</li>
+        </ul>
+      </section>
+
+      <!-- 08 EVAL & CI -->
+      <section id="sec-08" class="wiki-section" data-title="08. 评测、严格验收与 CI/CD">
+        <div class="sec-head">
+          <span class="sec-num">08</span>
+          <h2>评测、严格验收与 CI/CD</h2>
+          <a class="anchor-btn" href="#sec-08" data-copy="#sec-08" title="复制锚点链接">#</a>
+        </div>
+        <ul>
+          <li><strong>长程基准评测（<code>test/eval/run-eval.js</code>）</strong>：支持 30–50 章合成语料，涵盖一致性（<code>eval-consistency.js</code>）、认知隔离（<code>eval-epistemic.js</code>）、抽取（<code>eval-extraction.js</code>）、GraphRAG 延迟（<code>eval-graphrag-latency.js</code>）、推演（<code>eval-simulation.js</code>）、散文支撑（<code>eval-prose-support.js</code>）、反事实敏感度（<code>eval-sensitivity.js</code>）、五档位预算遥测（<code>eval-budget-telemetry.js</code>）与 POV 审计（<code>pov-audit.js</code>）。</li>
+          <li><strong>零剧透连续沙盒（<code>test/eval/eval-continuous-sandbox.js</code>）</strong>：仅注入初始条件（<code>seedInitialConditionsCorpus</code>），第 <em>k</em> 章经确认产出真实写入台账并由第 <em>k+1</em> 章继承；全程审计未来金丝雀令牌（<code>FUTURE_CH_CANARY_ALPHA_991/BETA_992/GAMMA_993</code>）与私密真相零泄露，支持故障注入负测。</li>
+          <li><strong>6 阶段端到端严格验收（<code>tools/run-world-model-acceptance.js</code>）</strong>：Stage 1 世界初始化 → Stage 2 30 天推演与离屏/因果链 → Stage 3 独立分支无污染对比 → Stage 4 中断 + v5 备份 + 删书 + 恢复 + 续跑等价校验 → Stage 5 故事线 + 双 POV 渲染 + 双向事实验证 + 显式导出 → Stage 6 结构化归档与 20–50 章稳定性回归。</li>
+          <li><strong>契约测试与 GitHub Actions CI（<code>.github/workflows/ci.yml</code>）</strong>：在 Node 24 与隔离临时库上依次执行 <code>npm audit</code>、<code>npx biome check frontend</code>、<code>npm run build</code>、<code>npm test</code>（含 <code>world-model-docs-contract.test.js</code>、<code>db-migrations.test.js</code>、Wave 1–3 与 Round 3–5 严格验收测试）、Wave 3 五档预算矩阵与 <code>run-eval.js --fail-on-regression</code>、<code>npm run test:fe</code> 以及原生/离线双模式 <code>tools/verify-embedding-runtime.js</code>。同仓非草稿 PR 通过后由 <code>.github/workflows/auto-merge.yml</code> 自动 squash merge 至 <code>dev</code>。</li>
+        </ul>
+      </section>
+
+      <!-- INTERACTIVE QUICK REFERENCE: FILES -->
+      <section id="sec-ref-files" class="wiki-section" data-title="速查表 · 核心模块文件映射">
+        <div class="sec-head">
+          <span class="sec-num">REF</span>
+          <h2>核心模块文件速查表（可筛选）</h2>
+          <a class="anchor-btn" href="#sec-ref-files" data-copy="#sec-ref-files" title="复制锚点链接">#</a>
+        </div>
+        <div class="filter-bar">
+          <input id="fileFilterInput" class="filter-input" type="search" placeholder="筛选路径、符号或职责说明…" />
+          <div id="fileDomainPills" class="pill-group"></div>
+        </div>
+        <div class="table-wrap">
+          <table id="fileRefTable">
+            <thead><tr><th>领域</th><th>仓库相对路径</th><th>核心符号 / 职责说明</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- INTERACTIVE QUICK REFERENCE: API -->
+      <section id="sec-ref-api" class="wiki-section" data-title="速查表 · 核心 API 端点索引">
+        <div class="sec-head">
+          <span class="sec-num">API</span>
+          <h2>核心 API 端点速查表（可筛选）</h2>
+          <a class="anchor-btn" href="#sec-ref-api" data-copy="#sec-ref-api" title="复制锚点链接">#</a>
+        </div>
+        <div class="filter-bar">
+          <input id="apiFilterInput" class="filter-input" type="search" placeholder="筛选路由路径、模块或说明…" />
+          <div id="apiMethodPills" class="pill-group"></div>
+        </div>
+        <div class="table-wrap">
+          <table id="apiRefTable">
+            <thead><tr><th>方法</th><th>路径</th><th>路由文件</th><th>功能说明</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <footer class="footer">
+        WorldNovel 离线技术百科 · 锚定 <code>1while1/WorldNovel</code> <code>dev@408c662</code> · 零外部依赖 · 支持 <code>file://</code> 本地离线打开
+      </footer>
+    </main>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      /* 1. Data: Verified File & API Quick-Reference (dev@408c662) */
+      var FILE_REFS = [
+        { domain: '01 架构', path: 'server/index.js', desc: '服务入口、中断恢复（runs/actions/simulations/backfill）与端口监听' },
+        { domain: '01 架构', path: 'server/app.js', desc: 'Express 5 应用工厂、urlGuard 防护与 29 个路由挂载' },
+        { domain: '01 架构', path: 'server/db.js', desc: 'Node.js 内置 node:sqlite DatabaseSync 封装、事务与持久化状态' },
+        { domain: '01 架构', path: 'server/migrations/index.js', desc: '51 个迁移脚本调度（001–052，跳过 022）、SHA-256 自愈与 14 个核心索引补建' },
+        { domain: '01 架构', path: 'server/urlGuard.js', desc: 'isAllowedHost / isAllowedOrigin / isAllowedFetchSite 与 SSRF 防护' },
+        { domain: '02 前端', path: 'frontend/AppRouter.jsx', desc: '单根 HashRouter、11 条动态懒加载路由与脏表单离开守卫' },
+        { domain: '02 前端', path: 'frontend/pages/WorkbenchPage.jsx', desc: '工作台外壳（characters / ledger / outline / world 四模块与任务铃铛）' },
+        { domain: '02 前端', path: 'frontend/components/DirectorSimulationPanel.jsx', desc: '导演推演主面板（预览对比、控制、故事线、渲染与事实验证）' },
+        { domain: '02 前端', path: 'frontend/components/WorldOntologyPanel.jsx', desc: '世界本体、多对多链接与 CustomGuardEditor 规则编辑器' },
+        { domain: '02 前端', path: 'frontend/components/EpistemicInspectorPanel.jsx', desc: '角色认知矩阵、二阶 ToM 与信息传播链面板' },
+        { domain: '02 前端', path: 'frontend/components/ProposalReviewWorkspace.jsx', desc: '事实提案批量审阅、修订历史与采纳工作区' },
+        { domain: '02 前端', path: 'frontend/lib/world-model-api.js', desc: '世界模型与多智能体推演前端 REST + SSE 客户端' },
+        { domain: '02 前端', path: 'frontend/lib/chat-event-hub.js', desc: '全前端唯一 SSE 解析与多路复用 StreamStore' },
+        { domain: '03 世界模型', path: 'server/domain/worldEntities.js', desc: '实体本体、字段定义、数值资源与 world_entity_links 图谱边' },
+        { domain: '03 世界模型', path: 'server/domain/worldRules.js', desc: '声明式规则 CRUD、旅行路径校验与事件前验证' },
+        { domain: '03 世界模型', path: 'server/domain/customGuardEvaluator.js', desc: '零 eval JSON-AST 守卫与后果求值器（22 算子、depth≤6、nodes≤64）' },
+        { domain: '03 世界模型', path: 'server/domain/storyLedger.js', desc: '事件溯源台账、更正/撤回与全量投影重建' },
+        { domain: '03 世界模型', path: 'server/domain/branches.js', desc: '时间线分支 Overlay、墓碑隔离、差异对比与提案晋升' },
+        { domain: '03 世界模型', path: 'server/domain/causalGraph.js', desc: '因果 DAG 边管理、下游影响分析与分支因果失效标记' },
+        { domain: '04 认知ToM', path: 'server/domain/epistemic.js', desc: '事件溯源 character_beliefs / event_witnesses、二阶 ToM 与信息传播' },
+        { domain: '04 认知ToM', path: 'server/domain/disclosureGate.js', desc: '确定性 + LLM 双层认知泄露门控（4 类违规与安全重写）' },
+        { domain: '04 认知ToM', path: 'server/domain/narrativeScope.js', desc: 'POV / 分支 / 故事时间作用域过滤解析器' },
+        { domain: '04 认知ToM', path: 'server/domain/mentalState.js', desc: '角色心理状态、时间约束承诺与计划修订投影' },
+        { domain: '05 推演成稿', path: 'server/simulation/orchestrator.js', desc: '多智能体推演编排、Critic 干预、检查点分叉与录播回放' },
+        { domain: '05 推演成稿', path: 'server/simulation/decisionInput.js', desc: 'POV 隔离的 BDI 决策输入编译与反事实差异分析' },
+        { domain: '05 推演成稿', path: 'server/domain/worldClock.js', desc: '世界时钟步进、暂停/恢复与定时事件调度' },
+        { domain: '05 推演成稿', path: 'server/domain/actionAdjudicator.js', desc: '回合动作规则裁决、执行快照与回放' },
+        { domain: '05 推演成稿', path: 'server/domain/offscreenEngine.js', desc: '离屏角色后台演化与可发现线索投放' },
+        { domain: '05 推演成稿', path: 'server/simulation/storylinePlanner.js', desc: '推演回合到结构化节拍的故事线规划与证据缺口检测' },
+        { domain: '05 推演成稿', path: 'server/simulation/proseRenderer.js', desc: '受预算控制的双视角散文渲染与显式导出' },
+        { domain: '05 推演成稿', path: 'server/simulation/proseFactVerifier.js', desc: '渲染正文内容哈希绑定与双向事实验证' },
+        { domain: '06 检索预算', path: 'server/evidence/graphIndex.js', desc: '持久化 SQLite 知识图谱缓存（graph_nodes/edges/meta）与增量同步' },
+        { domain: '06 检索预算', path: 'server/evidence/graphRag.js', desc: '3 跳种子子图提取与 CSR TypedArray Personalized PageRank' },
+        { domain: '06 检索预算', path: 'server/evidence/ftsIndex.js', desc: 'SQLite FTS5 词法索引（evidence_fts）与 BM25 降级' },
+        { domain: '06 检索预算', path: 'server/context/index.js', desc: '12 Provider 两遍水漫灌上下文组装器与 KV-Cache 静态前缀排序' },
+        { domain: '06 检索预算', path: 'server/agent/token-budget.js', desc: '写作与 Agent 统一前置 Token 预算分配器' },
+        { domain: '06 检索预算', path: 'server/agent/step-budget-guard.js', desc: '多步工具循环预算守卫与旧只读输出折叠' },
+        { domain: '06 检索预算', path: 'server/tools/profiles/tiered.js', desc: '8K/16K 紧窗口分层意图路由工具画像' },
+        { domain: '06 检索预算', path: 'server/simulation/budgetedAiRunner.js', desc: '推演管线统一预算化 AI SDK 执行器与 llmCallLog 记录' },
+        { domain: '06 检索预算', path: 'server/evalCostBudget.js', desc: 'AsyncLocalStorage 硬性 USD 成本预算预留/结算与严格定价表' },
+        { domain: '07 抽取备份', path: 'server/domain/chapterSummaryProposals.js', desc: '两阶段章节自动抽取（8K→16K→精简兜底）与确定性段落吸附' },
+        { domain: '07 抽取备份', path: 'server/domain/backfill.js', desc: '历史章节批量回填持久化与重启断点续跑' },
+        { domain: '07 抽取备份', path: 'server/bookBackup.js', desc: '整书 v1–v5 JSON 导出/预览/恢复、环状外键两遍回填与 30 天保留' },
+        { domain: '08 评测CI', path: 'test/eval/run-eval.js', desc: '30–50 章长程合成评测主调度器与五档窗口回归门禁' },
+        { domain: '08 评测CI', path: 'test/eval/eval-continuous-sandbox.js', desc: '零剧透连续多章链式推演沙盒与未来金丝雀泄露审计' },
+        { domain: '08 评测CI', path: 'tools/run-world-model-acceptance.js', desc: '6 阶段端到端世界模型严格验收执行器' },
+        { domain: '08 评测CI', path: 'test/world-model-docs-contract.test.js', desc: '架构文档、最新迁移与 AGENTS.md 路径契约测试' },
+        { domain: '08 评测CI', path: '.github/workflows/ci.yml', desc: 'Node 24 CI 门禁（审计/Biome/构建/单测/Wave3/Embedding）' }
+      ];
+
+      var API_REFS = [
+        { method: 'GET', path: '/api/health', file: 'server/app.js', desc: '服务与 node:sqlite 持久化健康度探测' },
+        { method: 'POST', path: '/api/books/:bookId/chat/stream', file: 'server/routes/chat.js', desc: '书内写作 SSE 流（受 book:write 串行锁保护）' },
+        { method: 'GET', path: '/api/books/:bookId/context-breakdown', file: 'server/routes/chat.js', desc: '查看 12 Provider 上下文 Token 分配明细' },
+        { method: 'POST', path: '/api/agent/chat', file: 'server/routes/agent.js', desc: '全局 Agent 对话（execute / discuss 双模式）' },
+        { method: 'GET', path: '/api/books/:bookId/world/entities', file: 'server/routes/world.js', desc: '查询结构化世界实体列表' },
+        { method: 'POST', path: '/api/books/:bookId/world/entity-links', file: 'server/routes/world.js', desc: '创建多对多世界实体图谱边' },
+        { method: 'POST', path: '/api/books/:bookId/world/rules/test', file: 'server/routes/world.js', desc: '沙盒测试 custom_guard JSON-AST 规则' },
+        { method: 'POST', path: '/api/books/:bookId/branches/:branchId/promote', file: 'server/routes/branches.js', desc: '将时间线分支事件打包为提案晋升至主线' },
+        { method: 'GET', path: '/api/books/:bookId/ledger/as-of', file: 'server/routes/ledger.js', desc: '按叙事序或故事时间序回放历史状态快照' },
+        { method: 'POST', path: '/api/books/:bookId/ledger/proposals/batch-review', file: 'server/routes/ledger.js', desc: '批量审阅事实提案（accept / reject）' },
+        { method: 'POST', path: '/api/books/:bookId/clock/advance', file: 'server/routes/ledger.js', desc: '推进世界时钟并触发到期定时事件' },
+        { method: 'POST', path: '/api/books/:bookId/adjudicate', file: 'server/routes/ledger.js', desc: '按世界规则裁决角色回合动作并生成快照' },
+        { method: 'GET', path: '/api/books/:bookId/epistemic/matrix', file: 'server/routes/epistemic.js', desc: '获取全书角色认知矩阵' },
+        { method: 'GET', path: '/api/books/:bookId/epistemic/second-order', file: 'server/routes/epistemic.js', desc: '查询二阶心智理论（ToM）归因信念' },
+        { method: 'POST', path: '/api/books/:bookId/epistemic/disclosure-check', file: 'server/routes/epistemic.js', desc: '执行一阶/二阶认知泄露双层门控核查' },
+        { method: 'POST', path: '/api/books/:bookId/epistemic/transmissions', file: 'server/routes/epistemic.js', desc: '记录社会信息传播并计算失真与采信结果' },
+        { method: 'POST', path: '/api/books/:bookId/offscreen/run', file: 'server/routes/offscreen.js', desc: '触发离屏角色后台演化并投放线索' },
+        { method: 'POST', path: '/api/books/:bookId/simulations', file: 'server/routes/simulation.js', desc: '创建并启动多智能体推演会话' },
+        { method: 'GET', path: '/api/books/:bookId/simulations/:simId/stream', file: 'server/routes/simulation.js', desc: '订阅推演会话实时 SSE 事件流' },
+        { method: 'POST', path: '/api/books/:bookId/simulations/:simId/storylines', file: 'server/routes/simulation.js', desc: '将推演回合规划为结构化故事线节拍' },
+        { method: 'POST', path: '/api/books/:bookId/simulations/:simId/render-prose', file: 'server/routes/simulation.js', desc: '按指定 POV 渲染推演散文初稿' },
+        { method: 'POST', path: '/api/books/:bookId/simulations/:simId/renders/:renderId/verify', file: 'server/routes/simulation.js', desc: '对渲染散文执行双向事实验证' },
+        { method: 'POST', path: '/api/books/:bookId/evidence/search', file: 'server/routes/evidence.js', desc: '执行 FTS5 + 向量 + CSR GraphRAG 混合证据检索' },
+        { method: 'GET', path: '/api/books/:bookId/evidence/anchors/:anchor', file: 'server/routes/evidence.js', desc: '解析任意证据锚点（章节/人物/实体/信念/事件等）' },
+        { method: 'POST', path: '/api/books/:bookId/chapters/:id/extract-proposals', file: 'server/routes/chapters.js', desc: '触发单章两阶段自动事实抽取' },
+        { method: 'POST', path: '/api/books/:bookId/chapters/:id/verify-consistency', file: 'server/routes/chapters.js', desc: '执行章节 Tier 1 + Tier 2 一致性核验' },
+        { method: 'POST', path: '/api/books/recycle-bin/restore', file: 'server/routes/books.js', desc: '从 v1–v5 备份文件整册恢复全书数据' }
+      ];
+
+      /* 2. Toast Utility */
+      var toastEl = document.getElementById('toast');
+      var toastTimer = null;
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        toastEl.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () { toastEl.classList.remove('show'); }, 2000);
+      }
+
+      /* 3. Light / Dark Theme Toggle */
+      var themeBtn = document.getElementById('themeBtn');
+      var themeIcon = document.getElementById('themeIcon');
+      var themeLabel = document.getElementById('themeLabel');
+      function syncThemeUi() {
+        var cur = document.documentElement.getAttribute('data-theme') || 'light';
+        if (cur === 'dark') {
+          themeIcon.textContent = '☀️';
+          themeLabel.textContent = '亮色';
+        } else {
+          themeIcon.textContent = '🌙';
+          themeLabel.textContent = '暗色';
+        }
+      }
+      syncThemeUi();
+      themeBtn.addEventListener('click', function () {
+        var next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', next);
+        try { localStorage.setItem('worldnovel-wiki-theme', next); } catch (_) {}
+        syncThemeUi();
+      });
+
+      /* 4. Build Collapsible Sidebar Directory Tree */
+      var sidebarTree = document.getElementById('sidebarTree');
+      var sections = Array.prototype.slice.call(document.querySelectorAll('#wikiMain > [id^="sec-"]'));
+      var navLinksById = {};
+
+      sections.forEach(function (sec) {
+        var group = document.createElement('div');
+        group.className = 'tree-group';
+        var row = document.createElement('div');
+        row.className = 'tree-row';
+
+        var subHeadings = Array.prototype.slice.call(sec.querySelectorAll('h3[id]'));
+        var caret = document.createElement('button');
+        caret.type = 'button';
+        caret.className = 'tree-caret';
+        caret.textContent = subHeadings.length ? '▼' : '·';
+        caret.setAttribute('aria-label', '展开或折叠子目录');
+        if (!subHeadings.length) caret.style.visibility = 'hidden';
+        caret.addEventListener('click', function () { group.classList.toggle('collapsed'); });
+
+        var link = document.createElement('a');
+        link.className = 'tree-link';
+        link.href = '#' + sec.id;
+        link.textContent = sec.getAttribute('data-title') || sec.id;
+        link.addEventListener('click', closeDrawer);
+        navLinksById[sec.id] = link;
+
+        row.appendChild(caret);
+        row.appendChild(link);
+        group.appendChild(row);
+
+        if (subHeadings.length) {
+          var childBox = document.createElement('div');
+          childBox.className = 'tree-children';
+          subHeadings.forEach(function (h3) {
+            var subLink = document.createElement('a');
+            subLink.className = 'tree-link';
+            subLink.href = '#' + h3.id;
+            subLink.textContent = h3.textContent.replace(/#\s*$/, '').trim();
+            subLink.addEventListener('click', closeDrawer);
+            navLinksById[h3.id] = subLink;
+            childBox.appendChild(subLink);
+          });
+          group.appendChild(childBox);
+        }
+        sidebarTree.appendChild(group);
+      });
+
+      var toggleAllBtn = document.getElementById('toggleAllBtn');
+      var allCollapsed = false;
+      toggleAllBtn.addEventListener('click', function () {
+        allCollapsed = !allCollapsed;
+        Array.prototype.slice.call(sidebarTree.querySelectorAll('.tree-group')).forEach(function (g) {
+          g.classList.toggle('collapsed', allCollapsed);
+        });
+        toggleAllBtn.textContent = allCollapsed ? '全部展开' : '全部折叠';
+      });
+
+      /* 5. Mobile Drawer */
+      var sidebar = document.getElementById('sidebar');
+      var backdrop = document.getElementById('backdrop');
+      var menuBtn = document.getElementById('menuBtn');
+      function closeDrawer() {
+        sidebar.classList.remove('open');
+        backdrop.classList.remove('open');
+      }
+      menuBtn.addEventListener('click', function () {
+        var open = sidebar.classList.toggle('open');
+        backdrop.classList.toggle('open', open);
+      });
+      backdrop.addEventListener('click', closeDrawer);
+
+      /* 6. Scrollspy Active Highlight */
+      var trackedIds = Object.keys(navLinksById);
+      function updateActiveNav() {
+        var scrollY = window.scrollY + 95;
+        var current = trackedIds[0];
+        for (var i = 0; i < trackedIds.length; i++) {
+          var el = document.getElementById(trackedIds[i]);
+          if (el && el.offsetTop <= scrollY) current = trackedIds[i];
+        }
+        trackedIds.forEach(function (id) {
+          navLinksById[id].classList.toggle('active', id === current);
+        });
+      }
+      window.addEventListener('scroll', updateActiveNav, { passive: true });
+      updateActiveNav();
+
+      /* 7. Copyable Anchor Links & Copy Code Buttons */
+      Array.prototype.slice.call(document.querySelectorAll('[data-copy]')).forEach(function (btn) {
+        btn.addEventListener('click', function (e) {
+          var hash = btn.getAttribute('data-copy');
+          if (hash) {
+            e.preventDefault();
+            history.replaceState(null, '', hash);
+            var target = document.getElementById(hash.slice(1));
+            if (target) target.scrollIntoView({ behavior: 'smooth' });
+            var full = window.location.href.split('#')[0] + hash;
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(full).then(function () { showToast('已复制锚点链接 ' + hash); }).catch(function () { showToast('已跳转 ' + hash); });
+            } else {
+              showToast('已跳转 ' + hash);
+            }
+          }
+        });
+      });
+
+      Array.prototype.slice.call(document.querySelectorAll('.copy-code-btn')).forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var pre = btn.closest('.code-box').querySelector('pre');
+          var txt = pre ? pre.textContent : '';
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(txt).then(function () { showToast('命令已复制到剪贴板'); }).catch(function () { showToast('复制失败，请手动选中'); });
+          } else {
+            showToast('当前环境不支持自动复制');
+          }
+        });
+      });
+
+      /* 8. Filterable File & API Reference Tables */
+      var activeFileDomain = '全部';
+      var fileFilterInput = document.getElementById('fileFilterInput');
+      var filePillsBox = document.getElementById('fileDomainPills');
+      var fileTbody = document.querySelector('#fileRefTable tbody');
+      var fileDomains = ['全部'];
+      FILE_REFS.forEach(function (r) { if (fileDomains.indexOf(r.domain) === -1) fileDomains.push(r.domain); });
+
+      function renderFilePills() {
+        filePillsBox.innerHTML = '';
+        fileDomains.forEach(function (d) {
+          var b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'pill' + (d === activeFileDomain ? ' active' : '');
+          b.textContent = d;
+          b.addEventListener('click', function () {
+            activeFileDomain = d;
+            renderFilePills();
+            renderFileRows();
+          });
+          filePillsBox.appendChild(b);
+        });
+      }
+      function renderFileRows() {
+        var q = fileFilterInput.value.trim().toLowerCase();
+        fileTbody.innerHTML = '';
+        FILE_REFS.forEach(function (r) {
+          if (activeFileDomain !== '全部' && r.domain !== activeFileDomain) return;
+          if (q && (r.path + ' ' + r.desc + ' ' + r.domain).toLowerCase().indexOf(q) === -1) return;
+          var tr = document.createElement('tr');
+          tr.innerHTML = '<td><strong>' + escapeHtml(r.domain) + '</strong></td><td><code>' + escapeHtml(r.path) + '</code></td><td>' + escapeHtml(r.desc) + '</td>';
+          fileTbody.appendChild(tr);
+        });
+      }
+      fileFilterInput.addEventListener('input', renderFileRows);
+      renderFilePills();
+      renderFileRows();
+
+      var activeApiMethod = '全部';
+      var apiFilterInput = document.getElementById('apiFilterInput');
+      var apiPillsBox = document.getElementById('apiMethodPills');
+      var apiTbody = document.querySelector('#apiRefTable tbody');
+      var apiMethods = ['全部', 'GET', 'POST'];
+
+      function renderApiPills() {
+        apiPillsBox.innerHTML = '';
+        apiMethods.forEach(function (m) {
+          var b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'pill' + (m === activeApiMethod ? ' active' : '');
+          b.textContent = m;
+          b.addEventListener('click', function () {
+            activeApiMethod = m;
+            renderApiPills();
+            renderApiRows();
+          });
+          apiPillsBox.appendChild(b);
+        });
+      }
+      function renderApiRows() {
+        var q = apiFilterInput.value.trim().toLowerCase();
+        apiTbody.innerHTML = '';
+        API_REFS.forEach(function (r) {
+          if (activeApiMethod !== '全部' && r.method !== activeApiMethod) return;
+          if (q && (r.method + ' ' + r.path + ' ' + r.file + ' ' + r.desc).toLowerCase().indexOf(q) === -1) return;
+          var tr = document.createElement('tr');
+          tr.innerHTML = '<td><span class="method-badge m-' + escapeHtml(r.method) + '">' + escapeHtml(r.method) + '</span></td><td><code>' + escapeHtml(r.path) + '</code></td><td><code>' + escapeHtml(r.file) + '</code></td><td>' + escapeHtml(r.desc) + '</td>';
+          apiTbody.appendChild(tr);
+        });
+      }
+      apiFilterInput.addEventListener('input', renderApiRows);
+      renderApiPills();
+      renderApiRows();
+
+      function escapeHtml(s) {
+        return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      }
+
+      /* 9. Real-Time Full-Text Search & Highlighting */
+      var searchInput = document.getElementById('searchInput');
+      var searchCount = document.getElementById('searchCount');
+      var searchClear = document.getElementById('searchClear');
+      var searchResults = document.getElementById('searchResults');
+      var wikiMain = document.getElementById('wikiMain');
+
+      function clearHighlights() {
+        var marks = Array.prototype.slice.call(wikiMain.querySelectorAll('mark.wiki-hit'));
+        marks.forEach(function (m) {
+          var parent = m.parentNode;
+          parent.replaceChild(document.createTextNode(m.textContent), m);
+          parent.normalize();
+        });
+      }
+
+      function highlightTextNodes(root, queryLower) {
+        var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+        var nodes = [];
+        var node;
+        while ((node = walker.nextNode())) {
+          var p = node.parentNode;
+          if (!p) continue;
+          var tag = p.nodeName;
+          if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'SVG' || p.closest('svg')) continue;
+          if (node.nodeValue.toLowerCase().indexOf(queryLower) !== -1) nodes.push(node);
+        }
+        var hitCount = 0;
+        nodes.forEach(function (textNode) {
+          var val = textNode.nodeValue;
+          var lower = val.toLowerCase();
+          var frag = document.createDocumentFragment();
+          var lastIdx = 0;
+          var idx;
+          while ((idx = lower.indexOf(queryLower, lastIdx)) !== -1) {
+            if (idx > lastIdx) frag.appendChild(document.createTextNode(val.slice(lastIdx, idx)));
+            var mark = document.createElement('mark');
+            mark.className = 'wiki-hit';
+            mark.textContent = val.slice(idx, idx + queryLower.length);
+            frag.appendChild(mark);
+            hitCount++;
+            lastIdx = idx + queryLower.length;
+          }
+          if (lastIdx < val.length) frag.appendChild(document.createTextNode(val.slice(lastIdx)));
+          textNode.parentNode.replaceChild(frag, textNode);
+        });
+        return hitCount;
+      }
+
+      function runSearch() {
+        var raw = searchInput.value.trim();
+        clearHighlights();
+        if (!raw) {
+          searchCount.textContent = '';
+          searchClear.classList.remove('visible');
+          searchResults.classList.remove('open');
+          searchResults.innerHTML = '';
+          return;
+        }
+        searchClear.classList.add('visible');
+        var q = raw.toLowerCase();
+        var totalHits = highlightTextNodes(wikiMain, q);
+        var matches = [];
+
+        sections.forEach(function (sec) {
+          var txt = sec.textContent || '';
+          var idx = txt.toLowerCase().indexOf(q);
+          if (idx !== -1) {
+            var start = Math.max(0, idx - 32);
+            var snippet = txt.slice(start, start + 110).replace(/\s+/g, ' ').trim();
+            matches.push({ id: sec.id, title: sec.getAttribute('data-title') || sec.id, snippet: snippet });
+          }
+        });
+
+        searchCount.textContent = totalHits + ' 处';
+        searchResults.innerHTML = '';
+        if (!matches.length) {
+          searchResults.innerHTML = '<div class="search-empty">未找到匹配 “' + escapeHtml(raw) + '” 的内容</div>';
+        } else {
+          matches.forEach(function (m) {
+            var a = document.createElement('a');
+            a.className = 'search-item';
+            a.href = '#' + m.id;
+            a.innerHTML = '<div class="search-item-title">' + escapeHtml(m.title) + '</div><div class="search-item-snippet">' + escapeHtml(m.snippet) + '</div>';
+            a.addEventListener('click', function () {
+              searchResults.classList.remove('open');
+              var target = document.getElementById(m.id);
+              if (target) {
+                var firstMark = target.querySelector('mark.wiki-hit');
+                if (firstMark) setTimeout(function () { firstMark.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, 60);
+              }
+            });
+            searchResults.appendChild(a);
+          });
+        }
+        searchResults.classList.add('open');
+      }
+
+      searchInput.addEventListener('input', runSearch);
+      searchClear.addEventListener('click', function () {
+        searchInput.value = '';
+        runSearch();
+        searchInput.focus();
+      });
+      document.addEventListener('click', function (e) {
+        if (!e.target.closest('.search-wrap')) searchResults.classList.remove('open');
+      });
+      document.addEventListener('keydown', function (e) {
+        if ((e.key === '/' && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k')) {
+          e.preventDefault();
+          searchInput.focus();
+          searchInput.select();
+        } else if (e.key === 'Escape') {
+          searchResults.classList.remove('open');
+          closeDrawer();
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
