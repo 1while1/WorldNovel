@@ -5,6 +5,10 @@ const modelInfo = require('./modelInfo');
 const llmCallLog = require('./llmCallLog');
 const contextBudget = require('./contextBudget');
 const urlGuard = require('./urlGuard');
+const {
+  getActiveBudgetController,
+  isBudgetOrPricingError,
+} = require('./evalCostBudget');
 
 // 默认渠道：Agnes（apihub，需在设置页填 API Key）。旧的 zen/go + deepseek-v4-flash 已欠费失效，
 // 不再作为默认回落，避免全新数据库默认指向死渠道。
@@ -100,6 +104,7 @@ function isRetryableError(err) {
   if (err.__userAbort) return false;                 // 用户主动取消：永不重试
   if (err.__watchdog || err.code === 'WATCHDOG_TIMEOUT') return false; // 系统看门狗硬超时：永不重试
   if (err.__urlGuardBlocked || err.code === 'URL_GUARD_BLOCKED' || err.code === 'URL_GUARD_REDIRECT') return false; // SSRF/重定向拦截：永不重试
+  if (isBudgetOrPricingError(err)) return false;     // 评测费用上限或未知模型定价：永不重试
   if (err.__nonRetryableLimit || isNonRetryableLimitError(err)) return false;   // 配额/账单类（含 429 quota）：永不重试
   if (err.__prematureStream) return true;            // 本模块标注的「过早断流」：传输类，可重试
   if (err.__timeout) return true;                    // 本模块超时触发的 abort：可重试
@@ -275,12 +280,28 @@ async function postChatJson({
   baseDelay = RETRY_BASE_DELAY_MS,
   maxDelay = RETRY_MAX_DELAY_MS,
   sleep,
+  onCostSettled,
 } = {}) {
   urlGuard.assertPublicBaseUrl(baseUrl, { label: 'base_url' });
   const headers = { 'Content-Type': 'application/json' };
   if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`; // 免费渠道（无 Key）不携带 Authorization 头
   const effectiveBodyTimeoutMs = Number(bodyTimeoutMs) > 0 ? Number(bodyTimeoutMs) : POST_BODY_TIMEOUT_MS;
   return withRetry(async () => {
+    const budgetController = getActiveBudgetController();
+    let budgetReservation = null;
+    if (budgetController) {
+      const reqBody = body && typeof body === 'object' ? body : {};
+      const estPromptTokens = Array.isArray(reqBody.messages)
+        ? contextBudget.estimateMessagesTokens(reqBody.messages)
+        : 0;
+      const estMaxOutput = Number(reqBody.max_tokens ?? reqBody.max_completion_tokens ?? 4000) || 4000;
+      budgetReservation = budgetController.reserve({
+        model: reqBody.model || '',
+        promptTokens: estPromptTokens,
+        maxOutputTokens: estMaxOutput,
+        scope: 'postChatJson',
+      });
+    }
     const ac = new AbortController();
     let timedOut = false;
     let bodyTimedOut = false;
@@ -289,7 +310,13 @@ async function postChatJson({
     // 外部 signal 全程桥接到内部 ac；透传 reason
     const onExternalAbort = () => ac.abort(signal && signal.reason);
     if (signal) {
-      if (signal.aborted) { clearTimeout(timer); const e = new Error('aborted by caller'); e.__userAbort = true; throw e; }
+      if (signal.aborted) {
+        clearTimeout(timer);
+        if (budgetController && budgetReservation) budgetController.release(budgetReservation);
+        const e = new Error('aborted by caller');
+        e.__userAbort = true;
+        throw e;
+      }
       signal.addEventListener('abort', onExternalAbort);
     }
     try {
@@ -336,6 +363,12 @@ async function postChatJson({
         }
         throw e;
       }
+      if (budgetController && budgetReservation) {
+        const settledCostUsd = budgetController.settle(budgetReservation, data?.usage || {});
+        if (typeof onCostSettled === 'function') {
+          try { onCostSettled(settledCostUsd); } catch { /* ignore callback error */ }
+        }
+      }
       return data;
     } catch (err) {
       if ((timedOut || bodyTimedOut) && err && typeof err === 'object') {
@@ -346,6 +379,9 @@ async function postChatJson({
       }
       throw err;
     } finally {
+      if (budgetController && budgetReservation) {
+        budgetController.release(budgetReservation);
+      }
       clearTimeout(timer);
       if (bodyTimer) clearTimeout(bodyTimer);
       if (signal) signal.removeEventListener('abort', onExternalAbort);
@@ -569,6 +605,7 @@ async function callLLMFull(messages, opts = {}) {
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     const t0 = Date.now();
+    let settledCostUsd = 0;
     const logBase = {
       bookId: meta && meta.bookId,
       conversationId: meta && meta.conversationId,
@@ -585,6 +622,7 @@ async function callLLMFull(messages, opts = {}) {
         timeoutMs: REQUEST_TIMEOUT_MS,
         disableThinking: currentDisableThinking,
         body: { model, messages, max_tokens: currentMaxTokens, temperature },
+        onCostSettled: (cost) => { settledCostUsd = cost; },
       });
       const choice = (data.choices && data.choices[0]) || {};
       const msg = choice.message || {};
@@ -609,6 +647,7 @@ async function callLLMFull(messages, opts = {}) {
         cacheHitTokens: usage.prompt_cache_hit_tokens,
         cacheMissTokens: usage.prompt_cache_miss_tokens,
         reasoningTokens,
+        costUsd: settledCostUsd,
         finishReason,
         truncated,
         status: 'ok',
@@ -621,23 +660,27 @@ async function callLLMFull(messages, opts = {}) {
         truncated,
         usage,
         reasoningTokens,
+        costUsd: settledCostUsd,
       };
     } catch (e) {
       const ev = (e && e.evidence) || null;
       const errCode = (e && e.code) || '';
       const isTruncatedErr = errCode === TRUNCATED_OUTPUT_CODE || (ev && ev.finishReason === 'length');
-      llmCallLog.record({
-        ...logBase,
-        promptTokens: ev && ev.promptTokens,
-        completionTokens: ev && ev.completionTokens,
-        reasoningTokens: ev && ev.reasoningTokens,
-        finishReason: llmCallLog.sanitizeFinishReason(ev && ev.finishReason),
-        truncated: Boolean(isTruncatedErr),
-        status: 'error',
-        error: String((e && e.message) || e).slice(0, 300),
-        errorCode: errCode,
-        durationMs: Date.now() - t0,
-      });
+      if (!isBudgetOrPricingError(e)) {
+        llmCallLog.record({
+          ...logBase,
+          promptTokens: ev && ev.promptTokens,
+          completionTokens: ev && ev.completionTokens,
+          reasoningTokens: ev && ev.reasoningTokens,
+          costUsd: settledCostUsd,
+          finishReason: llmCallLog.sanitizeFinishReason(ev && ev.finishReason),
+          truncated: Boolean(isTruncatedErr),
+          status: 'error',
+          error: String((e && e.message) || e).slice(0, 300),
+          errorCode: errCode,
+          durationMs: Date.now() - t0,
+        });
+      }
 
       attempts.push({
         attempt,
@@ -658,6 +701,7 @@ async function callLLMFull(messages, opts = {}) {
         && !e.__userAbort
         && !e.__watchdog
         && !e.__nonRetryableLimit
+        && !isBudgetOrPricingError(e)
         && (Date.now() - startedAt) < maxDurationMs;
 
       if (!canEscalate) {

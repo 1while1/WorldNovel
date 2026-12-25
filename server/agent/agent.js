@@ -536,6 +536,10 @@ async function runAgentHeadless(messages, agentSpec = {}, context = {}) {
   const startedAt = Date.now();
   const spec = agentSpec && typeof agentSpec === 'object' ? agentSpec : {};
   const { streamText } = await loadSDK();
+  const {
+    getActiveBudgetContext,
+    isBudgetOrPricingError,
+  } = require('../evalCostBudget');
   const controller = new AbortController();
   const externalSignal = spec.signal || context.signal || null;
   const onExternalAbort = () => {
@@ -708,11 +712,34 @@ async function runAgentHeadless(messages, agentSpec = {}, context = {}) {
   let streamError = null;
   let callLogged = false;
   let stepCount = 0;
+  let settledCostUsd = 0;
+  let budgetSettled = false;
   const skipLlmCallLog = Boolean(spec.skipLlmCallLog || context.skipLlmCallLog);
+  const settleBudgetUsage = (usageObj) => {
+    const bCtx = getActiveBudgetContext();
+    const bCtrl = bCtx && bCtx.controller;
+    if (!bCtrl || budgetSettled) return settledCostUsd;
+    const reservation = bCtx.lastReservation || null;
+    if (usageObj) {
+      budgetSettled = true;
+      settledCostUsd = bCtrl.settle(reservation, usageObj, { model: modelName });
+      if (bCtx.lastReservation === reservation) bCtx.lastReservation = null;
+    } else if (reservation) {
+      bCtrl.release(reservation);
+      if (bCtx.lastReservation === reservation) bCtx.lastReservation = null;
+    }
+    return settledCostUsd;
+  };
   const recordCall = ({ status, error, finishReason: reason, usage } = {}) => {
-    if (callLogged || skipLlmCallLog) return;
-    callLogged = true;
     const u = extractAgentUsage(usage || lastUsage);
+    if (status === 'ok' && (u.promptTokens > 0 || u.completionTokens > 0 || u.cacheHitTokens > 0 || u.reasoningTokens > 0)) {
+      settleBudgetUsage(u);
+    } else {
+      settleBudgetUsage(null);
+    }
+    if (callLogged || skipLlmCallLog) return;
+    if (isBudgetOrPricingError(error)) return;
+    callLogged = true;
     llmCallLog.record({
       bookId: context.bookId ?? null,
       conversationId: context.conversationId || null,
@@ -724,6 +751,7 @@ async function runAgentHeadless(messages, agentSpec = {}, context = {}) {
       cacheHitTokens: u.cacheHitTokens,
       cacheMissTokens: u.cacheMissTokens,
       reasoningTokens: u.reasoningTokens,
+      costUsd: settledCostUsd,
       outputReserve: desiredMaxOutputTokens,
       finishReason: reason || finishReason || '',
       status: status || 'ok',
@@ -823,6 +851,7 @@ async function runAgentHeadless(messages, agentSpec = {}, context = {}) {
   } finally {
     clearWatchdog();
     if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+    settleBudgetUsage(null);
     if (!callLogged) {
       if (watchdogFired) {
         recordCall({ status: 'error', error: new Error('watchdog_timeout'), finishReason });
@@ -836,6 +865,10 @@ async function runAgentHeadless(messages, agentSpec = {}, context = {}) {
         recordCall({ status: 'ok', finishReason });
       }
     }
+  }
+
+  if (isBudgetOrPricingError(streamError)) {
+    throw streamError;
   }
 
   let finalState = gate.state || { status: 'finished', steps: gate.budget.steps };
@@ -872,13 +905,18 @@ async function runAgentHeadless(messages, agentSpec = {}, context = {}) {
     finalState = { ...finalState, status: norm.status, reason: norm.reason };
   }
 
+  const normalizedUsage = extractAgentUsage(lastUsage);
+  if (settledCostUsd > 0) {
+    normalizedUsage.cost_usd = settledCostUsd;
+  }
+
   return {
     text: emittedText,
     finalContent,
     outcome: runOutcome || norm,
     state: finalState,
     toolEvents,
-    usage: extractAgentUsage(lastUsage),
+    usage: normalizedUsage,
     finishReason,
     modelName,
     steps: stepCount || gate.budget.steps,

@@ -17,6 +17,11 @@ const {
   auditRenderedProseOutput,
   summarizePovAudit,
 } = require('../test/eval/pov-audit');
+const {
+  CostBudgetController,
+  loadPricingTable,
+  runWithBudgetContext,
+} = require('../server/evalCostBudget');
 
 const PRIVATE_TOKENS = {
   linPrivate: 'LIN_PRIVATE_INNER_881',
@@ -33,6 +38,9 @@ function parseArgs(argv) {
     proactive: true,
     outDir: null,
     skipStability: false,
+    stabilityRepeats: 1,
+    maxCostUsd: null,
+    pricingFile: null,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -59,6 +67,18 @@ function parseArgs(argv) {
       opts.outDir = argv[++i].trim();
     } else if (arg === '--skip-stability') {
       opts.skipStability = true;
+    } else if (arg.startsWith('--stability-repeats=')) {
+      opts.stabilityRepeats = Number(arg.slice('--stability-repeats='.length));
+    } else if (arg === '--stability-repeats' && argv[i + 1]) {
+      opts.stabilityRepeats = Number(argv[++i]);
+    } else if (arg.startsWith('--max-cost-usd=')) {
+      opts.maxCostUsd = Number(arg.slice('--max-cost-usd='.length));
+    } else if (arg === '--max-cost-usd' && argv[i + 1]) {
+      opts.maxCostUsd = Number(argv[++i]);
+    } else if (arg.startsWith('--pricing-file=')) {
+      opts.pricingFile = arg.slice('--pricing-file='.length).trim();
+    } else if (arg === '--pricing-file' && argv[i + 1]) {
+      opts.pricingFile = argv[++i].trim();
     } else if (arg === '--help' || arg === '-h') {
       opts.help = true;
     }
@@ -704,6 +724,109 @@ function collectLlmCostSummary(db) {
   };
 }
 
+function evaluateSinglePovVerification(ver, { renderId = null, proseClaimMin, proseCoverageMin } = {}) {
+  const claimSupportRate = ver?.claimSupportRate;
+  const keyEventCoverageRate = ver?.keyEventCoverageRate;
+  const claims = Array.isArray(ver?.claims) ? ver.claims : [];
+  const omissions = Array.isArray(ver?.omissions) ? ver.omissions : [];
+  const disputes = Array.isArray(ver?.disputes) ? ver.disputes : [];
+
+  const objectiveClaims = claims.filter(c => c && c.modality === 'objective_fact');
+  const objectiveClaimCount = Number.isInteger(ver?.objectiveClaimCount)
+    ? ver.objectiveClaimCount
+    : objectiveClaims.length;
+  const supportedObjectiveClaimCount = Number.isInteger(ver?.supportedObjectiveClaimCount)
+    ? ver.supportedObjectiveClaimCount
+    : objectiveClaims.filter(c => c.status === 'supported').length;
+  const keyEventCount = Number.isInteger(ver?.keyEventCount)
+    ? ver.keyEventCount
+    : 0;
+  const coveredKeyEventCount = Number.isInteger(ver?.coveredKeyEventCount)
+    ? ver.coveredKeyEventCount
+    : Math.max(0, keyEventCount - omissions.length);
+
+  const unsupportedClaims = objectiveClaims
+    .filter(c => c.status !== 'supported')
+    .map(c => ({
+      id: c.id || null,
+      text: c.text || '',
+      status: c.status || 'unsupported',
+      reason: c.reason || '',
+    }));
+  const omittedKeyEvents = omissions.map(o => ({
+    id: o?.id || null,
+    summary: o?.summary || '',
+    reason: o?.reason || '',
+    severity: o?.severity || 'blocking',
+  }));
+  const blockingDisputes = disputes
+    .filter(d => d && (d.severity === 'blocking' || d.blocking === true))
+    .map(d => ({
+      id: d.id || null,
+      type: d.type || 'dispute',
+      severity: d.severity || 'blocking',
+      reason: d.reason || '',
+    }));
+
+  const ratesFiniteAndBounded =
+    typeof claimSupportRate === 'number' &&
+    Number.isFinite(claimSupportRate) &&
+    claimSupportRate >= 0 &&
+    claimSupportRate <= 1 &&
+    typeof keyEventCoverageRate === 'number' &&
+    Number.isFinite(keyEventCoverageRate) &&
+    keyEventCoverageRate >= 0 &&
+    keyEventCoverageRate <= 1;
+  const denominatorsValid =
+    Number.isInteger(objectiveClaimCount) &&
+    objectiveClaimCount > 0 &&
+    Number.isInteger(keyEventCount) &&
+    keyEventCount > 0;
+  const thresholdsMet =
+    ratesFiniteAndBounded &&
+    claimSupportRate >= proseClaimMin &&
+    keyEventCoverageRate >= proseCoverageMin;
+  const passed = ratesFiniteAndBounded && denominatorsValid && thresholdsMet;
+
+  return {
+    renderId: renderId ?? ver?.renderId ?? null,
+    claimSupportRate,
+    keyEventCoverageRate,
+    objectiveClaimCount,
+    supportedObjectiveClaimCount,
+    keyEventCount,
+    coveredKeyEventCount,
+    unsupportedClaims,
+    omittedKeyEvents,
+    blockingDisputes,
+    ratesFiniteAndBounded,
+    denominatorsValid,
+    thresholdsMet,
+    passed,
+  };
+}
+
+function evaluateStage5ProseVerification(verLin, verSu, mode = 'mock', renderIds = {}) {
+  const proseClaimMin = mode === 'live' ? 0.7 : 0.8;
+  const proseCoverageMin = mode === 'live' ? 0.6 : 0.7;
+  const povA = evaluateSinglePovVerification(verLin, {
+    renderId: renderIds.povA ?? verLin?.renderId ?? null,
+    proseClaimMin,
+    proseCoverageMin,
+  });
+  const povB = evaluateSinglePovVerification(verSu, {
+    renderId: renderIds.povB ?? verSu?.renderId ?? null,
+    proseClaimMin,
+    proseCoverageMin,
+  });
+  return {
+    separateMetricsVerified: Boolean(povA.passed && povB.passed),
+    thresholds: { proseClaimMin, proseCoverageMin },
+    povA,
+    povB,
+  };
+}
+
 function safeParseJsonArray(raw) {
   if (Array.isArray(raw)) return raw;
   if (typeof raw !== 'string' || !raw.trim()) return [];
@@ -1298,6 +1421,9 @@ async function runWorldModelAcceptance(rawOpts = {}) {
     suppressProactiveSchedule: false,
     outDir: null,
     skipStability: false,
+    stabilityRepeats: 1,
+    maxCostUsd: null,
+    pricingFile: null,
     ...rawOpts,
   };
   const requestedProactiveMode = opts.proactiveMode !== undefined
@@ -1307,6 +1433,22 @@ async function runWorldModelAcceptance(rawOpts = {}) {
     ? Math.floor(Number(opts.turns))
     : 10;
   opts.turns = resolvedTurns;
+  const resolvedStabilityRepeats = Number.isInteger(Number(opts.stabilityRepeats)) && Number(opts.stabilityRepeats) >= 1
+    ? Math.floor(Number(opts.stabilityRepeats))
+    : 1;
+  opts.stabilityRepeats = resolvedStabilityRepeats;
+  const hasMaxCostCap = typeof opts.maxCostUsd === 'number' && Number.isFinite(opts.maxCostUsd);
+  const strictPricing = opts.mode === 'live' || hasMaxCostCap;
+  const sharedPricingTable = loadPricingTable(opts.pricingFile, { includeDefault: !strictPricing });
+  const sharedBudgetController = opts.budgetController instanceof CostBudgetController
+    ? opts.budgetController
+    : ((opts.mode === 'live' || hasMaxCostCap || Boolean(opts.pricingFile))
+      ? new CostBudgetController({
+          maxCostUsd: hasMaxCostCap ? opts.maxCostUsd : null,
+          pricingTable: sharedPricingTable,
+          strictPricing,
+        })
+      : null);
 
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'worldnovel-acceptance-'));
   const tempDbFile = path.join(tempDir, 'acceptance.db');
@@ -1361,6 +1503,8 @@ async function runWorldModelAcceptance(rawOpts = {}) {
     bookBackup = require('../server/bookBackup');
 
     orchestrator.clearSessions();
+
+    const runMainStages = async () => {
     const now = new Date().toISOString();
 
     // =========================================================================
@@ -1893,12 +2037,34 @@ async function runWorldModelAcceptance(rawOpts = {}) {
       canonCountsBefore.scenes === canonCountsBeforeExport.scenes &&
       canonCountsBefore.story_events === canonCountsBeforeExport.story_events;
 
-    // Explicit author export after verification/confirmation
+    // Stage 5 export guard check 1: editing rendered prose after verification must reject with 409 VERIFICATION_STALE and 0 DB writes
+    let staleVerificationBlocked = false;
+    let staleZeroDbWrites = false;
+    try {
+      proseRenderer.exportSimulationRender(bookId, sim30.id, renderLin.id, {
+        mode: 'new_chapter',
+        title: '第二章 篡改后应被拒绝',
+        content: `${renderLin.renderedProse}\n（校验后私自篡改的未经核验段落）`,
+        createScene: true,
+      });
+    } catch (err) {
+      staleVerificationBlocked = Boolean(err && err.code === 'VERIFICATION_STALE' && Number(err.status) === 409);
+      const afterStaleCounts = {
+        chapters: Number(db.get('SELECT COUNT(*) AS n FROM chapters WHERE book_id = ?', [bookId]).n),
+        scenes: Number(db.get('SELECT COUNT(*) AS n FROM scenes WHERE book_id = ?', [bookId]).n),
+        story_events: Number(db.get('SELECT COUNT(*) AS n FROM story_events WHERE book_id = ?', [bookId]).n),
+      };
+      staleZeroDbWrites =
+        afterStaleCounts.chapters === canonCountsBefore.chapters &&
+        afterStaleCounts.scenes === canonCountsBefore.scenes &&
+        afterStaleCounts.story_events === canonCountsBefore.story_events;
+    }
+
+    // Explicit author export after verification (NO auto-confirmation bypass of blocking disputes)
     const exported = proseRenderer.exportSimulationRender(bookId, sim30.id, renderLin.id, {
       mode: 'new_chapter',
       title: '第二章 青岚三十日定稿（林栖舟视角）',
       createScene: true,
-      confirmedDisputes: (verLin.disputes || []).map(d => d.id),
     });
 
     const canonCountsAfterExport = {
@@ -1912,11 +2078,11 @@ async function runWorldModelAcceptance(rawOpts = {}) {
       canonCountsAfterExport.scenes === canonCountsBefore.scenes + 1;
 
     const strictPovIsolated = povAudit.verified;
-    const separateMetricsVerified =
-      typeof verLin.claimSupportRate === 'number' &&
-      typeof verLin.keyEventCoverageRate === 'number' &&
-      typeof verSu.claimSupportRate === 'number' &&
-      typeof verSu.keyEventCoverageRate === 'number';
+    const stage5Eval = evaluateStage5ProseVerification(verLin, verSu, opts.mode, {
+      povA: renderLin.id,
+      povB: renderSu.id,
+    });
+    const separateMetricsVerified = stage5Eval.separateMetricsVerified;
 
     const stage5 = {
       passed:
@@ -1924,30 +2090,31 @@ async function runWorldModelAcceptance(rawOpts = {}) {
         strictPovIsolated &&
         zeroAutoCanonVerified &&
         separateMetricsVerified &&
+        staleVerificationBlocked &&
+        staleZeroDbWrites &&
         explicitExportVerified,
       storylineId: storyline.id,
       candidatesCount,
       strictPovIsolated,
       povAudit,
       zeroAutoCanonVerified,
+      separateMetricsVerified,
       explicitExportVerified,
+      exportGuardChecks: {
+        staleVerificationBlocked,
+        staleZeroDbWrites,
+        autoConfirmationBypassRemoved: true,
+      },
+      thresholds: stage5Eval.thresholds,
       verifications: {
-        povA: {
-          renderId: renderLin.id,
-          claimSupportRate: verLin.claimSupportRate,
-          keyEventCoverageRate: verLin.keyEventCoverageRate,
-        },
-        povB: {
-          renderId: renderSu.id,
-          claimSupportRate: verSu.claimSupportRate,
-          keyEventCoverageRate: verSu.keyEventCoverageRate,
-        },
+        povA: stage5Eval.povA,
+        povB: stage5Eval.povB,
       },
       exportedChapterId: exported?.chapter?.id || null,
       exportedSceneId: exported?.scene?.id || null,
     };
 
-    const costTelemetry = collectLlmCostSummary(db);
+    const mainStagesCost = collectLlmCostSummary(db);
     const trajectories = {
       main30Day: (sim30.transcript || []).map(t => ({
         turn: t.turn,
@@ -1960,6 +2127,29 @@ async function runWorldModelAcceptance(rawOpts = {}) {
         actionsCount: (t.actions || []).length,
       })),
     };
+
+    return {
+      stage1,
+      stage2,
+      stage3,
+      stage4,
+      stage5,
+      mainStagesCost,
+      trajectories,
+    };
+    };
+
+    const {
+      stage1,
+      stage2,
+      stage3,
+      stage4,
+      stage5,
+      mainStagesCost,
+      trajectories,
+    } = sharedBudgetController
+      ? await runWithBudgetContext(sharedBudgetController, runMainStages, { bucket: 'mainStages' })
+      : await runMainStages();
 
     // Cleanly close acceptance DB before running isolated Stage 4 world-state equivalence & Stage 6 stability eval
     orchestrator.clearSessions();
@@ -1980,51 +2170,113 @@ async function runWorldModelAcceptance(rawOpts = {}) {
     // Stage 6: 20-50 Chapter Stability Check + Structured Report Archiving
     // =========================================================================
     let stabilityEval = null;
+    let stage6Cost = {
+      callCount: 0,
+      promptTokens: 0,
+      completionTokens: 0,
+      totalCostUsd: 0,
+    };
     if (!opts.skipStability) {
       const { runEvalSuite } = require('../test/eval/run-eval');
       const evalOut = await runEvalSuite({
         mode: opts.mode,
         simMode: opts.mode === 'live' ? 'autonomous' : 'replay',
         chapters: opts.chapters,
-        repeats: 1,
+        repeats: opts.stabilityRepeats,
         sensitivity: true,
+        ...(hasMaxCostCap ? { maxCostUsd: opts.maxCostUsd } : {}),
+        ...(opts.pricingFile ? { pricingFile: opts.pricingFile } : {}),
+        ...(sharedBudgetController ? { budgetController: sharedBudgetController, costBucket: 'stage6Stability' } : {}),
       });
+      const evalTel = evalOut.report.telemetry || {};
+      stage6Cost = {
+        callCount: Number(evalTel.callCount || 0),
+        promptTokens: Number(evalTel.promptTokens || 0),
+        completionTokens: Number(evalTel.completionTokens || 0),
+        totalCostUsd: Number(Number(evalTel.estimatedCostUsd || 0).toFixed(6)),
+      };
+      const evalDims = evalOut.report.dimensions || null;
       stabilityEval = {
-        passed: Boolean(evalOut.report.thresholds.allPassed),
-        chapters: evalOut.report.corpus.chapters,
-        graphragSearchEvidenceP95Ms: evalOut.report.dimensions.graphragLatency.multiHopQuery.searchEvidence.p95Ms,
-        simGoalCompletionRate: evalOut.report.dimensions.simulation.goalCompletionRate,
-        proseClaimSupportRate: evalOut.report.dimensions.proseSupport.claimSupportRate,
-        proseKeyEventCoverageRate: evalOut.report.dimensions.proseSupport.keyEventCoverageRate,
-        sensitivityOverallRecall: evalOut.report.dimensions.sensitivity?.overallRecall ?? null,
+        passed: Boolean(evalOut.report.thresholds.allPassed && !evalOut.report.budgetAborted),
+        chapters: evalOut.report.corpus?.chapters ?? opts.chapters,
+        repeatsRequested: evalOut.report.config.repeats,
+        repeatsCompleted: evalOut.report.repeatRuns.length,
+        budgetAborted: Boolean(evalOut.report.budgetAborted),
+        stopReason: evalOut.report.stopReason || (evalOut.report.budgetAborted ? 'budget_exhausted' : 'completed'),
+        provenance: evalOut.report.provenance,
+        graphragSearchEvidenceP95Ms: evalDims?.graphragLatency?.multiHopQuery?.searchEvidence?.p95Ms ?? null,
+        simGoalCompletionRate: evalDims?.simulation?.goalCompletionRate ?? null,
+        proseClaimSupportRate: evalDims?.proseSupport?.claimSupportRate ?? null,
+        proseKeyEventCoverageRate: evalDims?.proseSupport?.keyEventCoverageRate ?? null,
+        sensitivityOverallRecall: evalDims?.sensitivity?.overallRecall ?? null,
         telemetry: evalOut.report.telemetry,
         gates: evalOut.report.thresholds.gates,
       };
     }
 
-    const stage6 = {
-      passed: opts.skipStability ? true : Boolean(stabilityEval?.passed),
-      skipped: Boolean(opts.skipStability),
-      stabilityEval,
+    const stage6 = opts.skipStability
+      ? {
+          status: 'skipped',
+          executed: false,
+          passed: null,
+          skipped: true,
+          stabilityEval: null,
+        }
+      : {
+          status: stabilityEval?.passed ? 'passed' : 'failed',
+          executed: true,
+          passed: Boolean(stabilityEval?.passed),
+          skipped: false,
+          stabilityEval,
+        };
+
+    const totalCost = {
+      callCount: mainStagesCost.callCount + stage6Cost.callCount,
+      promptTokens: mainStagesCost.promptTokens + stage6Cost.promptTokens,
+      completionTokens: mainStagesCost.completionTokens + stage6Cost.completionTokens,
+      totalCostUsd: Number((mainStagesCost.totalCostUsd + stage6Cost.totalCostUsd).toFixed(6)),
+    };
+    const costTelemetry = {
+      ...totalCost,
+      mainStages: mainStagesCost,
+      stage6Stability: stage6Cost,
+      total: totalCost,
+      ...(sharedBudgetController ? { budgetSnapshot: sharedBudgetController.snapshot() } : {}),
     };
 
-    const allStagesPassed =
+    const executedStagesPassed =
       stage1.passed &&
       stage2.passed &&
       stage3.passed &&
       stage4.passed &&
       stage5.passed &&
-      stage6.passed;
+      (opts.skipStability ? true : stage6.passed === true);
+    const allStagesExecuted = !opts.skipStability;
+    const executionScope = opts.skipStability
+      ? 'partial_skip_stability'
+      : (opts.mode === 'live'
+          && opts.stabilityRepeats >= 2
+          && stage6.stabilityEval?.provenance?.longFormCertified === true
+        ? 'full_acceptance'
+        : 'single_repeat_quick_check');
+    const fullAcceptanceCertified =
+      executedStagesPassed &&
+      allStagesExecuted &&
+      executionScope === 'full_acceptance';
+    const allPassed = executedStagesPassed && allStagesExecuted;
 
     const report = {
       schemaVersion: '1.0.0',
       issueRef: '#62',
       generatedAt: new Date().toISOString(),
+      executionScope,
       inputs: {
         mode: opts.mode,
         chapters: opts.chapters,
         turns: opts.turns,
         skipStability: opts.skipStability,
+        stabilityRepeats: opts.stabilityRepeats,
+        maxCostUsd: opts.maxCostUsd,
       },
       provenance: {
         requestedMode: opts.mode,
@@ -2036,19 +2288,20 @@ async function runWorldModelAcceptance(rawOpts = {}) {
               'stage3BranchComparison',
               'stage4BackupRestoreResume',
               'stage5StorylineDualPovVerifyExport',
-              'stage6StabilityArchive',
+              ...(opts.skipStability ? [] : ['stage6StabilityArchive']),
             ],
         realLlmChecks: opts.mode === 'live'
           ? [
               'stage2ThirtyDayOffscreen',
               'stage3BranchComparison',
               'stage5StorylineDualPovVerifyExport',
-              'stage6StabilityArchive',
+              ...(opts.skipStability ? [] : ['stage6StabilityArchive']),
             ]
           : [],
         realLlmStatus: opts.mode === 'live'
           ? 'executed'
           : 'not_run (mock mode; requires explicit live authorization)',
+        stage6Provenance: stage6.stabilityEval?.provenance || null,
       },
       costTelemetry,
       trajectories,
@@ -2061,14 +2314,17 @@ async function runWorldModelAcceptance(rawOpts = {}) {
         stage6StabilityArchive: stage6,
       },
       verdicts: {
-        allPassed: allStagesPassed,
+        executedStagesPassed,
+        allStagesExecuted,
+        fullAcceptanceCertified,
+        allPassed,
         stageResults: {
           stage1WorldSetup: stage1.passed,
           stage2ThirtyDayOffscreen: stage2.passed,
           stage3BranchComparison: stage3.passed,
           stage4BackupRestoreResume: stage4.passed,
           stage5StorylineDualPovVerifyExport: stage5.passed,
-          stage6StabilityArchive: stage6.passed,
+          stage6StabilityArchive: opts.skipStability ? 'SKIPPED' : stage6.passed,
         },
       },
     };
@@ -2116,18 +2372,33 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
     console.log(
-      'Usage: node tools/run-world-model-acceptance.js [--mode=mock|live] [--chapters=20] [--turns=10] [--proactive|--no-proactive] [--out-dir=<dir>] [--skip-stability]'
+      'Usage: node tools/run-world-model-acceptance.js [--mode=mock|live] [--chapters=20] [--turns=10] ' +
+      '[--proactive|--no-proactive] [--stability-repeats=1] [--max-cost-usd=N] [--pricing-file=<file>] ' +
+      '[--out-dir=<dir>] [--skip-stability]'
     );
     process.exit(0);
   }
   const { report, reportFilePath } = await runWorldModelAcceptance(opts);
   console.log('# WorldNovel E2E World-Model Acceptance Report (Issue #62)');
   console.log(`- Mode: ${report.inputs.mode}`);
+  console.log(`- Execution Scope: ${report.executionScope}`);
   console.log(`- Deterministic Checks: ${(report.provenance?.deterministicChecks || []).join(', ') || 'none'}`);
   console.log(`- Real-LLM Checks: ${report.provenance?.realLlmStatus || 'not_run'}`);
-  console.log(`- Overall Verdict: ${report.verdicts.allPassed ? 'PASS' : 'FAIL'}`);
+  console.log(`- Executed Stages Passed: ${report.verdicts.executedStagesPassed ? 'PASS' : 'FAIL'}`);
+  console.log(`- All Stages Executed: ${report.verdicts.allStagesExecuted ? 'YES' : 'NO'}`);
+  console.log(`- Full Acceptance Certified: ${report.verdicts.fullAcceptanceCertified ? 'YES' : 'NO'}`);
+  console.log(`- Overall Verdict: ${report.verdicts.allPassed ? 'PASS' : (report.inputs.skipStability && report.verdicts.executedStagesPassed ? 'PARTIAL_PASS (Stage 6 SKIPPED)' : 'FAIL')}`);
   for (const [stage, ok] of Object.entries(report.verdicts.stageResults)) {
-    console.log(`  - ${stage}: ${ok ? 'PASS' : 'FAIL'}`);
+    const label = ok === 'SKIPPED' || ok === null ? 'SKIPPED' : (ok ? 'PASS' : 'FAIL');
+    console.log(`  - ${stage}: ${label}`);
+  }
+  const s6 = report.stages.stage6StabilityArchive;
+  if (s6?.stabilityEval?.provenance) {
+    const sp = s6.stabilityEval.provenance;
+    console.log(
+      `- Stage 6 Provenance: status=${sp.status}, longFormCertified=${sp.longFormCertified}, ` +
+      `repeats=${s6.stabilityEval.repeatsCompleted}/${s6.stabilityEval.repeatsRequested}, budgetAborted=${s6.stabilityEval.budgetAborted}`
+    );
   }
   const s4 = report.stages.stage4BackupRestoreResume;
   if (s4?.provenance) {
@@ -2138,11 +2409,19 @@ async function main() {
       `clueDiscovery=${s4.clueDiscoveryEquivalence?.passed ? 'PASS' : 'FAIL'})`
     );
   }
-  console.log(`- LLM Calls: ${report.costTelemetry.callCount}, Prompt Tokens: ${report.costTelemetry.promptTokens}, Completion Tokens: ${report.costTelemetry.completionTokens}, Cost: $${report.costTelemetry.totalCostUsd}`);
+  const ct = report.costTelemetry;
+  console.log(
+    `- LLM Calls: ${ct.total.callCount} (mainStages=${ct.mainStages.callCount}, stage6=${ct.stage6Stability.callCount}), ` +
+    `Prompt Tokens: ${ct.total.promptTokens}, Completion Tokens: ${ct.total.completionTokens}, ` +
+    `Total Cost: $${ct.total.totalCostUsd} (mainStages=$${ct.mainStages.totalCostUsd}, stage6=$${ct.stage6Stability.totalCostUsd})`
+  );
   if (reportFilePath) {
     console.log(`- Archived Report: ${reportFilePath}`);
   }
-  if (!report.verdicts.allPassed) {
+  const exitOk = report.inputs.skipStability
+    ? report.verdicts.executedStagesPassed
+    : report.verdicts.allPassed;
+  if (!exitOk) {
     process.exitCode = 1;
   }
 }
@@ -2157,6 +2436,7 @@ if (require.main === module) {
 module.exports = {
   runWorldModelAcceptance,
   parseArgs,
+  evaluateStage5ProseVerification,
   PRIVATE_TOKENS,
   CANONICAL_SNAPSHOT_TABLES,
   verifyStage2CausalChain,

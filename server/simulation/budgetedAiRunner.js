@@ -3,7 +3,13 @@
 // finishReason / truncation inspection, and mandatory llmCallLog.record on both success and failure.
 const llm = require('../llm');
 const llmCallLog = require('../llmCallLog');
+const contextBudget = require('../contextBudget');
 const modelInfo = require('../modelInfo');
+const {
+  getActiveBudgetController,
+  runWithBudgetContext,
+  isBudgetOrPricingError,
+} = require('../evalCostBudget');
 const { getModel, PROVIDER_NAME } = require('../agent/model');
 const { loadSDK } = require('../agent/sdk');
 const { buildModelOptions } = require('../runtime/model-options');
@@ -146,8 +152,25 @@ async function runBudgetedGenerateText(opts = {}) {
   }
 
   const startedAt = Date.now();
+  const budgetController = getActiveBudgetController();
+  let budgetReservation = null;
+  let settledCostUsd = 0;
   try {
-    const result = await sdk.generateText(generateOpts);
+    if (budgetController) {
+      const promptEst = Array.isArray(messages)
+        ? contextBudget.estimateMessagesTokens(messages)
+        : contextBudget.estimateTokens(String(prompt == null ? '' : prompt));
+      const systemEst = system ? contextBudget.estimateTokens(String(system)) : 0;
+      budgetReservation = budgetController.reserve({
+        model: modelName,
+        promptTokens: promptEst + systemEst,
+        maxOutputTokens,
+        scope,
+      });
+    }
+    const result = budgetController
+      ? await runWithBudgetContext(budgetController, () => sdk.generateText(generateOpts), { skipFetchReservation: true })
+      : await sdk.generateText(generateOpts);
     const durationMs = Date.now() - startedAt;
     const text = String(result?.text || '');
     const finishReason = llmCallLog.sanitizeFinishReason(
@@ -156,6 +179,9 @@ async function runBudgetedGenerateText(opts = {}) {
     const truncated = finishReason === 'length';
     const usage = extractAiUsage(result?.usage || result?.totalUsage);
     const reasoningTokens = usage.reasoningTokens;
+    if (budgetController && budgetReservation) {
+      settledCostUsd = budgetController.settle(budgetReservation, usage);
+    }
 
     llmCallLog.record({
       bookId,
@@ -169,6 +195,7 @@ async function runBudgetedGenerateText(opts = {}) {
       cacheHitTokens: usage.cacheHitTokens,
       cacheMissTokens: usage.cacheMissTokens,
       reasoningTokens,
+      costUsd: settledCostUsd,
       outputReserve: maxOutputTokens,
       finishReason,
       truncated,
@@ -182,12 +209,19 @@ async function runBudgetedGenerateText(opts = {}) {
       truncated,
       usage,
       reasoningTokens,
+      costUsd: settledCostUsd,
       modelName,
       baseUrl: baseUrl || '',
       maxOutputTokens,
       providerOptions: generateOpts.providerOptions || null,
     };
   } catch (err) {
+    if (budgetController && budgetReservation) {
+      budgetController.release(budgetReservation);
+    }
+    if (isBudgetOrPricingError(err)) {
+      throw err;
+    }
     const durationMs = Date.now() - startedAt;
     const errFinishReason = llmCallLog.sanitizeFinishReason(
       (err && (err.finishReason || (err.evidence && err.evidence.finishReason))) || ''

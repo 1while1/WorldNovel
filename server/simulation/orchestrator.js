@@ -3036,10 +3036,56 @@ function executeSimulationLoop(session, {
     }
 
     if (!result) {
+      const {
+        getActiveBudgetController,
+        isBudgetOrPricingError,
+      } = require('../evalCostBudget');
+      const activeEvalBudget = getActiveBudgetController();
       const effectiveSpec = runner === runAgentHeadless
         ? { ...(spec || {}), maxOutputTokens: resolvedOutputReserve, skipLlmCallLog: true }
         : { ...(spec || {}), maxOutputTokens: resolvedOutputReserve };
-      result = await runner(messages, effectiveSpec, ctx);
+      // When runner === runAgentHeadless, createAgentFetch / runAgentHeadless already
+      // reserves and settles on activeEvalBudget; avoid double-counting here.
+      let customRunnerReservation = null;
+      if (activeEvalBudget && runner !== runAgentHeadless) {
+        const customModel = spec?.modelOverride?.model
+          || (typeof spec?.modelOverride === 'string' ? spec.modelOverride : '')
+          || (activeEvalBudget.strictPricing ? (llm.llmConfig().model || '') : 'mock-deterministic');
+        customRunnerReservation = activeEvalBudget.reserve({
+          model: customModel,
+          promptTokens: estimatedPromptTokens,
+          maxOutputTokens: resolvedOutputReserve,
+          scope: `sim:${spec?.role || 'simulation'}`,
+        });
+      }
+      try {
+        result = await runner(messages, effectiveSpec, ctx);
+        if (activeEvalBudget && customRunnerReservation) {
+          const settled = activeEvalBudget.settle(
+            customRunnerReservation,
+            result?.usage || {},
+            { recordedCostUsd: Number(result?.usage?.cost_usd || 0) }
+          );
+          if (result && typeof result === 'object') {
+            if (!result.usage || typeof result.usage !== 'object') result.usage = {};
+            if (!(Number(result.usage.cost_usd) > 0) && settled > 0) {
+              result.usage.cost_usd = settled;
+            }
+          }
+        }
+      } catch (err) {
+        if (activeEvalBudget && customRunnerReservation) {
+          activeEvalBudget.release(customRunnerReservation);
+        }
+        if (isBudgetOrPricingError(err)) {
+          throw err;
+        }
+        throw err;
+      } finally {
+        if (activeEvalBudget && customRunnerReservation) {
+          activeEvalBudget.release(customRunnerReservation);
+        }
+      }
     }
 
     const durationMs = Date.now() - callStart;
