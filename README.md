@@ -11,29 +11,31 @@
 
 Long stories outgrow a chat window. Earlier events fall out of context, character details drift, and world rules become difficult to track. WorldNovel brings an editor, a tool-using AI assistant, and local story memory into the same workspace so the author can keep control of the story.
 
-The longer-term goal is an author-directed story world with bounded character autonomy. The current application provides writing, planning and memory tools; autonomous world simulation is a future goal.
+The goal is an author-directed story world with bounded character autonomy. On `dev`, the application combines writing, planning, and hybrid story memory with a shipped world-model engine: author-directed multi-agent BDI simulation, POV epistemic isolation, a world clock, and offscreen character evolution, all staged through explicit proposal review before touching canon.
 
 ## Features
 
-- **AI agent workflows:** separate discussion and execution modes, task-specific tools, and proposals for reviewing story changes.
-- **Local story memory:** chapter chunking, local embedding inference, same-book retrieval, and a budgeted context pipeline.
-- **Story knowledge:** manage books, volumes, chapters, characters, worldbuilding, outlines and an auditable story-event ledger.
+- **AI agent workflows:** separate discussion and execution modes, tiered task-specific tools, and proposals for reviewing story changes.
+- **Local story memory & hybrid retrieval:** chapter chunking, local embedding inference, SQLite FTS5 lexical search, structured queries, persistent CSR GraphRAG PPR, and a water-filling budgeted context pipeline.
+- **Story knowledge & world model:** manage books, volumes, chapters, characters, structured world ontology and declarative rules, bi-temporal scenes, timeline branches, outlines, and an auditable story-event ledger.
+- **Multi-agent simulation & epistemic isolation:** author-directed BDI character rehearsals with POV epistemic isolation, Second-Order Theory of Mind (ToM) tracking, disclosure gating, world clock adjudication, offscreen evolution, and prose rendering with fact verification—all proposal-gated.
 - **Bring your own key:** configure OpenAI-compatible providers and switch models without a hosted WorldNovel account.
 - **Writing workbench:** chapter editing, streaming conversations, cancellation and interrupted-run recovery, focus mode and keyboard shortcuts.
-- **Story-world overview:** a floating-island visualization of your books and their structure, with a list fallback. This is a navigation view, not a character simulator.
-- **Local persistence:** one SQLite database file, a single-instance lock and automatic backups.
+- **Story-world overview:** a floating-island visualization of your books and their structure, with a list fallback. The start page is a navigation view; multi-agent simulation runs inside the World Studio workbench.
+- **Local persistence:** one SQLite database file (`node:sqlite` `DatabaseSync` with WAL + FTS5), a single-instance lock, and automatic backups.
 
 ## Architecture
 
 ```text
 Author
-  └─ React writing studio
+  └─ React writing studio & World Studio
        └─ Node.js / Express API
             ├─ Agent + context pipeline → OpenAI-compatible LLM provider
-            └─ Story knowledge + local RAG → SQLite + local embeddings
+            ├─ World model + multi-agent simulation → proposal-gated story ledger
+            └─ Story knowledge + hybrid RAG → SQLite (node:sqlite WAL + FTS5) + local embeddings
 ```
 
-React 19 and Vite provide the frontend; Express 5 and sql.js provide the backend and persistence. Local retrieval uses Hugging Face Transformers.js and cosine search.
+React 19 and Vite provide the frontend; Express 5 and Node.js built-in `node:sqlite` (`DatabaseSync` with WAL) provide the backend and persistence. Local hybrid retrieval combines Hugging Face Transformers.js dense vectors, SQLite FTS5 lexical search, structured search, and persistent GraphRAG PPR.
 
 ## Why local-first?
 
@@ -84,7 +86,7 @@ On bash/zsh, use `NOVEL_DB_FILE="$(mktemp -d)/qa.db" npm test` for the backend t
 - Improve first-run guidance for model configuration and memory indexing.
 - Provide English application UI alongside Chinese.
 - Strengthen long-context retrieval and consistency evaluation.
-- Explore author-directed worlds and bounded character autonomy.
+- Refine author-directed multi-agent simulation workflows, world-studio ergonomics, and long-horizon evaluation coverage.
 
 Roadmap entries describe planned work, not current capabilities.
 
@@ -96,6 +98,6 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md
 
 ## Project origin and license
 
-WorldNovel continues the Plotforge writing tools with 13 sanitized earlier commits retained for code review and rollback. Commit IDs changed during sanitization; the private development repository and its records were not imported. Existing application architecture and internal names are retained. Start with [AGENTS.md](AGENTS.md), [architecture](docs/architecture.md), [project history](docs/project-history.md), and [CHANGELOG.md](CHANGELOG.md).
+WorldNovel continues the Plotforge writing tools with 13 sanitized earlier commits retained for code review and rollback. Commit IDs changed during sanitization; the private development repository and its records were not imported. Existing application architecture and internal names are retained. Start with [AGENTS.md](AGENTS.md), [architecture](docs/architecture.md), the [Technical Wiki](docs/wiki/README.md) (or open the offline interactive viewer [`docs/wiki/index.html`](docs/wiki/index.html)), [project history](docs/project-history.md), and [CHANGELOG.md](CHANGELOG.md).
 
 [MIT](LICENSE). Existing copyright notices are preserved.

@@ -23,10 +23,10 @@ WorldNovel (世界小说系统) is a local-first writing environment with an AI 
 | Context assembly | `server/context/`, `server/context/providers/scene.js`, `server/contextBudget.js` |
 | Local retrieval & evidence | `server/vector/`, `server/evidence/`, `server/routes/evidence.js` |
 | Conversations and compression | `server/conversations/` |
-| Story state, ontology & proposals | `server/domain/`, `server/resources/`, `server/routes/world.js`, `server/routes/ledger.js` |
+| Story state, ontology & proposals | `server/domain/`, `server/resources/`, `server/routes/world.js`, `server/routes/ledger.js`, `server/routes/relations.js` |
 | Scenes, branches & epistemic isolation | `server/routes/scenes.js`, `server/routes/branches.js`, `server/routes/epistemic.js` |
-| Multi-agent simulation | `server/simulation/`, `server/routes/simulation.js` |
-| World Studio frontend panels | `frontend/lib/world-model-api.js`, `frontend/components/DirectorSimulationPanel.jsx`, `frontend/components/CausalTimelinePanel.jsx`, `frontend/components/WorldWorkbenchPanel.jsx`, `frontend/components/WorldOntologyPanel.jsx`, `frontend/components/ScenesBranchesPanel.jsx`, `frontend/components/EpistemicInspectorPanel.jsx`, `frontend/components/ConsistencyVerifierPanel.jsx`, `frontend/components/RelationMap.jsx` |
+| Multi-agent simulation & offscreen evolution | `server/simulation/`, `server/routes/simulation.js`, `server/routes/offscreen.js` |
+| World Studio frontend panels | `frontend/lib/world-model-api.js`, `frontend/components/DirectorSimulationPanel.jsx`, `frontend/components/SimulationControlPanel.jsx`, `frontend/components/SimulationPreviewDiffPanel.jsx`, `frontend/components/StorylinePlannerSection.jsx`, `frontend/components/ProseFactVerificationSection.jsx`, `frontend/components/OffscreenEvolutionPanel.jsx`, `frontend/components/ProposalReviewWorkspace.jsx`, `frontend/components/CausalTimelinePanel.jsx`, `frontend/components/WorldWorkbenchPanel.jsx`, `frontend/components/WorldOntologyPanel.jsx`, `frontend/components/CustomGuardEditor.jsx`, `frontend/components/ScenesBranchesPanel.jsx`, `frontend/components/EpistemicInspectorPanel.jsx`, `frontend/components/EpistemicPropagationSection.jsx`, `frontend/components/CharacterWorldbuildingSection.jsx`, `frontend/components/ConsistencyVerifierPanel.jsx`, `frontend/components/RelationMap.jsx` |
 | Style tooling | `server/style/`, `tools/distill/` |
 | Schema changes | `server/migrations/`, `test/db-migrations.test.js` |
 | Long-form evaluation harness | `test/eval/` |
@@ -45,4 +45,4 @@ WorldNovel (世界小说系统) is a local-first writing environment with an AI 
 
 Use Node.js 24.x and the lockfile. Set a temporary `NOVEL_DB_FILE` before `npm test`. Run `npm run eval -- --fail-on-regression` for the standalone 30–50 chapter synthetic world-model benchmark (it creates and cleans up its own temporary SQLite DB). Frontend validation is `npm run test:fe -- --no-file-parallelism`, `npx biome check frontend`, and `npm run build`. Use focused tests for the changed behavior; perform a browser smoke check for UI behavior changes. Never start services on an existing user's application port.
 
-Read [the architecture](docs/architecture.md), [project history](docs/project-history.md), [contributing guide](CONTRIBUTING.md), and [security policy](SECURITY.md) for additional context.
+Read [the architecture](docs/architecture.md), [the technical wiki](docs/wiki/README.md) (offline interactive viewer: [`docs/wiki/index.html`](docs/wiki/index.html)), [project history](docs/project-history.md), [contributing guide](CONTRIBUTING.md), and [security policy](SECURITY.md) for additional context.

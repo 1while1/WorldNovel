@@ -687,7 +687,7 @@
 
         <div class="diagram-card">
           <div class="diagram-caption"><span>图 1 · WorldNovel 全栈分层与核心请求数据流</span><span>SVG · 离线矢量图</span></div>
-          <svg class="arch-svg" viewBox="0 0 860 310" xmlns="http://www.w3.org/2000/svg">
+          <svg class="arch-svg" viewBox="0 0 860 310" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="WorldNovel 全栈分层与核心请求数据流架构图">
             <defs>
               <marker id="arr1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                 <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)" />
@@ -749,20 +749,20 @@
           <li>监听端口后异步执行：<code>vector/embed.warmUp()</code>、<code>backfillMissingIndexes()</code>（补定稿章节向量）与 <code>domain/backfill.resumeInterrupted()</code>。</li>
         </ol>
 
-        <h3 id="sec-01-migrations">SQLite 迁移 <code>001</code>–<code>052</code> 演进概览 <a class="anchor-btn" href="#sec-01-migrations" data-copy="#sec-01-migrations">#</a></h3>
+        <h3 id="sec-01-migrations">SQLite 迁移 <code>001</code>–<code>052</code> 演进概览（全部 51 个迁移文件） <a class="anchor-btn" href="#sec-01-migrations" data-copy="#sec-01-migrations">#</a></h3>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>阶段</th><th>迁移范围</th><th>核心新增表 / 列</th></tr></thead>
+            <thead><tr><th>阶段</th><th>迁移范围</th><th>迁移文件全清单</th><th>核心新增表 / 列</th></tr></thead>
             <tbody>
-              <tr><td><strong>Phase A</strong></td><td><code>001</code>–<code>004</code></td><td><code>story_events</code>, <code>story_event_changes</code>, <code>character_state_values</code>, <code>character_relations</code>, <code>event_proposals</code>, <code>story_threads</code>, <code>proposal_revisions</code>, <code>chapter_extraction_runs</code></td></tr>
-              <tr><td><strong>Phase B</strong></td><td><code>005</code>–<code>017</code></td><td><code>model_info</code>, <code>llm_calls</code>, <code>chat_actions</code>, <code>backfill_jobs</code>, 卷/书摘要 <code>stale</code> 传播列, <code>messages.tools_json</code>/<code>source</code></td></tr>
-              <tr><td><strong>Phase C</strong></td><td><code>018</code>–<code>023</code></td><td><code>ai_style_samples</code>, <code>style_packs</code>, <code>style_rules</code>, <code>style_samples</code>, <code>book_style_packs</code>, <code>corpus_sources</code>, <code>corpus_docs</code>, <code>distill_jobs</code>（注：无 <code>022</code>）</td></tr>
-              <tr><td><strong>Phase D</strong></td><td><code>024</code>–<code>033</code></td><td><code>chapters.revision</code>, <code>chapter_recycle</code>, <code>agent_runs</code>, <code>conversations</code>, <code>conversation_summaries</code>, <code>planning_notes</code>, <code>handoffs</code>, <code>proposal_discards</code>, <code>run_read_evidence</code>, q8 嵌入升级</td></tr>
-              <tr><td><strong>Phase E</strong></td><td><code>034</code>–<code>036</code></td><td><code>world_entities</code>, <code>entity_field_definitions</code>, <code>entity_state_values</code>, <code>world_rules</code>, <code>scenes</code>, <code>timeline_branches</code>, <code>branch_event_tombstones</code>, <code>event_causal_edges</code></td></tr>
-              <tr><td><strong>Phase F</strong></td><td><code>037</code>–<code>041</code></td><td><code>event_witnesses</code>, <code>character_beliefs</code>（双时态版本化）, <code>evidence_fts</code>（FTS5）, <code>simulation_sessions</code>, <code>simulation_turns</code>, 提案本体暂存</td></tr>
-              <tr><td><strong>Phase G</strong></td><td><code>042</code>–<code>046</code></td><td><code>world_entity_links</code>, 二阶 ToM 台账, <code>simulation_character_states</code>, <code>simulation_renders</code>, <code>graph_nodes/edges/meta</code>, <code>character_mental_states</code>, <code>character_commitments</code></td></tr>
-              <tr><td><strong>Phase H</strong></td><td><code>047</code>–<code>049</code></td><td><code>world_clocks</code>, <code>scheduled_events</code>, <code>action_execution_snapshots</code>, <code>causal_propagation_runs</code>, <code>epistemic_transmissions</code>, <code>offscreen_*</code>, <code>simulation_checkpoints/action_ledger/llm_cassettes</code>, <code>simulation_storylines</code>, <code>simulation_render_verifications</code></td></tr>
-              <tr><td><strong>Phase I</strong></td><td><code>050</code>–<code>052</code></td><td><code>model_info.max_output_tokens</code>, <code>llm_calls.truncated/error_code</code>, <code>simulation_sessions.offscreen_enabled</code>, <code>start_world_day/days_per_turn/protagonist_id/protagonist_location_id/present_character_ids_json</code></td></tr>
+              <tr><td><strong>Phase A</strong></td><td><code>001</code>–<code>004</code></td><td><code>001-character-hub.js</code>, <code>002-relock-pending.js</code>, <code>003-proposal-governance.js</code>, <code>004-ledger-repair.js</code></td><td><code>story_events</code>, <code>story_event_changes</code>, <code>character_state_values</code>, <code>character_relations</code>, <code>event_proposals</code>, <code>story_threads</code>, <code>proposal_revisions</code>, <code>chapter_extraction_runs</code></td></tr>
+              <tr><td><strong>Phase B</strong></td><td><code>005</code>–<code>017</code></td><td><code>005-llm-observability.js</code>, <code>006-llm-call-parts.js</code>, <code>007-llm-call-schema.js</code>, <code>008-messages-book-index.js</code>, <code>009-chapter-versions-fk.js</code>, <code>010-polish-history-fk.js</code>, <code>011-chat-actions-persistence.js</code>, <code>012-volume-summary-propagation.js</code>, <code>013-backfill-jobs-persistence.js</code>, <code>014-book-summary-propagation.js</code>, <code>015-message-tools-persistence.js</code>, <code>016-chat-actions-lifecycle.js</code>, <code>017-message-source.js</code></td><td><code>model_info</code>, <code>llm_calls</code>, <code>chat_actions</code>, <code>backfill_jobs</code>, 卷/书摘要 <code>stale</code> 传播列, <code>messages.tools_json</code>/<code>source</code></td></tr>
+              <tr><td><strong>Phase C</strong></td><td><code>018</code>–<code>023</code></td><td><code>018-ai-style-samples.js</code>, <code>019-style-packs.js</code>, <code>020-style-rules-general.js</code>, <code>021-writer-cards.js</code>, <code>023-corpus-tables.js</code></td><td><code>ai_style_samples</code>, <code>style_packs</code>, <code>style_rules</code>, <code>style_samples</code>, <code>book_style_packs</code>, <code>corpus_sources</code>, <code>corpus_docs</code>, <code>distill_jobs</code>（注：无 <code>022</code>）</td></tr>
+              <tr><td><strong>Phase D</strong></td><td><code>024</code>–<code>033</code></td><td><code>024-chapter-revision.js</code>, <code>025-chapter-recycle.js</code>, <code>026-agent-runs.js</code>, <code>027-action-recovery.js</code>, <code>028-conversations.js</code>, <code>029-planning-handoffs.js</code>, <code>030-proposal-discard-ledger.js</code>, <code>031-llm-call-conversations.js</code>, <code>032-read-evidence.js</code>, <code>033-embedding-runtime-q8.js</code></td><td><code>chapters.revision</code>, <code>chapter_recycle</code>, <code>agent_runs</code>, <code>conversations</code>, <code>conversation_summaries</code>, <code>planning_notes</code>, <code>handoffs</code>, <code>proposal_discards</code>, <code>run_read_evidence</code>, q8 嵌入升级</td></tr>
+              <tr><td><strong>Phase E</strong></td><td><code>034</code>–<code>036</code></td><td><code>034-entity-event-ontology.js</code>, <code>035-core-fk-indexes.js</code>, <code>036-bitemporal-scenes-branches.js</code></td><td><code>world_entities</code>, <code>entity_field_definitions</code>, <code>entity_state_values</code>, <code>world_rules</code>, <code>scenes</code>, <code>timeline_branches</code>, <code>branch_event_tombstones</code>, <code>event_causal_edges</code></td></tr>
+              <tr><td><strong>Phase F</strong></td><td><code>037</code>–<code>041</code></td><td><code>037-epistemic-beliefs.js</code>, <code>038-hybrid-rag-fts5.js</code>, <code>039-simulation-sessions.js</code>, <code>040-temporal-belief-versioning.js</code>, <code>041-proposal-ontology-staging.js</code></td><td><code>event_witnesses</code>, <code>character_beliefs</code>（双时态版本化）, <code>evidence_fts</code>（FTS5）, <code>simulation_sessions</code>, <code>simulation_turns</code>, 提案本体暂存</td></tr>
+              <tr><td><strong>Phase G</strong></td><td><code>042</code>–<code>046</code></td><td><code>042-world-entity-links.js</code>, <code>043-epistemic-ledger-and-tom.js</code>, <code>044-simulation-bdi-beats-renders.js</code>, <code>045-persistent-graph-cache.js</code>, <code>046-character-setup-mental-state-proactive.js</code></td><td><code>world_entity_links</code>, 二阶 ToM 台账, <code>simulation_character_states</code>, <code>simulation_renders</code>, <code>graph_nodes/edges/meta</code>, <code>character_mental_states</code>, <code>character_commitments</code></td></tr>
+              <tr><td><strong>Phase H</strong></td><td><code>047</code>–<code>049</code></td><td><code>047-world-clock-adjudication-causality.js</code>, <code>048-social-propagation-offscreen-longrun.js</code>, <code>049-simulation-storylines-and-verifications.js</code></td><td><code>world_clocks</code>, <code>scheduled_events</code>, <code>action_execution_snapshots</code>, <code>causal_propagation_runs</code>, <code>epistemic_transmissions</code>, <code>offscreen_*</code>, <code>simulation_checkpoints/action_ledger/llm_cassettes</code>, <code>simulation_storylines</code>, <code>simulation_render_verifications</code></td></tr>
+              <tr><td><strong>Phase I</strong></td><td><code>050</code>–<code>052</code></td><td><code>050-token-budget-observability.js</code>, <code>051-simulation-offscreen-enabled.js</code>, <code>052-simulation-world-state-persistence.js</code></td><td><code>model_info.max_output_tokens</code>, <code>llm_calls.truncated/error_code</code>, <code>simulation_sessions.offscreen_enabled</code>, <code>start_world_day/days_per_turn/protagonist_id/protagonist_location_id/present_character_ids_json</code></td></tr>
             </tbody>
           </table>
         </div>
@@ -778,6 +778,7 @@ NOVEL_DB_FILE=/tmp/wn-test.db npm test          # 运行后端全量 node:test �
 npm run test:fe -- --no-file-parallelism        # 运行前端 Vitest 套件
 npx biome check frontend                        # 前端 Biome 格式化与 Lint 检查
 npm run eval -- --fail-on-regression            # 30–50 章世界模型离线基准评测
+npm run test:e2e                                # 运行端到端自动化测试 (tools/e2e-test.js)
 npm run test:acceptance                         # 端到端 6 阶段严格验收</code></pre>
         </div>
       </section>
@@ -824,7 +825,7 @@ npm run test:acceptance                         # 端到端 6 阶段严格验收
 
         <div class="diagram-card">
           <div class="diagram-caption"><span>图 2 · 世界模型事件溯源、规则校验、分支叠加与认知隔离管线</span><span>SVG · 离线矢量图</span></div>
-          <svg class="arch-svg" viewBox="0 0 860 250" xmlns="http://www.w3.org/2000/svg">
+          <svg class="arch-svg" viewBox="0 0 860 250" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="世界模型事件溯源、规则校验、分支叠加与认知隔离管线图">
             <defs>
               <marker id="arr2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                 <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--teal)" />
@@ -909,7 +910,7 @@ npm run test:acceptance                         # 端到端 6 阶段严格验收
 
         <div class="diagram-card">
           <div class="diagram-caption"><span>图 3 · 多智能体推演回合主循环与成稿验证闭环</span><span>SVG · 离线矢量图</span></div>
-          <svg class="arch-svg" viewBox="0 0 860 220" xmlns="http://www.w3.org/2000/svg">
+          <svg class="arch-svg" viewBox="0 0 860 220" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="多智能体推演回合主循环与成稿验证闭环流程图">
             <defs>
               <marker id="arr3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                 <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--purple)" />
@@ -980,7 +981,7 @@ npm run test:acceptance                         # 端到端 6 阶段严格验收
 
         <div class="diagram-card">
           <div class="diagram-caption"><span>图 4 · Hybrid GraphRAG 检索与 Wave 1–3 Token Budget 水漫灌架构</span><span>SVG · 离线矢量图</span></div>
-          <svg class="arch-svg" viewBox="0 0 860 235" xmlns="http://www.w3.org/2000/svg">
+          <svg class="arch-svg" viewBox="0 0 860 235" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Hybrid GraphRAG 检索与 Wave 1 至 3 Token Budget 水漫灌架构图">
             <defs>
               <marker id="arr4" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                 <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--amber)" />
@@ -1202,7 +1203,25 @@ npm run test:acceptance                         # 端到端 6 阶段严格验收
         { method: 'GET', path: '/api/books/:bookId/evidence/anchors/:anchor', file: 'server/routes/evidence.js', desc: '解析任意证据锚点（章节/人物/实体/信念/事件等）' },
         { method: 'POST', path: '/api/books/:bookId/chapters/:id/extract-proposals', file: 'server/routes/chapters.js', desc: '触发单章两阶段自动事实抽取' },
         { method: 'POST', path: '/api/books/:bookId/chapters/:id/verify-consistency', file: 'server/routes/chapters.js', desc: '执行章节 Tier 1 + Tier 2 一致性核验' },
-        { method: 'POST', path: '/api/books/recycle-bin/restore', file: 'server/routes/books.js', desc: '从 v1–v5 备份文件整册恢复全书数据' }
+        { method: 'POST', path: '/api/books/recycle-bin/restore', file: 'server/routes/books.js', desc: '从 v1–v5 备份文件整册恢复全书数据' },
+        { method: 'GET', path: '/api/books/:bookId/health', file: 'server/routes/health.js', desc: '查询单书一致性、索引与摘要健康度概览' },
+        { method: 'GET', path: '/api/books/:bookId/volumes', file: 'server/routes/volumes.js', desc: '查询与管理分卷列表、排序及卷摘要状态' },
+        { method: 'POST', path: '/api/books/:bookId/chapters/:id/polish', file: 'server/routes/polish.js', desc: '执行章节润色并查询润色历史记录' },
+        { method: 'GET', path: '/api/books/:bookId/state', file: 'server/routes/state.js', desc: '读写书级结构化状态面板与设定字段' },
+        { method: 'GET', path: '/api/books/:bookId/characters', file: 'server/routes/characters.js', desc: '管理角色档案、上下文与角色世界观配置' },
+        { method: 'POST', path: '/api/books/:bookId/characters/:characterId/advisor/sessions', file: 'server/routes/advisor.js', desc: '启动角色顾问深度访谈与后续追问会话' },
+        { method: 'GET', path: '/api/books/:bookId/scenes', file: 'server/routes/scenes.js', desc: '管理双时态场景（叙事序、故事时间与 POV）' },
+        { method: 'GET', path: '/api/books/:bookId/relations', file: 'server/routes/relations.js', desc: '查询与维护人物定向关系类型与关系图谱' },
+        { method: 'GET', path: '/api/books/:bookId/sidebar-preferences', file: 'server/routes/sidebar.js', desc: '读写写作台侧边栏偏好与模块可见性配置' },
+        { method: 'GET', path: '/api/books/:bookId/outline/timeline', file: 'server/routes/outline.js', desc: '获取大纲时间线、填补空缺与张力评审' },
+        { method: 'GET', path: '/api/start/worlds', file: 'server/routes/start.js', desc: '获取启动页 3D 浮空岛书库视图与流式引导' },
+        { method: 'POST', path: '/api/style-lab/detect', file: 'server/routes/styleLab.js', desc: '文风检测、样本库、文风包与作家卡绑定管理' },
+        { method: 'GET', path: '/api/settings', file: 'server/routes/settings.js', desc: '管理 LLM 服务商、Model Profiles 与连通性测试' },
+        { method: 'POST', path: '/api/persistence/flush', file: 'server/routes/persistence.js', desc: '强制将 SQLite 缓冲改动显式落盘' },
+        { method: 'GET', path: '/api/runs/:id/read-evidence', file: 'server/routes/runs.js', desc: '查询运行状态、SSE 事件回放与已读证据记录' },
+        { method: 'GET', path: '/api/conversations', file: 'server/routes/conversations.js', desc: '多会话列表、消息历史、压缩与上下文还原' },
+        { method: 'GET', path: '/api/resources', file: 'server/routes/resources.js', desc: '受控只读资源目录查询（与 Agent 只读工具同源）' },
+        { method: 'POST', path: '/api/handoffs', file: 'server/routes/handoffs.js', desc: '管理规划笔记（/api/planning-notes）与显式交接草案' }
       ];
 
       /* 2. Toast Utility */

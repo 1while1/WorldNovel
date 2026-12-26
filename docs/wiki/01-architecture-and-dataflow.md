@@ -69,12 +69,12 @@ WorldNovel 采用 **单机本地优先（Local-First）全栈架构**：前端�
 - **迁移前自动备份与外键核验**：若库文件已存在，执行新迁移前先 `PRAGMA wal_checkpoint(TRUNCATE)` 并备份至同级 `backups/` 目录；标记 `disableForeignKeys` 的表重建迁移在 `finally` 中重新开启外键并执行 `PRAGMA foreign_key_check`。
 - **关键索引自愈（`CRITICAL_INDEXES`）**：每次启动核查 14 个核心索引（覆盖 `messages`、`embeddings`、`story_events`、`llm_calls`、`chapters`、`story_event_changes` 等），缺失时自动补建。
 
-| 演进阶段 | 迁移范围 | 代表迁移文件 | 核心新增表 / 列与能力 |
+| 演进阶段 | 迁移范围 | 迁移文件全清单 | 核心新增表 / 列与能力 |
 | --- | --- | --- | --- |
-| **Phase A：人物中枢与提案治理** | `001`–`004` | `001-character-hub.js`, `003-proposal-governance.js` | `character_aliases`, `state_field_definitions`, `relation_type_definitions`, `story_events`, `story_event_changes`, `character_state_values`, `character_relations`, `event_proposals`, `event_proposal_changes`, `story_threads`, `advisor_*`, `projection_watermarks`, `tool_audit_logs`, `proposal_revisions`, `chapter_extraction_runs` |
-| **Phase B：LLM 可观测性与会话持久化** | `005`–`017` | `005-llm-observability.js`, `011-chat-actions-persistence.js`, `013-backfill-jobs-persistence.js`, `016-chat-actions-lifecycle.js` | `model_info`, `llm_calls`（含 `parts_json`/`schema_tokens`）, `chat_actions`, `backfill_jobs`, 卷/书摘要 `stale` 传播列, `messages.tools_json`/`source`, 外键重建 |
-| **Phase C：文风工坊与作家卡** | `018`–`023` | `018-ai-style-samples.js`, `019-style-packs.js`, `021-writer-cards.js`, `023-corpus-tables.js` | `ai_style_samples`, `style_packs`, `style_rules`, `style_samples`, `book_style_packs`, `corpus_sources`, `corpus_docs`, `distill_jobs`（注：无 `022`） |
-| **Phase D：Agent 运行时、多会话与证据** | `024`–`033` | `024-chapter-revision.js`, `025-chapter-recycle.js`, `026-agent-runs.js`, `028-conversations.js`, `029-planning-handoffs.js`, `032-read-evidence.js`, `033-embedding-runtime-q8.js` | `chapters.revision`, `chapter_recycle`, `agent_runs`, `agent_run_events`, `conversations`, `conversation_summaries`, `planning_notes`, `handoffs`, `proposal_discards`, `run_read_evidence`, q8 嵌入运行时升级 |
+| **Phase A：人物中枢与提案治理** | `001`–`004` | `001-character-hub.js`, `002-relock-pending.js`, `003-proposal-governance.js`, `004-ledger-repair.js` | `character_aliases`, `state_field_definitions`, `relation_type_definitions`, `story_events`, `story_event_changes`, `character_state_values`, `character_relations`, `event_proposals`, `event_proposal_changes`, `story_threads`, `advisor_*`, `projection_watermarks`, `tool_audit_logs`, `proposal_revisions`, `chapter_extraction_runs` |
+| **Phase B：LLM 可观测性与会话持久化** | `005`–`017` | `005-llm-observability.js`, `006-llm-call-parts.js`, `007-llm-call-schema.js`, `008-messages-book-index.js`, `009-chapter-versions-fk.js`, `010-polish-history-fk.js`, `011-chat-actions-persistence.js`, `012-volume-summary-propagation.js`, `013-backfill-jobs-persistence.js`, `014-book-summary-propagation.js`, `015-message-tools-persistence.js`, `016-chat-actions-lifecycle.js`, `017-message-source.js` | `model_info`, `llm_calls`（含 `parts_json`/`schema_tokens`）, `chat_actions`, `backfill_jobs`, 卷/书摘要 `stale` 传播列, `messages.tools_json`/`source`, 外键重建 |
+| **Phase C：文风工坊与作家卡** | `018`–`023` | `018-ai-style-samples.js`, `019-style-packs.js`, `020-style-rules-general.js`, `021-writer-cards.js`, `023-corpus-tables.js` | `ai_style_samples`, `style_packs`, `style_rules`, `style_samples`, `book_style_packs`, `corpus_sources`, `corpus_docs`, `distill_jobs`（注：无 `022`） |
+| **Phase D：Agent 运行时、多会话与证据** | `024`–`033` | `024-chapter-revision.js`, `025-chapter-recycle.js`, `026-agent-runs.js`, `027-action-recovery.js`, `028-conversations.js`, `029-planning-handoffs.js`, `030-proposal-discard-ledger.js`, `031-llm-call-conversations.js`, `032-read-evidence.js`, `033-embedding-runtime-q8.js` | `chapters.revision`, `chapter_recycle`, `agent_runs`, `agent_run_events`, `conversations`, `conversation_summaries`, `planning_notes`, `handoffs`, `proposal_discards`, `run_read_evidence`, q8 嵌入运行时升级 |
 | **Phase E：世界本体、双时态与分支** | `034`–`036` | `034-entity-event-ontology.js`, `035-core-fk-indexes.js`, `036-bitemporal-scenes-branches.js` | `world_entities`, `entity_field_definitions`, `entity_state_values`, `world_rules`, `scenes`, `timeline_branches`, `branch_event_tombstones`, `event_causal_edges` |
 | **Phase F：认知隔离、FTS5 与推演底座** | `037`–`041` | `037-epistemic-beliefs.js`, `038-hybrid-rag-fts5.js`, `039-simulation-sessions.js`, `040-temporal-belief-versioning.js`, `041-proposal-ontology-staging.js` | `event_witnesses`, `character_beliefs`（含双时态版本化）, `evidence_fts`（FTS5 虚表）, `simulation_sessions`, `simulation_turns`, 提案本体暂存字段 |
 | **Phase G：多对多图谱、二阶 ToM 与 BDI** | `042`–`046` | `042-world-entity-links.js`, `043-epistemic-ledger-and-tom.js`, `044-simulation-bdi-beats-renders.js`, `045-persistent-graph-cache.js`, `046-character-setup-mental-state-proactive.js` | `world_entity_links`, 信念/见证事件溯源与二阶 ToM, `simulation_character_states`, `simulation_renders`, `graph_nodes`/`graph_edges`/`graph_meta`, `character_worldbuilding_profiles`, `character_mental_states`, `character_commitments`, `character_plan_revisions`, `simulation_counterfactual_diffs` |
@@ -106,7 +106,7 @@ WorldNovel 采用 **单机本地优先（Local-First）全栈架构**：前端�
 | --- | --- | --- |
 | `/api/health` | `server/app.js` | 服务与 SQLite 持久化健康检查（返回 `db.getPersistenceStatus()`） |
 | `/api/persistence` | `server/routes/persistence.js` | `POST /flush` 强制落盘 |
-| `/api/books` | `server/routes/books.js` 等 20 个路由模块 | 书库、卷章、人物、台账、世界本体、场景、分支、认知、离屏、证据、推演、写作聊天 |
+| `/api/books` | 20 个书内路由模块：`server/routes/books.js`, `server/routes/health.js`, `server/routes/chapters.js`, `server/routes/volumes.js`, `server/routes/polish.js`, `server/routes/state.js`, `server/routes/characters.js`, `server/routes/advisor.js`, `server/routes/ledger.js`, `server/routes/scenes.js`, `server/routes/branches.js`, `server/routes/relations.js`, `server/routes/epistemic.js`, `server/routes/offscreen.js`, `server/routes/evidence.js`, `server/routes/sidebar.js`, `server/routes/world.js`, `server/routes/outline.js`, `server/routes/chat.js`, `server/routes/simulation.js` | 书库与回收站、书级健康度、卷章与润色、书级状态、人物与顾问、事件台账、场景、分支、关系、认知隔离、离屏演化、混合证据、侧栏偏好、世界本体、大纲、写作流、多智能体推演 |
 | `/api/agent` | `server/routes/agent.js` | 全局 Agent 对话、工具列表与确认卡恢复 |
 | `/api/conversations` | `server/routes/conversations.js` | 多会话管理、消息历史、压缩与还原 |
 | `/api/runs` | `server/routes/runs.js` | 运行状态查询、SSE 事件回放与已读证据（`read-evidence`） |
@@ -152,8 +152,9 @@ NOVEL_DB_FILE=/tmp/worldnovel-mig.db npm run test:db
 npm run test:fe -- --no-file-parallelism
 npx biome check frontend
 
-# 30–50 章世界模型离线基准评测与端到端严格验收
+# 30–50 章世界模型离线基准评测、端到端冒烟与严格验收
 npm run eval -- --fail-on-regression
+npm run test:e2e
 npm run test:acceptance
 ```
 
