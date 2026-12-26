@@ -2,7 +2,7 @@
 
 > **Status**: Shipped (Phases 1–8 implemented on `dev`, migrations `034-entity-event-ontology.js` through `052-simulation-world-state-persistence.js`).  
 > **Scope**: Author-directed story world model and bounded multi-agent simulation built on WorldNovel's local-first React 19 + Express 5 + built-in `node:sqlite` (`DatabaseSync` with `PRAGMA journal_mode = WAL`) stack.  
-> **Current baseline**: See [Architecture](architecture.md) and [Project history](project-history.md) for system overview and governance boundaries. All canonical story mutations continue to flow exclusively through author-confirmed `event_proposals`.
+> **Current baseline**: See [Architecture](architecture.md), [Technical Wiki](wiki/README.md) (offline interactive viewer: [`docs/wiki/index.html`](wiki/index.html)), and [Project history](project-history.md) for system overview and governance boundaries. All canonical story mutations continue to flow exclusively through author-confirmed `event_proposals`.
 
 ---
 
@@ -14,7 +14,7 @@ WorldNovel declares an author-directed story world with bounded character autono
 
 | Pillar / Subsystem | Shipped State on `dev` | Key Codebase Modules |
 |---|---|---|
-| Storage & persistence | Node.js built-in `node:sqlite` (`DatabaseSync` + WAL) with versioned migrations `001`–`040` and automatic pre-migration backups | `server/db.js`, `server/migrations/index.js`, `server/migrations/034-entity-event-ontology.js`–`040-temporal-belief-versioning.js` |
+| Storage & persistence | Node.js built-in `node:sqlite` (`DatabaseSync` + WAL) with 51 versioned migrations (`001`–`052`, skipping `022`) and automatic pre-migration backups | `server/db.js`, `server/migrations/index.js`, `server/migrations/034-entity-event-ontology.js`–`052-simulation-world-state-persistence.js` |
 | World ontology & rules | Typed `world_entities` (`location`, `faction`, `item`, `rule`, `lore`), `entity_field_definitions`, `entity_state_values`, and declarative `world_rules` (`enum_membership`, `unique_item_owner`, `entity_ref_exists`, `life_status_guard`, `custom_guard`) | `server/domain/worldEntities.js`, `server/domain/worldRules.js`, `server/routes/world.js` |
 | Event ledger & ordering | Expanded `story_event_changes` / `event_proposal_changes` (`character_state`, `relation`, `world_entity_state`, `thread_transition`, `plot_event`), multi-volume historical filtering, bi-temporal replay (`getAsOfState`), and `event_causal_edges` DAG | `server/domain/storyLedger.js`, `server/domain/temporalState.js`, `server/domain/causalGraph.js`, `server/domain/proposals.js`, `server/routes/ledger.js` |
 | Temporal modeling & branches | First-class `scenes` (`story_time_order` vs discourse order), `timeline_branches`, `branch_event_tombstones`, isolated branch replay/diff, and proposal-only branch promotion | `server/domain/scenes.js`, `server/domain/branches.js`, `server/routes/scenes.js`, `server/routes/branches.js` |
@@ -312,7 +312,7 @@ Phase 1: Baseline Fixes + World Ontology + Declarative Rules + Core FK Indexes (
 
 ### 6.1 Forward-Only Additive Migrations
 
-1. **Sequential numbering**: Migrations `034-entity-event-ontology.js` through `046-character-setup-mental-state-proactive.js` are registered in `MIGRATION_FILES` and `MIGRATIONS` in `server/migrations/index.js` and covered by `test/db-migrations.test.js` on isolated `NOVEL_DB_FILE` paths.
+1. **Sequential numbering**: Migrations `034-entity-event-ontology.js` through `052-simulation-world-state-persistence.js` are registered in `MIGRATION_FILES` and `MIGRATIONS` in `server/migrations/index.js` and covered by `test/db-migrations.test.js` on isolated `NOVEL_DB_FILE` paths.
 2. **Non-destructive data preservation**:
    - `034-entity-event-ontology.js` preserves `world_entries` intact and backfills `world_entities` via `legacy_world_entry_id`.
    - `036-bitemporal-scenes-branches.js` adds nullable bi-temporal and branch columns to `story_events` and `event_proposals` so legacy rows fall back to discourse ordering without manual backfill.
@@ -340,7 +340,7 @@ Aligned with [`docs/project-history.md`](project-history.md) ("Code rollback and
 ### 7.1 Codebase Evidence
 
 - `server/db.js` — Built-in `node:sqlite` (`DatabaseSync` + WAL), synchronous transactions, and persistence health telemetry.
-- `server/migrations/index.js`, `034-entity-event-ontology.js` through `046-character-setup-mental-state-proactive.js` — Shipped ontology, FK indexes, bi-temporal scenes/branches/causal edges, epistemic beliefs, FTS5 hybrid RAG, simulation sessions, temporal belief versioning, proposal ontology staging, M2M entity links, epistemic ledger & 2nd-order ToM, BDI/beats/prose renderer, persistent SQLite graph cache, and character worldbuilding setup & cross-session mental state ledger schemas.
+- `server/migrations/index.js`, `034-entity-event-ontology.js` through `052-simulation-world-state-persistence.js` — Shipped ontology, FK indexes, bi-temporal scenes/branches/causal edges, epistemic beliefs, FTS5 hybrid RAG, simulation sessions, temporal belief versioning, proposal ontology staging, M2M entity links, epistemic ledger & 2nd-order ToM, BDI/beats/prose renderer, persistent SQLite graph cache, character worldbuilding setup & cross-session mental state ledger, world clock & causal propagation, offscreen evolution & long-run checkpoints, simulation storylines & prose fact verification, token budget observability, `offscreen_enabled`, and simulation world-state persistence schemas.
 - `server/domain/worldEntities.js`, `server/domain/worldRules.js`, `server/domain/temporalState.js`, `server/domain/scenes.js`, `server/domain/branches.js`, `server/domain/causalGraph.js`, `server/domain/epistemic.js`, `server/domain/disclosureGate.js`, `server/domain/consistencyInvariants.js`, `server/domain/consistencyVerifier.js` — Shipped world-model domain services.
 - `server/evidence/ftsIndex.js`, `server/evidence/graphIndex.js`, `server/evidence/graphRag.js`, `server/evidence/anchors.js`, `server/routes/evidence.js` — Shipped FTS5 lexical index, persistent incremental SQLite graph index & PPR GraphRAG, and 12-prefix POV-scoped anchor resolvers.
 - `test/eval/`, `package.json` (`npm run eval`), `docs/world-model-gaps.md` — Shipped 30–50 chapter synthetic golden evaluation harness (Extraction F1, Tier 1/2 Consistency, 0% POV Leakage, 1,000+ entity GraphRAG latency) and Phase 5–7 gap closure ledger.
