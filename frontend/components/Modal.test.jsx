@@ -60,6 +60,29 @@ afterEach(() => {
 });
 
 describe("Modal 基础件（受控接管既有壳）", () => {
+	it("没有静态遮罩时，关闭再打开仍能填写表单，切换弹窗会替换内容", () => {
+		$("modal-mask").remove();
+		const modal = mountModal({
+			open: true,
+			title: "编辑人物",
+			bodyHTML: '<input id="name" value="星河">',
+			bodyVersion: 1,
+		});
+		expect($("name").value).toBe("星河");
+		act(() => $("modal-cancel").click());
+		modal.rerender({ open: true, bodyVersion: 2 });
+		expect($("name")).not.toBeNull();
+		$("name").value = "小星";
+		modal.rerender({ title: "修改人物" });
+		expect($("name").value).toBe("小星");
+		modal.rerender({
+			bodyHTML: '<textarea id="world"></textarea>',
+			bodyVersion: 3,
+		});
+		expect($("world")).not.toBeNull();
+		expect($("name")).toBeNull();
+	});
+
 	it("T1 打开：mask 去 hidden、title 填充、okText 默认「确定」、children 渲染进 #modal-body", () => {
 		mountModal({
 			open: true,

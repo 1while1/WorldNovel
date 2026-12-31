@@ -50,7 +50,7 @@ export default function Modal(props) {
 	} = props;
 	const [selfOpen, setSelfOpen] = useState(Boolean(open));
 	const prevPropsRef = useRef(props);
-	const bodyRef = useRef(null);
+	const bodyVersions = useRef(new WeakMap());
 
 	if (prevPropsRef.current !== props) {
 		prevPropsRef.current = props;
@@ -102,13 +102,18 @@ export default function Modal(props) {
 		};
 	}, [selfOpen, close]);
 
-	// 命令式 openModal({ bodyHTML }) 每次打开同步写入 HTML，之后不覆写调用方的 DOM 变更
-	// biome-ignore lint/correctness/useExhaustiveDependencies: bodyVersion 显式标记新一轮 openModal 写入，避免重渲染覆写命令式 DOM 变更
-	useLayoutEffect(() => {
-		if (!selfOpen || bodyHTML === undefined) return;
-		const el = bodyRef.current || document.getElementById("modal-body");
-		if (el) el.innerHTML = bodyHTML == null ? "" : String(bodyHTML);
-	}, [selfOpen, bodyVersion]);
+	// Radix Portal 可能晚于父组件的布局 effect 挂载。节点就绪后再写入，
+	// 同一次打开期间重复绑定 ref 时保留用户输入和调用方绑定的事件。
+	const attachBody = useCallback(
+		(el) => {
+			if (!el || bodyHTML === undefined) return;
+			const versions = bodyVersions.current;
+			if (versions.has(el) && versions.get(el) === bodyVersion) return;
+			el.innerHTML = bodyHTML == null ? "" : String(bodyHTML);
+			versions.set(el, bodyVersion);
+		},
+		[bodyHTML, bodyVersion],
+	);
 
 	const handleOk = useCallback(() => {
 		if (typeof onOk !== "function") {
@@ -151,7 +156,7 @@ export default function Modal(props) {
 					</DialogTitle>
 				</DialogHeader>
 				<DialogDescription asChild>
-					<div id="modal-body" ref={bodyRef}>
+					<div id="modal-body" ref={attachBody}>
 						{bodyHTML === undefined ? children : null}
 					</div>
 				</DialogDescription>
