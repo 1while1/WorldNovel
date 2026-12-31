@@ -17,11 +17,11 @@ export function stepHint(args) {
 	return "";
 }
 
-export function ChatStepItem({ event }) {
+export function ChatStepItem({ event, open }) {
 	const label = TOOL_LABELS[event.name] || event.name || "未知操作";
 	const hint = stepHint(event.args);
 	return (
-		<details className="tool-call step">
+		<details className="tool-call step" open={open}>
 			<summary title={`调用工具：${event.name || ""}`}>
 				<span className="step-check" aria-hidden="true">
 					✓

@@ -432,6 +432,7 @@ export function createChatTransport(deps) {
 		// 收尾迁移：live → 正式消息（正常完结 / 用户停止后的部分输出共用一条路，:1224-1254）
 		function commitLive(finalContent, finalReasoning, note) {
 			live.flush(); // 缓冲区里最后几帧的增量必须在换节点前落盘（:1227）
+			const streamView = live.getViewState?.();
 			live.drop(); // ≙ live.remove()（:1228）
 			const content = note
 				? finalContent
@@ -446,6 +447,7 @@ export function createChatTransport(deps) {
 				tools: toolEvents.slice(),
 				actions: actionEvents.slice(),
 				blocks: blocks.slice(),
+				...(streamView && { streamView }),
 				// biome-ignore lint/complexity/useOptionalChain: 逐字移植 legacy :1233 { source: body && body.source }
 				source: (body && body.source) || null,
 			};

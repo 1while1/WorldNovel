@@ -415,18 +415,22 @@ describe("AppRouter A 组：单根 React 路由树 / 11 条路由 / 重定向", 
 
 			// 1. 从书架打开作品
 			const container = await mountRouter("#/");
+			// 此测试直接挂载 AppRouter，补上 App.jsx 外层的布局类。
+			container.classList.add("app-shell");
 			expect(document.body.dataset.activeRoute).toBe("shelf");
 			expect(window.getComputedStyle(byId("page-book")).display).toBe("none");
 
 			await navigate("#/book/7");
 			expect(calls.bookShell.at(-1)).toBe("7");
 			expect(activeRouteKind()).toBe("book");
+			expect(window.getComputedStyle(container).minHeight).toMatch(/^0(px)?$/);
 			expect(document.body.dataset.activeRoute).toBe("book");
 			expect(byId("page-book").classList.contains("hidden")).toBe(false);
 			expect(window.getComputedStyle(byId("page-book")).display).toBe("flex");
 
 			// 2. 返回书架后写作页被 CSS 规则隐藏，再进入作品恢复可见
 			await navigate("#/");
+			expect(window.getComputedStyle(container).minHeight).toBe("100vh");
 			expect(activeRouteKind()).toBe("shelf");
 			expect(document.body.dataset.activeRoute).toBe("shelf");
 			expect(

@@ -47,6 +47,7 @@ function normalizeMessage(m) {
 		tools: m.tools || [],
 		actions: m.actions || [],
 		blocks: m.blocks || [],
+		streamView: m.streamView,
 		note: m.note == null ? null : m.note,
 		source: m.source || null,
 	};
@@ -92,6 +93,7 @@ export function useChatTransport(opts) {
 			flush: () => route("flush", []),
 			getText: () => (entry.handle ? entry.handle.getText() : ""),
 			getReasoning: () => (entry.handle ? entry.handle.getReasoning() : ""),
+			getViewState: () => entry.handle?.getViewState() ?? {},
 			drop: () => {
 				entry.dropped = true;
 				entry.handle = null;
@@ -232,7 +234,7 @@ export function useChatTransport(opts) {
 	let liveNode = null;
 	if (typing != null) {
 		liveNode = createElement("div", { className: "typing" }, typing);
-	} else if (live) {
+	} else if (live && liveEntryRef.current) {
 		liveNode = createElement(ChatLiveBubble, {
 			key: live.key,
 			apiRef: liveApi.current,

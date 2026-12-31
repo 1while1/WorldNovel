@@ -45,6 +45,36 @@ afterEach(() => {
 });
 
 describe("T5 ChatMessageList（legacy 行号锚点）", () => {
+	it("流结束保留全文、展开的工具和思考状态，确认卡不移到正文后或重复显示", () => {
+		const action = { id: "pending-1", name: "append_chapter", args: {} };
+		const tool = { name: "search", result: "ok" };
+		const reply = {
+			id: "live-2",
+			role: "assistant",
+			content: "山风吹过林间。".repeat(100),
+			reasoning: "已核对",
+			tools: [tool, tool],
+			blocks: [
+				{ kind: "tool", payload: tool },
+				{ kind: "action", payload: action },
+				{ kind: "tool", payload: tool },
+			],
+			streamView: { reasoningOpen: true, toolsOpen: [false, true] },
+		};
+		render({ messages: [reply], pendingActions: [action] });
+		const row = messages()[0];
+		expect(row.querySelector(".msg-bubble").textContent).toBe(reply.content);
+		expect(row.querySelector(".clamped")).toBeNull();
+		expect(row.querySelector(".msg-reasoning").open).toBe(true);
+		expect(
+			[...row.querySelectorAll(".tool-call")].map((el) => el.open),
+		).toEqual([false, true]);
+		expect(host.querySelectorAll(".msg-action")).toHaveLength(1);
+		expect(
+			row.querySelector(".tool-call + .msg-action + .tool-call + .msg-bubble"),
+		).not.toBeNull();
+	});
+
 	it("T5-1 角色行：根类/角色文案/msg-archive/来源标签（:875-886、:855-869）", () => {
 		render({
 			messages: [
