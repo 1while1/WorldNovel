@@ -184,6 +184,26 @@ export function ChatLiveBubble({
 				// ≙ liveReasoningBody.textContent（:1387）
 				return reasoningRef.current ? reasoningRef.current.textContent : "";
 			},
+			getViewState() {
+				const row = bubbleRef.current?.parentElement;
+				const rect = bubbleRef.current?.getBoundingClientRect();
+				const viewport = scrollRef.current?.getBoundingClientRect?.();
+				return {
+					textTop:
+						rect &&
+						viewport &&
+						rect.top < viewport.bottom &&
+						rect.bottom > viewport.top
+							? rect.top
+							: null,
+					reasoningOpen: detRef.current?.open ?? true,
+					retrievalOpen: !!row?.querySelector(".msg-retrieval")?.open,
+					toolsOpen: Array.from(
+						row?.querySelectorAll(":scope > .tool-call") ?? [],
+						(el) => el.open,
+					),
+				};
+			},
 			drop() {
 				// ≙ live.remove()：节点卸载由 hook 的 live 槽负责，这里只清缓冲与定时器
 				pendingRef.current.text = "";

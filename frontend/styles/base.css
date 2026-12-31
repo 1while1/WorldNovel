@@ -984,6 +984,10 @@ button.card-item:focus-visible,
 	content-visibility: auto;
 	contain-intrinsic-size: auto 200px;
 }
+/* 流式气泡交接给正式消息时，末条回复必须立即占据真实高度，避免滚动位置被占位高度截断。 */
+.chat-messages > .msg.assistant:last-child {
+	content-visibility: visible;
+}
 .msg.user {
 	align-self: flex-end;
 	align-items: flex-end;

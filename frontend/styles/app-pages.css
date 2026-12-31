@@ -33,6 +33,8 @@ body[data-active-route="book"] > #page-book {
 	min-height: 0;
 	overflow: hidden;
 }
+/* 写作页由 #page-book 占满视口，后面的空路由壳不能再占一屏。 */
+body[data-active-route="book"] .app-shell,
 .studio-route-view[data-route-kind="book"] {
 	min-height: 0;
 }

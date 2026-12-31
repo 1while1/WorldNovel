@@ -6,7 +6,7 @@
 // （等价 legacy appendMsg 末尾 scrollBottom），挂载/消息数变化时置底。
 // 未迁面（如实备案）：S4-04b 交接消息 parseHandoffSource/renderHandoffSource（:1037-1041）已由 S5-7 补齐
 // （下方 handoffInfo／「查看来源讨论」＋`details.msg-handoff-refs`；DOM 序＝legacy 末位追加）。
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { handoffRefsText, parseHandoffSource } from "../lib/chat-handoff.js";
 import {
 	ARCHIVED_PREVIEW_MAX,
@@ -15,7 +15,11 @@ import {
 	parseQuickReplies,
 } from "../lib/chat-render.js";
 import { looksLikeProse } from "../lib/continue-preview.js";
-import { attachBottomFollow, scrollToBottom } from "../lib/scroll-follow.js";
+import {
+	attachBottomFollow,
+	isFollowingBottom,
+	scrollToBottom,
+} from "../lib/scroll-follow.js";
 import { ChatActionCard } from "./ChatActionCard.jsx";
 import { ChatActionLogRow } from "./ChatActionLogRow.jsx";
 import { ChatStepItem } from "./ChatStepItem.jsx";
@@ -31,10 +35,10 @@ function asText(v) {
 }
 
 // 语义召回旧文折叠块（≙ renderRetrieval :341-365）
-function RetrievalBlock({ hits }) {
+function RetrievalBlock({ hits, open }) {
 	if (!hits?.length) return null;
 	return (
-		<details className="msg-retrieval">
+		<details className="msg-retrieval" open={open}>
 			<summary>{`参考了 ${hits.length} 段旧文（语义召回）`}</summary>
 			<div className="retrieval-body">
 				{hits.map((h) => (
@@ -87,6 +91,8 @@ function toolRows(tools) {
 
 export function MessageRow({
 	m,
+	inlineActions,
+	cardProps,
 	onInsertToChapter,
 	onQuickReply,
 	onArchiveRestore,
@@ -97,9 +103,34 @@ export function MessageRow({
 	const role = m.role;
 	const content = asText(m.content);
 	const reasoning = asText(m.reasoning);
-	// 长消息默认折叠，避免对话区被整段正文撑得无限下滑（:928-929）
+	// 历史长消息默认折叠，刚结束的流保留用户正在阅读的全文。
 	const isLong = content.length > MSG_CLAMP_LEN;
-	const [clamped, setClamped] = useState(isLong);
+	const [clamped, setClamped] = useState(isLong && !m.streamView);
+	const steps =
+		role !== "user" && Array.isArray(m.tools)
+			? toolRows(m.tools).map(({ tool, key }, i) => (
+					<ChatStepItem
+						key={key}
+						event={tool}
+						open={m.streamView?.toolsOpen?.[i]}
+					/>
+				))
+			: [];
+	// 流中确认卡与工具步骤交错出现，收尾时继续使用同一顺序。
+	let toolIndex = 0;
+	const blocks = inlineActions
+		? m.blocks.map(({ kind, payload }) => {
+				if (kind === "tool") return steps[toolIndex++];
+				const action = inlineActions.get(payload.id);
+				return action ? (
+					<ChatActionCard
+						key={`action-${action.id}`}
+						action={action}
+						{...cardProps}
+					/>
+				) : null;
+			})
+		: steps;
 	const toggleLabel = clamped ? "展开全文" : "收起";
 	const toggleBtn = (
 		<button
@@ -183,17 +214,18 @@ export function MessageRow({
 			</div>
 			{role !== "user" && reasoning.trim() ? (
 				// 思考过程：默认折叠的浅色区块（:889-900）
-				<details className="msg-reasoning">
+				<details
+					className="msg-reasoning"
+					open={m.streamView && (m.streamView.reasoningOpen ?? true)}
+				>
 					<summary>思考过程</summary>
 					<div className="reasoning-body">{reasoning.trim()}</div>
 				</details>
 			) : null}
-			{role !== "user" ? <RetrievalBlock hits={m.retrieval} /> : null}
-			{role !== "user" && Array.isArray(m.tools) && m.tools.length
-				? toolRows(m.tools).map(({ tool, key }) => (
-						<ChatStepItem key={key} event={tool} />
-					))
-				: null}
+			{role !== "user" ? (
+				<RetrievalBlock hits={m.retrieval} open={m.streamView?.retrievalOpen} />
+			) : null}
+			{blocks}
 			<div className={clamped ? "msg-bubble clamped" : "msg-bubble"}>
 				{content}
 			</div>
@@ -271,10 +303,33 @@ export function ChatMessageList({
 	const count = list.length;
 	const firstId = list[0]?.id ?? null;
 	useEffect(() => attachBottomFollow(wrapRef.current), []);
-	// biome-ignore lint/correctness/useExhaustiveDependencies: 依存 legacy appendMsg 末尾 scrollBottom（:1044）——消息数变化或换会话（首条 id 变）即置底；依赖只作触发条件
+	const streamView = list.at(-1)?.streamView;
+	// 收尾时任务栏和操作按钮会改变布局。只在用户已上翻且正文可见时校准阅读位置。
+	useLayoutEffect(() => {
+		const el = wrapRef.current;
+		if (streamView?.textTop == null || isFollowingBottom(el) !== false) return;
+		const bubble = el.querySelector(
+			":scope > .msg.assistant:last-child > .msg-bubble",
+		);
+		if (!bubble) return;
+		el.scrollTop += bubble.getBoundingClientRect().top - streamView.textTop;
+		// 运行状态异步返回后，顶部任务栏还可能改变一次可视区起点。
+		if (typeof ResizeObserver === "undefined") return;
+		const top = el.getBoundingClientRect().top;
+		const observer = new ResizeObserver(() => {
+			const delta = el.getBoundingClientRect().top - top;
+			if (!delta) return;
+			observer.disconnect();
+			if (!isFollowingBottom(el)) el.scrollTop += delta;
+		});
+		observer.observe(el);
+		return () => observer.disconnect();
+	}, [streamView]);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: 消息数或会话变化时置底，流结束时尊重已上翻的阅读位置
 	useEffect(() => {
+		if (streamView && isFollowingBottom(wrapRef.current) === false) return;
 		scrollBottom(wrapRef.current);
-	}, [count, firstId]);
+	}, [count, firstId, streamView]);
 	const archived = list.filter((m) => m && m.compressed === 1);
 	const flow = list.filter((m) => m && m.compressed !== 1);
 	// key 只作 React 身份、不参与文案/DOM（legacy 逐条 append 无 key 概念）；缺 id 时用序号兜底
@@ -284,6 +339,9 @@ export function ChatMessageList({
 		rows.push({ m, key: m.id == null ? `row-${seq++}` : String(m.id) });
 	});
 	const nodes = [];
+	const pending = new Map(
+		(Array.isArray(pendingActions) ? pendingActions : []).map((a) => [a.id, a]),
+	);
 	let archivedRendered = false;
 	let first = true;
 	for (const { m, key } of rows) {
@@ -293,10 +351,21 @@ export function ChatMessageList({
 			archivedRendered = true;
 		}
 		first = false;
+		let inlineActions;
+		if (m.streamView && m.blocks?.length) {
+			for (const { kind, payload } of m.blocks) {
+				if (kind !== "action" || !pending.has(payload.id)) continue;
+				inlineActions ??= new Map();
+				inlineActions.set(payload.id, pending.get(payload.id));
+				pending.delete(payload.id);
+			}
+		}
 		nodes.push(
 			<MessageRow
 				key={key}
 				m={m}
+				inlineActions={inlineActions}
+				cardProps={cardProps}
 				onInsertToChapter={onInsertToChapter}
 				onQuickReply={onQuickReply}
 				onArchiveRestore={onArchiveRestore}
@@ -319,7 +388,7 @@ export function ChatMessageList({
 			}}
 		>
 			{nodes}
-			{(Array.isArray(pendingActions) ? pendingActions : []).map((a) => (
+			{Array.from(pending.values()).map((a) => (
 				<ChatActionCard key={a.id} action={a} {...(cardProps || {})} />
 			))}
 			{/* S5-6 实时槽（S5-6-X1 ③）：流中气泡/参谋等待节点，恒在容器尾部（≙ appendMsg 末尾追加） */}
